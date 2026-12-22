@@ -393,6 +393,10 @@ from field path to a list of entries, each a stable `code` and a readable `messa
 - **The path** is the field as the client sent it: snake_case input names (or a field's alias), and list
   indexes and dict keys joined with `.` (`items.1.label`). A field that may hold more than one type is named
   once, with each type's entry. A dict key or input name with a `.` in it reads like a deeper path.
+  A key the caller chose (a key of a `dict` field, or a key the input does not take, `extra_forbidden`) is in the
+  path only when it is a GraphQL-style name (letters, digits and `_`, not starting with a digit) of at most 64
+  characters; any other could be data, such as an email, so the problem is under the key's parent (or
+  `__root__`). The input's own field names and aliases, nested ones included, are always shown as they are.
   `__root__` (`bast.errors.ROOT_FIELD`) is a problem with the input as a
   whole rather than one field.
 - **The code** is for programs: branch on it, or look up your own translation of the message by it. It is
@@ -403,15 +407,19 @@ from field path to a list of entries, each a stable `code` and a readable `messa
   `PydanticCustomError("out_of_stock", "Not enough stock")` instead, and its type is the code.
 - **The message** is for people, in the order found; a field can have several entries (each password policy
   rule that fails, say). It is Pydantic's (without its `Value error, ` prefix) or your own, and can change
-  between releases. Bast never adds the submitted value to it, but a few Pydantic messages quote a short part
-  of it: the character a UUID stops at, or a type tag that matches no option. A validator's `ValueError` text
-  is passed on as written, so keep secrets out of it.
+  between releases. It never repeats what the caller sent: where Pydantic's own message would quote part of the
+  input (the character a UUID stops at, a type tag that matches no option, the length of a list, a date parser's
+  note), Bast sends the rule alone (`Input should be a valid UUID`, `List should have at least 2 items after
+  validation`). The code stays Pydantic's. A validator's `ValueError` text is yours and passed on as written:
+  never put the value in it (`raise ValueError("Not a known coupon")`, not `f"{code} is not a known coupon"`),
+  since a password or an email sent in the wrong field would come back to the client, and into its logs.
 - **At most 100 problems** (`bast.errors.MAX_DETAILED_ERRORS`) are named; past that, `__root__` adds one entry,
   code `too_many_errors`, message `"…and N more problems"`, for the rest.
 - **`details` is `null`** when the request as a whole is refused rather than a field: a JSON body that is not
   valid JSON, not an object, or nested too deeply. (A multipart form field nested too deeply names that field.)
 - **GraphQL** refuses a value its schema types cannot hold (a wrong scalar, a missing non-null argument,
-  an unknown field) before the action runs, as `bad_request` with no `details`; see below.
+  an unknown field) before the action runs, as `bad_request` with no `details`, and never with the value; see
+  [the GraphQL error shape](#the-graphql-error-shape).
 
 Raise `InvalidInput(message, details=...)` with, for each field, a message, an entry or a list of them:
 
@@ -648,6 +656,20 @@ array of the body, next to `data`:
 - A problem with the request itself (a syntax error, an unknown field, a missing argument, a value of
   the wrong type, a query that is too deep) has `extensions.code` set to `bad_request` and no `path`.
   The message describes the query.
+- **A value of the wrong type never comes back.** A variable, a variable's default or a literal the schema
+  refuses is answered `<where>[ at <path>]: <rule>`: the variable or argument it came in, the field path inside
+  it (spelled as REST spells `details` paths, `items.0.qty`) and the rule it broke, such as
+  `Variable '$flag': a Boolean is true or false`, `Variable '$invite' at items.0.qty: an Int is a whole number
+  from -2147483648 to 2147483647`, `Argument 'invite': InviteInput needs the field 'email'` or
+  `Variable '$invite' at role: not one of Role's values`. The rules: `a Boolean is true or false`, `a String is a
+  string`, `a Float is a number`, `an ID is a string or an integer`, `an <Type> is an object`, `<Type> needs the
+  field '<field>'`, `<Type> has no field '<key>'`, `must not be null`, and Bast's own scalars' and enums' rules;
+  anything else is `not a valid <Type>` or `not a valid value`.
+- **A key the input does not take** is named only when it is a GraphQL-style name (letters, digits and `_`, not
+  starting with a digit) of at most 64 characters: `InviteInput has no field 'nickname'`. Any other key could be
+  data (an email used as a key), so it is `InviteInput has no such field`.
+- **A syntax error** stops before any string, number or character of the document it would quote:
+  `Syntax Error: Expected Name, found String.`; `locations` still says where.
 - Every root field is nullable, so a failed field is `null` and its siblings keep their data.
 - When the request is wrong before any field ran, `data` is `null`.
 

@@ -659,6 +659,17 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Security
 
+- **No error answer repeats the value the caller sent** (17tnw2bu3tv). A password, token or email sent in the
+  wrong field, or of the wrong type, no longer comes back in the error, where client error reporting, proxies and
+  browser consoles keep it. GraphQL: a variable, a variable's default or a literal the schema refuses is
+  `bad_request` with `<where>[ at <path>]: <rule>` (`Variable '$flag': a Boolean is true or false`,
+  `Variable '$invite' at items.0.qty: an Int is ...`), never graphql-core's text, which quoted the value or the
+  whole input object; a syntax error stops before any string or number of the document it would quote. On every
+  door, the Pydantic messages that quoted part of the input (`uuid_parsing`, `union_tag_invalid`, `too_short`,
+  `too_long`, `timezone_offset`, the date, time, URL and JSON parsers' notes) are the rule alone. A key the input
+  does not take, or a key of a mapping it takes, is named (in a GraphQL message or a `details` path) only when it is
+  a GraphQL-style name of at most 64 characters. Codes, statuses and the `details` shape are unchanged. See the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **A rate limit keyed on a `Decimal` input groups equal values** (17tnw2bujnp): `RateLimit(by="input:<name>")`
   on a field that takes a `Decimal` counts by value, so `12.5`, `12.50` and `1.25E+1`, as numbers or strings,
   share one counter, as do `0`, `-0` and `0E+5`. Before, rewriting the number gave it a fresh counter.

@@ -11,7 +11,13 @@ from typing import Annotated, Final, Literal, Self, cast
 
 from dotenv import dotenv_values
 from pydantic import AfterValidator, BeforeValidator, Field, SecretStr, ValidationInfo, field_validator, model_validator
-from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+from pydantic_settings import (
+    BaseSettings,
+    EnvSettingsSource,
+    NoDecode,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
 
 from bast._client import ProxyHeader, parse_trusted
 from bast._net import is_safe_endpoint
@@ -61,6 +67,11 @@ def _usage_limit(value: Decimal | None) -> Decimal | None:
 def _empty_is_unset(value: object) -> object:
     """An empty value (`GRAPHQL_IDE=`, `EMAIL_VERIFICATION_URL=`) reads as unset rather than as an invalid one."""
     return None if isinstance(value, str) and not value.strip() else value
+
+
+def _is_blank(value: str | None) -> bool:
+    """Empty, or only whitespace: what Coolify and docker-compose give a variable that is declared but unset."""
+    return value is not None and not value.strip()
 
 
 def _comma_list(value: object) -> object:
@@ -485,6 +496,23 @@ class Settings(BaseSettings):
     """The most an organization may spend on AI in a calendar month (`AI_USAGE_LIMIT`, in the app's own currency);
     `0` or unset means no limit."""
 
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        """pydantic-settings' sources in its order, except that a blank value (empty, or only whitespace) in the
+        environment or `.env` is left out, so it counts as unset: a blank variable falls through to `.env`, then to
+        the default. Values given in code are not the environment and are kept."""
+        for source in (env_settings, dotenv_settings):  # the dotenv source is an EnvSettingsSource too
+            if isinstance(source, EnvSettingsSource):
+                source.env_vars = {name: value for name, value in source.env_vars.items() if not _is_blank(value)}
+        return init_settings, env_settings, dotenv_settings, file_secret_settings
+
     @field_validator("storage_allow_http_endpoint")
     @classmethod
     def _http_endpoint_only_in_debug(cls, value: bool, info: ValidationInfo) -> bool:
@@ -516,12 +544,13 @@ class Settings(BaseSettings):
 
 def env(name: str) -> SecretStr | None:
     """The variable `name` from the environment, else from the app's `.env` (the working directory's), as a
-    `SecretStr`; `None` when it is unset or empty. For `config/ai.py` keys: Bast's settings ignore names they do
-    not declare, and `os.environ` alone misses `.env`."""
+    `SecretStr`; `None` when it is unset. A blank value (empty, or only whitespace) counts as unset, as it does for
+    every setting: a blank variable falls through to `.env`. For `config/ai.py` keys: Bast's settings ignore names
+    they do not declare, and `os.environ` alone misses `.env`."""
     value = os.environ.get(name)
-    if value is None:
+    if value is None or _is_blank(value):
         value = dotenv_values(".env", encoding="utf-8").get(name)
-    return SecretStr(value) if value else None
+    return None if value is None or _is_blank(value) else SecretStr(value)
 
 
 _settings: Settings | None = None

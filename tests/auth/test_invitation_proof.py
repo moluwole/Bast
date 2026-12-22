@@ -47,7 +47,7 @@ async def _refused(payload: dict[str, Any], message: str, *, actor: Actor | None
             await run(AcceptInvitation, payload, actor=actor)
     assert str(raised.value) == message
     assert raised.value.details == {
-        "password": "Sign in as the invited account, or send its password" if message == MISSING_PROOF else INCORRECT
+        "password": ["Sign in as the invited account, or send its password" if message == MISSING_PROOF else INCORRECT]
     }
     return raised.value
 
@@ -202,7 +202,7 @@ async def test_disabled_account_refused_before_proof(database: Database) -> None
             else:
                 await run(AcceptInvitation, payload, actor=actor)
         assert str(raised.value) == "This account is disabled"
-        assert raised.value.details == {"token": "Account disabled"}
+        assert raised.value.details == {"token": ["Account disabled"]}
     await _nothing_written(alice_id, org_id, token)
 
 

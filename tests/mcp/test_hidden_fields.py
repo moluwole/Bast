@@ -61,7 +61,7 @@ async def test_hidden_field_is_a_validation_tool_error_and_runs_nothing(vault: B
         )
     assert found["code"] == "validation_error"
     assert "secret-digest" not in str(found)
-    assert [detail["loc"] for detail in found["details"]] == [["card", "digest"]]
+    assert list(found["details"]) == ["card.digest"]
     assert ran() == []
 
 

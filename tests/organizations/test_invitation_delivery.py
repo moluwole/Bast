@@ -130,7 +130,7 @@ async def test_a_second_live_invitation_to_the_address_is_refused(database: Data
     _, owner_id, org_id = await _invite()
     with pytest.raises(InvalidInput) as raised:
         await run(InviteMember, {"email": "New@Example.com", "role": "admin"}, actor=user_actor(owner_id, "owner"), org=org_id)
-    assert raised.value.details == {"email": "An invitation to this address is already open"}
+    assert raised.value.details == {"email": ["An invitation to this address is already open"]}
     assert len(outbox()) == 1
 
 
@@ -149,7 +149,7 @@ async def test_inviting_a_member_is_refused(database: Database) -> None:
     owner_id, org_id = await _owner_org()
     with pytest.raises(InvalidInput) as raised:
         await run(InviteMember, {"email": "owner@example.com", "role": "member"}, actor=user_actor(owner_id, "owner"), org=org_id)
-    assert raised.value.details == {"email": "This address is already a member of the organization"}
+    assert raised.value.details == {"email": ["This address is already a member of the organization"]}
     assert outbox() == []
 
 

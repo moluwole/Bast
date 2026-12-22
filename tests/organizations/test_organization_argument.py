@@ -180,7 +180,7 @@ async def test_a_header_naming_another_organization_is_refused(client: TestClien
     assert refusal(result) == (
         "validation_error",
         "X-Organization and organization_id name different organizations",
-        {"organization_id": "Must be the organization X-Organization names"},
+        {"organization_id": ["Must be the organization X-Organization names"]},
     )
 
 
@@ -194,7 +194,7 @@ async def test_a_value_that_is_not_an_organization_id_is_invalid(
     assert refusal(result) == (
         "validation_error",
         "organization_id must be an organization id",
-        {"organization_id": "Must be an organization id"},
+        {"organization_id": ["Must be an organization id"]},
     )
 
 
@@ -203,7 +203,7 @@ async def test_a_missing_argument_is_invalid(client: TestClient, world: World, v
     result = await bearer(client, world.ada).call("list_notes", {}, via=via)
 
     assert refusal(result)[0] == "validation_error"
-    assert refusal(result)[2] == {"organization_id": "Must be an organization id"}
+    assert refusal(result)[2] == {"organization_id": ["Must be an organization id"]}
 
 
 async def test_a_digit_string_is_taken_as_the_id_on_rest(client: TestClient, world: World) -> None:

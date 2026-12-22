@@ -24,7 +24,7 @@ anonymous CSRF cookie is cleared.
 import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Annotated, Any, Final, cast
+from typing import Annotated, Any, Final
 from urllib.parse import urlencode
 
 from pydantic import Field
@@ -331,19 +331,16 @@ async def switch_organization(page: Page) -> Redirect:
 
 
 def _input_message(exc: InvalidInput) -> str:
-    """A readable message for a refused change-password form: a password-policy refusal names each rule it failed."""
-    details: Any = getattr(exc, "details", None)
-    reasons: Any = cast("dict[str, Any]", details).get("new_password") if isinstance(details, dict) else None
-    if isinstance(reasons, list) and reasons:
-        return f"{exc.message}: {'; '.join(str(reason) for reason in reasons)}."  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
+    """A readable message for a refused change-password form: a password-policy refusal names each rule it failed;
+    an input check, the first field's first message (`details` is field path to messages)."""
+    details = exc.details or {}
+    reasons = details.get("new_password")
+    if reasons and exc.message != InvalidInput.default_message:
+        return f"{exc.message}: {'; '.join(reasons)}."
     if exc.message and exc.message != InvalidInput.default_message:
         return exc.message
-    if isinstance(details, list) and details:
-        first: Any = details[0]  # pyright: ignore[reportUnknownVariableType]
-        if isinstance(first, dict):
-            msg: Any = first.get("msg")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-            if isinstance(msg, str):
-                return msg
+    for messages in details.values():
+        return messages[0]
     return "Check the form and try again"
 
 

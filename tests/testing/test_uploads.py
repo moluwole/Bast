@@ -275,7 +275,7 @@ async def test_combined_list_over_max_files_is_invalid(client: TestClient) -> No
     token = await upload_reference("in/people.csv", CSV, content_type="text/csv", actor=actor, organization_id=org)
     rest = await _mixed_rest(view, [token] * 19, [TestFile(b"a", "text/plain", "a.txt")] * 2)  # 21 > 20
     assert rest.status_code == 422, rest.text
-    assert [(d["loc"], d["type"]) for d in rest.json()["error"]["details"]] == [(["files"], "too_long")]
+    assert list(rest.json()["error"]["details"]) == ["files"]
 
 
 async def test_testfile_refused_by_the_action_same_way(client: TestClient) -> None:

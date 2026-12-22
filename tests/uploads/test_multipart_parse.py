@@ -98,7 +98,7 @@ async def test_form_field_over_the_field_cap_refused() -> None:
     body = _body((b'name="note"', b"x" * (MAX_FIELD_BYTES + 1)))
     with pytest.raises(InvalidInput) as caught:
         await parse_multipart(_request(body, 64 * 1024), max_bytes=len(body) + 1, max_json_depth=64, file_fields=frozenset({"file"}))
-    assert caught.value.details == {"note": "Too large"}
+    assert caught.value.details == {"note": ["Too large"]}
     body = _body((b'name="note"', b"x" * MAX_FIELD_BYTES))
     raw, _ = await parse_multipart(_request(body, 64 * 1024), max_bytes=len(body) + 1, max_json_depth=64, file_fields=frozenset({"file"}))
     assert raw["note"] == "x" * MAX_FIELD_BYTES
@@ -129,7 +129,7 @@ async def test_a_form_field_nested_past_the_json_depth_cap_is_refused_before_it_
         await parse_multipart(_request(body, 64 * 1024), max_bytes=len(body), max_json_depth=64, file_fields=frozenset({"file"}))
     assert (str(caught.value), caught.value.details) == (
         "The JSON is nested more deeply than allowed (64 levels)",
-        {"note": "Nested too deeply"},
+        {"note": ["Nested too deeply"]},
     )
     body = _body((b'name="note"', b"[" * 64 + b"]" * 64))
     raw, _ = await parse_multipart(_request(body, 64 * 1024), max_bytes=len(body), max_json_depth=64, file_fields=frozenset({"file"}))

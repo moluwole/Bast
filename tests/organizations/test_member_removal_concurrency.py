@@ -56,7 +56,7 @@ async def test_last_owner_cannot_be_removed(database: Database) -> None:
     with pytest.raises(InvalidInput, match=LAST_OWNER) as refused:
         await run(RemoveMember, {"user_id": owner_id}, actor=SYSTEM, org=org_id)
 
-    assert refused.value.details == {"user_id": "The last owner cannot be removed"}
+    assert refused.value.details == {"user_id": ["The last owner cannot be removed"]}
     assert await _roles(org_id) == {owner_id: "owner"}
 
 

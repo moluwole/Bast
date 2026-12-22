@@ -271,7 +271,7 @@ async def _refused(token: str) -> None:
     with pytest.raises(InvalidInput) as refused:
         await run(ConfirmEmail, {"token": token})
     assert refused.value.message == BAD_TOKEN
-    assert refused.value.details == {"token": "Invalid or expired"}
+    assert refused.value.details == {"token": ["Invalid or expired"]}
 
 
 async def test_confirm_twice_refused(database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -581,7 +581,7 @@ async def test_change_wrong_password_refused(database: Database) -> None:
     with pytest.raises(InvalidInput) as refused:
         await _change(password="not the password at all")
     assert refused.value.message == "Incorrect password"
-    assert refused.value.details == {"password": "Incorrect password"}
+    assert refused.value.details == {"password": ["Incorrect password"]}
     assert outbox() == []
     assert await _rows((await _stored()).id) == []
 
@@ -591,7 +591,7 @@ async def test_change_to_same_address_refused(database: Database) -> None:
     with pytest.raises(InvalidInput) as refused:
         await _change(" OWNER@example.com")
     assert refused.value.message == "This is already the account's email"
-    assert refused.value.details == {"new_email": "Unchanged"}
+    assert refused.value.details == {"new_email": ["Unchanged"]}
     assert outbox() == []
     assert await _rows((await _stored()).id) == []
 
@@ -698,7 +698,7 @@ async def _refused_as_taken(token: str) -> None:
     with pytest.raises(InvalidInput) as refused:
         await run(ConfirmEmail, {"token": token})
     assert refused.value.message == "An account with this email already exists"
-    assert refused.value.details == {"email": "Already registered"}
+    assert refused.value.details == {"email": ["Already registered"]}
     assert [refused.value.__cause__, refused.value.__context__] == [None, None]  # not the save's refusal
 
 
@@ -734,8 +734,8 @@ async def test_confirm_change_unique_violation_refused_as_taken(
 @pytest.mark.parametrize(
     ("constraint", "answer"),
     [
-        ("ck_users_email_lower", ("Invalid input", {"email": "Must be an email address"})),
-        (None, ("An account with this email already exists", {"email": "Already registered"})),
+        ("ck_users_email_lower", ("Invalid input", {"email": ["Must be an email address"]})),
+        (None, ("An account with this email already exists", {"email": ["Already registered"]})),
     ],
     ids=["check-named", "unnamed"],
 )

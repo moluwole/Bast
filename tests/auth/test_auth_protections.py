@@ -12,7 +12,7 @@ from pydantic import SecretStr, ValidationError
 
 from bast import Action, Bast
 from bast._context import Context
-from bast.auth.actions import Login
+from bast.auth.actions import Login, RegisterWithoutOrganizations
 from bast.errors import ConfigurationError
 from bast.settings import Settings
 
@@ -329,3 +329,36 @@ def test_user_only_sign_up_still_requires_email_verification() -> None:
             _settings(**{**ON, "email_verification": "off"}, register_organization="off"),
             features=(*FEATURES, "organizations"),
         )
+
+
+def test_a_plain_subclass_of_login_counts_as_login_served() -> None:
+    # Not an override: an action of its own name that runs Bast's login, password check and tokens included.
+    class StaffLogin(Login):
+        """Bast's login, for staff."""
+
+        name = "staff_login"
+        path = "/staff/login"
+
+    _own_login()
+    with pytest.raises(ConfigurationError) as raised:
+        _start_with(
+            _settings(**{**ON, "login_lockout_attempts": 0, "session_max_age": None}),
+            {**PASSWORD_ACTIONS_OFF, "register": False},
+        )
+    message = str(raised.value)
+    assert "LOGIN_LOCKOUT_ATTEMPTS is 0" in message and "guards login" in message
+    assert "SESSION_MAX_AGE is unset" in message
+    del StaffLogin
+
+
+def test_a_plain_subclass_of_register_counts_as_register_served() -> None:
+    class SignUp(RegisterWithoutOrganizations):
+        """Bast's sign-up, under another name."""
+
+        name = "sign_up"
+        path = "/sign-up"
+        graphql_name = "signUp"
+
+    with pytest.raises(ConfigurationError, match="EMAIL_VERIFICATION is 'off'.*guards register"):
+        _start_with(_settings(**{**ON, "email_verification": "off"}), {"register": False})
+    del SignUp

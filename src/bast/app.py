@@ -421,9 +421,9 @@ class Bast:
         policies.ensure_registered(spec.policy for spec in runnable)
         self.specs = served(runnable)  # `runnable` is chosen for the features (and `REGISTER_ORGANIZATION`) already
         if "auth" in self.features:  # after `specs`: a protection is required only for what the app serves
-            from bast.auth.protections import check_protections
+            from bast.auth.protections import check_protections, served_builtins
 
-            check_protections(self.settings, {spec.switch for spec in self.specs if spec.switch}, self.features)
+            check_protections(self.settings, served_builtins(self.specs), self.features)
         if self.auth_actions_off or self.organization_actions_off:  # only with `auth`
             from bast.auth.credentials import BUILTIN_CREDENTIALS
             from bast.auth.switch import check_switched_off

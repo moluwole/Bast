@@ -54,8 +54,9 @@ Each protection is required only while Bast serves something it guards:
 So an app that signs people in another way and switches those actions off ([`auth_actions`](#turning-built-in-actions-off),
 `organization_actions`) needs none of them: say one with its own `login` for an identity provider and accounts an
 admin creates, `auth_actions={"login": False, "register": False, "change_password": False, "change_email": False}`.
-An override of a built-in (`override=True`) is that built-in, so it counts as served. An action of the app's own
-under a built-in's name, with Bast's switched off, is not Bast's: if it checks a password, its protections are
+An action whose class is or inherits a built-in (an override with `override=True`, or a plain subclass under a name
+of its own) runs Bast's code, so it counts as that built-in served. An action of the app's own under a built-in's
+name, with Bast's switched off, is not Bast's: if it checks a password, its protections are
 the app's to keep (call `check_password`, which counts against the lockout, and keep `LOGIN_LOCKOUT_ATTEMPTS`
 on). A protection that guards nothing the app serves is neither required nor logged.
 

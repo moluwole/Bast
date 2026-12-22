@@ -3,6 +3,8 @@
 Naming (fields and arguments are camelCase: `customer_id` -> `customerId`):
 
     list    Query     <plural>(first, after, <filters>): <Type>Page!   (`OrderPage { items, nextCursor }`)
+                      with `Meta.pagination = "offset"`: <plural>(page, pageSize, <filters>): <Type>OffsetPage!
+                      (`OrderOffsetPage { items, totalCount, page, pageSize, hasNextPage }`)
     get     Query     <singular>(id): <Type>!
     other actions that do not mutate         Query     <camel name>(<inputs>)
     every mutating action                    Mutation  <camel name>(<inputs>)
@@ -208,7 +210,7 @@ from strawberry.types.graphql import OperationType
 from bast import policies
 from bast._context import Actor, Via, open_context
 from bast._graphql_shape import ShapeLimiter
-from bast._lazy import is_model_class, page_class
+from bast._lazy import is_model_class, offset_page_class, page_class
 from bast._naming import camel, snake_case
 from bast.actions import ActionSpec
 from bast.body_limit import allow_body
@@ -258,7 +260,7 @@ if TYPE_CHECKING:
     from pydantic.fields import FieldInfo
 
     from bast.models.base import Model, Relation
-    from bast.models.query import Page
+    from bast.models.query import OffsetPage, Page
 
 logger = logging.getLogger("bast.graphql")
 
@@ -1078,6 +1080,15 @@ class _PageRow:
     next_cursor: str | None
 
 
+@dataclass(frozen=True)
+class _OffsetPageRow:
+    items: list[_Row]
+    total_count: int
+    page: int
+    page_size: int
+    has_next_page: bool
+
+
 def _plain_leaf(tp: type) -> _Present:
     """The presenter of a `str`, `int`, `bool` or `float` leaf: what Pydantic's serializer for `tp` takes
     without a warning, as REST's adapter (`warnings="error"`) takes it, spelled as REST spells it. So a
@@ -1230,7 +1241,7 @@ class _Output:
     """How an action's result becomes a GraphQL value (`typed`: through `presenter`, compiled from the
     declared type)."""
 
-    kind: Literal["model", "page", "models", "none", "value", "typed"]
+    kind: Literal["model", "page", "offset_page", "models", "none", "value", "typed"]
     presenter: _Present | None = None
 
     def present(self, value: Any, caller: _Caller) -> Any:
@@ -1246,6 +1257,12 @@ class _Output:
         if self.kind == "page":
             page = cast("Page[Model]", value)
             return _PageRow([_Row(item, caller) for item in page.items], page.next_cursor)
+        if self.kind == "offset_page":
+            numbered = cast("OffsetPage[Model]", value)
+            return _OffsetPageRow(
+                [_Row(item, caller) for item in numbered.items],
+                numbered.total_count, numbered.page, numbered.page_size, numbered.has_next_page,
+            )
         if self.kind == "models":
             return [_Row(item, caller) for item in cast("list[Model]", value)]
         return to_jsonable(_enum_values(value))
@@ -2076,6 +2093,7 @@ class _Builder:
                 self.list_specs[spec.resource] = spec
         self.object_classes: dict[type["Model"], type] = {}
         self.page_classes: dict[type["Model"], type] = {}
+        self.offset_page_classes: dict[type["Model"], type] = {}
         self.input_classes: dict[type, type | None] = {}
         """Object input class -> its generated input type (None: it stays `JSON`)."""
         self.input_fields: dict[type, list[_InputField]] = {}
@@ -2146,6 +2164,15 @@ class _Builder:
             name = self._claim_type_name(f"{model.__name__}Page", f"the page of {model.__name__}")
             cls = type(name, (), {"__doc__": f"One page of {model.__name__} records; pass `nextCursor` as `after` for the next."})
             self.page_classes[model] = cls
+        return cls
+
+    def offset_page_class(self, model: "type[Model]") -> type:
+        cls = self.offset_page_classes.get(model)
+        if cls is None:
+            name = self._claim_type_name(f"{model.__name__}OffsetPage", f"the offset page of {model.__name__}")
+            doc = f"One numbered page of {model.__name__} records, with the total; ask for `page` + 1 for the next."
+            cls = type(name, (), {"__doc__": doc})
+            self.offset_page_classes[model] = cls
         return cls
 
     def input_class(self, cls: type) -> type | None:
@@ -2318,6 +2345,8 @@ class _Builder:
         origin = get_origin(tp)
         if origin is not None and origin is page_class() and len(args) == 1 and is_model_class(args[0]):
             return _nullable(self.page_class(args[0]), nullable), _Output("page")
+        if origin is not None and origin is offset_page_class() and len(args) == 1 and is_model_class(args[0]):
+            return _nullable(self.offset_page_class(args[0]), nullable), _Output("offset_page")
         if origin is list and len(args) == 1 and is_model_class(args[0]):
             return _nullable(list[self.object_class(args[0])], nullable), _Output("models")
         if contains_object_output(tp):
@@ -2335,8 +2364,14 @@ class _Builder:
             item = self.object_class(model)
             cls.__annotations__ = {"items": list[item], "next_cursor": Optional[str]}  # noqa: UP045
             cls.next_cursor = strawberry.field(name="nextCursor")  # pyright: ignore[reportAttributeAccessIssue]
+        for model, cls in self.offset_page_classes.items():
+            item = self.object_class(model)
+            cls.__annotations__ = {"items": list[item], "total_count": int, "page": int, "page_size": int, "has_next_page": bool}
+            cls.total_count = strawberry.field(name="totalCount")  # pyright: ignore[reportAttributeAccessIssue]
+            cls.page_size = strawberry.field(name="pageSize")  # pyright: ignore[reportAttributeAccessIssue]
+            cls.has_next_page = strawberry.field(name="hasNextPage")  # pyright: ignore[reportAttributeAccessIssue]
         outputs = [cls for cls in self.output_classes.values() if cls is not None]
-        for cls in [*self.object_classes.values(), *self.page_classes.values(), *outputs]:
+        for cls in [*self.object_classes.values(), *self.page_classes.values(), *self.offset_page_classes.values(), *outputs]:
             strawberry.type(cls, name=cls.__name__, description=cls.__doc__)
         self._close_required_cycles()
         for cls in self.input_fields:

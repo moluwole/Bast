@@ -159,7 +159,8 @@ def document_for(
 
     Only the inputs given are declared, each typed as the schema types its argument. Object inputs
     get their input type's field names. `select` replaces the default selection: every scalar, enum
-    and JSON field of the return type (`items { ... } nextCursor` for a page), no relation fields;
+    and JSON field of the return type (`items { ... } nextCursor` for a page, `items { ... } totalCount page pageSize
+    hasNextPage` for an offset page), no relation fields;
     a scalar result has none. `ValueError` for an input the action's field has no argument for."""
     where = root_field(spec)
     view = _view(schema)
@@ -244,12 +245,22 @@ def _is_page(tp: GraphQLObjectType) -> bool:
     )
 
 
+def _is_offset_page(tp: GraphQLObjectType) -> bool:
+    items = tp.fields.get("items")
+    return (
+        set(tp.fields) == {"items", "totalCount", "page", "pageSize", "hasNextPage"}
+        and items is not None
+        and isinstance(_named(_type(items)), GraphQLObjectType)
+    )
+
+
 def _leaves(named: GraphQLObjectType) -> list[str]:
     return [name for name, item in named.fields.items() if _is_leaf(_type(item)) and not item.args]
 
 
 def _default_selection(view: _View, tp: Any, path: frozenset[str] = frozenset()) -> str:
-    """The default selection of `tp`: a page's `items` and `nextCursor`; a generated output type's leaves and,
+    """The default selection of `tp`: a page's `items` and `nextCursor` (an offset page's `items`, `totalCount`,
+    `page`, `pageSize` and `hasNextPage`); a generated output type's leaves and,
     recursively, its object fields (a type already on the path is `__typename` only); any other object
     type (a record's) its leaves, never its relation fields. A union or interface field of an output type is
     skipped: it has no selection that fits every member, so pass `select=` to read one."""
@@ -258,6 +269,8 @@ def _default_selection(view: _View, tp: Any, path: frozenset[str] = frozenset())
         return ""
     if _is_page(named):
         return f"items {{ {_default_selection(view, _type(named.fields['items']), path)} }} nextCursor"
+    if _is_offset_page(named):
+        return f"items {{ {_default_selection(view, _type(named.fields['items']), path)} }} totalCount page pageSize hasNextPage"
     if not view.is_output(named.name):
         return " ".join(_leaves(named)) or "__typename"
     if named.name in path:

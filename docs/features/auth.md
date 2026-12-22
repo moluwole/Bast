@@ -492,7 +492,8 @@ Your own actions that set a password call the same check: `await check_new_passw
 ### Email addresses
 
 A new address (registering, inviting, changing the address with `ChangeEmail`) is trimmed and
-lower-cased, then must pass the app's address policy, then the mail check.
+lower-cased, then must pass the app's address policy and the mail check: the sync rules, then the mail check, then
+the async rules (see "When a rule is answered" below).
 
 **The address policy** is a list of rules, `Bast(email_policy=[...])`. Without one it is `[DefaultAddress()]`,
 Bast's default rule (`bast.validation.clean_email`): an ASCII local part, and a domain that is `localhost`, a
@@ -550,8 +551,8 @@ awaitable (make it `async def`). `Bast(email_policy=...)` needs the `auth` featu
 each rule must be a callable instance (`DefaultAddress()`, never `DefaultAddress`), else `ConfigurationError`.
 
 Your own actions that take a new address call the same check: `email = await check_new_email(address)` (from
-`bast.auth`; pass `field="..."` to name another input). It runs the sync rules, then the async ones, then the mail
-check, as the built-in actions do, and returns the address trimmed and lower-cased.
+`bast.auth`; pass `field="..."` to name another input). It runs the sync rules, then the mail check, then the async
+rules, as the built-in actions do, and returns the address trimmed and lower-cased.
 
 The policy is checked where an address is given: an invitation made before the policy changed is still accepted
 (`AcceptInvitation` takes the invited address as it is). With a policy that accepts non-ASCII local parts, Bast does

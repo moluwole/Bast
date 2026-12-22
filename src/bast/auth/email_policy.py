@@ -4,8 +4,9 @@
 A rule is a callable `rule(address) -> str | None`, or an async one: it gets the address trimmed and lower-cased, and
 returns a message (in the "Must be ..." style of a field's detail) when it refuses it, None when it accepts it. A rule
 never changes the address. Whatever the rules, Bast always lower-cases the address first (the database's
-`ck_users_email_lower` and sign-in depend on it) and, after the rules, refuses one the mail module cannot send to
-(`bast._address.check_address`: no display name, quoted local part or IP literal), since Bast mails these addresses.
+`ck_users_email_lower` and sign-in depend on it) and, after the sync rules and before the async ones, refuses one
+the mail module cannot send to (`bast._address.check_address`: no display name, quoted local part or IP literal),
+since Bast mails these addresses: an async rule only ever gets an address it can send to.
 
 An app gives its own list as `Bast(email_policy=[...])`; without one the policy is `[DefaultAddress()]`, Bast's
 default rule (`bast.validation.clean_email`). `[]` leaves only the mail check, so `a@intranet` is accepted;
@@ -133,7 +134,7 @@ async def check_async_rules(email: str, *, field: str = "email") -> None:
 async def check_new_email(address: str, *, field: str = "email") -> str:
     """Check a new address against the installed policy (`Bast(email_policy=...)`, else `[DefaultAddress()]`), for an
     app's own action taking a plain `str`, as the built-in actions do: trim and lower-case it (at most
-    `MAX_EMAIL_LENGTH` characters), the sync rules, then the async ones, each in order, then the mail check. Returns
+    `MAX_EMAIL_LENGTH` characters), the sync rules in order, the mail check, then the async rules in order. Returns
     the address; `InvalidInput` with `details={field: [message]}` (the first refusal) if
     refused. A rule that raises, or returns anything but a non-empty message or None (a sync one an awaitable), is a
     bug in the app and raises.
@@ -143,13 +144,17 @@ async def check_new_email(address: str, *, field: str = "email") -> str:
     email = address.strip().lower()
     if len(email) > MAX_EMAIL_LENGTH:
         raise InvalidInput(_REFUSED, details={field: [NOT_AN_EMAIL]})
-    found = sync_refusal(email) or await async_refusal(email)
+    found = sync_refusal(email)
+    if found is None:
+        try:
+            mailable(email)
+        except ValueError:
+            found = NOT_AN_EMAIL
+    if found is None:
+        found = await async_refusal(email)  # only ever an address the mail module can send to
     if found is not None:
         raise InvalidInput(_REFUSED, details={field: [found]})
-    try:
-        return mailable(email)
-    except ValueError:
-        raise InvalidInput(_REFUSED, details={field: [NOT_AN_EMAIL]}) from None
+    return email
 
 
 __all__ = ["NOT_AN_EMAIL", "DefaultAddress", "EmailRule", "check_new_email"]

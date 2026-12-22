@@ -325,9 +325,9 @@ async def test_an_invitation_checks_the_role_before_an_async_rule(database: Data
     actor, org = await signed_in_owner()
     rule = NotDisposable()
     policy(rule)
-    member = Actor(type="user", id=actor.id, roles=frozenset({"member"}))  # may not grant admin
+    admin = Actor(type="user", id=actor.id, roles=frozenset({"admin"}))  # may invite, may not grant owner
     with pytest.raises(PolicyDenied):
-        await run(InviteMember, {"email": "a@mailinator.com", "role": "admin"}, actor=member, org=org)
+        await run(InviteMember, {"email": "a@mailinator.com", "role": "owner"}, actor=admin, org=org)
     assert rule.seen == []
 
 

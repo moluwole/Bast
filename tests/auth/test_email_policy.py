@@ -213,3 +213,18 @@ async def test_check_new_email_refuses_a_sync_rule_returning_an_awaitable(policy
     policy(hands_back)
     with pytest.raises(TypeError, match="returned an awaitable: make it async def"):
         await check_new_email("a@example.com")
+
+
+async def test_check_new_email_never_hands_an_async_rule_an_unmailable_address(policy: Callable[..., None]) -> None:
+    """As in the built-in actions: sync rules, the mail check, then the async rules."""
+    seen: list[str] = []
+
+    async def lookup(address: str) -> str | None:
+        seen.append(address)
+        return None
+
+    policy(lookup)
+    with pytest.raises(InvalidInput) as refused:
+        await check_new_email("Name <a@b.co>")
+    assert refused.value.details == {"email": [NOT_AN_EMAIL]}
+    assert seen == []

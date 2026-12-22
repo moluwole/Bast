@@ -18,7 +18,7 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   ChangeEmail) must pass the app's list of rules, each `rule(address) -> message | None`, sync or async. The default
   is `[DefaultAddress()]`, Bast's default rule, unchanged. `[]` keeps only the mail check, so `a@intranet` and
   `josé@example.com` are accepted; `[DefaultAddress(), my_rule]` refuses more. Bast always lower-cases first and
-  applies the mail check after the rules. Sync rules are answered in the same 422 as the other inputs; async rules
+  applies the mail check after the sync rules (an async rule only gets a mailable address). Sync rules are answered in the same 422 as the other inputs; async rules
   run in the action once every input has passed. `check_new_email(address)` applies the policy in an app's own
   action. Login and password reset never apply it. See
   [Email addresses](https://bast.readthedocs.io/en/latest/features/auth/#email-addresses).

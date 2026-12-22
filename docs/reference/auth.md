@@ -94,7 +94,7 @@ Import these from `bast.auth` (the `auth` feature).
 
 `Bast(email_policy=[...])` decides which new addresses `Register`, `InviteMember` and `ChangeEmail` accept (the
 guide: [Email addresses](../features/auth.md#email-addresses)). Bast lower-cases the address before the rules and
-applies the mail check after them, whatever the policy.
+applies the mail check after the sync rules and before the async ones, whatever the policy.
 
 - **Sync rules** run in the `Email` input type: a refusal comes in the same `422` as the other inputs' errors.
 - **Async rules** run in the action, once every input and every sync rule has passed.

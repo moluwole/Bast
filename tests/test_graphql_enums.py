@@ -103,6 +103,22 @@ def test_input_fields_outputs_and_lists_share_one_enum_type() -> None:
     assert "myRole: Role" in sdl
 
 
+def test_the_enum_types_are_bast_s() -> None:
+    """The guard on the swap in `build_schema`: Strawberry's enum type is replaced by Bast's."""
+    schema = graphql_door.build_schema([spec_for(_taking(Role, Sort))])
+    type_map = schema._schema.type_map  # pyright: ignore[reportPrivateUsage]
+    assert type(type_map["Role"]) is graphql_door._BastEnumType  # pyright: ignore[reportPrivateUsage]
+    assert type(type_map["Sort"]) is graphql_door._BastEnumType  # pyright: ignore[reportPrivateUsage]
+
+
+def test_an_alias_member_is_not_a_value_of_its_own() -> None:
+    class Level(enum.Enum):
+        HIGH = "high"
+        TOP = "high"  # an alias of HIGH
+
+    assert block(sdl_for(_taking(Level)), "enum Level").split() == ["HIGH"]
+
+
 def test_graphql_name_renames_the_enum_type() -> None:
     @graphql_name("MemberRole")
     class Renamed(enum.Enum):
@@ -185,6 +201,33 @@ async def client(tmp_path: Path) -> AsyncIterator[httpx.AsyncClient]:
         async def handle(self, ctx: Context, stored: str = "admin") -> Role:
             return stored  # pyright: ignore[reportReturnType]  (a stored value where a member is declared)
 
+    class TheirRoles(Action):
+        """Members as an action returns them: alone, in a list, maybe absent, or as a JSON dict's values."""
+
+        policy = "public"
+        mutates = False
+
+        async def handle(self, ctx: Context) -> list[Role]:
+            return [Role.MEMBER, Role.ADMINISTRATOR]
+
+    class OneRole(Action):
+        """One member, or none."""
+
+        policy = "public"
+        mutates = False
+
+        async def handle(self, ctx: Context, none: bool = False) -> Role | None:
+            return None if none else Role.ADMINISTRATOR
+
+    class RolesByEmail(Action):
+        """Members as the values of a dict (typed JSON, as REST sends them)."""
+
+        policy = "public"
+        mutates = False
+
+        async def handle(self, ctx: Context) -> dict[str, Role]:
+            return {"a@example.com": Role.MEMBER}
+
     sys.modules.pop(APP_MODULE, None)
     url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/enums.db"
     app = Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=Settings(database_url=url, app_key=SECRET))
@@ -230,9 +273,31 @@ async def test_variables_take_member_names(client: httpx.AsyncClient) -> None:
     assert invite.role is Role.MEMBER and role is Role.ADMINISTRATOR  # the input model's default
 
 
+async def test_a_stored_value_is_not_a_variable_s_member_name(client: httpx.AsyncClient) -> None:
+    body = await gql(
+        client,
+        'mutation($role: Role!) { addMember(invite: {email: "a@example.com"}, role: $role) { role } }',
+        role="admin",
+    )
+    assert body["errors"][0]["message"] == "Variable '$role': not one of Role's values", body
+    assert body["errors"][0]["extensions"]["code"] == "bad_request"
+
+
 async def test_a_stored_value_is_shown_as_its_member_name(client: httpx.AsyncClient) -> None:
     body = await gql(client, "{ myRole }")
     assert body == {"data": {"myRole": "ADMINISTRATOR"}}, body
+
+
+async def test_returned_members_are_shown_by_name(client: httpx.AsyncClient) -> None:
+    body = await gql(client, "{ theirRoles oneRole none: oneRole(none: true) rolesByEmail }")
+    assert body == {
+        "data": {
+            "theirRoles": ["MEMBER", "ADMINISTRATOR"],
+            "oneRole": "ADMINISTRATOR",
+            "none": None,
+            "rolesByEmail": {"a@example.com": "member"},  # JSON keeps REST's values
+        }
+    }, body
 
 
 async def test_a_result_that_is_no_member_fails_its_field_without_the_value(
@@ -351,3 +416,10 @@ def test_a_member_name_graphql_cannot_take_is_a_configuration_error(member: str)
     with pytest.raises(ConfigurationError, match=f"The member '{member}' of the enum .*Bad is not a GraphQL enum value"):
         sdl_for(_taking(Bad))
 
+
+
+@pytest.mark.parametrize("name", ["Decimal", "BigInt", "Upload"])
+def test_an_enum_named_like_a_bast_scalar_is_a_configuration_error(name: str) -> None:
+    Clash = enum.Enum(name, {"X": "x"})
+    with pytest.raises(ConfigurationError, match=f"GraphQL type name clash: {name}"):
+        sdl_for(_taking(Clash))

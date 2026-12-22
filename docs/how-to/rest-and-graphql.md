@@ -463,6 +463,9 @@ type Mutation {
 - **One class is one type,** named after the class and described by its docstring. `bast.graphql_name` renames
   it, as for a result class. Two types with one name are a `ConfigurationError` when the app starts, and so is a
   member named something GraphQL cannot take as a value (`true`, `false`, `null`, or a name starting with `__`).
+  The names of GraphQL's and Bast's own types (`String`, `JSON`, `Decimal`, `BigInt`, `Upload` and the like) are
+  taken. An alias (a second name for a value, `TOP = "high"` beside `HIGH = "high"`) is not a value of its own:
+  the type has `HIGH` only.
 - **An unknown value is refused before the action runs,** as `bad_request`, with the argument or variable it came
   in and never the value: `Argument 'role': not one of Role's values`, `Variable '$invite': not one of Role's
   values`. REST answers the same value with `validation_error`.

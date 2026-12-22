@@ -278,7 +278,10 @@ _NAME_RE: Final = re.compile(r"[_A-Za-z][_0-9A-Za-z]*")
 _NOT_ENUM_VALUES: Final = frozenset({"true", "false", "null"})
 """Names GraphQL keeps for its own values: no enum value may take one."""
 _RESERVED_TYPE_NAMES: Final = frozenset(
-    {"Query", "Mutation", "Subscription", "String", "Int", "Float", "Boolean", "ID", "DateTime", "Date", "JSON"}
+    {
+        "Query", "Mutation", "Subscription", "String", "Int", "Float", "Boolean", "ID",
+        "DateTime", "Date", "JSON", "Decimal", "BigInt", "Upload",
+    }  # fmt: skip
 )
 
 
@@ -1245,7 +1248,19 @@ class _Output:
             return _PageRow([_Row(item, caller) for item in page.items], page.next_cursor)
         if self.kind == "models":
             return [_Row(item, caller) for item in cast("list[Model]", value)]
-        return to_jsonable(value)
+        return to_jsonable(_enum_values(value))
+
+
+def _enum_values(value: Any) -> Any:
+    """`value` with each enum member (also in a dict or list) as its value: a GraphQL enum type shows that
+    value by its member's name, typed JSON shows it as REST spells it."""
+    if isinstance(value, enum.Enum):
+        return value.value
+    if isinstance(value, dict):
+        return {key: _enum_values(item) for key, item in cast(dict[Any, Any], value).items()}
+    if isinstance(value, list | tuple):
+        return [_enum_values(item) for item in cast(list[Any] | tuple[Any, ...], value)]
+    return value
 
 
 # --- errors ---------------------------------------------------------------------------------------
@@ -2730,6 +2745,9 @@ def build_schema(
         ],
         execution_context_class=executor,
     )
+    # Strawberry's own enum type (private: `_schema.type_map`, `wrapped_cls`) is swapped for ours, so a
+    # bad value is refused without its echo. Strawberry is pinned in pyproject.toml; a change that
+    # stops the swap fails tests/test_graphql_enums.py (`test_the_enum_types_are_bast_s`, the refusals).
     mirrors: set[object] = set(builder.enum_types.values())
     for graphql_type in schema._schema.type_map.values():  # pyright: ignore[reportPrivateUsage]  # the graphql-core schema
         if isinstance(graphql_type, CustomGraphQLEnumType) and graphql_type.wrapped_cls in mirrors:

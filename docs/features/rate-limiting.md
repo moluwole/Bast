@@ -96,6 +96,7 @@ RateLimit("20/day", by="credential", doors=("rest", "tool", "websocket"), fail="
 | `doors` | all five | which doors enforce it: `"rest"`, `"graphql"`, `"tool"` (MCP), `"websocket"` ([Realtime](realtime.md)), `"page"` (the [`views` feature](views.md)'s pages). A list written before pages existed (`("rest", "graphql", "tool")`) leaves pages and WebSocket connections out: with `views` on, start-up logs a warning naming each such action, and with `realtime` on, another for the `"websocket"` door. In an app that [turns a door off](../architecture/doors.md#turning-a-door-off), a limit whose doors meet none of the doors it serves (`("rest",)` with `doors = ["graphql"]`) could never count, so start-up refuses it; an app serving no rate-limit door at all (`doors = []` without `mcp`, `realtime` or `views`) keeps every limit as it is |
 | `fail` | the app's `RATE_LIMIT_FAIL` | `"open"` or `"closed"`: what this limit does when the store is down ([below](#when-the-store-is-down)) |
 | `refuse` | `"raise"` | `"raise"` refuses a call over the limit before the action runs; `"pass"` runs the action with `ctx.rate_limited` set, for it to answer in its own payload ([below](#handling-a-limit-in-the-action)) |
+| `scope` | none | a name several actions share one counter under: limits with the same `scope` count together, whichever action they are on ([below](#one-budget-for-several-actions)). Without it each action counts on its own |
 
 Everything is checked when the `RateLimit` is built, so a typo such as `"10/minut"` or `by="user"` stops
 the app at import time with a message naming the fix, not at the first request.
@@ -138,6 +139,58 @@ could then check a guessed email against it. Set `APP_KEY`.
 A counter belongs to the limit as declared: its rate, burst and `by`. Change any of them, or add a limit,
 and that limit starts counting from zero. Reordering an action's limits changes nothing.
 
+### One budget for several actions
+
+Each action counts on its own: the same `RateLimit("60/10minutes", by="ip")` on two actions allows 60 calls to
+each, 120 in all. To make several actions draw on one budget, give their limits the same `scope`:
+
+```python
+from bast import Action, Context, RateLimit
+
+ONBOARDING = (RateLimit("60/10minutes", by="ip", scope="onboarding"),)
+
+
+class UpdateOnboardingStep(Action):
+    """Record a step of onboarding."""
+
+    policy = "authenticated"
+    rate_limits = ONBOARDING
+
+    async def handle(self, ctx: Context) -> None: ...
+
+
+class CompleteOnboarding(Action):
+    """Finish onboarding."""
+
+    policy = "authenticated"
+    rate_limits = ONBOARDING
+
+    async def handle(self, ctx: Context) -> None: ...
+```
+
+Together, the two actions allow 60 calls per client address every 10 minutes, on every door and with either
+store. A scope works wherever a limit is set: an action's own `rate_limits` or its entry in `limits` in
+`config/rate_limits.py`, Bast's built-in actions included (`"login"` and `"request_password_reset"` can share a
+scope that way).
+
+- **One scope, one budget.** Every limit in a scope must have the same rate, burst and `by` (with the parts of a
+  tuple in the same order), or start-up stops and names both actions:
+  `Rate limits in scope 'onboarding' differ: update_onboarding_step counts 60/10minutes by ip, complete_onboarding
+  counts 30/10minutes by ip; give every limit in one scope the same rate, burst and by`. Written differently is
+  fine when the counter is the same: `"60/10minutes"` and `"60/600seconds"`, or `burst` left out and `burst=60`.
+- **Each action keeps the rest.** `doors`, `fail` and `refuse` may differ between the actions in a scope. A call is
+  judged by its own action's limit: a call over the budget through a `refuse="pass"` limit runs with
+  `ctx.rate_limited` set, while one through a `"raise"` limit is refused.
+- **`sign_in` and `login` stay together.** The cookie sign-in shares Bast's `login` counters, so a limit they share
+  must be in the same scope on both, or start-up stops (`Rate limits on sign_in and login would count apart: ...`).
+  Leaving `sign_in` without an entry of its own does that: it follows `login`'s limits, scope included.
+- **Audited per action.** A refusal is [audited](#logging-and-audit) once per counter per period; on a scope's
+  shared counter that is once per action per period, so the first refusal of each action in the scope is recorded.
+- **Not in `default`.** `default` gives each action its own counters, so a scope there is refused at start-up
+  (`config/rate_limits.py: a scoped limit cannot be the default; ...`).
+- **The name** is 1 to 64 ASCII letters, digits, `_`, `-` or `.`, checked when the `RateLimit` is built. A limit
+  without a scope counts exactly as it did before scopes existed, under its action's name.
+
 ## Where the limits are set
 
 Bast picks the limits for an action in this order and stops at the first that applies:
@@ -155,7 +208,8 @@ particular, an override of a built-in auth limit that leaves out `fail="closed"`
 password reset.
 
 `default` gives **each** action it reaches its own counters: `RateLimit("600/minute")` as the default is 600 a
-minute per caller for every action, not one budget of 600 shared across them.
+minute per caller for every action, not one budget of 600 shared across them (for a shared budget, give the actions'
+own limits a [`scope`](#one-budget-for-several-actions)).
 Set `input:` limits per action rather than in `default`: every action the default reaches must have that
 input field, or start-up stops.
 
@@ -373,9 +427,9 @@ It names the action, the door, the limit, what the limit counts by and the clien
 counted value (no email, no token).
 
 An action that changes data (`mutates`) or sets `audit_reads` also gets an [audit](audit.md) entry for a
-refusal, with outcome `denied` and error `RateLimited`. It is written **once per key per period**, so a
-client hammering a limit leaves one entry, not thousands. A read-only action without `audit_reads` is only
-logged. A call over a `refuse="pass"` limit gets the same entry, with inputs `{"rate_limit": "passed"}` to say the
+refusal, with outcome `denied` and error `RateLimited`. It is written **once per key per period** (once per action
+per period on a [scope's](#one-budget-for-several-actions) shared counter), so a client hammering a limit leaves one
+entry, not thousands. A read-only action without `audit_reads` is only logged. A call over a `refuse="pass"` limit gets the same entry, with inputs `{"rate_limit": "passed"}` to say the
 action ran and answered it; a refused call's inputs are empty.
 
 ## Client addresses and trusted proxies

@@ -234,6 +234,8 @@ def test_mysql_without_yes_is_refused(project: Path, monkeypatch: pytest.MonkeyP
 def test_mysql_with_yes_prunes(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import bast.database.retention as retention
 
+    if not _url(project).startswith("sqlite"):
+        pytest.skip("simulates MySQL's committed DDL on SQLite; the MySQL CI job runs the real thing")
     _seed_changes(project, 200, 10)
     monkeypatch.setattr(retention, "_dialect", lambda: "mysql")
     result = invoke("audit:prune", "--change-log", "--older-than", "30", "--yes")

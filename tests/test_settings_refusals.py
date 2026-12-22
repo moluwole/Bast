@@ -127,3 +127,62 @@ def test_validating_a_mapping_is_refused_the_same() -> None:
         Settings.model_validate({"debug": SECRET})
     assert "DEBUG" in str(info.value)
     _assert_withheld(info.value)
+
+
+@pytest.mark.parametrize(
+    ("url", "fragments"),
+    [
+        ("redis://user:pw7Q#r3st@cache:6379/0", ("pw7Q", "r3st")),  # `#` cuts the authority: redis-py reads port "pw7Q"
+        ("http://user:hunter2pass@cache:6379", ("hunter2pass",)),
+        ("redis://user:hunter2pass@cache:99999/0", ("hunter2pass", "99999")),
+        ("redis://user:hunter2pass@cache:6379/0?socket_timeout=Zq9x", ("hunter2pass", "Zq9x")),
+    ],
+)
+def test_an_unreadable_redis_url_is_refused_without_its_password(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, url: str, fragments: tuple[str, ...]
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setenv("REDIS_URL", url)
+    error = _refusal()
+    assert "REDIS_URL" in str(error)
+    for fragment in fragments:
+        assert fragment not in str(error)
+    _assert_withheld(error)
+    for fragment in fragments:
+        assert fragment not in caplog.text
+
+
+@pytest.mark.parametrize("url", ["redis://cache:6379/0", "rediss://user:p%40ss@cache:6380/2", "unix:///tmp/redis.sock"])
+def test_a_readable_redis_url_is_accepted(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
+    monkeypatch.setenv("REDIS_URL", url)
+    value = Settings().redis_url
+    assert value is not None and value.get_secret_value() == url
+
+
+def test_building_the_app_refuses_without_the_value(monkeypatch: pytest.MonkeyPatch) -> None:
+    from bast import Bast
+    from bast import settings as bast_settings
+
+    monkeypatch.setattr(bast_settings, "_settings", None)
+    monkeypatch.setenv("REDIS_URL", "redis://user:pw7Q#r3st@cache:6379/0")
+    monkeypatch.setenv("GRAPHQL_MAX_TOKENS", SECRET)
+    with pytest.raises(ConfigurationError) as info:
+        Bast(features=[])
+    assert "REDIS_URL" in str(info.value) and "GRAPHQL_MAX_TOKENS" in str(info.value)
+    _assert_withheld(info.value, "pw7Q", "r3st")
+
+
+def test_the_cli_reports_a_refused_setting_without_its_value(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from click.testing import CliRunner
+
+    from bast import cli
+
+    (tmp_path / "noteapp.py").write_text("from bast.settings import Settings\n\napp = Settings()\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("REDIS_URL", "redis://user:pw7Q#r3st@cache:6379/0")
+    monkeypatch.setenv("DATABASE_POOL_SIZE", SECRET)
+    result = CliRunner().invoke(cli.main, ["--app", "noteapp:app", "run"])
+    assert result.exit_code != 0
+    assert "REDIS_URL" in result.output and "DATABASE_POOL_SIZE" in result.output
+    for fragment in (SECRET, "pw7Q", "r3st"):
+        assert fragment not in result.output

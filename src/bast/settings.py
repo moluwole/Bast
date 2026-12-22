@@ -75,6 +75,30 @@ def _verification_url(value: str | None) -> str | None:
     return value
 
 
+_UNREADABLE_REDIS_URL: Final = (
+    "must be a Redis URL that redis-py can read: redis://, rediss:// or unix://, with a numeric port and valid options"
+)
+
+
+def _redis_url(value: SecretStr | None) -> SecretStr | None:
+    """`REDIS_URL` read as the Redis client reads it (redis-py's own `parse_url`), when redis is installed: a URL it
+    cannot read is refused here, by name, rather than when a feature connects, where redis-py's message quotes part
+    of it (`redis://u:pw#x@h` reads as port "pw", the start of the password)."""
+    if value is None:
+        return None
+    try:
+        from redis.connection import parse_url  # pyright: ignore[reportUnknownVariableType]  (untyped options dict)
+    except ImportError:  # no Redis client installed: no feature can connect with it
+        return value
+    try:
+        parse_url(value.get_secret_value())
+    except Exception:  # redis-py raises ValueError, urllib its own: none of their text is kept
+        pass
+    else:
+        return value
+    raise ValueError(_UNREADABLE_REDIS_URL)  # outside the `except`: nothing holding the URL is chained to it
+
+
 def _usage_limit(value: Decimal | None) -> Decimal | None:
     if value is not None and not (value.is_finite() and value >= 0):
         raise ValueError("must be zero or more")
@@ -338,7 +362,9 @@ class Settings(BaseSettings):
     """The `~/.aws` profile SES takes credentials from when `ses_key`/`ses_secret` are not set (else AWS's default chain)."""
     queue_driver: Literal["redis", "memory"] = "redis"
     """Where the `jobs` feature queues work: Redis (the default) or in this process (tests, scripts)."""
-    redis_url: SecretStr | None = None
+    redis_url: Annotated[SecretStr | None, AfterValidator(_redis_url)] = None
+    """The Redis server the features that use Redis connect to (`REDIS_URL`): `redis://`, `rediss://` or `unix://`.
+    Read as redis-py reads it when the settings are built, so a URL it cannot read is refused at start-up."""
     job_status_retention: int = 604_800
     """Seconds a finished job's status is kept (seven days)."""
     job_visibility_margin: int = Field(default=30, ge=10)

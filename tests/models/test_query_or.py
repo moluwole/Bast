@@ -7,6 +7,7 @@ from bast import Q
 from bast._context import Actor, context, system
 from bast.database import Database
 from bast.errors import ConfigurationError, InvalidInput
+from bast.models.aggregate import Count
 from bast.models.query import Query
 from bast.organizations import Organization
 from bast.policies import scope
@@ -89,6 +90,8 @@ async def test_an_or_never_reaches_another_organization(database: Database) -> N
         assert await query.count() == 1
         page = await query.paginate(first=10)
         assert [c.id for c in page.items] == [ids["Ada"]]
+        (row,) = await query.aggregate(n=Count()).get()
+        assert row["n"] == 1
 
 
 async def test_a_scope_still_narrows_an_or(database: Database) -> None:

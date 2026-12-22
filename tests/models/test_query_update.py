@@ -9,7 +9,7 @@ must be recorded row by row are refused: change-logged, append-only, and those w
 """
 
 from collections.abc import Iterator
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -19,6 +19,7 @@ from sqlalchemy import event
 import bast
 from bast import Model, Q, SoftDelete, field
 from bast._context import Actor, context, open_context, system
+from bast.audit import AuditEntry
 from bast.auth import UserStamps
 from bast.change_log import ChangeEntry
 from bast.database import Database
@@ -44,6 +45,8 @@ def models() -> Iterator[dict[str, Any]]:
             title: str = field(max_length=50)
             step: int = 1
             completed_at: datetime | None = None
+            score: float | None = None
+            due_on: date | None = None
 
             class Meta:
                 global_model = True
@@ -420,3 +423,86 @@ async def test_a_query_with_an_order_or_a_limit_is_refused(database: Database) -
             await Order.query().order_by("-total").update(status="approved")
         with pytest.raises(ConfigurationError, match="limit"):
             await Order.query().limit(1).update(status="approved")
+
+
+# --- round 2: audit, soft delete with Q, the count, values --------------------------------------
+
+
+async def test_an_update_alone_is_audited_like_a_save(database: Database) -> None:
+    org = await make_org("one")
+    await make_orders(org, ["5"])
+    async with context(actor=SYSTEM, org=org, label="approve-all"):
+        assert await Order.query().update(status="approved") == 1
+    async with context(actor=SYSTEM, org=org, label="read-only-look"):
+        await Order.query().count()
+    async with context(actor=SYSTEM, org=None):
+        assert [e.action for e in await AuditEntry.where(Q(action="approve-all") | Q(action="read-only-look")).get()] == [
+            "approve-all"
+        ]
+
+
+async def test_an_or_never_reaches_deleted_rows(models: dict[str, Any], database: Database) -> None:
+    ticket = models["ticket"]
+    kept, gone = await tickets(ticket, "kept", "gone")
+    async with context(actor=SYSTEM, org=None):
+        await (await ticket.find_or_fail(gone)).soft_delete()
+    async with context(actor=SYSTEM, org=None):
+        assert await ticket.where(Q(id=gone) | Q(title="kept")).update(step=2) == 1
+        assert await ticket.where(Q(id=gone) | Q(title="kept")).only_deleted().update(step=3) == 1
+        assert await ticket.where(Q(id=gone) | Q(title="kept")).with_deleted().update(step=4) == 2
+        steps = {t.id: t.step for t in await ticket.query().with_deleted().get()}
+    assert steps == {kept: 4, gone: 4}
+
+
+async def test_a_row_set_to_its_own_value_still_counts(database: Database) -> None:
+    org = await make_org("one")
+    await make_orders(org, ["5"])
+    async with context(actor=SYSTEM, org=org):
+        assert await Order.where(status="pending").update(status="pending") == 1
+
+
+@pytest.mark.parametrize(
+    ("values", "field_name"),
+    [
+        ({"step": "5"}, "step"),
+        ({"step": True}, "step"),
+        ({"step": 2**63}, "step"),
+        ({"title": "x" * 51}, "title"),
+        ({"score": float("nan")}, "score"),
+        ({"score": float("inf")}, "score"),
+        ({"score": 10**400}, "score"),
+        ({"due_on": datetime(2026, 1, 1)}, "due_on"),
+        ({"completed_at": date(2026, 1, 1)}, "completed_at"),
+    ],
+)
+async def test_a_value_the_field_does_not_hold_is_invalid_input(
+    models: dict[str, Any], database: Database, values: dict[str, Any], field_name: str
+) -> None:
+    ticket = models["ticket"]
+    await tickets(ticket, "one")
+    async with context(actor=SYSTEM, org=None):
+        with pytest.raises(InvalidInput) as caught:
+            await ticket.query().update(**values)
+    assert caught.value.details == {field_name: "Invalid value"}
+
+
+async def test_an_int_is_a_float_and_a_decimal_as_for_a_save(models: dict[str, Any], database: Database) -> None:
+    ticket = models["ticket"]
+    (tid,) = await tickets(ticket, "one")
+    org = await make_org("one")
+    (order,) = await make_orders(org, ["5"])
+    async with context(actor=SYSTEM, org=None):
+        assert await ticket.where(id=tid).update(score=3) == 1
+        assert (await ticket.find_or_fail(tid)).score == 3.0
+    async with context(actor=SYSTEM, org=org):
+        assert await Order.where(id=order).update(total=7) == 1
+        assert (await Order.find_or_fail(order)).total == Decimal("7")
+
+
+async def test_a_decimal_past_the_column_precision_is_invalid_input(database: Database) -> None:
+    org = await make_org("one")
+    await make_orders(org, ["5"])
+    async with context(actor=SYSTEM, org=org):
+        with pytest.raises(InvalidInput) as caught:
+            await Order.query().update(total=Decimal("1e40"))
+    assert caught.value.details == {"total": "Invalid value"}

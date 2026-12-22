@@ -1144,7 +1144,7 @@ rules a save keeps:
 | No values, or a name the model has no field for | Nothing, or nothing known, to set |
 | `id`, `created_at`, `updated_at`, `organization_id` | Bast sets these. A row never moves to another organization |
 | `is_deleted` | Use `soft_delete()` and `restore()`, which run the model's hooks |
-| A value not of the field's type: `"5"` for an `int`, a string not in a `Literal`, text over `max_length`, `None` for a required field | Values are written as given, never converted |
+| A value not of the field's type: `"5"` for an `int`, a string not in a `Literal`, text over `max_length`, `None` for a required field | Values are written as given, never converted (an `int` is a number for a `float` or `Decimal` field, as for a save) |
 
 These are refused outright with `ConfigurationError`, because one statement can't say which rows it wrote:
 

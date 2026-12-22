@@ -156,7 +156,9 @@ def _is_value_of(model: type["Model"], spec: FieldSpec, value: Any) -> bool:
     if python_type is int:
         return isinstance(value, int) and -(2**63) <= value < 2**63
     if python_type is float:
-        return isinstance(value, int | float) and value == value and value not in (float("inf"), float("-inf"))
+        if isinstance(value, int):
+            return -(2**63) <= value < 2**63  # as an int field holds it, not a number no float can be
+        return isinstance(value, float) and value == value and value not in (float("inf"), float("-inf"))
     if python_type is Decimal:
         if not isinstance(value, Decimal | int) or (isinstance(value, Decimal) and not value.is_finite()):
             return False

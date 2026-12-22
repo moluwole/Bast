@@ -150,6 +150,7 @@ class _Diag:
         ),
         # A value that spells out SQL Server's duplicate-index words is never read as the name, in any other message.
         (_Orig("23000", f"[23000] [Microsoft][SQL Server]Violation of UNIQUE KEY constraint 'UQ_t'. Cannot insert duplicate key in object 'dbo.t'. The duplicate key value is ({PLANTED}). (2627)"), DatabaseRefusal("IntegrityError", "23000", None)),
+        (_Orig("23000", f"[23000] [Microsoft][SQL Server]Cannot insert duplicate key row in object 'dbo.t' with unique index 'ix_other'. The duplicate key value is ({PLANTED}). (2601)"), DatabaseRefusal("IntegrityError", "23000", "ix_other")),
         (_Orig("22001", f"[22001] [Microsoft][SQL Server]String or binary data would be truncated in table 'dbo.t', column 'c'. Truncated value: '{PLANTED}'. (2628)"), DatabaseRefusal("IntegrityError", "22001", None)),
         (_Orig(1292, f"Incorrect datetime value: '{PLANTED}'"), DatabaseRefusal("IntegrityError", "1292", None)),
         (_Orig(f"something odd about {SECRET_EMAIL}"), DatabaseRefusal("IntegrityError", None, None)),
@@ -157,7 +158,8 @@ class _Diag:
     ],
     ids=[
         "asyncpg", "psycopg", "sqlite-unique", "sqlite-not-null", "sqlite-foreign-key", "mysql", "mariadb",
-        "mysql-quoting-value", "mysql-other", "mssql-unique-index", "mssql", "mssql-2627-planted", "mssql-2628-planted",
+        "mysql-quoting-value", "mysql-other", "mssql-unique-index", "mssql", "mssql-2627-planted", "mssql-2601-planted",
+        "mssql-2628-planted",
         "mysql-1292-planted", "unknown", "not-a-sqlstate",
     ],
 )

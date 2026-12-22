@@ -38,6 +38,9 @@ never set them no longer starts.
 - Test suites on the `bast_settings` fixture need nothing for the apps it builds: it sets `APP_ENV=test`. A suite
   that builds its own `Settings(...)` passes `app_env="test"`, and a `tests/conftest.py` that imports an `app.py`
   building `app = create_app()` at import sets `os.environ["APP_ENV"] = "test"` before it, as `panther new`'s does.
+- **An existing project's own `tests/conftest.py` needs one line**, next to the other `os.environ[...]` lines
+  `panther new` wrote there: `os.environ["APP_ENV"] = "test"`. New projects have it. Without it, a run with no
+  `.env` (a fresh clone, CI) imports `app.py` as `production` and its `auth` app is refused.
 - See [In production: the sign-in protections](docs/features/auth.md#in-production-the-sign-in-protections).
 
 ### Logout ends that sign-in's access token at once: run a migration

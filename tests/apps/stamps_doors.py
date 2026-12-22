@@ -1,5 +1,5 @@
-"""The Mayventory shape (tests/test_stamps_doors.py, 17tnw2bu95x): an abstract base composing `SoftDelete`, `TestFlag`
-and `UserStamps`, with a global child (`StampedPart`) and a tenant child (`StampedBin`), each served on every door
+"""The Mayventory shape (tests/test_stamps_doors.py, 17tnw2bu95x): an abstract base composing `SoftDelete`
+and `UserStamps` with its own `is_test` column, with a global child (`StampedPart`) and a tenant child (`StampedBin`), each served on every door
 with every CRUD operation (as an MCP tool too), plus `restore_stamped_part` and `restore_stamped_bin`, which bring a
 soft-deleted row back. Built with `auth` and `organizations`, so its callers are real users; every policy lets a
 user in.
@@ -9,17 +9,18 @@ It declares its models itself, so it is built with the `fresh_process` fixture.
 
 from typing import Any
 
-from bast import Action, Context, SoftDelete, TestFlag, field, policy
+from bast import Action, Context, SoftDelete, field, policy
 from bast._context import Actor
 from bast.auth import UserStamps
 
 OPERATIONS = ["list", "get", "create", "update", "delete"]
 
 
-class Stamped(SoftDelete, TestFlag, UserStamps, abstract=True):
-    """Every Mayventory model's base: soft delete, the test flag and both stamps."""
+class Stamped(SoftDelete, UserStamps, abstract=True):
+    """Every model's base: soft delete, both stamps and the app's own `is_test` column."""
 
     name: str = field(max_length=40)
+    is_test: bool = False
 
 
 class StampedPart(Stamped):

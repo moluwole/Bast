@@ -1,16 +1,10 @@
 # Soft delete
 
-Import `SoftDelete` and `TestFlag` from `bast`. They need the `database` feature. Import `CreatedBy` and
+Import `SoftDelete` from `bast`. It needs the `database` feature. Import `CreatedBy` and
 `UserStamps` from `bast` or `bast.auth`; they also need `auth`. For the steps, see
 [Soft delete and stamps](../how-to/soft-delete-and-stamps.md).
 
 ::: bast.models.soft_delete.SoftDelete
-
-::: bast.models.soft_delete.TestFlag
-
-`is_test` is a plain field, so any caller allowed to create or update a row can set it on every door: it is your
-app's own marker. If anything depends on it, check it in a policy, or leave `TestFlag` out and declare your own
-`is_test: bool = field(default=False, read_only=True)` (a mixin's field cannot be declared again).
 
 ## Query methods
 

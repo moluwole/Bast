@@ -185,17 +185,17 @@ def _django_accepts_email(value: str) -> bool:
 
 def clean_email(raw: str, *, field: str = "email") -> tuple[str, list[Problem]]:
     """Return `(email, problems)`: `raw` stripped and lower-cased, and an `INVALID_EMAIL` problem on `field` unless
-    Django 6.1's `validate_email` accepts it. That rule needs an ASCII local part (a dot-atom, or a quoted string
+    Bast's default address rule accepts it. That rule needs an ASCII local part (a dot-atom, or a quoted string
     such as `"a b"@x.com`) and a domain that is `localhost`, a hostname whose last label is two or more letters or
     `xn--` punycode (`a@x.com`, `a@bücher.de`; no `a@intranet`, `a@x.c0`, `_`, a label starting or ending with `-`,
     a trailing dot), or an IP literal (`a@[127.0.0.1]`, `a@[::1]`); at most 320 characters. An international domain is
-    kept as given, lower-cased, never converted to punycode. One deliberate departure from Django: the local part must
-    be ASCII once lower-cased, so `ſam@x.com` and `ıd@x.com` (U+017F, U+0131, which Django's case-insensitive pattern
-    lets through as look-alikes of `s` and `i`) are refused; the Kelvin sign lower-cases to `k` and is accepted.
+    kept as given, lower-cased, never converted to punycode. The local part must be ASCII once lower-cased, so
+    `ſam@x.com` and `ıd@x.com` (U+017F, U+0131, look-alikes of `s` and `i` that a case-insensitive pattern would let
+    through) are refused; the Kelvin sign lower-cases to `k` and is accepted.
 
-    This is the rule alone. `auth` asks more of an account's address (`Register`, `InviteMember`, `ChangeEmail`):
-    it must also be one the mail module can send to, so a quoted local part and an IP literal pass here but are
-    refused there. A `raw` that is not a `str` raises `TypeError`."""
+    This is the rule alone. `auth` uses it as the default address policy (`bast.auth.DefaultAddress`, which an app
+    replaces with `Bast(email_policy=...)`) and also asks that an account's address be one the mail module can send
+    to, so a quoted local part and an IP literal pass here but are refused there. A `raw` that is not a `str` raises `TypeError`."""
     if not isinstance(raw, str):  # pyright: ignore[reportUnnecessaryIsInstance]
         raise TypeError(f"Expected text, got {type(raw).__name__}")
     email = raw.strip().lower()

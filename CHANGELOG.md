@@ -14,6 +14,23 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **An app's own address rules** (`Bast(email_policy=[...])`, 17tnw2bvm2w). A new address (Register, InviteMember,
+  ChangeEmail) must pass the app's list of rules, each `rule(address) -> message | None`, sync or async. The default
+  is `[DefaultAddress()]`, Bast's default rule, unchanged. `[]` keeps only the mail check, so `a@intranet` and
+  `josé@example.com` are accepted; `[DefaultAddress(), my_rule]` refuses more. Bast always lower-cases first and
+  applies the mail check after the sync rules (an async rule only gets a mailable address). Sync rules are answered in the same 422 as the other inputs; async rules
+  run in the action once every input has passed. `check_new_email(address)` applies the policy in an app's own
+  action. Login and password reset never apply it. See
+  [Email addresses](https://bast.readthedocs.io/en/latest/features/auth/#email-addresses).
+- **The sign-in protections check requires only what guards something served** (17tnw2bvm2x). Outside
+  `APP_ENV=local` and `test`, `EMAIL_VERIFICATION` is required only while Bast's `register` is served,
+  `LOGIN_LOCKOUT_ATTEMPTS` only while something of Bast's checks a password (`login`, `change_password`,
+  `change_email`, `accept_invitation`, the views sign-in form), and `SESSION_MAX_AGE` only while `refresh` is
+  served with `login` or `register`. An app that signs people in another way and switches those actions off no
+  longer names them in `AUTH_PROTECTIONS_OFF` or turns on `mail` and `rate_limits` for them. The refusal names
+  what each protection guards; an action that is or inherits a built-in (an override, a plain subclass) counts as
+  that built-in served, an app's own action under a built-in's name does not. A protection that guards nothing served is not logged. See [In production: the sign-in
+  protections](https://bast.readthedocs.io/en/latest/features/auth/#in-production-the-sign-in-protections).
 - **OR in queries, and conditional and bulk updates** (`bast.Q`, `Query.update()`, 17tnw2bv7wd).
   `where(Q(a) | Q(b))` matches either filter, and `&` and parentheses group; the organization filter and the
   scopes still wrap it. `update(**values)` sets values on every row the query matches in one `UPDATE` and returns
@@ -133,7 +150,7 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 - **`ctx.user_agent`** (17tnw2bu95x): the caller's `User-Agent` header on every door (REST, GraphQL, MCP, the
   WebSocket handshake and pages), cut to 256 characters; `None` for a job, a script and an internal call, and for a
   missing or empty header. A child context and a failed action's follow-ups see the request's.
-- **Soft delete, `TestFlag` and `DELETE_MODE`** (`bast.SoftDelete`, `bast.TestFlag`, `DELETE_MODE`, 17tnw2bu95x). A
+- **Soft delete and `DELETE_MODE`** (`bast.SoftDelete`, `DELETE_MODE`, 17tnw2bu95x). A
   model that inherits `SoftDelete` gets an `is_deleted` column, and every scoped read hides its deleted rows: `get`,
   `find`, lists, `count`, `aggregate`, `paginate`, public-id lookups, has-many, search, realtime and every door.
   `with_deleted()`, `only_deleted()` and `alive()` opt back in. A belongs-to to a deleted parent loads `None`.
@@ -143,7 +160,7 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   behaviour; `soft` makes plain deletes soft on opted-in models. A model without the mixin always hard-deletes. A
   plain `unique` value stays taken after a soft delete; a partial unique `Index` frees it on PostgreSQL, SQLite and
   SQL Server, and on MySQL and MariaDB a value held by a deleted row can never be reused.
-  `TestFlag` adds a writable `is_test` column with no behaviour. See
+  See
   [Soft delete and stamps](https://bast.readthedocs.io/en/latest/how-to/soft-delete-and-stamps/).
 - **Stamps: `CreatedBy` and `UserStamps`** (`bast.CreatedBy`, `bast.UserStamps`, also in `bast.auth`,
   17tnw2bu95x). `CreatedBy` adds `created_by` and `UserStamps` adds `created_by` and `updated_by`: nullable
@@ -254,8 +271,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `clean_amount` reads an amount a client sent as a string (`"12.50"`) into minor units exactly, and returns an
   `INVALID_INPUT` problem, never echoing the input, for anything but plain ASCII decimal text, too many decimal
   places, an amount beyond `MINOR_UNITS_MAX`, or a negative amount unless allowed; a client sends amounts as
-  strings, because a JSON number is read through a float in an action that takes no `Decimal`. `clean_phone_number` returns the number in E.164 form,
-  or an `INVALID_PHONE_NUMBER` problem; only whitespace, `-`, `.` and round brackets are removed. Each returns
+  strings, because a JSON number is read through a float in an action that takes no `Decimal`. `clean_phone_number(raw, field=...)` returns the number in E.164 form,
+  or an `INVALID_PHONE_NUMBER` problem on `field`; only whitespace, `-`, `.` and round brackets are removed. Each returns
   `(value, problems)` for an action to answer as `user_errors`. See
   [Store and check money](https://bast.readthedocs.io/en/latest/how-to/money/) and
   [Checking text and phone numbers](https://bast.readthedocs.io/en/latest/tutorial/validation-and-errors/#checking-text-and-phone-numbers).
@@ -322,8 +339,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 - **User errors returned in a result** (`bast.ErrorCodes`, `bast.Problem`, `bast.UserError`, `bast.user_errors`,
   17tnw2bu95w). An action returns the problems a person can fix in a form, field by field, inside its typed
   result: `errors=user_errors([Problem(ErrorCode.SKU_TAKEN, "That SKU is already used", field="sku")])`. Codes
-  are UPPER_CASE and come from a subclass of `bast.ErrorCodes`, which holds 23 shared codes (`INVALID_INPUT`,
-  `RATE_LIMITED`, `EMAIL_TAKEN`, ...) and adds the app's own (`class ErrorCode(bast.ErrorCodes): SKU_TAKEN =
+  are UPPER_CASE and come from a subclass of `bast.ErrorCodes`, which holds the four codes Bast itself uses
+  (`INVALID_INPUT`, `INVALID_EMAIL`, `INVALID_PHONE_NUMBER` and `RATE_LIMITED`) and adds the app's own (`class ErrorCode(bast.ErrorCodes): SKU_TAKEN =
   "SKU_TAKEN"`). A class body is checked at import: a lowercase name, a value that is not the name, an
   inherited code given another value, an annotation without a value and a public function are a
   `ConfigurationError`. A `Problem` with a code no class declares is a `ConfigurationError`, and a `UserError`
@@ -470,7 +487,14 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   AUTO_INCREMENT, or a PostgreSQL column whose default draws on a sequence it owns, such as a `smallserial`),
   which used to come back silently as a plain integer. See
   [Dropped tables and columns](https://bast.readthedocs.io/en/latest/cli/commands/#dropped-tables-and-columns).
-
+- **Three names one app needed are out of the public API** (17tnw2bvm2v). They were added on `main` after
+  2.0.0a1, so no release had them. `TestFlag` is gone: an app declares its own `is_test: bool = False`.
+  `bast.ErrorCodes` holds only the codes Bast itself uses (`INVALID_INPUT`, `INVALID_EMAIL`,
+  `INVALID_PHONE_NUMBER`), plus `RATE_LIMITED` for an action that answers a pass-mode rate limit itself. The 19
+  others (`EMAIL_TAKEN`, `INVALID_PASSWORD`, `UPLOAD_EXPIRED`, `INVITE_EXISTS` and the rest) are gone, and an app
+  declares the ones it returns in its own subclass. `clean_phone_number` needs `field=`, as `clean_text` does,
+  so it no longer defaults to the camelCase `"phoneNumber"`. See the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **`validation_error` details have one shape, on every door** (17tnw2bv6up): an object from field path to a list
   of messages (`{"title": ["String should have at least 1 character"]}`, `items.0.name` for a nested field,
   `__root__` for the input as a whole), or `null`, on REST, GraphQL, MCP, the WebSocket and `bast.testing`.

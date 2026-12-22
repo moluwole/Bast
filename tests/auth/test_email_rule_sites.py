@@ -1,4 +1,4 @@
-"""A new address (Register, InviteMember, ChangeEmail's `new_email`) must pass Django's rule (`clean_email`) and the
+"""A new address (Register, InviteMember, ChangeEmail's `new_email`) must pass Bast's default rule (`clean_email`) and the
 mail rule; an address already on an account keeps signing in and getting reset mail under today's rule."""
 
 from typing import Any
@@ -16,9 +16,9 @@ from tests.auth.test_auth_actions import outbox
 
 SYSTEM = system("test")
 PASSWORD = "correct horse battery staple"
-# Accepted by the mail rule before this change, refused now (Django's rule).
+# Accepted by the mail rule alone, refused by Bast's default rule.
 NEWLY_REFUSED = ["a@intranet", "a@x.c0", "a@x.c", "a@exa_mple.com", "a@-x.com", "a@x-.com", "a@example.com.", "josé@example.com", "ſam@x.com", "ıd@x.com"]
-# Accepted by Django's rule, refused by the mail rule.
+# Accepted by Bast's default rule, refused by the mail rule.
 UNMAILABLE = ['"ab"@example.com', "a@[127.0.0.1]"]
 
 

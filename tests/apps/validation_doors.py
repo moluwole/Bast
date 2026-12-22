@@ -39,7 +39,7 @@ class CheckPhone(Action):
     tool = True
 
     async def handle(self, ctx: Context, phone_number: str) -> Checked:
-        number, problems = clean_phone_number(phone_number)
+        number, problems = clean_phone_number(phone_number, field="phoneNumber")
         return Checked(value=number, errors=user_errors(problems))
 
 

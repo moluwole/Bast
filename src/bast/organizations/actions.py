@@ -37,6 +37,7 @@ from bast.auth.actions import (
 )
 from bast.auth import lockout
 from bast.auth.models import User, account_live
+from bast.auth.email_policy import check_async_rules
 from bast.auth.password_policy import check_new_password
 from bast.auth.tokens import hash_token, new_opaque_token
 from bast.database.dialect import for_update
@@ -135,6 +136,8 @@ class InviteMember(Action):
     async def handle(self, ctx: Context, email: Email, role: Role) -> dict[str, Any]:
         organization_id = require_organization(ctx)
         check_grantable(ctx, role)
+        # The address policy's async rules (none by default) before the lock: an app's lookup never holds it.
+        await check_async_rules(email)
         # The hooks run only for an app's override (`override=True`); the built-in itself runs none.
         hooked = override_of(type(self)) is not None
         extra = extra_of(self)

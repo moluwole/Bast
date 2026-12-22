@@ -47,6 +47,7 @@ from bast.auth.models import (
     account_live,
     email_verified,
 )
+from bast.auth.email_policy import MAX_EMAIL_LENGTH, NOT_AN_EMAIL, check_async_rules, mailable, sync_refusal
 from bast.auth.password_policy import PASSWORD_MAX_LENGTH, check_new_password
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.tokens import (
@@ -60,7 +61,6 @@ from bast.auth.tokens import (
 from bast._context import Actor, Context, child_context, system
 from bast._redaction import SecretText
 from bast._naming import slugify
-from bast._address import check_address
 from bast.hooks import get_hooks
 from bast.errors import DatabaseRefusal, InvalidInput, NotFound, PolicyDenied, Unauthenticated
 from bast.events import CREDENTIALS_CHANGED
@@ -68,7 +68,6 @@ from bast.models.base import Model
 from bast.models.ids import key_of, model_ref, shown_id, shown_key
 from bast.models.query import BIGINT_MAX
 from bast.settings import get_settings
-from bast.validation import clean_email
 
 logger = logging.getLogger("bast.auth")
 
@@ -87,27 +86,27 @@ REVOKE_BATCH: Final = 1000
 
 def _normalise_email(value: str) -> str:
     """An address already on an account (Login, RequestPasswordReset), trimmed and lower-cased; ValueError unless it is
-    one the mail module can send to (the one address rule, `bast._address`: a bare address, never `Name <a@b.co>`).
-    Today's rule, so an account saved before `_new_email` keeps signing in and getting reset mail."""
-    email = value.strip().lower()
-    try:
-        check_address("An email address", email, bare=True)
-    except ValueError:
-        raise ValueError("Must be an email address") from None
-    return email
+    one the mail module can send to (`bast.auth.email_policy.mailable`). Never the address policy, so an account
+    saved under another policy keeps signing in and getting reset mail."""
+    return mailable(value)
 
 
 def _new_email(value: str) -> str:
-    """A new address (`Email`: Register, InviteMember, ChangeEmail), trimmed and lower-cased; ValueError unless
-    Django's rule (`bast.validation.clean_email`) and the mail module's (`_normalise_email`) both accept it."""
-    email, problems = clean_email(value)
-    if problems:
-        raise ValueError("Must be an email address")
-    return _normalise_email(email)
+    """A new address (`Email`: Register, InviteMember, ChangeEmail), trimmed and lower-cased; ValueError (the field's
+    detail) with the first refusal of the policy's sync rules (`bast.auth.email_policy`; by default Bast's
+    `DefaultAddress`), else unless the mail module can send to it. The async rules run in the action
+    (`check_async_rules`), once every input has passed."""
+    email = value.strip().lower()
+    if len(email) > MAX_EMAIL_LENGTH:  # lower-casing can lengthen it (`İ` becomes two characters): whatever the policy
+        raise ValueError(NOT_AN_EMAIL)
+    message = sync_refusal(email)
+    if message is not None:
+        raise ValueError(message)
+    return mailable(email)
 
 
-Email = Annotated[str, Field(max_length=320), AfterValidator(_new_email)]
-"""A new account address: Django's rule and the mail rule (see `_new_email`)."""
+Email = Annotated[str, Field(max_length=MAX_EMAIL_LENGTH), AfterValidator(_new_email)]
+"""A new account address: the address policy's sync rules and the mail check (see `_new_email`)."""
 NewPassword = Annotated[str, Field(min_length=1, max_length=PASSWORD_MAX_LENGTH), SecretText()]
 """A password being set: redacted from the audit log by its type (`bast._redaction.SecretText`), whatever the field is called.
 Only the hard bounds (1 to 1024 characters) are here; the action checks the password policy (`check_new_password`)."""
@@ -117,7 +116,7 @@ Password = Annotated[str, Field(min_length=1, max_length=PASSWORD_MAX_LENGTH), S
 
 def refused_address(refusal: DatabaseRefusal) -> InvalidInput | None:
     """The answer to a save of a `User`'s email that the database refused with `ck_users_email_lower`, or None for
-    any other refusal. The address was lower-cased by `_normalise_email`, so the check refuses it only where the
+    any other refusal. The address was lower-cased by `_new_email`, so the check refuses it only where the
     database's `lower()` folds a character Python's left alone: the address is refused as one (a 422 on `email`, the
     message an address the mail rule refuses gets), not as taken, which would say an account holds it. A driver that
     does not name the constraint (`refusal.constraint` None: SQL Server) leaves it indistinguishable from the unique
@@ -449,7 +448,9 @@ async def _create_user(
 ) -> User:
     """A new account, stored unverified when `EMAIL_VERIFICATION` is on (`_registered` then mails the link). The
     password policy runs first, against the inputs: it needs no database. `before_save` (an override's
-    `new_account` hook) gets the unsaved account after Bast's checks, just before it is saved."""
+    `new_account` hook) gets the unsaved account after Bast's checks, just before it is saved. The address policy's
+    async rules run before all of them (`bast.auth.email_policy`; none by default)."""
+    await check_async_rules(email)
     await check_new_password(password, User(email=email, name=name))
     if await email_holder(email) is not None:  # a soft-deleted user's address stays taken
         raise InvalidInput(EMAIL_TAKEN, details={"email": "Already registered"})

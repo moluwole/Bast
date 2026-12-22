@@ -15,7 +15,9 @@ import pytest
 import sqlalchemy as sa
 from pydantic import ValidationError
 
-from bast import HasMany, Model, SoftDelete, TestFlag, field
+import bast
+import bast.models
+from bast import HasMany, Model, SoftDelete, field
 from bast._context import Actor, context, system
 from bast.database import Database
 from bast.errors import ConfigurationError, NotFound
@@ -72,14 +74,8 @@ def models() -> Iterator[dict[str, Any]]:
             class Meta:
                 global_model = True
 
-        class SdFlagged(TestFlag):
-            name: str = field(max_length=50)
-
-            class Meta:
-                global_model = True
-
-        class SdBase(SoftDelete, TestFlag, Model, abstract=True):
-            pass
+        class SdBase(SoftDelete, Model, abstract=True):
+            is_test: bool = False  # an app's own column, beside the mixin's
 
         class SdBoth(SdBase):
             name: str = field(max_length=50)
@@ -88,7 +84,7 @@ def models() -> Iterator[dict[str, Any]]:
                 global_model = True
 
         registry.configure(features=ALL)
-        yield {"both": SdBoth, "shop": SdShop, "product": SdProduct, "ticket": SdTicket, "plain": SdPlain, "flagged": SdFlagged, "branch": SdBranch}
+        yield {"both": SdBoth, "shop": SdShop, "product": SdProduct, "ticket": SdTicket, "plain": SdPlain, "branch": SdBranch}
 
 
 async def _mark_deleted(model: type[Model], *ids: int) -> None:
@@ -247,31 +243,27 @@ async def test_a_new_row_gets_the_false_server_default(models: dict[str, Any], d
         assert _names(await product.query().get()) == ["raw"]
 
 
-async def test_test_flag_adds_a_writable_is_test(models: dict[str, Any], database: Database) -> None:
-    flagged = models["flagged"]
-    spec = flagged.__bast__.fields["is_test"]
-    assert not spec.read_only and not spec.hidden
-    column = flagged.__table__.c["is_test"]
-    assert not column.nullable and column.server_default is not None
-    assert TestFlag.__test__ is False
-    assert not is_soft_delete(flagged)
-    async with context(actor=SYSTEM, org=None):
-        record = flagged(name="sample", is_test=True)
-        await record.save()
-        assert flagged(name="real").is_test is False
-        assert [r.is_test for r in await flagged.where(is_test=True).get()] == [True]
+def test_bast_has_no_test_flag_mixin() -> None:
+    """An `is_test` column is an app's own field, not a Bast mixin (17tnw2bvm2v)."""
+    for module in (bast, bast.models):
+        assert not hasattr(module, "TestFlag")
+        assert "TestFlag" not in module.__all__
 
 
-async def test_composed_mixins_keep_both_columns_and_defaults(models: dict[str, Any], database: Database) -> None:
+async def test_an_abstract_base_adds_its_own_column_beside_soft_delete(
+    models: dict[str, Any], database: Database
+) -> None:
     both = models["both"]
     table = both.__table__
-    for name in ("is_deleted", "is_test"):
-        assert not table.c[name].nullable and table.c[name].server_default is not None
+    assert not table.c["is_deleted"].nullable and table.c["is_deleted"].server_default is not None
+    assert not table.c["is_test"].nullable
+    assert table.c["is_test"].server_default is None  # an app's own field gets no database default (docs say so)
     assert is_soft_delete(both)
-    async with context(actor=SYSTEM, org=None) as ctx:
-        await ctx.session.execute(sa.text(f"INSERT INTO {table.name} (name) VALUES ('raw')"))
     async with context(actor=SYSTEM, org=None):
-        assert [(r.name, r.is_test) for r in await both.query().get()] == [("raw", False)]
+        await both(name="sample", is_test=True).save()
+        await both(name="real").save()
+        rows = await both.query().order_by("name").get()
+        assert [(r.name, r.is_test) for r in rows] == [("real", False), ("sample", True)]
 
 
 def test_delete_mode_defaults_to_the_constant_reads_env_and_refuses_other_values(monkeypatch: pytest.MonkeyPatch) -> None:

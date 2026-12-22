@@ -161,7 +161,7 @@ def _check_code(cls: str, name: str, value: object, inherited_from: type | None)
 
 
 class ErrorCodes(metaclass=_ErrorCodesMeta):
-    """Bast's shared error codes for problems an action returns in its result. Extend it with your own:
+    """The error codes Bast itself uses for problems an action returns in its result. Extend it with your own:
 
         class ErrorCode(bast.ErrorCodes):
             SKU_TAKEN = "SKU_TAKEN"
@@ -173,38 +173,19 @@ class ErrorCodes(metaclass=_ErrorCodesMeta):
     an annotation without its value (`SKU_TAKEN: str`). Names starting with `_` are not codes. The class cannot be
     changed or instantiated.
     A code is an API contract clients switch on: never rename one.
+
+    Bast's own codes are only the ones its checks return, plus `RATE_LIMITED`; every other code is the app's.
     """
 
-    # General.
     INVALID_INPUT = "INVALID_INPUT"
-    RATE_LIMITED = "RATE_LIMITED"
-    PERMISSION_NOT_HELD = "PERMISSION_NOT_HELD"
-    # Identity.
+    """Input unfit for its field: `clean_text`, `clean_amount` and `Currencies.clean` return it."""
     INVALID_EMAIL = "INVALID_EMAIL"
-    EMAIL_TAKEN = "EMAIL_TAKEN"
-    INVALID_PASSWORD = "INVALID_PASSWORD"
-    PASSWORD_MISMATCH = "PASSWORD_MISMATCH"
-    INVALID_CREDENTIALS = "INVALID_CREDENTIALS"
-    LOGIN_LOCKED = "LOGIN_LOCKED"
-    # One-time codes.
-    INVALID_CODE = "INVALID_CODE"
-    CODE_EXPIRED = "CODE_EXPIRED"
-    TOO_MANY_ATTEMPTS = "TOO_MANY_ATTEMPTS"
-    # Contact details.
+    """Not an email address: `clean_email` returns it."""
     INVALID_PHONE_NUMBER = "INVALID_PHONE_NUMBER"
-    INVALID_COUNTRY = "INVALID_COUNTRY"
-    # Uploads.
-    UNSUPPORTED_FILE_TYPE = "UNSUPPORTED_FILE_TYPE"
-    FILE_TOO_LARGE = "FILE_TOO_LARGE"
-    TOO_MANY_FILES = "TOO_MANY_FILES"
-    UPLOAD_NOT_FOUND = "UPLOAD_NOT_FOUND"
-    UPLOAD_EXPIRED = "UPLOAD_EXPIRED"
-    STORAGE_UNAVAILABLE = "STORAGE_UNAVAILABLE"
-    # Invitations.
-    INVALID_ROLE = "INVALID_ROLE"
-    INVITE_EXISTS = "INVITE_EXISTS"
-    INVITE_EXPIRED = "INVITE_EXPIRED"
-
+    """Not a phone number in international form: `clean_phone_number` returns it."""
+    RATE_LIMITED = "RATE_LIMITED"
+    """For an action that answers a pass-mode rate limit itself (`ctx.rate_limited`), in its result rather than as
+    a refused request; `retry_after_seconds` carries `ctx.rate_limited.retry_after`."""
 
 def _is_retry(value: object) -> bool:
     return value is None or (isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= _INT_MAX)

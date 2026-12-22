@@ -219,7 +219,7 @@ def test_is_unfit_for_display_lets_a_caller_pick_the_length() -> None:
     ],
 )
 def test_clean_phone_number_returns_e164_without_separators(raw: str, expected: str) -> None:
-    assert clean_phone_number(raw) == (expected, [])
+    assert clean_phone_number(raw, field="phone") == (expected, [])
 
 
 @pytest.mark.parametrize(
@@ -243,7 +243,7 @@ def test_clean_phone_number_returns_e164_without_separators(raw: str, expected: 
     ],
 )
 def test_clean_phone_number_refuses_what_is_not_e164(raw: str) -> None:
-    number, problems = clean_phone_number(raw)
+    number, problems = clean_phone_number(raw, field="phoneNumber")
     assert [p.code for p in problems] == [ErrorCodes.INVALID_PHONE_NUMBER]
     assert problems[0].field == "phoneNumber"
     assert "international format" in problems[0].message
@@ -251,7 +251,7 @@ def test_clean_phone_number_refuses_what_is_not_e164(raw: str) -> None:
 
 
 def test_a_refused_phone_s_message_does_not_contain_the_input() -> None:
-    _, problems = clean_phone_number("+23480abc5678secret")
+    _, problems = clean_phone_number("+23480abc5678secret", field="phone")
     assert "abc5678secret" not in problems[0].message
     assert "+23480" not in problems[0].message
 
@@ -261,13 +261,19 @@ def test_clean_phone_number_names_the_field_the_caller_gives() -> None:
     assert problems[0].field == "phone"
 
 
+def test_clean_phone_number_needs_the_field_it_reports_on() -> None:
+    """No default field name: the caller names its own input, in whatever case its API uses."""
+    with pytest.raises(TypeError, match="field"):
+        clean_phone_number("+2348012345678")  # pyright: ignore[reportCallIssue]
+
+
 def test_the_longest_phone_is_sixteen_characters() -> None:
     assert MAX_PHONE_LENGTH == 16
 
 
 def test_clean_phone_number_refuses_a_value_that_is_not_text() -> None:
     with pytest.raises(TypeError):
-        clean_phone_number(None)  # pyright: ignore[reportArgumentType]
+        clean_phone_number(None, field="phone")  # pyright: ignore[reportArgumentType]
 
 
 # --- Currencies.clean ---------------------------------------------------------------------------------------
@@ -320,4 +326,4 @@ def test_the_sources_hold_no_invisible_characters() -> None:
 
 
 def test_clean_phone_number_strips_a_no_break_space_and_a_crlf_as_separators() -> None:
-    assert clean_phone_number("+234\u00a0801\u00a02345678\r\n") == ("+2348012345678", [])
+    assert clean_phone_number("+234\u00a0801\u00a02345678\r\n", field="phone") == ("+2348012345678", [])

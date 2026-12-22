@@ -3,13 +3,13 @@
 A soft delete marks a row deleted instead of removing it. The row stays in the table, and every read Bast
 makes on your behalf skips it. This page turns soft delete on for a model, reads deleted rows back, restores
 and force-deletes one, and says what a soft delete does to unique fields, references and search. It also
-covers `TestFlag` and the `DELETE_MODE` setting, the stamps that record which user created or last changed a
+covers the `DELETE_MODE` setting, the stamps that record which user created or last changed a
 row, and what a soft delete does to Bast's own `User`, `Organization` and `Membership`.
 
 ## Before you start
 
 - An app with the `database` feature on.
-- Import `SoftDelete` and `TestFlag` from `bast`. The stamps, `CreatedBy` and `UserStamps`, also need the `auth`
+- Import `SoftDelete` from `bast`. The stamps, `CreatedBy` and `UserStamps`, also need the `auth`
   feature. Import them from `bast` or `bast.auth`.
 - Adding the mixin to a model whose table already has rows needs a migration. See
   [Add it to an existing table](#add-it-to-an-existing-table).
@@ -30,23 +30,24 @@ row, and what a soft delete does to Bast's own `User`, `Organization` and `Membe
     `is_deleted` is read-only and hidden on every door: a client cannot set it, and never sees it. A deleted row
     is simply not there.
 
-2. **Compose it on an abstract base to share it between models.** `TestFlag` adds a writable `is_test` column,
-   false unless you set it. Bast gives `is_test` no behaviour: it is a column your app can filter on. This is
-   Mayventory's base:
+2. **Compose it on an abstract base to share it between models.** The base can add columns of your app's own
+   beside it, such as an `is_test` flag that marks sample rows:
 
     ```python
-    from bast import Model, SoftDelete, TestFlag
+    from bast import Model, SoftDelete
 
 
-    class Base(SoftDelete, TestFlag, Model, abstract=True):
-        pass
+    class Base(SoftDelete, Model, abstract=True):
+        is_test: bool = False
 
 
     class Order(Base):
         reference: str
     ```
 
-    Both columns are `NOT NULL` with a database default of false.
+    Every model built on `Base` has both columns, `NOT NULL`. `is_test` is an ordinary field: any caller allowed
+    to create or update a row can set it on every door, and Bast gives it no behaviour. If anything depends on
+    it, declare it `field(default=False, read_only=True)` or check it in a policy.
 
 ## Delete, restore and force delete
 
@@ -180,10 +181,14 @@ row, and what a soft delete does to Bast's own `User`, `Organization` and `Membe
 
 ## Add it to an existing table
 
-14. **Generate a migration.** Adding `SoftDelete` or `TestFlag` to a model that already has a table is an
-    ordinary autogenerate: a `NOT NULL` column with a false server default, so every row already there becomes a
-    live, real row. Run `panther migration:create` and `panther migration:run` as for any model change. A second
-    autogenerate is empty.
+14. **Generate a migration.** Adding `SoftDelete` to a model that already has a table is an ordinary
+    autogenerate: a `NOT NULL` column with a false server default, so every row already there becomes a live row.
+    Run `panther migration:create` and `panther migration:run` as for any model change. A second autogenerate is
+    empty.
+
+    A column of your own, such as `is_test: bool = False`, gets no database default, so `panther
+    migration:create` warns that the rows already there need a value. Give it one in the revision before you
+    run it: `sa.Column("is_test", sa.Boolean(), nullable=False, server_default=sa.false())`.
 
 ## Stamps
 
@@ -195,11 +200,11 @@ Bast's built-in `User`, with `on_delete="set_null"`.
     shares, with a global child and a tenant child:
 
     ```python
-    from bast import SoftDelete, TestFlag, UserStamps, field
+    from bast import SoftDelete, UserStamps, field
 
 
-    class Tracked(SoftDelete, TestFlag, UserStamps, abstract=True):
-        """Soft delete, the test flag and both stamps, for every business model."""
+    class Tracked(SoftDelete, UserStamps, abstract=True):
+        """Soft delete and both stamps, for every business model."""
 
 
     class Supplier(Tracked):
@@ -405,7 +410,6 @@ Bast's own `User`, `Organization` and `Membership` are `SoftDelete` models. Each
 - **A soft delete does not cascade.** See above.
 - **There are no restore or force-delete door actions.** The doors expose the generated delete only. Write an
   [action](../actions.md) that calls `restore()` or `force_delete()` where you need one.
-- **`is_test` has no behaviour.** It is a column.
 - **Concurrent restores and re-adds of one membership race.** The last role written wins.
 - **A stale record writes a deleted row.** If you load a record, another writer soft-deletes its row, and you then
   change and `save()` your copy, the save goes through: the deleted row holds your change, nothing is refused, and

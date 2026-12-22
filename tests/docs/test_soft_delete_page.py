@@ -1,6 +1,6 @@
 """The soft delete and stamps how-to (docs/how-to/soft-delete-and-stamps.md) says what the code does.
 
-- The stamps section's composed example (an abstract base with `SoftDelete`, `TestFlag` and `UserStamps`, a global
+- The stamps section's composed example (an abstract base with `SoftDelete` and `UserStamps`, a global
   child and a tenant child) is written into a project as it stands on the page, the app is built in a fresh
   interpreter, and the stamps must behave as the page says: a user's writes are recorded on both children, a
   system edit sets `updated_by` to NULL, the doors' input leaves the stamps out while output shows

@@ -15,29 +15,12 @@ from bast.problems import is_declared
 
 SHARED_CODES = {
     "INVALID_INPUT",
-    "RATE_LIMITED",
-    "PERMISSION_NOT_HELD",
     "INVALID_EMAIL",
-    "EMAIL_TAKEN",
-    "INVALID_PASSWORD",
-    "PASSWORD_MISMATCH",
-    "INVALID_CREDENTIALS",
-    "LOGIN_LOCKED",
-    "INVALID_CODE",
-    "CODE_EXPIRED",
-    "TOO_MANY_ATTEMPTS",
     "INVALID_PHONE_NUMBER",
-    "INVALID_COUNTRY",
-    "UNSUPPORTED_FILE_TYPE",
-    "FILE_TOO_LARGE",
-    "TOO_MANY_FILES",
-    "UPLOAD_NOT_FOUND",
-    "UPLOAD_EXPIRED",
-    "STORAGE_UNAVAILABLE",
-    "INVALID_ROLE",
-    "INVITE_EXISTS",
-    "INVITE_EXPIRED",
+    "RATE_LIMITED",
 }
+"""The codes Bast itself returns (clean_text, clean_amount, Currencies.clean, clean_email, clean_phone_number), and
+`RATE_LIMITED` for an action that answers a pass-mode rate limit (`ctx.rate_limited`) itself."""
 
 
 class ErrorCode(bast.ErrorCodes):
@@ -60,13 +43,13 @@ def test_every_error_code_value_equals_its_name() -> None:
 
 def test_the_shared_codes_are_exactly_the_documented_set() -> None:
     assert set(bast.ErrorCodes) == SHARED_CODES
-    assert len(bast.ErrorCodes) == 23
+    assert len(bast.ErrorCodes) == len(SHARED_CODES)
 
 
-def test_error_codes_match_the_django_enum() -> None:
+def test_a_subclass_has_every_shared_code_and_its_own() -> None:
     """A subclass has every shared code and its own; the shared ones stay as they are."""
     assert set(ErrorCode) == set(bast.ErrorCodes) | {"SKU_TAKEN"}
-    assert len(ErrorCode) == 24
+    assert len(ErrorCode) == len(SHARED_CODES) + 1
     assert "SKU_TAKEN" in ErrorCode
     assert "SKU_TAKEN" not in bast.ErrorCodes
     assert ErrorCode.INVALID_INPUT == "INVALID_INPUT"
@@ -84,8 +67,8 @@ def test_inherited_codes_come_first_then_own_in_definition_order() -> None:
         ORDER_BILLING = "ORDER_BILLING"
 
     codes = list(Billing)
-    assert codes[:23] == list(bast.ErrorCodes)
-    assert codes[23:] == ["ORDER_ZULU", "ORDER_ALPHA", "ORDER_BILLING"]
+    assert codes[: len(SHARED_CODES)] == list(bast.ErrorCodes)
+    assert codes[len(SHARED_CODES) :] == ["ORDER_ZULU", "ORDER_ALPHA", "ORDER_BILLING"]
 
 
 def test_two_code_classes_combined_list_a_shared_code_once() -> None:
@@ -102,14 +85,14 @@ def test_two_code_classes_combined_list_a_shared_code_once() -> None:
 
     codes = list(Both)
     assert len(codes) == len(set(codes))
-    assert codes[:23] == list(bast.ErrorCodes)
-    assert codes[23:] == [
+    assert codes[: len(SHARED_CODES)] == list(bast.ErrorCodes)
+    assert codes[len(SHARED_CODES) :] == [
         "COMBINED_FIRST",
         "COMBINED_SHARED",
         "COMBINED_SECOND",
         "COMBINED_OWN",
     ]
-    assert len(Both) == 27
+    assert len(Both) == len(SHARED_CODES) + 4
 
 
 def test_a_private_name_in_the_body_is_not_a_code() -> None:

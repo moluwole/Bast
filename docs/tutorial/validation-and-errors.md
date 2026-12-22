@@ -340,14 +340,15 @@ before it is read through. A `raw` that is not a `str` raises `TypeError`, and a
 number of at least 1 raises `ValueError`: those are bugs in your code, not bad input.
 
 `clean_phone_number` returns the number in E.164 form, a `+` and 8 to 15 digits, so
-at most `MAX_PHONE_LENGTH` (16) characters:
+at most `MAX_PHONE_LENGTH` (16) characters. Like `clean_text`, it takes the field its problem is about, as
+your API spells it:
 
 ```python
-number, problems = clean_phone_number("+234 (801) 234-5678")
+number, problems = clean_phone_number("+234 (801) 234-5678", field="phone")
 assert (number, problems) == ("+2348012345678", [])
 
-number, problems = clean_phone_number("00234 801 234 5678")
-assert problems[0].code == "INVALID_PHONE_NUMBER"
+number, problems = clean_phone_number("00234 801 234 5678", field="phone")
+assert problems[0].code == "INVALID_PHONE_NUMBER" and problems[0].field == "phone"
 ```
 
 Spaces, dashes, dots and round brackets are removed, and nothing else: a non-breaking hyphen, an en dash, a

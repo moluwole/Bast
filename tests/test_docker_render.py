@@ -967,3 +967,9 @@ def test_docker_force_over_a_read_only_file_writes_nothing(tmp_path: Path, monke
     assert result.exit_code == 1
     assert result.output == "Error: compose.yaml is not writable; nothing was written.\n"
     assert not (root / "Dockerfile").exists()
+
+
+def test_compose_runs_the_app_as_local() -> None:
+    # The development stack (DEBUG on, a fixed key): an `auth` app would otherwise be held to the sign-in
+    # protections check meant for deployments (17tnw2bv6un).
+    assert _services("database", "auth")["app"]["environment"]["APP_ENV"] == "local"

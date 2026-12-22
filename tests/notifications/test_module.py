@@ -127,7 +127,7 @@ print(json.dumps({"loaded": [m for m in sys.modules if m == "bast.notifications"
         text=True,
         check=True,
         cwd=tmp_path,
-        env={"PYTHONPATH": str(REPO / "src") + ":" + str(REPO), "PATH": "/usr/bin:/bin"},
+        env={"PYTHONPATH": str(REPO / "src") + ":" + str(REPO), "PATH": "/usr/bin:/bin", "APP_ENV": "test"},
     )
     assert json.loads(out.stdout)["loaded"] == []
 

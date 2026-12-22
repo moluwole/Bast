@@ -1993,6 +1993,27 @@ _LONE_COLON: Final = re.compile(r"(?<!:):(?!:)")
 (`'a\\:b'`) it would drop: not half of a cast's `::`."""
 
 
+def _wrapped_whole(sql: str) -> bool:
+    """Whether `sql` is one parenthesized whole (`('a' || 'b')`): its first `(` closes at its last `)`. Not
+    `('a') || ('b')`, which only starts and ends with one. Parentheses inside quotes are text, not nesting."""
+    if not sql.startswith("(") or not sql.endswith(")"):
+        return False
+    depth = 0
+    quote = ""
+    for index, character in enumerate(sql):
+        if quote:
+            quote = "" if character == quote else quote  # a doubled quote closes and reopens: the same
+        elif character in "'\"":
+            quote = character
+        elif character == "(":
+            depth += 1
+        elif character == ")":
+            depth -= 1
+            if depth == 0:
+                return index == len(sql) - 1
+    return False
+
+
 def _keep_reflected_default(column: Column[Any], dialect: str) -> None:
     """Leave `column`'s reflected database default as its database writes it. Its lone colons are escaped, else
     `sa.text` would read `:id` as a parameter and write NULL there. On SQLite an expression default is written in
@@ -2005,8 +2026,8 @@ def _keep_reflected_default(column: Column[Any], dialect: str) -> None:
     written = sql
     if dialect == "sqlite":
         # Alembic reads back in parentheses every SQLite default but a literal; a column built otherwise may not be.
-        wrapped = re.fullmatch(r"\((.*)\)", sql)
-        word = _SQLITE_WORD.fullmatch(wrapped.group(1) if wrapped else sql)
+        wrapped = _wrapped_whole(sql)
+        word = _SQLITE_WORD.fullmatch(sql[1:-1] if wrapped else sql)
         if word and word.group(0).upper() not in _SQLITE_KEYWORDS:
             token = word.group(0)
             string = token[1:-1].replace('""', '"') if token.startswith('"') else token

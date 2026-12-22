@@ -929,6 +929,10 @@ def test_a_postgresql_array_of_an_enum_in_a_dropped_table_is_not_created_again()
         ("1", "server_default=sa.text('1')"),
         ("(5)", "server_default=sa.text('(5)')"),
         ("(0x10)", "server_default=sa.text('(0x10)')"),
+        # Parentheses at both ends, not around the whole: wrapped again.
+        ("('a') || ('b')", "server_default=sa.text(\"(('a') || ('b'))\")"),
+        ("(1) + (2)", "server_default=sa.text('((1) + (2))')"),
+        ("(')') || ('(')", "server_default=sa.text(\"((')') || ('('))\")"),
     ],
 )
 def test_a_sqlite_default_of_one_word_comes_back_as_the_string_it_is(reflected: str, written: str) -> None:
@@ -998,3 +1002,26 @@ def test_a_refusal_shows_a_name_s_control_characters_escaped() -> None:
     with pytest.raises(UnportableRollback) as refused:
         _rollback_of_dropping("postgresql", Column("s\x1b[2J", Integer(), autoincrement=True, nullable=False))
     assert "\x1b" not in str(refused.value) and "things.s\\x1b[2J" in str(refused.value), str(refused.value)
+
+
+@pytest.mark.parametrize(
+    ("reflected", "value"),
+    [("('a') || ('b')", "ab"), ("(1) + (2)", 3), ("(')') || ('(')", ")("), ("(('x'))", "x"), ("abc", "abc")],
+)
+def test_a_kept_sqlite_default_writes_the_value_it_wrote_before(reflected: str, value: Any) -> None:
+    """The rollback's column, created on SQLite, fills a new row with the value the dropped column's default gave."""
+    import sqlite3
+
+    import sqlalchemy as sa
+    from sqlalchemy.dialects import sqlite
+    from sqlalchemy.schema import CreateTable
+
+    code, _ = _rollback_of_dropping("sqlite", Column("c", LargeBinary(), server_default=sa.text(reflected)))
+    line = next(line for line in code.splitlines() if "sa.Column('c'" in line)
+    written = eval(line.split("server_default=", 1)[1].rsplit(", nullable", 1)[0], {"sa": sa})  # noqa: S307
+    column = Column("c", LargeBinary(), server_default=written)
+    table = Table("t", MetaData(), Column("id", Integer(), primary_key=True), column)
+    database = sqlite3.connect(":memory:")
+    database.execute(str(CreateTable(table).compile(dialect=sqlite.dialect())))
+    database.execute("INSERT INTO t (id) VALUES (1)")
+    assert database.execute("SELECT c FROM t").fetchone() == (value,)

@@ -172,6 +172,7 @@ def test_an_organization_with_two_owners_fails_the_upgrade(project: Path, monkey
     _purge()
     result = CliRunner().invoke(cli.main, ["migration:run"])
     assert result.exit_code != 0
+    assert result.exception is not None
     reason = f"{result.output} {result.exception!r} {result.exception.__cause__!r}"
     assert INDEX in reason or "memberships.organization_id" in reason, reason  # the uniqueness, not anything else
     assert not _on_database(url, _index_present)

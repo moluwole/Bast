@@ -147,6 +147,9 @@ def test_validating_a_mapping_is_refused_the_same() -> None:
         ("redis://user:hunter2pass@cache:6379/0?socket_timeout=Zq9x", ("hunter2pass", "Zq9x")),
         ("redis://user:1234#r3st@cache:6379", ("1234", "r3st")),  # read as host "user", port 1234: refused anyway
         ("redis://user:12/r3st@cache:6379", ("r3st",)),
+        ("redis://user:hunter2pass\uff03x@cache:6379", ("hunter2pass",)),  # NFKC makes it a `#`: urllib quotes the netloc
+        ("redis://user:S3cretPart\u2100x@cache:6379", ("S3cretPart",)),
+        ("redis://[S3cretPart]:6379", ("S3cretPart",)),
     ],
 )
 def test_an_unreadable_redis_url_is_refused_without_its_password(
@@ -256,3 +259,23 @@ def test_a_misspelt_keyword_is_a_type_error(tmp_path: Path) -> None:
         cwd=tmp_path, capture_output=True, text=True, timeout=300, check=False,
     )
     assert "2 errors" in result.stdout, result.stdout + result.stderr
+
+
+def test_a_validator_message_bast_did_not_write_is_withheld(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only refusals Bast wrote are shown as they are: any other `ValueError` (a library's, an app subclass's) may
+    quote the value, so its text is replaced by a fixed rule."""
+    from pydantic import field_validator
+
+    class AppSettings(Settings):
+        api_region: str = "eu"
+
+        @field_validator("api_region")
+        @classmethod
+        def _known(cls, value: str) -> str:
+            raise ValueError(f"unknown region {value}")
+
+    monkeypatch.setenv("API_REGION", SECRET)
+    with pytest.raises(ConfigurationError) as info:
+        AppSettings()
+    assert "API_REGION: is not a valid value" in str(info.value)
+    _assert_withheld(info.value)

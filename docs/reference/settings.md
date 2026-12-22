@@ -26,7 +26,10 @@ settings in your own code, call `bast.settings.get_settings()`.
   is refused the same way): `Invalid settings (values withheld): DEBUG: Input should
   be a valid boolean, unable to interpret input`.
 - `REDIS_URL` is read as redis-py reads it when the settings are created (when redis is installed), so a URL it
-  cannot read is refused then, by name.
+  cannot read is refused then, by name. A URL with an `@` after the host is refused even without redis: write an
+  `@` in the password, a path or an option value as `%40`.
+- A refusal shows Bast's own rule for each setting. A message raised by anything else while the settings are read
+  (a library, a validator in your own `Settings` subclass) may quote the value, so it reads `is not a valid value`.
 - `SecretStr` settings hold secrets. Their value is hidden in logs and `repr`.
 - Booleans accept the usual forms (`true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`).
 - Files in `config/` (`mail.py`, `storage.py`, `schedule.py`) see the settings through `get_settings()`. A

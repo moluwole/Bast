@@ -79,16 +79,19 @@ variable to an empty value on purpose.
   equal to 1`. Nothing is chained to it, so a traceback or an error tracker shows no value from the environment or `.env`
   either (a value your own code passes to `Settings(...)` is still in your code's frames). Bast's own
   messages no longer quote the value (an unknown `ERROR_CODES` key or `AUTH_PROTECTIONS_OFF` name, a
-  `TRUSTED_PROXIES` entry, the numbers behind a `GRAPHQL_MAX_CONNECTIONS` refusal). Catch `ConfigurationError`
-  (`bast.errors`) where you caught `ValidationError`, and match on the variable's name in capitals.
+  `TRUSTED_PROXIES` entry, the numbers behind a `GRAPHQL_MAX_CONNECTIONS` refusal), and a message that Bast did
+  not write (a validator in your own `Settings` subclass, a library's error) reads `is not a valid value`, since it
+  may quote the value. Catch `ConfigurationError` (`bast.errors`) where you caught `ValidationError`, and match on
+  the variable's name in capitals.
 - **A `.env` that is not UTF-8** is refused the same way (`.env is not valid UTF-8`), rather than with a decoding
   error that holds the whole file.
 - **`REDIS_URL` is checked when the settings are read**, as redis-py reads it (when redis is installed). A URL it
   cannot read (another scheme, a port that is not a number or out of range, an option value of the wrong type) is
   refused at start-up by name, instead of failing when a feature connects with a message that could quote part of
   the password. An option redis-py reads but the client rejects later (an unknown name, a negative pool size) is
-  still refused only when a feature connects. A URL with an `@` after the host is refused too: an unencoded `#`,
-  `/` or `?` in the password ends the host early, so percent-encode them.
+  still refused only when a feature connects. Whether or not redis is installed, a URL with an `@` after the
+  host is refused too: an unencoded `#`, `/` or `?` in the password ends the host early, so percent-encode them,
+  and write an `@` in a path or an option value (`unix:///run/redis@1.sock`, `?client_name=app@web1`) as `%40`.
 - See [How settings are loaded](docs/reference/settings.md#how-settings-are-loaded).
 
 ### `validation_error` details have one shape: field to entries, each a code and a message

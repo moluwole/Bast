@@ -7,7 +7,7 @@ import math
 import os
 import re
 from decimal import Decimal
-from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Self, cast
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Self, cast, get_args
 from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
@@ -21,6 +21,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic_core.core_schema import ErrorType
 from pydantic_settings import (
     BaseSettings,
     EnvSettingsSource,
@@ -45,9 +46,15 @@ MAX_LOCK_TIMEOUT: Final = 2_147_483
 Postgres' lock_timeout are 32-bit milliseconds."""
 
 
+class _Refused(ValueError):
+    """A refusal Bast's own validators below write: its text names the rule, never the value, so a refused setting
+    shows it as it is. Any other `ValueError` raised while the settings are read (a library's, an app subclass's)
+    may quote the value, and is shown as a fixed rule instead (`_refusal`)."""
+
+
 def _lock_timeout(value: float | None) -> float | None:
     if value is not None and not (math.isfinite(value) and 0 < value <= MAX_LOCK_TIMEOUT):
-        raise ValueError(f"DATABASE_LOCK_TIMEOUT must be a finite number of seconds above 0 and at most {MAX_LOCK_TIMEOUT}")
+        raise _Refused(f"DATABASE_LOCK_TIMEOUT must be a finite number of seconds above 0 and at most {MAX_LOCK_TIMEOUT}")
     return value
 
 
@@ -59,25 +66,26 @@ def _trusted_proxies(value: str) -> str:
     else:
         return value
     # raised outside the `except`: parse_trusted's message quotes the entry
-    raise ValueError("each entry must be an IP address or network (such as 10.0.0.1 or 10.0.0.0/8)")
+    raise _Refused("each entry must be an IP address or network (such as 10.0.0.1 or 10.0.0.0/8)")
 
 
 def _verification_url(value: str | None) -> str | None:
     if value is None:
         return None
     if value.count("{token}") != 1:
-        raise ValueError("EMAIL_VERIFICATION_URL must contain {token} exactly once")
+        raise _Refused("EMAIL_VERIFICATION_URL must contain {token} exactly once")
     # The link carries a token that proves an address: never a relative link, another scheme, or plain http
     # to anything but this machine.
     if not is_safe_endpoint(value):
-        raise ValueError(
+        raise _Refused(
             "EMAIL_VERIFICATION_URL must be an absolute https URL (plain http only to localhost, 127.0.0.1 or ::1)"
         )
     return value
 
 
 _AMBIGUOUS_REDIS_URL: Final = (
-    "has an @ after the host: percent-encode #, /, ? and @ in the user name and password (urllib.parse.quote)"
+    "has an @ after the host: percent-encode #, /, ? and @ in the user name and password, and write an @ in a "
+    "path or an option as %40 (urllib.parse.quote)"
 )
 
 _UNREADABLE_REDIS_URL: Final = (
@@ -91,10 +99,17 @@ def _redis_url(value: SecretStr | None) -> SecretStr | None:
     of it (`redis://u:pw#x@h` reads as port "pw", the start of the password)."""
     if value is None:
         return None
-    if "@" in urlsplit(value.get_secret_value())._replace(scheme="", netloc="").geturl():
+    after_host: str | None = None
+    try:
+        after_host = urlsplit(value.get_secret_value())._replace(scheme="", netloc="").geturl()
+    except ValueError:  # urllib's messages quote the host and user part, password included
+        pass
+    if after_host is None:  # raised outside the `except`: nothing holding the URL is chained to it
+        raise _Refused(_UNREADABLE_REDIS_URL)
+    if "@" in after_host:
         # an `@` after the host: an unencoded `#`, `/` or `?` in the password ended the authority early, so the
         # client would read part of the password as the host or port and show it in a connection error
-        raise ValueError(_AMBIGUOUS_REDIS_URL)
+        raise _Refused(_AMBIGUOUS_REDIS_URL)
     try:
         from redis.connection import parse_url  # pyright: ignore[reportUnknownVariableType]  (untyped options dict)
     except ImportError:  # no Redis client installed: no feature can connect with it
@@ -105,12 +120,12 @@ def _redis_url(value: SecretStr | None) -> SecretStr | None:
         pass
     else:
         return value
-    raise ValueError(_UNREADABLE_REDIS_URL)  # outside the `except`: nothing holding the URL is chained to it
+    raise _Refused(_UNREADABLE_REDIS_URL)  # outside the `except`: nothing holding the URL is chained to it
 
 
 def _usage_limit(value: Decimal | None) -> Decimal | None:
     if value is not None and not (value.is_finite() and value >= 0):
-        raise ValueError("must be zero or more")
+        raise _Refused("must be zero or more")
     return value
 
 
@@ -134,9 +149,9 @@ def _comma_list(value: object) -> object:
         try:
             items = json.loads(value)
         except ValueError:
-            raise ValueError("a value starting with '[' must be a JSON list of strings") from None
+            raise _Refused("a value starting with '[' must be a JSON list of strings") from None
         if not isinstance(items, list) or not all(isinstance(item, str) for item in cast("list[object]", items)):
-            raise ValueError("a value starting with '[' must be a JSON list of strings")
+            raise _Refused("a value starting with '[' must be a JSON list of strings")
     return [item.strip() for item in cast("list[str]", items) if item.strip()]
 
 
@@ -150,12 +165,12 @@ def _error_codes(value: dict[str, str]) -> dict[str, str]:
     from bast.errors import BAST_ERROR_CODES
 
     if set(value) - BAST_ERROR_CODES:
-        raise ValueError(
+        raise _Refused(
             f"names a code Bast does not answer with; the codes that can be renamed are "
             f"{', '.join(sorted(BAST_ERROR_CODES))}"
         )
     if not all(_ERROR_CODE_VALUE.fullmatch(public) for public in value.values()):
-        raise ValueError("each code shown must be 1-64 characters: a letter, then letters, digits and _ . : -")
+        raise _Refused("each code shown must be 1-64 characters: a letter, then letters, digits and _ . : -")
     return value
 
 
@@ -173,7 +188,7 @@ def _app_env(value: object) -> object:
 def _auth_protections(value: list[str]) -> list[str]:
     """Each name must be one of `AUTH_PROTECTIONS`, exactly as the start-up refusal prints it."""
     if any(name not in AUTH_PROTECTIONS for name in value):
-        raise ValueError(f"names something that is not a sign-in protection; the names are {', '.join(AUTH_PROTECTIONS)}")
+        raise _Refused(f"names something that is not a sign-in protection; the names are {', '.join(AUTH_PROTECTIONS)}")
     return value
 
 
@@ -191,12 +206,26 @@ def _refusal(exc: ValidationError) -> str:
     of a JSON object, a list index) comes from the value. Pydantic's messages hold no input; Bast's own validators
     above never quote one. A check of several settings (no location) names them in its rule."""
     lines: list[str] = []
-    for error in exc.errors(include_url=False, include_context=False, include_input=False):
-        rule = error["msg"].removeprefix("Value error, ")
+    for error in exc.errors(include_url=False, include_input=False):
+        rule = _rule(error["type"], error["msg"], error.get("ctx", {}).get("error"))
         line = f"{str(error['loc'][0]).upper()}: {rule}" if error["loc"] else rule
         if line not in lines:
             lines.append(line)
     return "; ".join(lines)
+
+
+_BUILT_IN_ERRORS: Final = frozenset(get_args(ErrorType))
+"""pydantic's own error types, whose messages hold no input (`Input should be a valid integer`)."""
+
+_WITHHELD_RULE: Final = "is not a valid value"
+
+
+def _rule(kind: str, message: str, raised: object) -> str:
+    """The rule an error states: a refusal Bast wrote, or pydantic's own message; any other text (a library's or an
+    app subclass's `ValueError`, an assertion, a custom pydantic error) may quote the value and is withheld."""
+    if kind in ("value_error", "assertion_error"):
+        return message.removeprefix("Value error, ") if isinstance(raised, _Refused) else _WITHHELD_RULE
+    return message if kind in _BUILT_IN_ERRORS else _WITHHELD_RULE
 
 
 _UNREADABLE_DOTENV: Final = ".env is not valid UTF-8"
@@ -615,7 +644,7 @@ class Settings(BaseSettings):
         # model-level error would quote the start of every setting, APP_KEY first). `debug` is declared
         # above, so it is read already; when it is itself invalid, its own error is reported instead.
         if value and info.data.get("debug") is False:
-            raise ValueError(
+            raise _Refused(
                 "STORAGE_ALLOW_HTTP_ENDPOINT=true is only for development: set DEBUG=true as well, or remove "
                 "STORAGE_ALLOW_HTTP_ENDPOINT (production S3 endpoints must be https)"
             )
@@ -625,7 +654,7 @@ class Settings(BaseSettings):
     def _graphql_connections_within_pool(self) -> Self:
         pool = self.database_pool_size + self.database_max_overflow
         if self.graphql_max_connections > pool:
-            raise ValueError(
+            raise _Refused(
                 "GRAPHQL_MAX_CONNECTIONS is more than the pool holds (DATABASE_POOL_SIZE + DATABASE_MAX_OVERFLOW): "
                 "one GraphQL request could want more connections than the pool has"
             )

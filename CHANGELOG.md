@@ -24,6 +24,16 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `update()`, for `nowait` with `skip_locked`, and, as for `update()`, for a global model whose rows belong to an
   organization unless the query filters that column. See
   [Locking rows](https://bast.readthedocs.io/en/latest/models/#locking-rows-for_update).
+- **The audit logs keep personal data only as the app says, and have a retention** (17tnw2bvnj4).
+  `Bast(audit_redaction={"phone": "mask", "name": "remove", "tax_id": "hash"})` names the keys the audit log's
+  `inputs` and the change log's `changes` and `metadata` must not keep in clear, at any depth: `remove`
+  (`"[redacted]"`), `mask` (`a***@example.com`, `***67`) or `hash` (an HMAC keyed from `APP_KEY`). The default is
+  `bast.DEFAULT_AUDIT_REDACTION`, masking `email` and `new_email`. `AUDIT_CLIENT_ADDRESS` (`truncate`, the default;
+  `keep`, `drop`) and `AUDIT_USER_AGENT` decide what both logs keep of the caller. `AUDIT_RETENTION_DAYS` and
+  `CHANGE_LOG_RETENTION_DAYS` (365) are the cut-off of the new `panther audit:prune [--change-log]`, run as the role
+  that owns the tables; nothing is deleted until it runs. Every audit entry Bast builds now comes from one builder,
+  `bast.hooks.audit_record(...)`, which an app's own entries can use too. See
+  [Personal data](https://bast.readthedocs.io/en/latest/features/audit/#personal-data).
 - **A `Decimal` field's digits and places** (`field(max_digits=18, decimal_places=4)`, 17tnw2bu3a7). The column is
   `NUMERIC(max_digits, decimal_places)`; an omitted option keeps today's 18 and 2, so a field that declares neither
   is unchanged and needs no migration. `max_digits` is 1 to 38 and `decimal_places` 0 to 30 (and at most
@@ -495,6 +505,11 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
+- **Both audit logs store less personal data by default** (17tnw2bvnj4): emails under `email` and `new_email`
+  masked, the caller's address cut to its network, a 365-day retention for `panther audit:prune`. See the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md) to keep the old behaviour.
+- **`bast.audit.REDACTED` is `bast._redaction.REDACTED`**: the marker is defined once (17tnw2bq0z6).
+
 - **`migration:create` no longer refuses a revision that drops a column with no portable type** (17tnw2bvm2u).
   A plain INTEGER or SMALLINT that is not a key or reference, and a binary column, get SQLAlchemy's own type
   (`sa.Integer()`, `sa.SmallInteger()`, `sa.LargeBinary()`) when that type is written back exactly as the column
@@ -679,6 +694,18 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Security
 
+- **Input validation and GraphQL value errors no longer repeat the value the caller sent** (17tnw2bu3tv). A password, token or email sent in the
+  wrong field, or of the wrong type, no longer comes back in the error, where client error reporting, proxies and
+  browser consoles keep it. GraphQL: a variable, a variable's default or a literal the schema refuses is
+  `bad_request` with `<where>[ at <path>]: <rule>` (`Variable '$flag': a Boolean is true or false`,
+  `Variable '$invite' at items.0.qty: an Int is ...`), never graphql-core's text, which quoted the value or the
+  whole input object; a syntax error stops before any string or number of the document it would quote. On every
+  door, the Pydantic messages that quoted part of the input (`uuid_parsing`, `union_tag_invalid`, `too_short`,
+  `too_long`, `timezone_offset`, the date, time, URL and JSON parsers' notes, Pydantic's own time zone, byte size,
+  import path, base64 and card messages, an email validator's reason) are the rule alone. A key the input
+  does not take, or a key of a mapping it takes, is named (in a GraphQL message or a `details` path) only when it is
+  a GraphQL-style name of at most 64 characters, and so is a repeated query parameter or multipart part. Codes, statuses and the `details` shape are unchanged. See the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **A new password holding a control character or a lone surrogate is refused** (17tnw2bv697). Register, reset
   password, change password, accepting an invitation as a new account and `check_new_password` accepted NUL and the
   other control characters, and a lone surrogate passed to `check_new_password` ended in a `500` from the hasher.

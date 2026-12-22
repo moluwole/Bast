@@ -15,11 +15,16 @@ too (over-redacting is safe; leaking is not).
 The kernel imports this module, so it never imports `bast.models` (see `bast._lazy`).
 """
 
+import hashlib
+import hmac
+import ipaddress
+import json
 import re
 import weakref
 from collections.abc import Mapping
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, cast
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Final, Literal, cast, get_args
 
 from pydantic import Secret, SecretBytes, SecretStr
 
@@ -364,6 +369,124 @@ def audit_inputs(inputs: Mapping[str, Any], spec: "ActionSpec | None" = None) ->
     if spec is None:
         return redact_names(inputs)
     return redact_names(redact_secrets(spec, inputs))
+
+
+# --- the app's personal-data policy (`Bast(audit_redaction=...)`, the `AUDIT_*` settings) ---------------------------
+
+type RedactionMode = Literal["remove", "mask", "hash"]
+type AddressMode = Literal["keep", "truncate", "drop"]
+type UserAgentMode = Literal["keep", "drop"]
+
+REDACTION_MODES: Final = frozenset(get_args(RedactionMode.__value__))
+
+DEFAULT_AUDIT_REDACTION: Final[Mapping[str, RedactionMode]] = MappingProxyType({"email": "mask", "new_email": "mask"})
+"""The personal data both audit logs keep only masked unless the app says otherwise (`Bast(audit_redaction=...)`):
+Bast's own address keys. An app's mapping replaces it; extend it with `{**DEFAULT_AUDIT_REDACTION, ...}`."""
+
+_MASK: Final = "***"
+
+
+@dataclass(frozen=True)
+class AuditPrivacy:
+    """What the audit log and the change log keep of personal data: the app's listed keys and their modes, the client
+    address and the User-Agent. Built once by the app (`Bast.audit_privacy`) and read through `Hooks.audit_privacy`.
+    `hash_key` is the key `hash` digests with, derived from APP_KEY by the app (None when no key is hashed)."""
+
+    keys: Mapping[str, RedactionMode] = DEFAULT_AUDIT_REDACTION
+    client_address: AddressMode = "truncate"
+    user_agent: UserAgentMode = "keep"
+    hash_key: bytes | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        folded: dict[str, RedactionMode] = {}
+        for key, mode in self.keys.items():
+            if not isinstance(key, str) or not key.strip():  # pyright: ignore[reportUnnecessaryIsInstance]
+                raise ValueError(f"An audit_redaction key must be a non-empty name, not {key!r}")
+            if mode not in REDACTION_MODES:
+                raise ValueError(f"audit_redaction[{key!r}]: the mode must be remove, mask or hash, not {mode!r}")
+            folded[key.casefold()] = mode
+        object.__setattr__(self, "keys", MappingProxyType(folded))
+
+
+def _masked_value(value: Any) -> Any:
+    if not isinstance(value, str):
+        return REDACTED
+    local, at, domain = value.partition("@")
+    if at and local and domain and "@" not in domain:
+        return f"{local[0]}{_MASK}@{domain}"
+    return f"{_MASK}{value[-2:]}" if len(value) >= 5 else _MASK
+
+
+def _hashed_value(value: Any, key: bytes | None) -> str:
+    if key is None:
+        from bast.errors import ConfigurationError
+
+        raise ConfigurationError("audit_redaction hashes a key, and there is no APP_KEY to hash it with")
+    text = value if isinstance(value, str) else json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+    return "hmac:" + hmac.new(key, text.encode(), hashlib.sha256).hexdigest()[:32]
+
+
+def _personal(value: Any, privacy: AuditPrivacy, seen: set[int]) -> Any:
+    if not isinstance(value, Mapping | list | tuple):
+        return value
+    marker = id(value)  # pyright: ignore[reportUnknownArgumentType]
+    if marker in seen:
+        return "[circular]"
+    seen.add(marker)
+    try:
+        if isinstance(value, Mapping):
+            out: dict[Any, Any] = {}
+            for key, item in value.items():  # pyright: ignore[reportUnknownVariableType]
+                mode = privacy.keys.get(str(key).casefold())  # pyright: ignore[reportUnknownArgumentType]
+                if mode is None:
+                    out[key] = _personal(item, privacy, seen)
+                elif item is None:
+                    out[key] = None  # an empty field is no personal data, and must not read as a value
+                elif item == REDACTED or mode == "remove":
+                    out[key] = REDACTED
+                elif mode == "mask":
+                    out[key] = _masked_value(item)
+                else:
+                    out[key] = _hashed_value(item, privacy.hash_key)
+            return out
+        return [_personal(item, privacy, seen) for item in value]  # pyright: ignore[reportUnknownVariableType]
+    finally:
+        seen.discard(marker)
+
+
+def redact_personal(value: Any, privacy: AuditPrivacy) -> Any:
+    """A copy of `value` with the value of every key the app listed (`privacy.keys`, matched by exact name ignoring
+    case), at any depth through mappings and lists, removed, masked or hashed; tuples become lists. A value already
+    `"[redacted]"` stays so. Secrets are redacted before this (`audit_inputs`), and win."""
+    if not privacy.keys:
+        return value
+    return _personal(value, privacy, set())
+
+
+def stored_address(address: str | None, mode: AddressMode) -> str | None:
+    """What an entry keeps of the caller's address: all of it (`keep`), none (`drop`), or its network (`truncate`:
+    IPv4 /24, IPv6 /48, an IPv4-mapped address as IPv4, a 6to4 address with its IPv4 address's /24; a value that is no IP address is not kept)."""
+    if address is None or mode == "keep":
+        return address
+    if mode == "drop":
+        return None
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address) and ip.sixtofour is not None:
+        # 6to4 (2002::/16) carries the whole client IPv4 address in the /48 that would be kept: keep its /24.
+        network = int(ipaddress.ip_network(f"{ip.sixtofour}/24", strict=False).network_address)
+        return str(ipaddress.IPv6Address((0x2002 << 112) | (network << 80)))
+    prefix = 24 if isinstance(ip, ipaddress.IPv4Address) else 48
+    return str(ipaddress.ip_network(f"{ip}/{prefix}", strict=False).network_address)
+
+
+def stored_user_agent(agent: str | None, mode: UserAgentMode) -> str | None:
+    """What a change log entry keeps of the caller's `User-Agent`."""
+    return None if mode == "drop" else agent
 
 
 # --- what `split_inputs` needs to know about a job's input schema -----------------------------------

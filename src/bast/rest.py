@@ -70,8 +70,10 @@ from bast.errors import (
     InvalidInput,
     RateLimitUnavailable,
     TooLarge,
+    ROOT_FIELD,
     UnsupportedMediaType,
     public_code,
+    shown_name,
 )
 from bast.hooks import get_hooks
 from bast.json_depth import too_deep, too_deep_message
@@ -397,8 +399,9 @@ def _read_input(  # noqa: PLR0917
     else:
         raw = {}
         for key, value in request.query_params.multi_items():
-            if key in raw:
-                raise InvalidInput(f"Query parameter {key!r} was sent more than once", details={key: FieldError(code="sent_more_than_once", message="Sent more than once")})
+            if key in raw:  # the caller chose the key: named only when it is a name (`shown_name`)
+                label, at = (f"Query parameter {key!r}", key) if shown_name(key) else ("A query parameter", ROOT_FIELD)
+                raise InvalidInput(f"{label} was sent more than once", details={at: FieldError(code="sent_more_than_once", message="Sent more than once")})
             raw[key] = value
     if route.id_field is not None:
         if route.id_field in raw:

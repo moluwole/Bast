@@ -267,6 +267,10 @@ On by default. See [Refuse cross-site requests (CSRF)](how-to/csrf.md).
 | `RATE_LIMIT_FAIL` | `open` | With `rate_limits`: let calls through (`open`) or refuse them (`closed`) when the store is down |
 | `TRUSTED_PROXIES` | empty | Reverse proxies whose forwarded header is believed when working out the client address (`ctx.client_address`, the audit log, rate limits) |
 | `TRUSTED_PROXY_HEADER` | `x-forwarded-for` | The one header those proxies write the client's address in: `x-forwarded-for` or `forwarded`. The other is ignored |
+| `AUDIT_CLIENT_ADDRESS` | `truncate` | With `audit`: what the audit log and the change log keep of the caller's address: its network (`truncate`: IPv4 `/24`, IPv6 `/48`), all of it (`keep`) or none (`drop`). See [personal data](features/audit.md#personal-data) |
+| `AUDIT_USER_AGENT` | `keep` | With `audit`: whether the change log keeps the caller's `User-Agent` (`keep` or `drop`) |
+| `AUDIT_RETENTION_DAYS` | `365` | With `audit`: days an audit log entry is kept, `0` for ever. Entries are deleted only when `panther audit:prune` runs ([retention](features/audit.md#retention-and-pruning)) |
+| `CHANGE_LOG_RETENTION_DAYS` | `365` | With `audit`: days a change log entry is kept, `0` for ever; deleted only when `panther audit:prune --change-log` runs |
 | `JOB_STATUS_RETENTION` | `604800` | Seconds a finished job's status can be read (7 days) |
 | `JOB_VISIBILITY_MARGIN` | `30` | Seconds after a job's time limit before it is handed out again (at least 10) |
 | `JOB_PAYLOAD_MAX_BYTES` | `1048576` | Largest a job's inputs may be as JSON (1 MiB, at least 1024); larger is refused at `dispatch` |

@@ -52,6 +52,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from uuid import UUID
 
 from bast._client import ClientAddresses
+from bast._redaction import AuditPrivacy, audit_inputs, redact_personal, stored_address
 from bast._context import ANONYMOUS, Actor, RequestJoin
 from bast.errors import BastError, ConfigurationError, NotFound, PolicyDenied, Unauthenticated
 
@@ -347,6 +348,44 @@ class AuditRecord:
     """The caller's address after the trusted proxies (`ctx.client_address`); None for a job or a call with no network caller."""
 
 
+def audit_record(
+    *,
+    actor: Actor,
+    organization_id: int | None,
+    action: str,
+    via: str,
+    outcome: Literal["succeeded", "denied", "failed"],
+    inputs: Mapping[str, Any] | None = None,
+    record_id: int | None = None,
+    error: str | None = None,
+    credential: str | None = None,
+    chunks: int | None = None,
+    client_address: str | None = None,
+    spec: "ActionSpec | None" = None,
+) -> AuditRecord:
+    """One audit entry as every audit sink may see it, following the app's policy (`Hooks.audit_privacy`): secrets
+    redacted from `inputs` (secret-like key names; with `spec`, the action's hidden fields and secret-typed inputs),
+    then the app's personal-data keys (`Bast(audit_redaction=...)`) removed, masked or hashed, and `client_address`
+    kept, shortened to its network or dropped (`AUDIT_CLIENT_ADDRESS`). Every entry Bast builds comes from here; build
+    an entry of your own with it too, so it follows the same policy, then hand it to your sink. Pass `inputs` as plain
+    JSON (dicts, lists, strings, numbers, booleans, None): the policy reads mappings and lists, so a model or a
+    dataclass inside them is not looked into (`model_dump()` it first)."""
+    privacy = get_hooks().audit_privacy
+    return AuditRecord(
+        actor=actor,
+        organization_id=organization_id,
+        action=action,
+        via=via,
+        record_id=record_id,
+        inputs=redact_personal(audit_inputs(inputs or {}, spec), privacy),
+        outcome=outcome,
+        error=error,
+        credential=credential,
+        chunks=chunks,
+        client_address=stored_address(client_address, privacy.client_address),
+    )
+
+
 class AuditSink(Protocol):
     async def record(self, entry: AuditRecord) -> None:
         """Write `entry` durably (independently of any action's transaction)."""
@@ -423,6 +462,9 @@ class Hooks:
     email_policy: tuple[Callable[[str], Any], ...] | None = None
     """The app's address rules (`Bast(email_policy=...)`, see `bast.auth.email_policy`); None means the default
     `[DefaultAddress()]`."""
+    audit_privacy: AuditPrivacy = field(default_factory=AuditPrivacy)
+    """What the audit logs keep of personal data (`Bast(audit_redaction=...)`, `AUDIT_CLIENT_ADDRESS`,
+    `AUDIT_USER_AGENT`), set by the app; the default is Bast's (`DEFAULT_AUDIT_REDACTION`, the address's network)."""
     client_addresses: ClientAddresses = field(default_factory=ClientAddresses)
     """Who the client is behind the trusted proxies (`TRUSTED_PROXIES`, `TRUSTED_PROXY_HEADER`), set by the app
     from its settings: the doors, follow-ups and `bast.middleware.client_address` read this one resolver. The

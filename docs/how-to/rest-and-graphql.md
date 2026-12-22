@@ -467,8 +467,8 @@ type Mutation {
   taken. An alias (a second name for a value, `TOP = "high"` beside `HIGH = "high"`) is not a value of its own:
   the type has `HIGH` only.
 - **An unknown value is refused before the action runs,** as `bad_request`, with the argument or variable it came
-  in and never the value: `Argument 'role': not one of Role's values`, `Variable '$invite': not one of Role's
-  values`. REST answers the same value with `validation_error`.
+  in, the field inside it, and never the value: `Argument 'role': not one of Role's values`, `Variable '$invite' at
+  role: not one of Role's values`. REST answers the same value with `validation_error`.
 - **A result that is not one of the values** fails its field as `internal_error`, "The value of Query.myRole does
   not fit Role", logged with that coordinate only.
 - **What stays as it was:** an `IntEnum` or an enum with any value that is not a string is `JSON`, and a

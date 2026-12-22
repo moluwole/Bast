@@ -15,16 +15,15 @@ from starlette.datastructures import Headers
 
 from bast._action_chain import ActionCall, run_chain
 from bast._context import ANONYMOUS, Via, caller_lookup, user_agent_of
-from bast._redaction import audit_inputs
 from bast.actions import ActionSpec, runs_with
 from bast.errors import BastError, ConfigurationError, CredentialExpired, FieldError, InvalidInput, PolicyDenied, Unauthenticated, bare_copy
 from bast.hooks import (
-    AuditRecord,
     Caller,
     CallerDenied,
     CallerStep,
     CredentialRefused,
     OrganizationNotFound,
+    audit_record,
     get_hooks,
     organization_from_argument,
     track_user_checks,
@@ -363,13 +362,12 @@ async def audit_refused_caller(
     if spec.organization_argument is not None:
         argument = argument_organization(spec, raw_input)
         claimed = claimed if argument is None else str(argument)
-    entry = AuditRecord(
+    entry = audit_record(
         actor=actor,
         organization_id=None,
         action=spec.name,
         via=via,
-        record_id=None,
-        inputs=audit_inputs({"claimed_organization": claimed}),
+        inputs={"claimed_organization": claimed},
         outcome="denied",
         error=error,
         credential=credential,

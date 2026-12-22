@@ -1348,15 +1348,24 @@ def _op_name(op: Any) -> str | None:
     return None if name is None else str(name)
 
 
-def _strip(operations: list[Any], tables: dict[str, set[str]]) -> list[Any]:
+def _strip(
+    operations: list[Any], tables: dict[str, set[str]], columns: dict[str, set[str]] | None = None
+) -> list[Any]:
     """`operations` without the index and constraint changes Alembic wrote for names Bast manages (`tables`: by
-    table, a model's declared index and check names and its `external` names), and without a declared check in a
-    `create_table` (Bast adds it after the table, for every database)."""
+    table, a model's declared index and check names and its `external` names), without a declared check in a
+    `create_table` (Bast adds it after the table, for every database), and without a drop of a column Bast's own
+    index keeps (`columns`: by table, MariaDB's column of a case-form index, `bast.models.ddl.SchemaObject`)."""
     kept: list[Any] = []
     for op in operations:
         if isinstance(op, alembic_ops.ModifyTableOps) and op.table_name in tables:
             managed = tables[op.table_name]
-            op.ops = [inner for inner in op.ops if _op_name(inner) not in managed]
+            hidden = (columns or {}).get(op.table_name, set())
+            op.ops = [
+                inner
+                for inner in op.ops
+                if _op_name(inner) not in managed
+                and not (isinstance(inner, alembic_ops.DropColumnOp) and inner.column_name in hidden)
+            ]
             if not op.ops:
                 continue
         elif isinstance(op, alembic_ops.CreateTableOp) and op.table_name in tables:
@@ -1396,7 +1405,12 @@ def compare_table_schema(autogen_context: Any, upgrade_ops: Any, schemas: Any) -
         | set(schema.external)
         for name, (table, _, schema) in tables.items()
     }
-    upgrade_ops.ops = _strip(upgrade_ops.ops, managed)
+    # MariaDB keeps a case-form index on an invisible column of the index's name, which Alembic reflects: not a drop.
+    hidden = {
+        name: {str(index.name) for index in table.indexes if (found := schema_object(index)) and found.case_form}
+        for name, (table, _, _) in tables.items()
+    } if database == "mariadb" else {}
+    upgrade_ops.ops = _strip(upgrade_ops.ops, managed, hidden)
     if database == "sqlite":
         upgrade_ops.ops = _keep_sqlite_objects(upgrade_ops.ops, set(tables))
     created = {op.table_name for op in upgrade_ops.ops if isinstance(op, alembic_ops.CreateTableOp)}

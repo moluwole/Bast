@@ -693,6 +693,18 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Security
 
+- **Input validation and GraphQL value errors no longer repeat the value the caller sent** (17tnw2bu3tv). A password, token or email sent in the
+  wrong field, or of the wrong type, no longer comes back in the error, where client error reporting, proxies and
+  browser consoles keep it. GraphQL: a variable, a variable's default or a literal the schema refuses is
+  `bad_request` with `<where>[ at <path>]: <rule>` (`Variable '$flag': a Boolean is true or false`,
+  `Variable '$invite' at items.0.qty: an Int is ...`), never graphql-core's text, which quoted the value or the
+  whole input object; a syntax error stops before any string or number of the document it would quote. On every
+  door, the Pydantic messages that quoted part of the input (`uuid_parsing`, `union_tag_invalid`, `too_short`,
+  `too_long`, `timezone_offset`, the date, time, URL and JSON parsers' notes, Pydantic's own time zone, byte size,
+  import path, base64 and card messages, an email validator's reason) are the rule alone. A key the input
+  does not take, or a key of a mapping it takes, is named (in a GraphQL message or a `details` path) only when it is
+  a GraphQL-style name of at most 64 characters, and so is a repeated query parameter or multipart part. Codes, statuses and the `details` shape are unchanged. See the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **A new password holding a control character or a lone surrogate is refused** (17tnw2bv697). Register, reset
   password, change password, accepting an invitation as a new account and `check_new_password` accepted NUL and the
   other control characters, and a lone surrogate passed to `check_new_password` ended in a `500` from the hasher.

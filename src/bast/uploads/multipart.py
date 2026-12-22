@@ -40,7 +40,7 @@ from starlette.requests import Request
 
 from bast import _json
 from bast.body_limit import too_large
-from bast.errors import FieldError, InvalidInput, UnsupportedMediaType
+from bast.errors import ROOT_FIELD, FieldError, InvalidInput, UnsupportedMediaType, shown_name
 from bast.json_depth import too_deep, too_deep_message
 from bast.uploads.upload import SpooledPart
 
@@ -131,9 +131,10 @@ class _Collector:
         self._name = _text(options[b"name"])
         if b"filename" not in options:
             if _FILENAME_STAR.search(disposition):  # the parser ignores it: not a text field either
+                label, key = _named(self._name)
                 raise InvalidInput(
-                    f"{self._name!r} names its file only with filename*: send filename",
-                    details={self._name: FieldError(code="filename_required", message="Send filename, not only filename*")},
+                    f"{label} names its file only with filename*: send filename",
+                    details={key: FieldError(code="filename_required", message="Send filename, not only filename*")},
                 )
             return
         if self._name not in self.file_fields:
@@ -147,8 +148,9 @@ class _Collector:
     def on_part_data(self, data: bytes, start: int, end: int) -> None:
         if self._part is None:
             if len(self._data) + end - start > MAX_FIELD_BYTES:  # decoded as JSON later: bounded here
+                label, key = _named(self._name)
                 raise InvalidInput(
-                    f"{self._name!r} is larger than {MAX_FIELD_BYTES} bytes", details={self._name: FieldError(code="too_large", message="Too large")}
+                    f"{label} is larger than {MAX_FIELD_BYTES} bytes", details={key: FieldError(code="too_large", message="Too large")}
                 )
             self._data += data[start:end]
         else:
@@ -219,8 +221,9 @@ class _Collector:
 
 def not_upload_field(name: str) -> InvalidInput:
     """The refusal of a file sent for `name`, which is not an upload field."""
+    label, key = _named(name)
     return InvalidInput(
-        f"{name!r} is not an upload field: only an upload field takes a file", details={name: FieldError(code="not_an_upload_field", message="Not an upload field")}
+        f"{label} is not an upload field: only an upload field takes a file", details={key: FieldError(code="not_an_upload_field", message="Not an upload field")}
     )
 
 
@@ -257,8 +260,15 @@ def not_sent(part: SpooledPart) -> bool:
     return part.filename is None and part.size == 0
 
 
+def _named(name: str) -> tuple[str, str]:
+    """How a refusal names the part `name`, in its message and its `details`: the caller chose it, so as itself only
+    when it is a name (`shown_name`), else "A field", under `ROOT_FIELD` (an email as a part's name is not repeated)."""
+    return (repr(name), name) if shown_name(name) else ("A field", ROOT_FIELD)
+
+
 def _duplicate(name: str) -> InvalidInput:
-    return InvalidInput(f"{name!r} was sent more than once", details={name: FieldError(code="sent_more_than_once", message="Sent more than once")})
+    label, key = _named(name)
+    return InvalidInput(f"{label} was sent more than once", details={key: FieldError(code="sent_more_than_once", message="Sent more than once")})
 
 
 def _text(value: bytes) -> str:
@@ -277,7 +287,7 @@ def _value(name: str, text: str, max_depth: int, exact: "type[BaseModel] | None"
     the field `name` (`bast._json.exact_field`; for the `_json` part, the whole input: `exact_input`), and JSON
     too costly to read so is refused (`bast._json.TOO_COSTLY_MESSAGE`)."""
     if too_deep(text, max_depth):
-        raise InvalidInput(too_deep_message(max_depth), details={name: FieldError(code="nested_too_deeply", message="Nested too deeply")})
+        raise InvalidInput(too_deep_message(max_depth), details={_named(name)[1]: FieldError(code="nested_too_deeply", message="Nested too deeply")})
     try:
         value = _json.loads(text, exact_fractions=exact is not None)
         if exact is None:
@@ -289,7 +299,7 @@ def _value(name: str, text: str, max_depth: int, exact: "type[BaseModel] | None"
     except _json.JSONDecodeError:
         return text
     # too costly to read exactly; raised outside the `except`, so the exception has no __context__ (the field)
-    raise InvalidInput(_json.TOO_COSTLY_MESSAGE, details={name: FieldError(code="too_many_values", message="Too many values")})
+    raise InvalidInput(_json.TOO_COSTLY_MESSAGE, details={_named(name)[1]: FieldError(code="too_many_values", message="Too many values")})
 
 
 async def _flush(collector: _Collector, *, final: bool = False) -> None:

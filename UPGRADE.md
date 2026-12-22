@@ -48,6 +48,35 @@ entries become prunable, but **nothing is deleted on its own**: they stay until 
 - See [Personal data](docs/features/audit.md#personal-data) and
   [Retention and pruning](docs/features/audit.md#retention-and-pruning).
 
+### Error messages never repeat the caller's value
+
+**Likelihood of impact: low**, for a client or test that matches the text of a GraphQL `bad_request` about a value,
+a few Pydantic messages, or a `details` path under a key that is not a name. Codes, statuses and the `details` shape
+are unchanged: match on those.
+
+- **GraphQL value errors read `<where>[ at <path>]: <rule>`.** `Variable '$flag' has invalid value: Boolean cannot
+  represent a non boolean value: '...'` is now `Variable '$flag': a Boolean is true or false`; inside an input
+  object or a list the field path follows (`Variable '$invite' at items.0.qty: ...`), for Bast's own scalars and
+  enums too (`Variable '$invite' at role: not one of Role's values`, which named only `$invite` before). A literal
+  reads `Argument 'flag': ...`. graphql-core's "found: ..." never reaches the client. See
+  [the GraphQL error shape](https://bast.readthedocs.io/en/latest/reference/errors/#the-graphql-error-shape).
+- **A key the input does not take is named only when it is a name:** `InviteInput has no field 'nickname'`, but
+  `InviteInput has no such field` for a key such as `owner@example.com`. In REST, MCP and WebSocket `details`, an
+  `extra_forbidden` entry, or an entry under a mapping's key, sits under the key's parent (or `__root__`) when the
+  key is not a GraphQL-style name of at most 64 characters (a number or a UUID as a key included: `by_day`, not
+  `by_day.5`). The input's own field names and aliases are always shown. A repeated query parameter or multipart
+  part whose name is not a name reads `A query parameter was sent more than once` (or `A field ...`), under
+  `__root__`.
+- **Syntax errors stop before a quoted string or number:** `Syntax Error: Expected Name, found String.`
+  Quoted punctuators stay (`Syntax Error: Expected ':', found Name.`).
+- **Pydantic messages that quoted the input are the rule alone:** `Input should be a valid UUID` (it quoted the
+  character the UUID stops at), `Input tag found using 'kind' does not match any of the expected tags: 'a', 'b'`,
+  `List should have at least 2 items after validation` (without `not 1`), and the date, time, URL and JSON
+  parsers' messages without their note on the input; Pydantic's own `zoneinfo_str`, `byte_size_unit`,
+  `import_error`, `base64_decode` and `payment_card_number_brand` messages, and `EmailStr`'s
+  `value is not a valid email address` without its reason. The codes are Pydantic's types, as before.
+- **Your validators' messages are passed on as written:** never put the value in a `ValueError`'s message.
+
 ### An `auth` app outside local and test must turn on the sign-in protections, or name them
 
 **Likelihood of impact: high** for every deployed app with the `auth` feature. A new setting, `APP_ENV`, says

@@ -415,11 +415,23 @@ from field path to a list of entries, each a stable `code` and a readable `messa
 Raise `InvalidInput(message, details=...)` with, for each field, a message, an entry or a list of them:
 
 ```python
-from bast.errors import InvalidInput
+from bast.errors import FieldError, InvalidInput
 
-raise InvalidInput("That name is taken", details={"name": {"code": "name_taken", "message": "Already taken"}})
-raise InvalidInput("That name is taken", details={"name": "Already taken"})  # code "invalid"
+
+def name_taken() -> InvalidInput:
+    return InvalidInput("That name is taken", details={"name": FieldError(code="name_taken", message="Already taken")})
+
+
+def name_taken_without_a_code() -> InvalidInput:
+    return InvalidInput("That name is taken", details={"name": "Already taken"})  # code "invalid"
+
+
+assert name_taken().details == {"name": [{"code": "name_taken", "message": "Already taken"}]}
+assert name_taken_without_a_code().details == {"name": [{"code": "invalid", "message": "Already taken"}]}
 ```
+
+`raise name_taken()` in an action answers it. A plain dict (`{"code": ..., "message": ...}`) works as well as
+`FieldError(...)`.
 
 A bare message gets the code `invalid` (`bast.errors.DEFAULT_CODE`). An entry is a `bast.errors.FieldError`:
 exactly the keys `code` and `message`, both non-empty strings. Any other shape (a list, a nested object, a

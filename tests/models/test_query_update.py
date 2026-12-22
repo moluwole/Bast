@@ -281,7 +281,7 @@ async def test_an_unknown_field_is_invalid_input(database: Database) -> None:
     async with context(actor=SYSTEM, org=org):
         with pytest.raises(InvalidInput) as caught:
             await Order.query().update(colour="red")
-    assert caught.value.details == {"colour": "Unknown field of Order"}
+    assert caught.value.details == {"colour": ["Unknown field of Order"]}
 
 
 @pytest.mark.parametrize("name", ["id", "created_at", "updated_at", "organization_id"])
@@ -290,7 +290,7 @@ async def test_a_generated_column_cannot_be_set(database: Database, name: str) -
     async with context(actor=SYSTEM, org=org):
         with pytest.raises(InvalidInput) as caught:
             await Order.query().update(**{name: 1})
-    assert caught.value.details == {name: "Cannot be updated"}
+    assert caught.value.details == {name: ["Cannot be updated"]}
 
 
 async def test_is_deleted_cannot_be_set_on_a_soft_delete_model(models: dict[str, Any], database: Database) -> None:
@@ -298,7 +298,7 @@ async def test_is_deleted_cannot_be_set_on_a_soft_delete_model(models: dict[str,
     async with context(actor=SYSTEM, org=None):
         with pytest.raises(InvalidInput, match="soft_delete") as caught:
             await ticket.query().update(is_deleted=True)
-    assert caught.value.details == {"is_deleted": "Cannot be updated"}
+    assert caught.value.details == {"is_deleted": ["Cannot be updated"]}
 
 
 async def test_a_bad_value_is_invalid_input(database: Database) -> None:
@@ -307,7 +307,7 @@ async def test_a_bad_value_is_invalid_input(database: Database) -> None:
     async with context(actor=SYSTEM, org=org):
         with pytest.raises(InvalidInput) as caught:
             await Order.query().update(total="lots")
-    assert caught.value.details == {"total": "Invalid value"}
+    assert caught.value.details == {"total": ["Invalid value"]}
     async with context(actor=SYSTEM, org=org):
         with pytest.raises(InvalidInput):
             await Order.query().update(status="lost")
@@ -320,7 +320,7 @@ async def test_none_is_refused_for_a_required_field(database: Database) -> None:
     async with context(actor=SYSTEM, org=org):
         with pytest.raises(InvalidInput) as caught:
             await Order.query().update(total=None)
-    assert caught.value.details == {"total": "Invalid value"}
+    assert caught.value.details == {"total": ["Invalid value"]}
 
 
 async def test_none_clears_a_nullable_field(models: dict[str, Any], database: Database) -> None:
@@ -351,7 +351,7 @@ async def test_a_reference_to_another_organizations_row_is_refused(database: Dat
     async with context(actor=SYSTEM, org=mine):
         with pytest.raises(InvalidInput) as caught:
             await Order.where(id=order).update(customer_id=eve.id)
-    assert caught.value.details == {"customer_id": "No Customer with this id"}
+    assert caught.value.details == {"customer_id": ["No Customer with this id"]}
 
 
 async def test_a_reference_in_the_organization_is_written(database: Database) -> None:
@@ -505,7 +505,7 @@ async def test_a_value_the_field_does_not_hold_is_invalid_input(
     async with context(actor=SYSTEM, org=None):
         with pytest.raises(InvalidInput) as caught:
             await ticket.query().update(**values)
-    assert caught.value.details == {field_name: "Invalid value"}
+    assert caught.value.details == {field_name: ["Invalid value"]}
 
 
 async def test_an_int_is_a_float_and_a_decimal_as_for_a_save(models: dict[str, Any], database: Database) -> None:
@@ -527,7 +527,7 @@ async def test_a_decimal_past_the_column_precision_is_invalid_input(database: Da
     async with context(actor=SYSTEM, org=org):
         with pytest.raises(InvalidInput) as caught:
             await Order.query().update(total=Decimal("1e40"))
-    assert caught.value.details == {"total": "Invalid value"}
+    assert caught.value.details == {"total": ["Invalid value"]}
 
 
 async def test_an_or_naming_another_organization_s_row_never_writes_it(database: Database) -> None:
@@ -590,4 +590,4 @@ async def test_an_update_never_moves_an_organization_s_row(models: dict[str, Any
     async with context(actor=SYSTEM, org=None):
         with pytest.raises(InvalidInput) as caught:
             await grant.where(owner_org_id=one).update(owner_org_id=two)
-    assert caught.value.details == {"owner_org_id": "Cannot be updated"}
+    assert caught.value.details == {"owner_org_id": ["Cannot be updated"]}

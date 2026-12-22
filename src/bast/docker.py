@@ -122,7 +122,7 @@ def _depends_on(conditions: dict[str, str]) -> str:
 def _environment(
     features: tuple[str, ...], database: Database, *, redis: bool, has_storage_config: bool, has_cache_config: bool = False
 ) -> dict[str, str]:
-    environment = {"APP_KEY": _APP_KEY, "DEBUG": "true"}
+    environment = {"APP_KEY": _APP_KEY, "DEBUG": "true", "APP_ENV": "local"}  # a development stack, never deployed
     if "database" in features:
         environment["DATABASE_URL"] = _DATABASE_URLS[database]
         environment["DATABASE_LOCK_TIMEOUT"] = "10"

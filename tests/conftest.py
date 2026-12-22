@@ -136,6 +136,22 @@ def _worker_redis(url: str, number: int) -> str:
     return parts._replace(path=f"/{db}").geturl()
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _app_env_test() -> Iterator[None]:
+    """`APP_ENV=test` for the whole session, so every `Settings()` a test builds skips the sign-in protections
+    check (`bast.auth.protections`); a test of the check sets `app_env` itself. Session-scoped, so it is in place
+    before any other fixture builds settings."""
+    previous = os.environ.get("APP_ENV")
+    os.environ["APP_ENV"] = "test"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("APP_ENV", None)
+        else:
+            os.environ["APP_ENV"] = previous
+
+
 @pytest.fixture(autouse=True)
 def configured_models() -> None:
     """Every test starts with the model registry configured for every feature (the 0001 suite's

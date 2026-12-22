@@ -22,6 +22,13 @@ pytest.importorskip("granian")
 pytest.importorskip("websockets")
 
 
+@pytest.fixture(autouse=True)
+def _as_deployed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The harness's server runs as a deployed app would: no `APP_ENV` (production), so the opt-out of the sign-in
+    protections it leaves off must be its own (17tnw2bv6un), not the suite's `APP_ENV=test`."""
+    monkeypatch.delenv("APP_ENV", raising=False)
+
+
 @pytest.mark.parametrize(("selection", "callers"), [("flat", 1), ("relation", 2)])
 async def test_the_rung_runs_and_loses_no_socket(selection: str, callers: int) -> None:
     async with subscriptions._server(callers) as server:  # pyright: ignore[reportPrivateUsage]

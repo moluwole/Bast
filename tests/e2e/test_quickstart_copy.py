@@ -29,6 +29,7 @@ def test_the_copied_shop_builds_and_reads_its_schedule(tmp_path: Path) -> None:
         "QUEUE_DRIVER": "memory",
         "REALTIME_BROKER": "memory",
         "APP_URL": "http://127.0.0.1:8000",
+        "APP_ENV": "local",  # as `panther new` writes into the quickstart's .env
     }
     result = subprocess.run(
         [sys.executable, "-c", script], capture_output=True, text=True, cwd=tmp_path, env=environment, timeout=60

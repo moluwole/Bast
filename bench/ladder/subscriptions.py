@@ -159,6 +159,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, cast
 
+from bench.ladder.common import PROTECTIONS_OFF
 from bench.ladder.realtime import _percentile, _usage  # pyright: ignore[reportPrivateUsage]  # the realtime rung's helpers
 
 ROOT: Final = Path(__file__).resolve().parents[2]
@@ -236,6 +237,7 @@ async def _server(callers: int = 1, refused: int = 0, send_queue: int | None = N
         env = {
             **os.environ,
             "PYTHONPATH": str(ROOT),
+            **PROTECTIONS_OFF,
             "APP_KEY": "bench-subscriptions-key-at-least-32-bytes-long",
             "DATABASE_URL": f"sqlite+aiosqlite:///{directory}/bench.db",
             "REALTIME_BROKER": "memory",

@@ -102,6 +102,28 @@ def _error_codes(value: dict[str, str]) -> dict[str, str]:
     return value
 
 
+AUTH_PROTECTIONS: Final = ("EMAIL_VERIFICATION", "LOGIN_LOCKOUT_ATTEMPTS", "SESSION_MAX_AGE")
+"""The sign-in protections `bast.auth.protections` holds an app to outside `APP_ENV=local` and `test`, by setting."""
+
+
+def _app_env(value: object) -> object:
+    """`APP_ENV` trimmed and in lower case; empty reads as unset, which is `production`."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return "production"
+    return value.strip().lower() if isinstance(value, str) else value
+
+
+def _auth_protections(value: list[str]) -> list[str]:
+    """Each name must be one of `AUTH_PROTECTIONS`, exactly as the start-up refusal prints it."""
+    unknown = [name for name in value if name not in AUTH_PROTECTIONS]
+    if unknown:
+        raise ValueError(
+            f"AUTH_PROTECTIONS_OFF names {', '.join(unknown)}, which is not a sign-in protection; the names are "
+            f"{', '.join(AUTH_PROTECTIONS)}"
+        )
+    return value
+
+
 def _lower_case(value: object) -> object:
     """A header name in any case (`TRUSTED_PROXY_HEADER=Forwarded`), checked against its choices in lower case."""
     return value.lower() if isinstance(value, str) else value
@@ -130,6 +152,15 @@ class Settings(BaseSettings):
     """A staged APP_KEY (`APP_KEY_NEXT`): it only verifies and decrypts, so servers can learn it before it is promoted."""
     app_key_previous: SecretStr | None = None
     """Retired keys (`APP_KEY_PREVIOUS`, comma-separated) that still verify and decrypt; `bast.keys` parses them."""
+    app_env: Annotated[str, BeforeValidator(_app_env)] = "production"
+    """Where the app runs (`APP_ENV`): `local` (a developer's machine; `panther new` writes it into `.env`), `test`
+    (a test suite; `bast.testing` sets it), or anything else, such as `production` or `staging`. Unset or empty, it
+    is `production`. Only `local` and `test` skip the sign-in protections check (`AUTH_PROTECTIONS_OFF`)."""
+    auth_protections_off: Annotated[CommaList, AfterValidator(_auth_protections)] = []
+    """The sign-in protections the app leaves off on purpose outside `APP_ENV=local` and `test`
+    (`AUTH_PROTECTIONS_OFF`, comma-separated): any of `EMAIL_VERIFICATION`, `LOGIN_LOCKOUT_ATTEMPTS`,
+    `SESSION_MAX_AGE`. With the `auth` feature, start-up refuses an app whose email verification is `off`, whose
+    lockout is 0 or whose sign-in cap is unset, unless this names the setting; each one left off is logged."""
     debug: bool = False
     log_exception_messages: bool = False
     """Whether a log line Bast's formatters write for an exception holds the exception's message

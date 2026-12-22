@@ -37,6 +37,12 @@ def auth_key(app_key: str) -> bytes:
     return hmac.new(app_key.encode(), b"bast.auth", hashlib.sha256).digest()
 
 
+PROTECTIONS_OFF: Final = {"AUTH_PROTECTIONS_OFF": "EMAIL_VERIFICATION,LOGIN_LOCKOUT_ATTEMPTS,SESSION_MAX_AGE"}
+"""In every benchmark app's environment: the apps run as deployed ones (no `APP_ENV`, so `production`) with `auth`
+but without `mail` or `rate_limits`, so they leave email verification, the sign-in lockout and the sign-in cap off,
+and say so by name (`AUTH_PROTECTIONS_OFF`, 17tnw2bv6un). Turning them on would change what is measured."""
+
+
 FEATURES: Final[dict[int, tuple[str, ...]]] = {
     1: (),
     2: ("database",),

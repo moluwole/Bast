@@ -24,6 +24,40 @@ Needs: `database`; `APP_KEY` of at least 32 bytes (it signs access tokens; `pant
 writes one); `pip install "Bast[auth]"`. `ACCESS_TOKEN_TTL` (default 900 seconds) and
 `REFRESH_TOKEN_TTL` (default 2592000, thirty days) are the token lifetimes.
 
+Outside `APP_ENV=local` and `APP_ENV=test`, an `auth` app must also turn on email verification, the
+[lockout](#lockout) and a cap on how long a sign-in lasts, or name each one it leaves off: see
+[In production: the sign-in protections](#in-production-the-sign-in-protections).
+
+### In production: the sign-in protections
+
+Three protections are off by default, and each one fails open: with `EMAIL_VERIFICATION=off` an account is stored
+with no verification date, which counts as verified for good, even after verification is turned on later;
+with `LOGIN_LOCKOUT_ATTEMPTS=0` nothing stops password guessing per account; with `SESSION_MAX_AGE` unset a
+client that keeps refreshing stays signed in forever. So, outside the local and test environments, an app with
+`auth` refuses to start (a `ConfigurationError` that names every setting left off) until each one is on:
+
+```sh
+EMAIL_VERIFICATION=required   # or optional; needs the mail feature
+LOGIN_LOCKOUT_ATTEMPTS=10     # needs the rate_limits feature
+SESSION_MAX_AGE=2592000       # 30 days
+```
+
+`APP_ENV` says where the app runs. Only `local` and `test` skip the check; anything else (`production`,
+`staging`, ...) is held to it, and **unset it is `production`**, so a deployment that never set it is checked.
+`panther new` writes `APP_ENV=local` into the project's `.env` (not into `.env.example`), and the
+[testing plugin](../testing/index.md) builds its settings with `APP_ENV=test`. Do not deploy with either.
+
+To leave a protection off on purpose, name its setting in `AUTH_PROTECTIONS_OFF` (comma-separated). An unknown
+name is refused, and start-up logs a warning (logger `bast.auth`) for each protection that is off this way:
+
+```sh
+AUTH_PROTECTIONS_OFF=EMAIL_VERIFICATION   # say an admin creates every account and vouches for its address
+```
+
+The names are `EMAIL_VERIFICATION`, `LOGIN_LOCKOUT_ATTEMPTS` and `SESSION_MAX_AGE`. `EMAIL_VERIFICATION=optional`
+counts as on. The cookie sign-in's own lifetime (`SESSION_ABSOLUTE_TIMEOUT`) is not part of the check, and
+`REMEMBER_SESSION_MAX_AGE` falls back to `SESSION_MAX_AGE`.
+
 ## A basic example
 
 Register, then sign in. Without `organizations` registering takes `email`, `password` and `name`; with
@@ -845,6 +879,10 @@ Also:
   most 1024, argon2-hashed. Login verifies a hash even for
   an unknown address, so timing does not tell whether an account exists.
 - **Refresh-token theft is detected**: presenting a rotated token again signs the user out everywhere.
+- **Outside local and test, the sign-in protections are on or named.** Start-up refuses an `auth` app with email
+  verification off, no lockout or no sign-in cap unless `AUTH_PROTECTIONS_OFF` names it
+  ([the sign-in protections](#in-production-the-sign-in-protections)). `APP_ENV=local` or `test` skips the check,
+  so never deploy either.
 - **No CAPTCHA, and no lockout unless you turn it on.** Turn on the [`rate_limits`](rate-limiting.md) feature to limit login,
   refresh, registration and password reset (its built-in limits), and set `LOGIN_LOCKOUT_ATTEMPTS` for a
   [lockout](#lockout) per account; without `rate_limits`, brute-force protection belongs in front of the app.
@@ -963,6 +1001,8 @@ The cookie sign-in has a "Keep me signed in" box; see [Cookie sign-in](sign-in.m
 | `401 unauthenticated`: `Invalid or expired refresh token` | refresh | the token was used, logged out, expired, from before a sign-out, or the sign-in reached `SESSION_MAX_AGE` (`REMEMBER_SESSION_MAX_AGE`); sign in again |
 | `429 login_locked`: `Too many sign-in attempts; try again later` | login, cookie sign-in, change password, change email, accept invitation | [the lockout](#lockout): wait `Retry-After` seconds, or reset the password |
 | `LOGIN_LOCKOUT_ATTEMPTS needs the 'rate_limits' feature, ...` | start-up | add `rate_limits`, or set `LOGIN_LOCKOUT_ATTEMPTS=0` |
+| `APP_ENV is 'production' and the 'auth' feature is on, but sign-in protections are off: ...` | start-up | turn on each setting it names ([the sign-in protections](#in-production-the-sign-in-protections)), or name it in `AUTH_PROTECTIONS_OFF`; on a developer's machine set `APP_ENV=local` |
+| `AUTH_PROTECTIONS_OFF names X, which is not a sign-in protection; ...` | start-up | use `EMAIL_VERIFICATION`, `LOGIN_LOCKOUT_ATTEMPTS` or `SESSION_MAX_AGE`, spelled as shown |
 | `credential_steps needs the 'auth' feature: ...`, `... needs at least one step ...`, `... needs an async def authenticate(self, headers) method`, `credential_steps takes an instance of each step ...`, `BUILTIN_CREDENTIALS may appear only once ...`, `BUILTIN_CREDENTIALS must be last ...` | start-up | fix `Bast(credential_steps=...)` ([your own credentials](#your-own-credentials)) |
 | `401 unauthenticated`: `Invalid credentials` | any door | with `credential_steps`, no step recognised the `Authorization` or `X-API-Key` header (Bast's own tokens are off unless `BUILTIN_CREDENTIALS` is listed) |
 | `resolve_request runs Bast's own credential step, which this app's credential_steps leave out: ...` | `resolve_request` | the app turned Bast's own step off: resolve callers through the doors, or end `credential_steps` with `BUILTIN_CREDENTIALS` |
@@ -989,6 +1029,8 @@ The cookie sign-in has a "Keep me signed in" box; see [Cookie sign-in](sign-in.m
 | Setting | Default | Meaning |
 |---|---|---|
 | `APP_KEY` | none | signing key, at least 32 bytes. Required by `auth` |
+| `APP_ENV` | `production` | where the app runs; only `local` and `test` skip [the sign-in protections check](#in-production-the-sign-in-protections) |
+| `AUTH_PROTECTIONS_OFF` | empty | protections left off on purpose outside local and test: `EMAIL_VERIFICATION`, `LOGIN_LOCKOUT_ATTEMPTS`, `SESSION_MAX_AGE` |
 | `ACCESS_TOKEN_TTL` | `900` | seconds an access token lives |
 | `REFRESH_TOKEN_TTL` | `2592000` | seconds a refresh token lives (thirty days) |
 | `SESSION_MAX_AGE` | unset | seconds a sign-in without `remember` may last however often it is refreshed |

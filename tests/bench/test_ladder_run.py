@@ -527,3 +527,24 @@ def test_job_meta_records_the_chosen_concurrency_and_jobs_only() -> None:
     meta = run.job_meta([6], (4,), True)
     assert meta["job_concurrency"] == [4] and meta["jobs_only"] is True
     assert meta["worker_commands"] == {"concurrency 4": run.worker_commands()["concurrency 4"]}
+
+
+def test_every_rung_app_environment_names_the_protections_it_leaves_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The ladder's apps run as deployed apps (no APP_ENV: production), with auth from rung 3 but no mail and no
+    # rate_limits: each names in AUTH_PROTECTIONS_OFF exactly what it leaves off, and starts (17tnw2bv6un).
+    from bast.auth.protections import check_protections
+    from bast.settings import Settings
+
+    monkeypatch.delenv("APP_ENV", raising=False)
+    for rung in common.RUNGS:
+        env = run.Bench(1, 5, 64).app_env(rung)
+        assert "APP_ENV" not in env, rung
+        if "auth" not in common.FEATURES[rung]:
+            assert "AUTH_PROTECTIONS_OFF" not in env, rung  # no sign-in, nothing to leave off
+            continue
+        assert env["AUTH_PROTECTIONS_OFF"] == "EMAIL_VERIFICATION,LOGIN_LOCKOUT_ATTEMPTS,SESSION_MAX_AGE", rung
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        settings = Settings(_env_file=None)  # pyright: ignore[reportCallIssue]
+        assert settings.app_env == "production"
+        check_protections(settings)

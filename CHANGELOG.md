@@ -21,6 +21,14 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   naming the argument or variable and never the value. REST, MCP and the WebSocket still take and send the value.
   An `IntEnum` stays `JSON` and a `Literal` stays `String`; model fields cannot be enums yet. See
   [Enums](https://bast.readthedocs.io/en/latest/how-to/rest-and-graphql/#enums).
+- **`APP_ENV` and the sign-in protections start-up check** (`AUTH_PROTECTIONS_OFF`, 17tnw2bv6un). `APP_ENV` says
+  where the app runs (`local`, `test`, or anything else; unset, `production`). Outside `local` and `test`, start-up
+  refuses an `auth` app whose `EMAIL_VERIFICATION` is `off`, whose `LOGIN_LOCKOUT_ATTEMPTS` is 0 or whose
+  `SESSION_MAX_AGE` is unset, with one `ConfigurationError` naming each, unless `AUTH_PROTECTIONS_OFF` names that
+  setting (logged at start-up). `panther new` writes `APP_ENV=local` into the local `.env`, and the testing plugin's
+  `bast_settings` is `APP_ENV=test`. A breaking change for deployed `auth` apps: see the upgrade guide. See [In
+  production: the sign-in
+  protections](https://bast.readthedocs.io/en/latest/features/auth/#in-production-the-sign-in-protections).
 - **One rate-limit counter shared by several actions** (`RateLimit(..., scope="onboarding")`, 17tnw2bv7wf). Limits
   with the same `scope` count together, whichever action they are on: two actions with
   `RateLimit("60/10minutes", by="ip", scope="onboarding")` allow 60 calls per address in all, not 60 each. It works

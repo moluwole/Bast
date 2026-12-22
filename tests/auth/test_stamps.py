@@ -17,7 +17,7 @@ from typing import Any, ClassVar
 import pytest
 import sqlalchemy as sa
 
-from bast import HasMany, Model, SoftDelete, TestFlag, field
+from bast import HasMany, Model, SoftDelete, field
 from bast._context import Actor, Context, context, system
 from bast.auth import CreatedBy, User, UserStamps
 from bast.database import Database
@@ -52,8 +52,9 @@ class Shapes:
             class Meta:
                 global_model = True
 
-        class StItem(SoftDelete, TestFlag, UserStamps):
+        class StItem(SoftDelete, UserStamps):
             text: str
+            is_test: bool = False
 
             class Meta:
                 global_model = True

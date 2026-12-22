@@ -36,7 +36,7 @@ session (`save()`, an autoflush, a commit, a hook), on global and tenant models 
 A model naming a stamp has it shaped so: overriding `created_by` or `updated_by` with anything but a nullable
 belongs-to to Bast's built-in `User` with `on_delete="set_null"` is a ConfigurationError when the class is defined.
 The target is matched by identity, never by name: an app's own model called `User` is refused. Compose the
-mixins as abstract bases: `class Base(SoftDelete, TestFlag, UserStamps, abstract=True)`.
+mixins as abstract bases: `class Base(SoftDelete, UserStamps, abstract=True)`.
 """
 
 from typing import ClassVar

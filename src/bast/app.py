@@ -401,9 +401,6 @@ class Bast:
             from bast.auth.lockout import check_lockout
 
             check_lockout(self.features, self.settings)
-            from bast.auth.protections import check_protections
-
-            check_protections(self.settings)
         if "organizations" in self.features:
             from bast.organizations.mail_cap import check_caps
 
@@ -413,6 +410,10 @@ class Bast:
             renderer_of(spec)  # a return type Pydantic cannot serialize: refused now, naming the action
         policies.ensure_registered(spec.policy for spec in runnable)
         self.specs = served(runnable, self.features)
+        if "auth" in self.features:  # after `specs`: a protection is required only for what the app serves
+            from bast.auth.protections import check_protections
+
+            check_protections(self.settings, {spec.switch for spec in self.specs if spec.switch}, self.features)
         if self.auth_actions_off or self.organization_actions_off:  # only with `auth`
             from bast.auth.credentials import BUILTIN_CREDENTIALS
             from bast.auth.switch import check_switched_off

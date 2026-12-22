@@ -78,7 +78,7 @@ nothing is written. See [`worker`](../cli/commands.md#worker) and
 | `LOGIN_LOCKOUT_DURATION` | integer (seconds), at least 1 | `900` | `auth` with `rate_limits` | How long a locked-out subject is refused |
 | `LOGIN_LOCKOUT_BY` | `email_and_address` or `email` | `email_and_address` | `auth` with `rate_limits` | What is counted: the email and the client address, with an email-only ceiling of four times the attempts; or the email alone |
 | `EMAIL_VERIFICATION` | `off`, `optional` or `required` | `off` | `auth` with `mail` | Whether registering verifies the address. `optional` mails a link and blocks nothing; `required` also returns no tokens and refuses login and refresh until verified. Anything but `off` without `mail` is refused at start-up, and `off` is refused outside `APP_ENV=local` and `test` unless `AUTH_PROTECTIONS_OFF` names it |
-| `AUTH_PROTECTIONS_OFF` | comma-separated names | empty | `auth` | The [sign-in protections](../features/auth.md#in-production-the-sign-in-protections) the app leaves off on purpose outside `APP_ENV=local` and `test`: any of `EMAIL_VERIFICATION`, `LOGIN_LOCKOUT_ATTEMPTS`, `SESSION_MAX_AGE`, spelled exactly so (anything else is refused). Each one left off is logged at start-up |
+| `AUTH_PROTECTIONS_OFF` | comma-separated names | empty | `auth` | The [sign-in protections](../features/auth.md#in-production-the-sign-in-protections) the app leaves off on purpose outside `APP_ENV=local` and `test`: any of `EMAIL_VERIFICATION`, `LOGIN_LOCKOUT_ATTEMPTS`, `SESSION_MAX_AGE`, spelled exactly so (anything else is refused). Each is required only while the app serves an action it guards (`register`; a password check; `refresh` with `login` or `register`), and each one left off that guards one is logged at start-up |
 | `EMAIL_VERIFICATION_URL` | text | unset | `auth` with `mail` | The link mailed to verify an address. Must contain `{token}` exactly once and be an absolute `https` URL (plain `http` only to `localhost`, `127.0.0.1` or `[::1]`); an empty value reads as unset. Unset: the mail carries the bare token |
 | `EMAIL_VERIFICATION_TTL` | integer (seconds), at least 60 | `86400` | `auth` with `mail` | Lifetime of a verification link |
 | `MCP_TOKEN_DEFAULT_TTL_DAYS` | integer (days), 1 to 3650 | `90` | `mcp` with `auth` | Lifetime of a [personal MCP token](../features/mcp-tokens.md) created without `expires_in_days`. Every token expires |
@@ -268,7 +268,7 @@ Keys for providers are not settings: read them in `config/ai.py` with `bast.sett
 |---|---|
 | `observability` | Nothing (the `otel` extra must be installed) |
 | `database` | `DATABASE_URL` |
-| `auth` | `APP_KEY` of at least 32 bytes. Outside `APP_ENV=local` and `test`: `EMAIL_VERIFICATION` on (with `mail`), `LOGIN_LOCKOUT_ATTEMPTS` above 0 (with `rate_limits`) and `SESSION_MAX_AGE`, or each named in `AUTH_PROTECTIONS_OFF` |
+| `auth` | `APP_KEY` of at least 32 bytes. Outside `APP_ENV=local` and `test`: `EMAIL_VERIFICATION` on (with `mail`), `LOGIN_LOCKOUT_ATTEMPTS` above 0 (with `rate_limits`) and `SESSION_MAX_AGE`, each while the app serves an action it guards, or each named in `AUTH_PROTECTIONS_OFF` |
 | `organizations` | Nothing of its own (needs `auth`) |
 | `audit` | Nothing of its own (needs `database`) |
 | `jobs` | `REDIS_URL`, unless `QUEUE_DRIVER=memory`. `APP_KEY` for signing envelopes: without it (or if shorter than 32 bytes) envelopes are unsigned |

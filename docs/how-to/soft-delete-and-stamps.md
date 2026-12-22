@@ -188,11 +188,11 @@ row, and what a soft delete does to Bast's own `User`, `Organization` and `Membe
 ## Stamps
 
 A stamp records which user wrote a row. `CreatedBy` adds `created_by`, for rows that never change once written,
-such as stock movements. `UserStamps` adds `created_by` and `updated_by`. Each is a nullable belongs-to to
+such as ledger entries. `UserStamps` adds `created_by` and `updated_by`. Each is a nullable belongs-to to
 Bast's built-in `User`, with `on_delete="set_null"`.
 
-15. **Compose the stamps with the other mixins on an abstract base.** This is the base every Mayventory model
-    shares, with a global child and a tenant child:
+15. **Compose the stamps with the other mixins on an abstract base.** This is a base every business model of an
+    app can share, with a global child and a tenant child:
 
     ```python
     from bast import SoftDelete, TestFlag, UserStamps, field
@@ -209,11 +209,11 @@ Bast's built-in `User`, with `on_delete="set_null"`.
             global_model = True
 
 
-    class Bin(Tracked):
-        label: str = field(max_length=40)
+    class Invoice(Tracked):
+        number: str = field(max_length=40)
     ```
 
-    `Supplier` is shared by every organization and `Bin` belongs to one. Both are stamped the same way.
+    `Supplier` is shared by every organization and `Invoice` belongs to one. Both are stamped the same way.
 
 16. **Know what the stamps record.** Bast sets them when the row is written, however the write reached the
     database: `save()`, a soft delete, a restore or a commit.

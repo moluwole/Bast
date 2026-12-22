@@ -15,7 +15,7 @@ find what changed.
 | Python | 3.12 or newer. CI tests 3.12 and 3.13. |
 | Databases tested on every change | PostgreSQL 16, MySQL 8.4, MariaDB 11.4, SQL Server 2022 and SQLite |
 
-**What's next.** 2.0.0, the first final version of Bast 2, is released once the pilot app, Mayventory,
+**What's next.** 2.0.0, the first final version of Bast 2, is released once the pilot app
 runs on it. Any pre-release before then is in the changelog and on GitHub Releases.
 
 Until 2.0.0 is released, an alpha, beta or release candidate may change the public API between one

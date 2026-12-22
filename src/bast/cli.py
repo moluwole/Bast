@@ -392,6 +392,7 @@ def migration_create(ctx: click.Context, message: str | None, allow_drop_tables:
         RollbackFallback,
         fallback_warning,
         guard_organization_columns,
+        owned_sequences,
         portable_rollbacks,
         unfilled_columns,
     )
@@ -415,6 +416,7 @@ def migration_create(ctx: click.Context, message: str | None, allow_drop_tables:
             features=frozenset(app.features),
             public_ids=registry.configured_public_ids(),
             dialect=dialect,
+            owned_sequences=owned_sequences(context.connection),
         )
 
     try:

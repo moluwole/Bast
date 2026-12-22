@@ -230,7 +230,8 @@ Error: Cannot write the rollback of dropping legacy.photo: the database read its
 The revision drops a table or a column (here with `--allow-drop-tables`), and its downgrade would have to put
 back a column whose type the database did not say: SQLite reads back a column declared with no type with no type
 at all. The same refusal names a column that counts by itself but is not its table's key (a PostgreSQL `serial` or
-`bigserial`, a MySQL or MariaDB AUTO_INCREMENT): put back, it would no longer count. Panther wrote no revision, so
+`bigserial`, a MySQL or MariaDB AUTO_INCREMENT), or a PostgreSQL column whose default draws on a sequence it owns
+(a `smallserial`): put back, it would no longer count, or would name a sequence dropped with it. Panther wrote no revision, so
 the other changes in your models wait too. See
 [Dropped tables and columns](commands.md#dropped-tables-and-columns).
 

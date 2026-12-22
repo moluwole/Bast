@@ -611,8 +611,10 @@ Two kinds of column are refused by name (exit code 1), and no revision is writte
 
 - a column that counts by itself but is not its table's key: a PostgreSQL `serial` or `bigserial`, or a MySQL or
   MariaDB AUTO_INCREMENT column. Its sequence is dropped with it, and AUTO_INCREMENT goes only on a key, so the
-  column the rollback put back would be a plain integer, with no value for the rows already there. Write that drop
-  by hand;
+  column the rollback put back would be a plain integer, with no value for the rows already there. A PostgreSQL
+  column whose default draws on a sequence it owns (a `smallserial`, or a sequence `OWNED BY` it) is refused too,
+  key or not: that sequence is dropped with it, so the default put back would name a sequence that is gone. A
+  sequence the column does not own stays, and such a column falls back with its default. Write that drop by hand;
 - a column the database reads back with no type at all (SQLite does, for a column declared with no type): no
   database could be given it back.
 

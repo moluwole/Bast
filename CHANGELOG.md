@@ -454,7 +454,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   the downgrade carries a comment, and it starts with a check that stops it, before any change, on another
   database. Two columns are refused by name: one the database reads back with no type at all, and one that
   counts by itself but is not its table's key (a PostgreSQL `serial` or `bigserial`, a MySQL or MariaDB
-  AUTO_INCREMENT), which used to come back silently as a plain integer. See
+  AUTO_INCREMENT, or a PostgreSQL column whose default draws on a sequence it owns, such as a `smallserial`),
+  which used to come back silently as a plain integer. See
   [Dropped tables and columns](https://bast.readthedocs.io/en/latest/cli/commands/#dropped-tables-and-columns).
 
 - **`validation_error` details have one shape, on every door** (17tnw2bv6up): an object from field path to a list

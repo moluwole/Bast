@@ -21,7 +21,19 @@ from typing import Any, cast
 
 import pytest
 from click.testing import CliRunner, Result
-from sqlalchemy import BigInteger, Column, Connection, Integer, LargeBinary, MetaData, String, Table, Text, pool
+from sqlalchemy import (
+    BigInteger,
+    Column,
+    Connection,
+    Integer,
+    LargeBinary,
+    MetaData,
+    SmallInteger,
+    String,
+    Table,
+    Text,
+    pool,
+)
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -120,6 +132,7 @@ def _drop_everything(conn: Connection) -> None:
     if conn.dialect.name == "postgresql":  # a dropped column's enum type stays: the tests' own ones go too
         for name in ("legacy_kind", "legacy_tag", "users_extra"):
             conn.exec_driver_sql(f"DROP TYPE IF EXISTS {name}")
+        conn.exec_driver_sql("DROP SEQUENCE IF EXISTS shared_no, own_seq")
 
 
 def _tables(url: str) -> set[str]:
@@ -760,8 +773,11 @@ def test_a_column_its_database_reads_back_with_no_type_is_refused_by_name() -> N
         _rollback_of_dropping("sqlite", Column("c", NullType()))
 
 
-def _rollback_of_dropping(dialect: str, *columns: Any) -> tuple[str, list[Any]]:
-    """As `_downgrade_of_dropping`, with the fallbacks `portable_rollbacks` returns."""
+def _rollback_of_dropping(
+    dialect: str, *columns: Any, owned: frozenset[tuple[str, str]] = frozenset()
+) -> tuple[str, list[Any]]:
+    """As `_downgrade_of_dropping`, with the fallbacks `portable_rollbacks` returns; `owned`, the columns that own a
+    sequence."""
     from alembic.autogenerate import render_python_code
     from alembic.operations import ops
 
@@ -770,7 +786,9 @@ def _rollback_of_dropping(dialect: str, *columns: Any) -> tuple[str, list[Any]]:
     reflected = Table("things", MetaData(), Column("id", Integer, primary_key=True), *columns)
     upgrade = ops.UpgradeOps(ops=[ops.DropTableOp.from_table(reflected)])
     script = ops.MigrationScript("rev", upgrade, upgrade.reverse())
-    fallbacks = portable_rollbacks([script], features=frozenset({"database"}), public_ids="uid", dialect=dialect)
+    fallbacks = portable_rollbacks(
+        [script], features=frozenset({"database"}), public_ids="uid", dialect=dialect, owned_sequences=owned
+    )
     assert script.downgrade_ops is not None
     return render_python_code(script.downgrade_ops, render_item=render_item), fallbacks
 
@@ -922,6 +940,7 @@ def test_a_postgresql_array_of_an_enum_in_a_dropped_table_is_not_created_again()
     [
         ("abc", "server_default='abc'"),
         ("(abc)", "server_default='abc'"),
+        ("(été)", "server_default='été'"),
         ('("ab""c")', "server_default='ab\"c'"),
         ("(CURRENT_TIMESTAMP)", "server_default=sa.text('(CURRENT_TIMESTAMP)')"),
         ("('a' || 'b')", "server_default=sa.text(\"('a' || 'b')\")"),
@@ -1025,3 +1044,73 @@ def test_a_kept_sqlite_default_writes_the_value_it_wrote_before(reflected: str, 
     database.execute(str(CreateTable(table).compile(dialect=sqlite.dialect())))
     database.execute("INSERT INTO t (id) VALUES (1)")
     assert database.execute("SELECT c FROM t").fetchone() == (value,)
+
+
+@pytest.mark.parametrize("type_", [SmallInteger(), Integer(), BigInteger()])
+def test_a_column_whose_default_draws_on_a_sequence_it_owns_is_refused_by_name(type_: Any) -> None:
+    """A `smallserial`, or any column that owns the sequence its default draws on: Alembic keeps that default, but
+    the sequence goes with the column, so the rollback would name a sequence that is no longer there."""
+    from sqlalchemy import text
+
+    from bast.models.migrate import UnportableRollback
+
+    column = Column("seq", type_, autoincrement=True, server_default=text("nextval('things_seq_seq'::regclass)"))
+    with pytest.raises(UnportableRollback, match=r"things\.seq: .*counts by itself.*Write that drop by hand"):
+        _rollback_of_dropping("postgresql", column, owned=frozenset({("things", "seq")}))
+
+
+_OWNED_SEQUENCE = {
+    "smallserial": ["ALTER TABLE users ADD COLUMN extra smallserial"],
+    "owned-expression": [
+        "CREATE SEQUENCE own_seq",
+        "ALTER TABLE users ADD COLUMN extra integer DEFAULT (nextval('own_seq') * 10)",
+        "ALTER SEQUENCE own_seq OWNED BY users.extra",
+    ],
+}
+
+
+@pytest.mark.parametrize("statements", list(_OWNED_SEQUENCE.values()), ids=list(_OWNED_SEQUENCE))
+def test_dropping_a_column_that_owns_its_sequence_is_refused_on_postgresql(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, statements: list[str]
+) -> None:
+    url = _test_url(tmp_path)
+    if _dialect_of(url) != "postgresql":
+        pytest.skip("a sequence a column owns is PostgreSQL's")
+    _use(url, monkeypatch)
+    _write(project, config=FEATURES, models=WITHOUT_GADGETS, app=PLAIN_APP)
+    ok("migration:create", "-m", "initial")
+    ok("migration:run")
+    for statement in statements:
+        _on_database(url, lambda conn, statement=statement: conn.exec_driver_sql(statement))
+    try:
+        count = len(_revisions(project))
+        refused = invoke("migration:create", "-m", "drop extra")
+        assert refused.exit_code == 1, (refused.output, refused.exception)
+        assert "users.extra" in refused.output and "counts by itself" in refused.output, refused.output
+        assert len(_revisions(project)) == count
+    finally:
+        _on_database(url, _drop_everything)
+
+
+def test_dropping_a_column_on_a_shared_sequence_rolls_back_on_postgresql(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sequence the column does not own stays when it is dropped: the column comes back drawing on it."""
+    url = _test_url(tmp_path)
+    if _dialect_of(url) != "postgresql":
+        pytest.skip("a sequence a column owns is PostgreSQL's")
+    _use(url, monkeypatch)
+    _write(project, config=FEATURES, models=WITHOUT_GADGETS, app=PLAIN_APP)
+    ok("migration:create", "-m", "initial")
+    ok("migration:run")
+    for statement in ["CREATE SEQUENCE shared_no", "ALTER TABLE users ADD COLUMN extra integer DEFAULT nextval('shared_no')"]:
+        _on_database(url, lambda conn, statement=statement: conn.exec_driver_sql(statement))
+    try:
+        created = ok("migration:create", "-m", "drop extra")
+        assert "WARNING: the rollback of dropping users.extra puts it back as" in created.output, created.output
+        ok("migration:run")
+        assert "extra" not in _columns(url, "users")
+        ok("migration:rollback")
+        assert "extra" in _columns(url, "users")
+    finally:
+        _on_database(url, _drop_everything)

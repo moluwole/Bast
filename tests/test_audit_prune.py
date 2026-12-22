@@ -213,6 +213,32 @@ async def test_a_prune_that_fails_partway_records_what_it_deleted(
     assert (entry.outcome, entry.error, entry.inputs["deleted"]) == ("failed", "RuntimeError", 1)
 
 
+async def test_a_rolled_back_batch_is_not_counted(database: Database, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The second batch deletes, then fails recreating the triggers: its transaction rolls back, its row stays, and
+    # the prune's entry counts only the first batch.
+    import bast.database.retention as retention
+
+    if database.engine.dialect.name in ("mysql", "mariadb"):
+        pytest.skip("there the trigger DDL commits the batch's delete")
+    await _seed(database, ChangeEntry.__table__, [_change_row(NOW - timedelta(days=d)) for d in (900, 800, 10)])
+    calls = 0
+    real = retention._run  # pyright: ignore[reportPrivateUsage]
+
+    async def failing(conn: Any, statements: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 4:  # drop, create; drop, then this create
+            raise RuntimeError("lost the connection")
+        await real(conn, statements)
+
+    monkeypatch.setattr(retention, "_run", failing)
+    with pytest.raises(RuntimeError, match="lost the connection"):
+        await prune_change_log(older_than_days=365, batch=1, now=NOW)
+    assert await _ages(ChangeEntry) == [800, 10]
+    [entry] = await _prune_entries()
+    assert (entry.outcome, entry.inputs["deleted"]) == ("failed", 1)
+
+
 async def test_a_prune_that_fails_before_deleting_records_nothing(
     database: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -248,6 +274,48 @@ async def test_on_mysql_a_trigger_left_missing_is_restored_before_the_prune(
     monkeypatch.setattr(retention, "_dialect", lambda: "mysql")
     assert (await prune_change_log(older_than_days=365, now=NOW)).deleted == 1
     await _refuses_delete(database)
+
+
+async def test_on_mysql_a_missing_trigger_is_restored_with_nothing_to_prune(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import bast.database.retention as retention
+
+    if database.engine.dialect.name != "sqlite":
+        pytest.skip("simulates MySQL's committed DDL on SQLite")
+    await _seed(database, ChangeEntry.__table__, [_change_row(NOW - timedelta(days=10))])
+    await _drop_trigger(database, "bast_changes_no_delete")
+    monkeypatch.setattr(retention, "_dialect", lambda: "mysql")
+    assert (await prune_change_log(older_than_days=365, now=NOW)).deleted == 0
+    await _refuses_delete(database)
+
+
+async def test_a_sink_that_fails_on_the_failure_entry_leaves_the_batch_error(
+    database: Database, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import bast.database.retention as retention
+    from bast.hooks import get_hooks
+
+    await _seed(database, AuditEntry.__table__, [_audit_row(NOW - timedelta(days=d)) for d in (900, 800)])
+    calls = 0
+    real = retention._delete_range  # pyright: ignore[reportPrivateUsage]
+
+    async def failing(*args: Any, **kwargs: Any) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("lost the connection")
+        return await real(*args, **kwargs)
+
+    class BrokenSink:
+        async def record(self, entry: Any) -> None:
+            raise ConnectionError("the sink is gone too")
+
+    monkeypatch.setattr(retention, "_delete_range", failing)
+    monkeypatch.setattr(get_hooks(), "audit", BrokenSink())
+    with pytest.raises(RuntimeError, match="lost the connection"):
+        await prune_audit_log(older_than_days=365, batch=1, now=NOW)
+    assert "deleted 1" in caplog.text
 
 
 async def test_on_mysql_a_failed_batch_restores_the_triggers(database: Database, monkeypatch: pytest.MonkeyPatch) -> None:

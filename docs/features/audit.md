@@ -216,11 +216,12 @@ role keeps `INSERT` and `SELECT` only:
   batch and an app's write waits for one batch at most. On MySQL and MariaDB that DDL commits as it runs, so the table
   is unguarded while a batch runs: the command refuses there unless you pass `--yes` (add it to the cron line once you
   accept that).
-  Before its first batch there, it puts back any trigger a killed run left missing; after a failed batch it does
-  the same, and if that fails too it logs that the triggers may be missing (the next run puts them back).
+  Every run there first puts back any trigger a killed run left missing, even with nothing to prune; after a failed
+  batch it does the same, and if that fails too it logs that the triggers may be missing (the next run puts them back).
 - Each prune that deleted leaves one audit entry of its own: action `audit.prune`, actor `system:audit-prune`, inputs
   `{"table": ..., "older_than": ..., "deleted": ...}`. A prune that fails after some batches committed records what
-  they deleted, with outcome `failed` and the error's class, then raises the error.
+  they deleted, with outcome `failed` and the error's class, then raises the error (if that entry cannot be written
+  either, the count is logged instead).
 - Run as the app's `INSERT` and `SELECT` role, the database refuses the delete (or, for the change log, the trigger
   drop), and the command says so.
 - An entry goes only if its `created_at` is before the cut-off. The ids bound each batch, so an entry with a newer

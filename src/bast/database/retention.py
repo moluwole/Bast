@@ -149,6 +149,12 @@ async def prune(
             "stop the app's writes or accept that, and pass --yes"
         )
     cutoff = _cutoff(older_than_days, now)
+    unguarded = bool(triggers) and dialect in MYSQL_FAMILY
+    if unguarded and not dry_run:
+        # A run killed between a drop and its create left a trigger missing (the drop had committed): put it back
+        # first, even with nothing to prune, so this run neither leaves the table unguarded nor fails on dropping a
+        # trigger that is not there.
+        await _restore_triggers(table, triggers)
     first, last = await _bounds(table, cutoff)
     if first is None or last is None:
         return Pruned(table.name, cutoff, 0)
@@ -156,11 +162,6 @@ async def prune(
         return Pruned(table.name, cutoff, await _count(table, cutoff))
     drop = [s for trigger in triggers for s in _statements(trigger.drop, sql)]
     create = [s for trigger in triggers for s in _statements(trigger.create, sql)]
-    unguarded = bool(triggers) and dialect in MYSQL_FAMILY
-    if unguarded:
-        # A run killed between a drop and its create left a trigger missing (the drop had committed): put it back
-        # first, so this run neither leaves the table unguarded nor fails on dropping a trigger that is not there.
-        await _restore_triggers(table, triggers)
     deleted = 0
     try:
         for start in range(first, last + 1, batch):
@@ -171,15 +172,23 @@ async def prune(
                         # trigger drop is part of it and rolls back with a failed batch.
                         await conn.execute(sa.text("BEGIN"))
                     await _run(conn, drop)
-                    deleted += await _delete_range(conn, table, start, start + batch, cutoff)
+                    went = await _delete_range(conn, table, start, start + batch, cutoff)
+                    if unguarded:
+                        deleted += went  # the trigger DDL that follows commits the delete on MySQL and MariaDB
                     await _run(conn, create)
+                if not unguarded:
+                    deleted += went  # counted once the batch has committed: a rolled-back batch deleted nothing
             except BaseException:
                 if unguarded:
                     await _restore_after_failure(table, triggers)
                 raise
     except BaseException as exc:
         if deleted:
-            await _record(table.name, cutoff, deleted, exc)
+            try:
+                await _record(table.name, cutoff, deleted, exc)
+            except Exception:
+                # The same lost connection, often: the batch's own error is the one to raise, and the count is logged.
+                _log.exception("audit.prune on %s deleted %d entries before failing, and could not record it", table.name, deleted)
         raise
     await _record(table.name, cutoff, deleted)
     return Pruned(table.name, cutoff, deleted)

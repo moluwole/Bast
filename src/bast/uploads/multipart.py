@@ -148,8 +148,9 @@ class _Collector:
     def on_part_data(self, data: bytes, start: int, end: int) -> None:
         if self._part is None:
             if len(self._data) + end - start > MAX_FIELD_BYTES:  # decoded as JSON later: bounded here
+                label, key = _named(self._name)
                 raise InvalidInput(
-                    f"{self._name!r} is larger than {MAX_FIELD_BYTES} bytes", details={self._name: FieldError(code="too_large", message="Too large")}
+                    f"{label} is larger than {MAX_FIELD_BYTES} bytes", details={key: FieldError(code="too_large", message="Too large")}
                 )
             self._data += data[start:end]
         else:
@@ -286,7 +287,7 @@ def _value(name: str, text: str, max_depth: int, exact: "type[BaseModel] | None"
     the field `name` (`bast._json.exact_field`; for the `_json` part, the whole input: `exact_input`), and JSON
     too costly to read so is refused (`bast._json.TOO_COSTLY_MESSAGE`)."""
     if too_deep(text, max_depth):
-        raise InvalidInput(too_deep_message(max_depth), details={name: FieldError(code="nested_too_deeply", message="Nested too deeply")})
+        raise InvalidInput(too_deep_message(max_depth), details={_named(name)[1]: FieldError(code="nested_too_deeply", message="Nested too deeply")})
     try:
         value = _json.loads(text, exact_fractions=exact is not None)
         if exact is None:
@@ -298,7 +299,7 @@ def _value(name: str, text: str, max_depth: int, exact: "type[BaseModel] | None"
     except _json.JSONDecodeError:
         return text
     # too costly to read exactly; raised outside the `except`, so the exception has no __context__ (the field)
-    raise InvalidInput(_json.TOO_COSTLY_MESSAGE, details={name: FieldError(code="too_many_values", message="Too many values")})
+    raise InvalidInput(_json.TOO_COSTLY_MESSAGE, details={_named(name)[1]: FieldError(code="too_many_values", message="Too many values")})
 
 
 async def _flush(collector: _Collector, *, final: bool = False) -> None:

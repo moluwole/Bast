@@ -151,6 +151,10 @@ async def test_a_literal_value_error_names_where_not_the_value(
         ("{ health } }", "Syntax Error: Unexpected '}'."),
         ("query ($x Int) { health }", "Syntax Error: Expected ':', found Name."),
         ("query (x: Int) { health }", "Syntax Error: Expected '$', found Name."),
+        # a value that starts like a quoted punctuator is still a value (review round 2)
+        ('{ health(x: 1 "!\'hunter2SECRET") }', "Syntax Error: Expected Name, found String."),
+        ('{ health(x: 1 "$\'hunter2SECRET") }', "Syntax Error: Expected Name, found String."),
+        ('{ health(x: 1 """:\' hunter2SECRET""") }', "Syntax Error: Expected Name, found BlockString."),
     ],
 )
 async def test_a_syntax_error_prints_no_string_or_number_of_the_document(
@@ -209,4 +213,14 @@ def test_a_reworded_value_refusal_is_answered_without_its_text(message: str) -> 
     from bast.graphql import _value_message  # pyright: ignore[reportPrivateUsage]
 
     answer = _value_message(GraphQLError(message))
+    assert answer is not None and MARKER not in answer
+
+
+def test_a_reworded_refusal_in_double_quotes_is_answered_without_its_text() -> None:
+    """Review round 2: graphql-js 17 quotes with double quotes; a graphql-core that follows still fails closed."""
+    from graphql import GraphQLError
+
+    from bast.graphql import _value_message  # pyright: ignore[reportPrivateUsage]
+
+    answer = _value_message(GraphQLError('Variable "$flag" got invalid value "hunter2SECRET"'))
     assert answer is not None and MARKER not in answer

@@ -315,14 +315,27 @@ from pydantic import AfterValidator  # noqa: E402
 
 @pydantic.dataclasses.dataclass
 class Card:
-    first_name: str = Field("", alias="first-name")
+    card_name: str = Field("", alias="card-name")
 
 
 class Row(TypedDict, total=False):
-    first_name: Annotated[str, Field(alias="first-name")]
+    row_name: Annotated[str, Field(alias="row-name")]
 
 
 type Rows = list[Person]
+
+import typing_extensions  # noqa: E402
+
+class Tagged(BaseModel):
+    te_name: str = Field("", alias="te-name")
+
+
+Aliased = typing_extensions.TypeAliasType("Aliased", Tagged)
+
+
+@_dataclasses.dataclass
+class Plain:
+    plain_name: str = Field("", alias="plain-name")
 
 
 def _same(value: Inner) -> Inner:
@@ -335,6 +348,8 @@ class Shapes(BaseModel):
     card: Card | None = None
     row: Row | None = None
     rows: Rows = []
+    te: Aliased | None = None
+    plain: Plain | None = None
 
 
 def shaped(submitted: dict[str, Any]) -> dict[str, list[FieldError]]:
@@ -348,7 +363,7 @@ def shaped(submitted: dict[str, Any]) -> dict[str, list[FieldError]]:
 
 
 def test_input_names_reach_dataclasses_typeddicts_and_type_aliases() -> None:
-    assert input_names(Shapes) >= {"card", "row", "rows", "first-name", "e-mail"}
+    assert input_names(Shapes) >= {"card", "row", "rows", "card-name", "row-name", "first-name", "e-mail"}
     assert _dataclasses.is_dataclass(Card)
 
 
@@ -357,9 +372,11 @@ def test_input_names_reach_dataclasses_typeddicts_and_type_aliases() -> None:
     [
         ({"u": {"alice": "x"}}, "u.alice"),  # a union's branch label (`dict[str,int]`) is not a key the caller sent
         ({"f": {"n": "x"}}, "f.n"),  # nor is `function-after[...]`
-        ({"card": {"first-name": 5}}, "card.first-name"),
-        ({"row": {"first-name": 5}}, "row.first-name"),
+        ({"card": {"card-name": 5}}, "card.card-name"),
+        ({"row": {"row-name": 5}}, "row.row-name"),
         ({"rows": [{"first-name": 5}]}, "rows.0.first-name"),
+        ({"te": {"te-name": 5}}, "te.te-name"),  # typing_extensions' TypeAliasType (review round 2)
+        ({"plain": {"plain-name": 5}}, "plain.plain-name"),  # a stdlib dataclass's Field alias
     ],
 )
 def test_a_declared_name_or_a_branch_label_keeps_the_path(submitted: dict[str, Any], path: str) -> None:

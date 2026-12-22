@@ -346,8 +346,8 @@ def input_names(model: type) -> frozenset[str]:
         if id(tp) in seen:
             return
         seen.add(id(tp))
-        if isinstance(tp, typing.TypeAliasType):  # `type X = ...`
-            walk(tp.__value__)
+        if isinstance(tp, typing.TypeAliasType) or type(tp).__name__ == "TypeAliasType":  # `type X = ...`, or
+            walk(getattr(tp, "__value__", None))  # typing_extensions' own class of it
         for arg in typing.get_args(tp):
             walk(arg)
         if isinstance(tp, FieldInfo):  # `Annotated[..., Field(alias=...)]` (a TypedDict's or a dataclass's)
@@ -377,6 +377,9 @@ def input_names(model: type) -> frozenset[str]:
             names.update(hints)
             for hint in hints.values():
                 walk(hint)
+            if dataclasses.is_dataclass(tp):  # a stdlib dataclass's `x: str = Field(alias=...)`
+                for field in dataclasses.fields(tp):
+                    walk(field.default)
 
     walk(model)
     return frozenset(names)

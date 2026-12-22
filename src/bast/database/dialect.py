@@ -15,10 +15,12 @@ Everything else here (underscored) is framework-internal and may change without 
 - `like_contains(text, dialect)` is the LIKE pattern (with `ESCAPE '/'`) for "contains `text`", escaped
   for that database (`[` only on SQL Server).
 - `for_update(statement, table)` locks the rows a select reads until the transaction ends, on every
-  database that has row locks.
+  database that has row locks. A model's rows are locked through its query instead
+  (`Model.where(...).for_update()`), which keeps the organization filter and the actor's scopes.
 
-Internal: `_ddl_warning` (before a migration on a database whose DDL cannot be rolled back),
-`_ContainsPattern` (binds a value as `like_contains` for the database the statement
+Internal: `_locked` (the row lock with `nowait` or `skip_locked`, for `Query.for_update`), `_ddl_warning`
+(before a migration on a database whose DDL cannot be rolled back), `_ContainsPattern` (binds a value as
+`like_contains` for the database the statement
 runs on), `_require_server_settings` (SQL Server without read committed snapshot isolation is refused,
 once, when the engine first connects), `_lock_timeout_statements` (`DATABASE_LOCK_TIMEOUT`), and the bound on
 each statement of a context that asks for one (`open_context(statement_timeout=...)`): `_statement_timeout_sql`
@@ -97,8 +99,26 @@ def for_update(statement: Select[Any], table: Table, *, key_share: bool = False)
     row locks and ignores both. The one place Bast builds a row lock.
 
     `key_share=True`: on PostgreSQL `FOR NO KEY UPDATE`, which does not block a concurrent insert of a row
-    that references the locked one (a foreign key check takes `FOR KEY SHARE`); elsewhere the same lock."""
-    return statement.with_for_update(key_share=key_share).with_hint(table, _SQLSERVER_LOCK_HINT, dialect_name="mssql")
+    that references the locked one (a foreign key check takes `FOR KEY SHARE`); elsewhere the same lock.
+
+    For a model, `Model.where(...).for_update()` is the way: it keeps the query's scope, and on SQLite takes the
+    database's write lock (`bast.models.query`)."""
+    return _locked(statement, table, key_share=key_share, nowait=False, skip_locked=False)
+
+
+def _locked(  # (bast.models.query)
+    statement: Select[Any], table: Table, *, key_share: bool, nowait: bool, skip_locked: bool
+) -> Select[Any]:
+    """`for_update` with `nowait` (fail at once, rather than wait, when a row is locked: `NOWAIT`, SQL Server's
+    `NOWAIT` hint) or `skip_locked` (leave locked rows out: `SKIP LOCKED`, SQL Server's `READPAST` hint); at
+    most one of them. SQLite renders none of it."""
+    hint = _SQLSERVER_LOCK_HINT
+    if nowait:
+        hint = f"{hint[:-1]}, NOWAIT)"
+    elif skip_locked:
+        hint = f"{hint[:-1]}, READPAST)"
+    locked = statement.with_for_update(key_share=key_share, nowait=nowait, skip_locked=skip_locked)
+    return locked.with_hint(table, hint, dialect_name="mssql")
 
 
 def like_contains(text: str, dialect: str) -> str:

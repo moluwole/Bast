@@ -40,7 +40,7 @@ from sqlalchemy.exc import DataError, DBAPIError, StatementError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bast._context import Context, current_context
-from bast.database.dialect import _LIKE_ESCAPE, _ContainsPattern, dialect_name, nulls_last  # pyright: ignore[reportPrivateUsage]
+from bast.database.dialect import _LIKE_ESCAPE, _ContainsPattern, _locked, dialect_name, nulls_last  # pyright: ignore[reportPrivateUsage]
 from bast.database.refusal import refused_input, refusal_of
 from bast.errors import ConfigurationError, FieldError, InvalidInput, NotFound
 from bast.json_depth import too_deep
@@ -115,6 +115,15 @@ class Page[M: "Model"]:
     next_cursor: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class _Lock:
+    """The row lock a query takes (`Query.for_update`)."""
+
+    key_share: bool
+    nowait: bool
+    skip_locked: bool
+
+
 @dataclass(frozen=True)
 class _Ordering:
     column: str
@@ -124,7 +133,7 @@ class _Ordering:
 class Query[M: "Model"]:
     """A scoped, immutable query over one model. Build with `Model.query()` / `Model.where(...)`."""
 
-    __slots__ = ("_model", "_conditions", "_ordering", "_limit", "_deleted")
+    __slots__ = ("_model", "_conditions", "_ordering", "_limit", "_deleted", "_lock")
 
     def __init__(
         self,
@@ -133,12 +142,14 @@ class Query[M: "Model"]:
         ordering: tuple[_Ordering, ...] = (),
         limit: int | None = None,
         deleted: Deleted = "hide",
+        lock: _Lock | None = None,
     ) -> None:
         self._model = model
         self._conditions = conditions
         self._ordering = ordering
         self._limit = limit
         self._deleted: Deleted = deleted
+        self._lock = lock
 
     @property
     def model(self) -> type[M]:
@@ -160,11 +171,11 @@ class Query[M: "Model"]:
                 raise TypeError(f"where() takes filters as keywords, or bast.Q groups; got {type(group).__name__}")
         added = tuple(self._group_condition(group) for group in groups)
         added += tuple(self._condition(key, value) for key, value in filters.items())
-        return Query(self._model, self._conditions + added, self._ordering, self._limit, self._deleted)
+        return Query(self._model, self._conditions + added, self._ordering, self._limit, self._deleted, self._lock)
 
     def _and(self, condition: ColumnElement[bool]) -> "Query[M]":
         """This query with one more SQL `condition` (for Bast's own code; apps use `where`)."""
-        return Query(self._model, self._conditions + (condition,), self._ordering, self._limit, self._deleted)
+        return Query(self._model, self._conditions + (condition,), self._ordering, self._limit, self._deleted, self._lock)
 
     def order_by(self, *fields: str) -> "Query[M]":
         """Replace the ordering: `order_by("-total", "id")`; `-` sorts descending. Nulls sort last."""
@@ -176,13 +187,13 @@ class Query[M: "Model"]:
             if is_json_dict(self._python_type(column.name)):
                 raise InvalidInput(f"Cannot order by {name!r}", details={name: FieldError(code="not_orderable", message="Not orderable")})
             ordering.append(_Ordering(column.name, descending))
-        return Query(self._model, self._conditions, tuple(ordering), self._limit, self._deleted)
+        return Query(self._model, self._conditions, tuple(ordering), self._limit, self._deleted, self._lock)
 
     def limit(self, n: int) -> "Query[M]":
         """Return at most `n` rows from `get()` (ignored by `paginate()`, which has its own page size)."""
         if isinstance(n, bool) or not isinstance(n, int) or n < 0:  # pyright: ignore[reportUnnecessaryIsInstance]
             raise InvalidInput("limit must be a non-negative integer", details={"limit": FieldError(code="must_be_non_negative", message="Must be a non-negative integer")})
-        return Query(self._model, self._conditions, self._ordering, n, self._deleted)
+        return Query(self._model, self._conditions, self._ordering, n, self._deleted, self._lock)
 
     def with_deleted(self) -> "Query[M]":
         """Read every row of a `bast.SoftDelete` model, deleted or not. `ConfigurationError` on any other model."""
@@ -198,7 +209,31 @@ class Query[M: "Model"]:
         return self._with("hide")
 
     def _with(self, deleted: Deleted) -> "Query[M]":
-        return Query(self._model, self._conditions, self._ordering, self._limit, deleted)
+        return Query(self._model, self._conditions, self._ordering, self._limit, deleted, self._lock)
+
+    def for_update(self, *, key_share: bool = False, nowait: bool = False, skip_locked: bool = False) -> "Query[M]":
+        """Lock the rows this query reads until the transaction ends: `get()`, `first()`, `first_or_fail()` and
+        `paginate()` then read them with a row lock, scoped as ever (the organization filter, the actor's scopes,
+        the filters), and refresh any of them the context already holds.
+
+            org = await Organization.where(id=ctx.organization_id).for_update(key_share=True).first_or_fail()
+            seat = await Seat.where(member_id=member.id).for_update().first()
+
+        `key_share`: PostgreSQL's `FOR NO KEY UPDATE`, which lets other transactions insert rows that reference the
+        locked one; elsewhere the same lock. `nowait`: a row another transaction has locked is `Busy` at once, not
+        waited for. `skip_locked`: rows another transaction has locked are left out. Not both. SQLite has no row
+        locks: the lock takes its database write lock first, so lockers (and writers) take turns. A lock is a
+        write: refused in a read-only context. `count()`, `aggregate()` and `update()` of a locked query are
+        refused. A later `for_update` replaces this one. See "Locking rows" in the models guide."""
+        if nowait and skip_locked:
+            raise ConfigurationError("for_update: nowait and skip_locked cannot be combined; choose one")
+        lock = _Lock(key_share=key_share, nowait=nowait, skip_locked=skip_locked)
+        return Query(self._model, self._conditions, self._ordering, self._limit, self._deleted, lock)
+
+    def _unlocked(self, operation: str) -> None:
+        """`ConfigurationError` when this query is locked: `operation` locks nothing a caller could hold."""
+        if self._lock is not None:
+            raise ConfigurationError(f"{operation}() of a locked query is refused: drop for_update(), which locks rows only for get(), first(), first_or_fail() and paginate()")
 
     def _soft_delete_state(self, deleted: Deleted) -> Deleted:
         from bast.models.soft_delete import is_soft_delete
@@ -217,6 +252,7 @@ class Query[M: "Model"]:
         """
         from bast.models.aggregate import build_aggregate
 
+        self._unlocked("aggregate")
         return build_aggregate(self, outputs)
 
     # --- running --------------------------------------------------------------------------------
@@ -256,6 +292,7 @@ class Query[M: "Model"]:
 
     async def count(self) -> int:
         """How many records match (at most the query's `limit`, if it has one), scoped like `get()`."""
+        self._unlocked("count")
         ctx = current_context()
         table = self._model.__table__
         inner = select(table.c.id).where(*self._scoped_conditions(ctx))
@@ -297,6 +334,7 @@ class Query[M: "Model"]:
         `order_by` or `limit`. See `bast.models.bulk`."""
         from bast.models.bulk import update_rows
 
+        self._unlocked("update")
         return await update_rows(self, values)
 
     # --- scoping --------------------------------------------------------------------------------
@@ -324,13 +362,24 @@ class Query[M: "Model"]:
         return column == (true() if self._deleted == "only" else false())
 
     def _select(self, ctx: Context) -> Select[Any]:  # Select's parameters differ in SQLAlchemy 2.0/2.1
-        return select(self._model).where(*self._scoped_conditions(ctx))
+        """The scoped SELECT of this query's records, with its row lock if it has one (`for_update`)."""
+        statement = select(self._model).where(*self._scoped_conditions(ctx))
+        lock = self._lock
+        if lock is None:
+            return statement
+        if ctx.read_only:  # before any SQL: SQL Server's lock hint is not read as a write
+            raise ctx.refuse_write()
+        locked = _locked(
+            statement, self._model.__table__, key_share=lock.key_share, nowait=lock.nowait, skip_locked=lock.skip_locked
+        )
+        return locked.execution_options(populate_existing=True)
 
     def scoped_select(self, ctx: Context) -> Select[Any]:
         """For framework use (search): the `SELECT` of this query's records in `ctx`, scoped as `get()` is
         (organization first, then the actor's policy scopes, then the query's filters), with no ordering.
 
         Build on it (narrow its columns, join to it), never around it: it is the only scope there is."""
+        self._unlocked("scoped_select")
         return self._select(ctx)
 
     # --- filters --------------------------------------------------------------------------------

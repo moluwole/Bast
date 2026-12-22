@@ -56,9 +56,8 @@ from datetime import timedelta
 from typing import Any, Final, cast
 
 from bast._context import Actor, Context, Via, open_context
-from bast._redaction import audit_inputs
 from bast.errors import AUDITED_NAME_LENGTH, ConfigurationError
-from bast.hooks import AuditRecord, get_hooks
+from bast.hooks import audit_record, get_hooks
 
 logger = logging.getLogger("bast.after_actions")
 
@@ -258,13 +257,11 @@ async def _audit(
     sink = get_hooks().audit
     if sink is None:
         return
-    entry = AuditRecord(
+    entry = audit_record(
         actor=finished.actor,
         organization_id=finished.organization_id,
         action=hook.name,
         via=finished.via,
-        record_id=None,
-        inputs=audit_inputs({}),
         outcome="succeeded" if error is None else "failed",
         error=error,
         credential=credential,

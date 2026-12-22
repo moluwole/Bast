@@ -16,6 +16,10 @@ Import these from `bast`. They are always available; models and queries need the
 
 ::: bast.audit.AuditEntry
 
+::: bast.hooks.audit_record
+
+::: bast.hooks.AuditRecord
+
 ::: bast.app.Bast
 
 ::: bast.errors.BastError
@@ -25,6 +29,8 @@ Import these from `bast`. They are always available; models and queries need the
 ::: bast.change_log.ChangeEntry
 
 ::: bast.models.changes.ChangeLogged
+
+::: bast._redaction.DEFAULT_AUDIT_REDACTION
 
 ::: bast.errors.ConfigurationError
 

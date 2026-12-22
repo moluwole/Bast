@@ -19,6 +19,7 @@ from bast.rate_limits.table import LimiterConfig
 
 USER = Actor(type="user", id="7")
 PEER = "203.0.113.5"
+PEER_NETWORK = "203.0.113.0"  # what the audit entry keeps of PEER: AUDIT_CLIENT_ADDRESS=truncate
 
 
 class RecordingStore(MemoryStore):
@@ -321,7 +322,7 @@ async def test_audit_first_refusal_only(store: RecordingStore, sink: Sink, caplo
         for _ in range(3):
             await refused(lim, call(actor=USER, via="graphql"))
     assert sink.entries == [
-        AuditRecord(USER, None, "login", "graphql", None, {}, "denied", "RateLimited", client_address=PEER)
+        AuditRecord(USER, None, "login", "graphql", None, {}, "denied", "RateLimited", client_address=PEER_NETWORK)
     ]
     assert len([r for r in caplog.records if r.name == "bast.rate_limits"]) == 3
 
@@ -604,7 +605,7 @@ async def test_pass_audits_once_with_the_marker(store: RecordingStore, sink: Sin
         await lim.check(call(actor=USER, via="graphql"))
     assert sink.entries == [
         AuditRecord(
-            USER, None, "login", "graphql", None, {"rate_limit": "passed"}, "denied", "RateLimited", client_address=PEER
+            USER, None, "login", "graphql", None, {"rate_limit": "passed"}, "denied", "RateLimited", client_address=PEER_NETWORK
         )
     ]
 

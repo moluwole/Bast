@@ -17,9 +17,10 @@ from uuid import UUID
 
 from bast.errors import AUDITED_NAME_LENGTH
 from bast._context import Actor, current_context
-from bast._redaction import SENSITIVE_NAME
+from bast._redaction import REDACTED as REDACTED  # the one marker, defined in `bast._redaction`
+from bast._redaction import SENSITIVE_NAME, redact_personal, stored_address
 from bast.database.session import write_session
-from bast.hooks import AuditRecord
+from bast.hooks import AuditRecord, get_hooks
 from bast.models.base import Model
 from bast.models.fields import field
 from bast.models.query import Query
@@ -27,7 +28,6 @@ from bast.models.query import Query
 if TYPE_CHECKING:
     from bast.organizations.models import Organization  # only with the `organizations` feature
 
-REDACTED: Final = "[redacted]"
 _ERROR_CLASS: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
 _OUTCOMES: Final = ("succeeded", "denied", "failed")
 ERROR_LENGTH: Final = 200
@@ -165,20 +165,22 @@ async def record(
     call came through (never the credential itself); it is a column of its own, so key-based
     redaction does not touch it. `chunks` is the number of chunks a job's `ctx.chunks` loop committed in
     the attempt, None for anything else. `client_address` is the caller's address after the trusted proxies
-    (None for a job); a value longer than the column is cut.
+    (None for a job); a value longer than the column is cut. The app's policy applies (`Hooks.audit_privacy`): its
+    personal-data keys, then its address mode, as for every entry `bast.hooks.audit_record` builds.
     """
+    privacy = get_hooks().audit_privacy
     await _write(
         ctx_actor=ctx_actor,
         organization_id=organization_id,
         action=action,
         via=via,
         record_id=record_id,
-        inputs=redact(inputs),
+        inputs=redact_personal(redact(inputs), privacy),
         outcome=outcome,
         error=error,
         credential=credential,
         chunks=chunks,
-        client_address=client_address,
+        client_address=stored_address(client_address, privacy.client_address),
     )
 
 

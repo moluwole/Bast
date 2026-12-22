@@ -116,6 +116,18 @@ async def test_a_member_may_not_resend_cancel_or_list(database: Database) -> Non
             await run(action, payload, actor=member, org=org_id)
 
 
+async def test_a_new_account_needs_a_password_and_a_name(database: Database) -> None:
+    await _setup()
+    token = token_in(outbox()[-1].text or "")
+    needed = [{"code": "missing", "message": "Required to create the account"}]
+    with pytest.raises(InvalidInput) as raised:
+        await run(AcceptInvitation, {"token": token})
+    assert raised.value.details == {"password": needed, "name": needed}
+    with pytest.raises(InvalidInput) as raised:
+        await run(AcceptInvitation, {"token": token, "password": PASSWORD})
+    assert raised.value.details == {"name": needed}
+
+
 # --- cancel ----------------------------------------------------------------------------------------------------
 
 

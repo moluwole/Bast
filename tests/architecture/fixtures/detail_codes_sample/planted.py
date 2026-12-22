@@ -30,6 +30,7 @@ def refusals(code: str) -> list[Any]:
         InvalidInput(details={"email": [FieldError(code="invalid", message="No")]}),  # kept: a list of entries
         InvalidInput(details={"email": "No"}),  # planted-loose: a bare message
         InvalidInput(details=given),  # planted-loose: not a named pass-on
+        InvalidInput("Refused", {"email": "No"}),  # planted-loose: given positionally
         DeliveryRefused("made_up_reason", "No"),  # planted-unlisted: a reason Bast gives is a detail code
         DeliveryRefused(code, "No"),  # planted-unwritten: nor this one
     ]
@@ -51,3 +52,4 @@ class Capped(DeliveryRefused):
 
 
 CUSTOM = Custom  # the alias, used
+Entry = FieldError  # planted-aliased: an alias by assignment

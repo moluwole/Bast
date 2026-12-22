@@ -39,8 +39,9 @@ def test_a_bast_type_refuses_with_its_own_code(kind: Any, value: object, code: s
     assert _refusal(kind, value) == (code, message)
 
 
-def test_the_refusal_still_holds_no_part_of_the_value() -> None:
-    try:
-        TypeAdapter(BigInt).validate_python("9" * 40 + "secret")
-    except ValidationError as exc:
-        assert "secret" not in str(exc)
+@pytest.mark.parametrize("value", ["9" * 40 + "secret", "-" + "9" * 40, 2**63 + 424242])
+def test_the_refusal_still_holds_no_part_of_the_value(value: object) -> None:
+    with pytest.raises(ValidationError) as refused:
+        TypeAdapter(BigInt).validate_python(value)
+    for shown in (str(refused.value), refused.value.json()):
+        assert "secret" not in shown and "9999" not in shown and "424242" not in shown

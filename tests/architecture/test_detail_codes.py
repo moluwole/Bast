@@ -8,12 +8,13 @@ Static, read from the source of every `src/bast/**/*.py`:
 - `test_every_detail_entry_is_built_as_field_error`: no dict display with exactly the keys `code` (a str, not a
   JSON-RPC number) and `message`. `tests/architecture/test_error_codes.py` leaves `FieldError(...)` out of its
   `public_code` rule by name, so an entry written any other way is an error payload there and a miss here.
-- `test_every_details_argument_holds_entries`: a `details=` argument is written out as entries (a dict of
+- `test_every_details_argument_holds_entries`: a `details=` argument (or `InvalidInput`'s second positional one) is written out as entries (a dict of
   `FieldError(...)`, or of lists of them) or is one of the named pass-ons (`DETAILS_PASSED`).
 - `test_every_field_error_is_a_detail_entry`: a `FieldError(...)` sits in a `details=` argument or in a named
   entry builder (`ENTRY_BUILDERS`), so the exclusion in `test_error_codes.py` never covers an error payload.
 - `test_the_names_the_scan_reads_by_are_never_imported_under_another`: `FieldError`, `PydanticCustomError` and
-  `DeliveryRefused` are read by name, so `from bast.errors import FieldError as Entry` is refused.
+  `DeliveryRefused` are read by name, so `from bast.errors import FieldError as Entry` (or `Entry = FieldError`) is
+  refused.
 - `test_every_detail_code_is_written_out`: the code of a `FieldError(...)` (one with no code, such as
   `FieldError(**entry)`, is refused), the type given to `PydanticCustomError(...)`, the reason Bast gives a
   `DeliveryRefused` (a call, or a subclass's `super().__init__`), and the code given to an internal refusal helper
@@ -179,6 +180,11 @@ class _Finder(ast.NodeVisitor):
             if alias.name in (DETAIL_ENTRY, "PydanticCustomError", REFUSED_DELIVERY) and alias.asname not in (None, alias.name):
                 self.found.aliased.append(self._site(node))
 
+    def visit_Assign(self, node: ast.Assign) -> None:
+        if isinstance(node.value, ast.Name) and node.value.id in (DETAIL_ENTRY, "PydanticCustomError", REFUSED_DELIVERY):
+            self.found.aliased.append(self._site(node))
+        self.generic_visit(node)
+
     def _details(self, value: ast.expr) -> None:
         def entries(given: ast.expr) -> bool:
             if isinstance(given, ast.List | ast.Tuple):
@@ -222,8 +228,11 @@ class _Finder(ast.NodeVisitor):
         ):
             self._code(node.args[0], node)
         self.visit(node.func)
-        for argument in node.args:
-            self.visit(argument)
+        for index, argument in enumerate(node.args):
+            if index == 1 and callee == "InvalidInput":  # `InvalidInput(message, details)`
+                self._details(argument)
+            else:
+                self.visit(argument)
         for keyword in node.keywords:
             if keyword.arg == "details":
                 self._details(keyword.value)

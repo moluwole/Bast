@@ -14,6 +14,7 @@ from bast.errors import FieldError, InvalidInput
 from bast.models.base import Model
 from bast.models.fields import field
 from bast.models.soft_delete import SoftDelete
+from bast.models.table_schema import Index
 
 if TYPE_CHECKING:
     from bast._context import Context
@@ -52,6 +53,19 @@ class MembershipStatus:
     SUSPENDED: Final = "suspended"
 
 
+ONE_OWNER_INDEX: Final = "uq_memberships_one_owner"
+"""The unique index that allows one live owner per organization, with `ORGANIZATION_OWNERS=one`: over
+`organization_id`, on the rows with role `owner` that are not soft-deleted, whatever their status."""
+
+_LIVE_OWNER: Final = {
+    "postgresql": "role = 'owner' AND is_deleted = false",
+    "sqlite": "role = 'owner' AND is_deleted = 0",
+    "mysql": "role = 'owner' AND is_deleted = 0",
+    "mariadb": "role = 'owner' AND is_deleted = 0",
+    "mssql": "role = 'owner' AND is_deleted = 0",
+}
+
+
 class Membership(SoftDelete):
     """A user's role in one organization (one membership per user and organization), and its status.
 
@@ -75,6 +89,7 @@ class Membership(SoftDelete):
 
     _bast_unique_together: ClassVar[tuple[tuple[str, ...], ...]] = (("user_id", "organization_id"),)
     _bast_server_defaults: ClassVar[dict[str, str]] = {"status": MembershipStatus.ACTIVE}
+    _bast_one_owner_index: ClassVar[Index] = Index("organization_id", unique=True, where=_LIVE_OWNER, name=ONE_OWNER_INDEX)
 
     class Meta:
         global_model = True

@@ -405,7 +405,12 @@ class Bast:
         self.public_ids = public_ids
         self.model_extensions = _checked_model_extensions(model_extensions, self.features)
         if "database" in self.features:
-            _configure_models(self.features, public_ids, self.model_extensions)
+            _configure_models(
+                self.features,
+                public_ids,
+                self.model_extensions,
+                self.settings.organization_owners if "organizations" in self.features else "many",
+            )
         elif public_ids is not None:
             raise ConfigurationError("public_ids names a field of every model: it needs the 'database' feature")
         else:
@@ -638,11 +643,14 @@ def _configure_models(
     features: frozenset[str],
     public_ids: str | None = None,
     extensions: "Mapping[type[Model], tuple[type[Model], ...]] | None" = None,
+    organization_owners: str = "many",
 ) -> None:
     from bast.crud import generate_crud
     from bast.models import registry
 
-    registry.configure(features=features, public_ids=public_ids, extensions=extensions)
+    registry.configure(
+        features=features, public_ids=public_ids, extensions=extensions, organization_owners=organization_owners
+    )
     if any(model.__bast__.public_id is not None for model in registry.models.values() if model.__bast__.enabled(features)):
         from bast.models.ids import check_cursor_sealing
 

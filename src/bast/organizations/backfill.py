@@ -67,11 +67,12 @@ def write_backfill(config: Config, features: frozenset[str], name: str, slug: st
     return, with the app's public ids."""
     public_ids = registry.configured_public_ids()
     extensions = registry.configured_extensions()
+    owners = registry.configured_organization_owners()
     try:
         before = _tables(features - {"organizations"}, public_ids, extensions)
-        after = _tables(features, public_ids, extensions)
+        after = _tables(features, public_ids, extensions, owners)
     finally:
-        registry.configure(features=features, public_ids=public_ids, extensions=extensions)
+        registry.configure(features=features, public_ids=public_ids, extensions=extensions, organization_owners=owners)
     organization_values = _extension_values("Organization", extensions)
     membership_values = _extension_values("Membership", extensions)
     upgrade, downgrade, tenant_tables = _bodies(before, after)
@@ -135,11 +136,14 @@ def _columns_code(values: dict[str, object]) -> str:
 
 
 def _tables(
-    features: frozenset[str], public_ids: str | None = None, extensions: "Extensions | None" = None
+    features: frozenset[str],
+    public_ids: str | None = None,
+    extensions: "Extensions | None" = None,
+    owners: str = "many",
 ) -> dict[str, Table]:
     """The tables (in dependency order) of the registry configured for `features` (and `public_ids`, and the
     app's `extensions`: a target whose feature is off is skipped)."""
-    registry.configure(features=features, public_ids=public_ids, extensions=extensions)
+    registry.configure(features=features, public_ids=public_ids, extensions=extensions, organization_owners=owners)
     return {table.name: table for table in registry.metadata.sorted_tables}
 
 

@@ -34,6 +34,7 @@ import uuid
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self, cast, get_args, get_origin
 
 from pydantic import BaseModel, TypeAdapter
@@ -59,6 +60,10 @@ from bast.models.inheritance import (
 from bast.models.table_schema import Index as SchemaIndex
 from bast.models.table_schema import TableSchema, Trigger, parse_table_schema
 from bast.models.fields import (
+    DECIMAL_MAX_DIGITS,
+    DECIMAL_MAX_PLACES,
+    DECIMAL_PRECISION,
+    DECIMAL_SCALE,
     ID_TYPE,
     MISSING,
     ON_DELETE_VALUES,
@@ -68,6 +73,8 @@ from bast.models.fields import (
     UnsupportedType,
     UTCDateTime,
     column_type,
+    decimal_digits,
+    fits_digits,
     literal_values,
     server_utc_now,
     string_type,
@@ -883,6 +890,7 @@ def _parse(
             raise ConfigurationError(f"{where}: unsupported field type {raw!r}{why}") from None
 
         target_name = _model_name(where, inner)
+        digits = _decimal_digits(where, inner, options)
         if target_name is not None:
             if options.default is not MISSING or options.max_length is not None:
                 raise ConfigurationError(f"{where}: a belongs-to relation takes no default or max_length")
@@ -924,7 +932,7 @@ def _parse(
         if options.on_delete is not None:
             raise ConfigurationError(f"{where}: on_delete is only for a belongs-to relation, not a plain field")
         try:
-            column_type(inner, options.max_length)
+            column_type(inner, options.max_length, digits=digits)
             literal_values(inner)
             if inner is str:
                 string_type(
@@ -959,6 +967,8 @@ def _parse(
             hidden=options.hidden,
             requires=options.requires,
             api_type=None if marker is None else marker.kind,
+            max_digits=None if digits is None else digits[0],
+            decimal_places=None if digits is None else digits[1],
         )
 
     clashes = (set(fields) & set(relations)) | (set(fields) & reserved)
@@ -989,6 +999,42 @@ def _parse(
     return fields, relations, search, table_schema
 
 
+_DIGITS_RULE: Final = (
+    f"max_digits is a whole number from 1 to {DECIMAL_MAX_DIGITS} (SQL Server holds at most {DECIMAL_MAX_DIGITS} digits)"
+)
+_PLACES_RULE: Final = (
+    f"decimal_places is a whole number from 0 to {DECIMAL_MAX_PLACES} (MySQL and MariaDB hold at most "
+    f"{DECIMAL_MAX_PLACES}) and at most max_digits"
+)
+
+
+def _is_count(value: Any, low: int, high: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
+
+
+def _decimal_digits(where: str, inner: Any, options: FieldOptions) -> tuple[int, int] | None:
+    """A `Decimal` field's digits and places, its declared ones or 18 and 2 (`field(max_digits=, decimal_places=)`);
+    None for any other field. ConfigurationError for digits on another type, outside what every supported database
+    holds (1 to 38 digits, 0 to 30 places, places at most digits), or a default that does not fit them."""
+    declared = options.max_digits is not None or options.decimal_places is not None
+    if inner is not Decimal:
+        if declared:
+            raise ConfigurationError(f"{where}: max_digits and decimal_places are only for a Decimal field")
+        return None
+    digits = DECIMAL_PRECISION if options.max_digits is None else options.max_digits
+    places = DECIMAL_SCALE if options.decimal_places is None else options.decimal_places
+    if not _is_count(digits, 1, DECIMAL_MAX_DIGITS):
+        raise ConfigurationError(f"{where}: {_DIGITS_RULE}")
+    if not _is_count(places, 0, DECIMAL_MAX_PLACES) or places > digits:
+        raise ConfigurationError(f"{where}: {_PLACES_RULE}")
+    default = options.default
+    if isinstance(default, Decimal | int) and not isinstance(default, bool) and not fits_digits(default, digits, places):
+        raise ConfigurationError(
+            f"{where}: default {default!r} does not fit max_digits={digits}, decimal_places={places}"
+        )
+    return digits, places
+
+
 def _check_generated_annotation(where: str, annotation: Any, options: FieldOptions, *, nullable: bool) -> None:
     """An annotation of a generated id column (`customer_id`, `organization_id`) must match it."""
     try:
@@ -1005,6 +1051,8 @@ def _check_generated_annotation(where: str, annotation: Any, options: FieldOptio
         or options.read_only
         or options.hidden
         or options.requires is not None
+        or options.max_digits is not None
+        or options.decimal_places is not None
     ):
         raise ConfigurationError(
             f"{where}: a generated id column takes no default, index, max_length, read_only, hidden or requires"
@@ -1169,7 +1217,16 @@ def _columns(
         )
     for spec in fields.values():
         in_key = spec.unique or spec.index or spec.name in keyed
-        sa_type = ID_TYPE if spec.relation else column_type(spec.python_type, spec.max_length, keyed=in_key)
+        sa_type = (
+            ID_TYPE
+            if spec.relation
+            else column_type(
+                spec.python_type,
+                spec.max_length,
+                keyed=in_key,
+                digits=decimal_digits(spec) if spec.python_type is Decimal else None,
+            )
+        )
         default: Any = None
         if spec.has_default:
             default = spec.make_default if isinstance(spec.default, dict | list) or spec.default_is_factory else spec.default

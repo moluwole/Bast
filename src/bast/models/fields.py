@@ -24,6 +24,11 @@ from bast.types import ApiMarker, api_marker
 
 DECIMAL_PRECISION: Final = 18
 DECIMAL_SCALE: Final = 2
+"""A `Decimal` field's digits and places when `field()` gives none: `NUMERIC(18, 2)`."""
+DECIMAL_MAX_DIGITS: Final = 38
+"""The most digits a `Decimal` field may declare: SQL Server's DECIMAL holds at most 38."""
+DECIMAL_MAX_PLACES: Final = 30
+"""The most decimal places a `Decimal` field may declare: MySQL and MariaDB's DECIMAL hold at most 30."""
 
 
 class _Missing:
@@ -52,6 +57,8 @@ class FieldOptions:
     hidden: bool = False
     requires: str | None = None
     on_delete: OnDelete | None = None
+    max_digits: int | None = None
+    decimal_places: int | None = None
 
 
 def field(
@@ -64,6 +71,8 @@ def field(
     hidden: bool = False,
     requires: str | None = None,
     on_delete: OnDelete | None = None,
+    max_digits: int | None = None,
+    decimal_places: int | None = None,
 ) -> Any:
     """Declare extra options for a model field: `email: str = field(unique=True)`.
 
@@ -98,6 +107,13 @@ def field(
     default, None, gives the foreign key no ON DELETE clause, which the database treats as NO ACTION: a
     referenced row cannot be deleted.
 
+    `max_digits` and `decimal_places`, on a `Decimal` field only, are its column's precision and scale:
+    `qty: Decimal = field(max_digits=18, decimal_places=4)` is `NUMERIC(18, 4)`. An omitted one keeps its default,
+    18 digits and 2 places (`NUMERIC(18, 2)`). `max_digits` is 1 to 38 (SQL Server's most) and `decimal_places` 0
+    to 30 (MySQL and MariaDB's most), and never more than `max_digits`, so the model migrates on every supported
+    database. A client value with more places or more whole digits than fit is refused, never rounded, and every
+    door sends the value at its declared places (`"1.2500"`).
+
     Typed as `Any` so it can be assigned to a field of any type.
     """
     return FieldOptions(
@@ -109,6 +125,8 @@ def field(
         hidden=hidden,
         requires=requires,
         on_delete=on_delete,
+        max_digits=max_digits,
+        decimal_places=decimal_places,
     )
 
 
@@ -128,6 +146,8 @@ class FieldSpec:
     hidden: bool = False  # never output nor a list filter; secrets such as hashes
     requires: str | None = None  # the feature without which the field does not exist
     api_type: Literal["bigint", "int32", "string"] | None = None  # how a door presents the value (`bast.types`)
+    max_digits: int | None = None  # a `Decimal` field's precision (`decimal_digits`)
+    decimal_places: int | None = None  # a `Decimal` field's scale (`decimal_digits`)
 
     @property
     def has_default(self) -> bool:
@@ -307,9 +327,35 @@ _SCALAR_TYPES: Final[dict[Any, TypeEngine[Any]]] = {
 }
 
 
-def column_type(python_type: Any, max_length: int | None, *, keyed: bool = False) -> TypeEngine[Any]:
+def fits_digits(value: Decimal | int, digits: int, places: int) -> bool:
+    """Whether `value` fits a column of `digits` digits and `places` places as it is, without rounding: finite, at
+    most `places` places once trailing zeros are dropped (`1.2500` has 2), and fewer than `digits - places` whole
+    digits. As Pydantic's `Field(max_digits=, decimal_places=)` reads a `Decimal`."""
+    number = Decimal(value)
+    if not number.is_finite():
+        return False
+    exponent = number.normalize().as_tuple().exponent
+    if isinstance(exponent, int) and -exponent > places:
+        return False
+    return abs(number) < Decimal(10) ** (digits - places)
+
+
+def decimal_digits(spec: FieldSpec) -> tuple[int, int]:
+    """A `Decimal` field's digits and places (its column's precision and scale): 18 and 2 when not declared."""
+    return (
+        DECIMAL_PRECISION if spec.max_digits is None else spec.max_digits,
+        DECIMAL_SCALE if spec.decimal_places is None else spec.decimal_places,
+    )
+
+
+def column_type(
+    python_type: Any, max_length: int | None, *, keyed: bool = False, digits: tuple[int, int] | None = None
+) -> TypeEngine[Any]:
     """The column type for a (non-optional) field type, or UnsupportedType. `keyed`: the column is unique,
-    indexed or part of a unique key (a string then compares exactly on SQL Server too: `_portable_string`)."""
+    indexed or part of a unique key (a string then compares exactly on SQL Server too: `_portable_string`).
+    `digits`: a `Decimal`'s precision and scale (`decimal_digits`), 18 and 2 when None."""
+    if python_type is Decimal and digits is not None:
+        return Numeric(*digits, asdecimal=True)
     if python_type is str:
         return _portable_string(max_length, exact=keyed)
     if max_length is not None:

@@ -11,6 +11,7 @@ from bast.errors import InvalidInput
 from bast.models.query import OffsetPage, Query
 from bast.organizations import Organization
 from bast.policies import scope
+from bast.settings import Settings
 from tests.support.shop_models import Customer, Order
 
 SYSTEM = system("test")
@@ -160,3 +161,31 @@ async def test_a_page_whose_offset_passes_bigint_is_refused(database: Database) 
             await Order.query().page(number=BIGINT_MAX // 25 + 2, size=25)
         assert (await Order.query().page(number=BIGINT_MAX // 25 + 1, size=25)).items == []
     assert raised.value.details == {"page": [{"code": "above_maximum", "message": "The page starts past the most rows a list can skip"}]}
+
+
+async def test_with_max_page_size_below_the_default_an_unsent_size_is_the_maximum(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "max_page_size", 20)
+    org = await make_org("one")
+    ids = await make_orders(org, 30)
+    async with context(actor=SYSTEM, org=org):
+        page = await Order.query().page()
+        with pytest.raises(InvalidInput) as raised:
+            await Order.query().page(size=21)
+    assert ([o.id for o in page.items], page.page_size, page.has_next_page) == (ids[:20], 20, True)
+    assert raised.value.details == {"page_size": [{"code": "above_maximum", "message": "At most 20 (max_page_size)"}]}
+
+
+async def test_pages_by_a_repeated_sort_key_show_every_row_once_in_id_order(database: Database) -> None:
+    org = await make_org("one")
+    async with context(actor=SYSTEM, org=org):
+        customer = Customer(name="Ada", email="ada@example.com")
+        await customer.save()
+        made = [Order(customer_id=customer.id, total=Decimal(n % 2)) for n in range(8)]
+        for order in made:
+            await order.save()
+        pages = [await Order.query().order_by("-total").page(number=n, size=3) for n in (1, 2, 3)]
+    ones = [o.id for o in made if o.total == 1]
+    zeros = [o.id for o in made if o.total == 0]
+    assert [o.id for page in pages for o in page.items] == ones + zeros

@@ -1132,7 +1132,9 @@ the real `total_count`. A `limit` or `offset` already on the query is ignored, a
 The total and the page are both scoped the way `get()` is. The organization filter, the actor's
 [scopes](policies.md#scopes) and the soft-delete filter apply to the count as well as to the rows, so a total never
 counts a row the caller could not read. `offset(n)` on its own skips `n` rows of `get()`, `first()` and
-`count()`; `update()` and `aggregate()` refuse a query with an offset.
+`count()`; `update()` and `aggregate()` refuse a query with an offset. Unlike `page()`, it does not stop at the
+last row: an offset a client chooses can make the database read up to that many rows, so take the position from
+a client through `page()`, or bound it yourself.
 
 To have a model's generated `list` page by number, set `Meta.pagination`:
 
@@ -1155,6 +1157,7 @@ same body on every door:
 
 REST takes `GET /api/notes?page=2&page_size=25`, an MCP tool `{"page": 2, "page_size": 25}`, and GraphQL
 `notes(page: 2, pageSize: 25) { items { id } totalCount page pageSize hasNextPage }`, typed `NoteOffsetPage`.
+`totalCount` is a GraphQL `Int`, so on GraphQL a numbered list needs fewer than 2,147,483,648 matching rows.
 A model has one mode, never both. A field named `page` or `page_size` on an offset model is a
 `ConfigurationError`, as `first` and `after` are on a cursor model. An action of your own can return an
 `OffsetPage[Note]` too, and every door shows it the same way.

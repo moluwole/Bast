@@ -133,11 +133,12 @@ class OffsetPage[M: "Model"]:
 
 def page_bounds(number: Any, size: Any) -> tuple[int, int]:
     """The page `number` and `size` that `Query.page` takes, checked: each an int of at least 1 (not a bool), the size
-    `DEFAULT_PAGE_SIZE` when None and at most `MAX_PAGE_SIZE` (refused above it, never capped: a client counts its
+    `DEFAULT_PAGE_SIZE` when None (or `MAX_PAGE_SIZE`, if lower) and at most `MAX_PAGE_SIZE` (refused above it, never capped: a client counts its
     pages from the size it asked for), and the rows skipped no more than a BIGINT. `InvalidInput` naming `page` or
     `page_size` otherwise. For framework use too (a generated list answers an empty page through it)."""
     settings = get_settings()
-    size = settings.default_page_size if size is None else size
+    if size is None:  # never more than the maximum, even with MAX_PAGE_SIZE set below DEFAULT_PAGE_SIZE
+        size = min(settings.default_page_size, settings.max_page_size)
     if isinstance(number, bool) or not isinstance(number, int) or number < 1:
         raise InvalidInput("page must be a positive integer", details={"page": FieldError(code="must_be_positive", message="Must be a positive integer")})
     if isinstance(size, bool) or not isinstance(size, int) or size < 1:

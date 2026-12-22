@@ -3,7 +3,7 @@
 Naming (fields and arguments are camelCase: `customer_id` -> `customerId`):
 
     list    Query     <plural>(first, after, <filters>): <Type>Page!   (`OrderPage { items, nextCursor }`)
-                      with `Meta.pagination = "offset"`: <plural>(page, pageSize, <filters>): <Type>OffsetPage!
+                      with `Meta.pagination = "offset"`: <plural>(page, pageSize, <filters>): <Type>OffsetPage
                       (`OrderOffsetPage { items, totalCount, page, pageSize, hasNextPage }`)
     get     Query     <singular>(id): <Type>!
     other actions that do not mutate         Query     <camel name>(<inputs>)

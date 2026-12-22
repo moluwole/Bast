@@ -170,3 +170,21 @@ def test_a_field_named_page_or_page_size_clashes_on_an_offset_list(name: str) ->
         registry.configure(features=frozenset(ALL_FEATURES))
         with pytest.raises(ConfigurationError, match=name):
             generate_crud(model)
+
+
+def test_pagination_is_inherited_from_an_abstract_model() -> None:
+    with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+
+        class OfNumbered(Model, abstract=True):
+            class Meta:
+                pagination = "offset"
+
+        class OfLedger(OfNumbered):
+            name: str = field(max_length=20)
+
+            class Meta:
+                expose = ["list"]
+
+        registry.configure(features=frozenset(ALL_FEATURES))
+        assert OfLedger.__bast__.pagination == "offset"
+        assert list_of(OfLedger).output_type == OffsetPage[OfLedger]

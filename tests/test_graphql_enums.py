@@ -335,9 +335,9 @@ def refusal(body: dict[str, Any]) -> tuple[str, str]:
     ("query", "variables", "message"),
     [
         ("mutation { addMember(invite: {email: \"a\"}, role: SECRETVALUE) { role } }", {}, "Argument 'role'"),
-        ("mutation { addMember(invite: {email: \"a\", role: SECRETVALUE}, role: MEMBER) { role } }", {}, "Argument 'invite'"),
+        ("mutation { addMember(invite: {email: \"a\", role: SECRETVALUE}, role: MEMBER) { role } }", {}, "Argument 'invite' at role"),
         ("mutation { addMember(invite: {email: \"a\"}, role: \"SECRETVALUE\") { role } }", {}, "Argument 'role'"),
-        ("mutation { addMember(invite: {email: \"a\"}, role: MEMBER, also: [MEMBER, SECRETVALUE]) { role } }", {}, "Argument 'also'"),
+        ("mutation { addMember(invite: {email: \"a\"}, role: MEMBER, also: [MEMBER, SECRETVALUE]) { role } }", {}, "Argument 'also' at 1"),
         (
             "mutation($role: Role!) { addMember(invite: {email: \"a\"}, role: $role) { role } }",
             {"role": "SECRETVALUE"},
@@ -346,14 +346,14 @@ def refusal(body: dict[str, Any]) -> tuple[str, str]:
         (
             "mutation($invite: InviteInput!) { addMember(invite: $invite, role: MEMBER) { role } }",
             {"invite": {"email": "a", "role": "SECRETVALUE"}},
-            "Variable '$invite'",
+            "Variable '$invite' at role",
         ),
         ("mutation($r: Role = SECRETVALUE) { addMember(invite: {email: \"a\"}, role: $r) { role } }", {}, "Variable '$r'"),
         ("mutation($r: Role = \"SECRETVALUE\") { addMember(invite: {email: \"a\"}, role: $r) { role } }", {}, "Variable '$r'"),
         (
             "mutation($invite: InviteInput!) { addMember(invite: $invite, role: MEMBER) { role } }",
             {"invite": {"email": "a", "role": 7}},
-            "Variable '$invite'",
+            "Variable '$invite' at role",
         ),
     ],
 )

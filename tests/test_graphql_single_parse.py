@@ -14,6 +14,7 @@ from strawberry.extensions import SchemaExtension
 
 from bast import Bast, Settings
 from bast._graphql_shape import ShapeLimiter
+from bast.graphql import _syntax_message  # pyright: ignore[reportPrivateUsage]
 from tests.support.parse_spy import spy_on_parses
 
 BARE: Final = "tests.apps.bare"
@@ -63,10 +64,12 @@ async def error_of(client: httpx.AsyncClient, query: str) -> dict[str, Any]:
 
 def graphql_cores_error(query: str) -> dict[str, Any]:
     """The error graphql-core's own parse gives `query`, as Strawberry answered it before this change: with the
-    token cap, from a plain `str`."""
+    token cap, from a plain `str`. Its message is cut before any text of the document it quotes (`_syntax_message`,
+    17tnw2bu3tv)."""
     with pytest.raises(GraphQLSyntaxError) as raised:
         parse(query, max_tokens=MAX_TOKENS)
-    return {**raised.value.formatted, "extensions": {"code": "bad_request"}}
+    formatted = raised.value.formatted
+    return {**formatted, "message": _syntax_message(formatted["message"]), "extensions": {"code": "bad_request"}}
 
 
 async def loop_seconds(run: Callable[[], Awaitable[object]]) -> float:

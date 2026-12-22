@@ -234,7 +234,7 @@ async def test_an_oversized_decimal_is_named_by_its_path_on_every_door(client: T
     plain = await client.call("pay", {"total": LONG_DECIMAL, "money": []}, via=via)
     assert plain.details == {"total": [TOO_LONG]}
     keyed = await client.call("pay", {"total": "1", "money": [], "by_day": {"5": LONG_DECIMAL}}, via=via)
-    assert keyed.details == {"by_day.5": [TOO_LONG]}
+    assert keyed.details == {"by_day": [TOO_LONG]}  # a key the caller chose is named only when it is a name
 
 
 # --- at most `MAX_DETAILED_ERRORS` problems are named one by one --------------------------------------------------

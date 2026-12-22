@@ -48,7 +48,7 @@ from bast._lazy import is_model_instance
 from bast._redaction import audit_inputs
 from bast.actions import ActionSpec, ExtraInput, give_extra, runs_with
 from bast._context import ANONYMOUS, NOTHING, Actor, Context, Via, current_context_or_none, open_context, owned_by_job
-from bast.errors import BastError, ConfigurationError, FieldError, FollowUp, InvalidInput, NotFound, PolicyDenied, Unauthenticated, field_path, validation_details
+from bast.errors import BastError, ConfigurationError, FieldError, FollowUp, InvalidInput, NotFound, PolicyDenied, Unauthenticated, field_path, input_names, validation_details
 from bast.events import dispatch
 from bast.serialization import CHECKING_RENDERERS, DECIMAL_TEXT_MOST, declared_check
 from bast.hooks import AuditRecord, OrganizationNotFound, get_hooks
@@ -141,13 +141,13 @@ async def run_action(
         validated = spec.input_model.model_validate(submitted, context={JOB_CONTEXT: True} if via == "job" else None)
     except ValidationError as exc:
         # Neither the submitted values nor exception objects are echoed back: only where and why.
-        errors = exc.errors(include_url=False, include_context=False, include_input=False)
+        errors = exc.errors(include_url=False, include_input=False)  # `ctx` only for the schema's side of a rule
     if validated is None:  # raised outside the `except`, so the exception has no __context__ (the input values)
-        raise InvalidInput(details=validation_details(errors, submitted))
+        raise InvalidInput(details=validation_details(errors, submitted, declared=input_names(spec.input_model)))
     if spec.takes_decimal and via in _CLIENT_DOORS:  # each `Decimal` fits the limit; each `JsonNumber` left, a float
         too_long = _read_numbers(validated)
         if too_long is not None:
-            raise InvalidInput(details={field_path(too_long, submitted): FieldError(code="decimal_too_long", message=DECIMAL_TOO_LONG)})
+            raise InvalidInput(details={field_path(too_long, submitted, declared=input_names(spec.input_model)): FieldError(code="decimal_too_long", message=DECIMAL_TOO_LONG)})
     if spec.organization_argument is not None:
         await _check_organization_argument(spec, validated, actor, organization_id, via, credential, client_address)
     # The audited inputs, as received (dumped before `handle` can touch them); with no audit

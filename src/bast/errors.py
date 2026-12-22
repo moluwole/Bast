@@ -1,6 +1,10 @@
 """Framework errors. Each carries a stable machine `code` and an HTTP `status`."""
 
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+import dataclasses
+import functools
+import re
+import typing
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Self, TypedDict, cast
 
@@ -224,16 +228,78 @@ _VALUE_ERROR_PREFIX: Final = "Value error, "
 """What Pydantic puts before the message of a `ValueError` raised in a validator."""
 
 
-def validation_details(errors: "Sequence[ErrorDetails]", submitted: object) -> dict[str, list[FieldError]]:
+_VALUE_FREE: Final[Mapping[str, tuple[str, str]]] = {
+    "json_invalid": ("Invalid JSON", "Invalid JSON"),
+    "get_attribute_error": ("Error extracting attribute", "Error extracting attribute"),
+    "iteration_error": ("Error iterating over object", "Error iterating over object"),
+    "mapping_type": ("Input should be a valid mapping", "Input should be a valid mapping"),
+    "no_such_attribute": ("Object has no such attribute", "Object has no such attribute"),
+    "date_parsing": ("Input should be a valid date in the format YYYY-MM-DD", "Input should be a valid date in the format YYYY-MM-DD"),
+    "date_from_datetime_parsing": ("Input should be a valid date or datetime", "Input should be a valid date or datetime"),
+    "time_parsing": ("Input should be in a valid time format", "Input should be in a valid time format"),
+    "datetime_parsing": ("Input should be a valid datetime", "Input should be a valid datetime"),
+    "datetime_object_invalid": ("Invalid datetime object", "Invalid datetime object"),
+    "datetime_from_date_parsing": ("Input should be a valid datetime or date", "Input should be a valid datetime or date"),
+    "time_delta_parsing": ("Input should be a valid timedelta", "Input should be a valid timedelta"),
+    "url_parsing": ("Input should be a valid URL", "Input should be a valid URL"),
+    "url_syntax_violation": ("Input violated strict URL syntax rules", "Input violated strict URL syntax rules"),
+    "uuid_parsing": ("Input should be a valid UUID", "Input should be a valid UUID"),
+    "bytes_invalid_encoding": ("Data should be valid {encoding}", "Data is not valid in the expected encoding"),
+    "union_tag_invalid": (
+        "Input tag found using {discriminator} does not match any of the expected tags: {expected_tags}",
+        "Input tag does not match any of the expected tags",
+    ),
+    "timezone_offset": ("Timezone offset of {tz_expected} required", "Another timezone offset is required"),
+    "too_short": ("{field_type} should have at least {min_length} item{plural} after validation", "Too few items"),
+    "too_long": ("{field_type} should have at most {max_length} item{plural} after validation", "Too many items"),
+}
+"""Bast's message for each Pydantic error type whose own message fills in text taken from the input (a character of
+a UUID, the tag sent, the length sent, a parser's note on the input): the template's rule, filled from the schema's
+side of the error's `ctx` only, and the bare wording when that `ctx` is not there (`errors(include_context=False)`).
+`plural` is `s` unless the length in the rule is 1. Any type not here keeps Pydantic's message, which holds no
+input (a test over pydantic_core's catalogue keeps it so); the app's own `value_error` and `assertion_error` text
+is the app's (the docs ask it never to put the value there)."""
+
+
+_INPUT_DERIVED: Final = frozenset({"error", "tag", "tz_actual", "actual_length", "encoding_error", "attribute"})
+"""The `ctx` keys of the `_VALUE_FREE` types that Pydantic fills from the input. An error of one of those types whose
+`ctx` has none of them is a `PydanticCustomError` reusing the type (a public id's "Input should be a valid Order id
+(a UUID)"): its message is its author's, and kept."""
+
+
+def _message(error: "ErrorDetails") -> str:
+    """`error`'s message in `details`: Pydantic's, without "Value error, ", or Bast's value-free one (`_VALUE_FREE`)."""
+    kind = error["type"]
+    if (replaced := _VALUE_FREE.get(kind)) is None:
+        return error["msg"].removeprefix(_VALUE_ERROR_PREFIX)
+    given = error.get("ctx")
+    if given is not None and not _INPUT_DERIVED & given.keys():  # a custom error reusing the type: its own message
+        return error["msg"].removeprefix(_VALUE_ERROR_PREFIX)
+    template, bare = replaced
+    ctx = dict(given or {})
+    length = ctx.get("min_length", ctx.get("max_length"))
+    ctx["plural"] = "" if length == 1 else "s"
+    try:
+        return template.format_map(ctx)
+    except (KeyError, ValueError, IndexError):
+        return bare
+
+
+def validation_details(
+    errors: "Sequence[ErrorDetails]", submitted: object, *, declared: "Collection[str]" = ()
+) -> dict[str, list[FieldError]]:
     """Pydantic's `errors` (`ValidationError.errors(include_input=False)`) in `InvalidInput.details`' shape: each field
     path (see `field_path`) to its entries, in Pydantic's order, each Pydantic's `type` as the code and its message
-    without the "Value error, " prefix. Call it after the `except` block, so nothing it raises chains the
-    `ValidationError` (which holds the input). `submitted` is only walked to tell a field from a union's branch. At
-    most `MAX_DETAILED_ERRORS` are named; the rest are counted under `ROOT_FIELD` (code `TOO_MANY_ERRORS`)."""
+    without the "Value error, " prefix, or Bast's value-free message where Pydantic's would repeat part of the input
+    (`_VALUE_FREE`; pass `include_context=True` to keep the schema's part of the rule). Call it after the `except`
+    block, so nothing it raises chains the `ValidationError` (which holds the input). `submitted` is only walked to
+    tell a field from a union's branch. `declared` are the names the input declares (`input_names`): any other key in
+    a path is the caller's and is named only when `shown_name` allows it (`field_path`). At most
+    `MAX_DETAILED_ERRORS` are named; the rest are counted under `ROOT_FIELD` (code `TOO_MANY_ERRORS`)."""
     details: dict[str, list[FieldError]] = {}
     for error in errors[:MAX_DETAILED_ERRORS]:
-        message = error["msg"].removeprefix(_VALUE_ERROR_PREFIX)
-        path = field_path(error["loc"], submitted, presence=error["type"] in _PRESENCE)
+        message = _message(error)
+        path = field_path(error["loc"], submitted, presence=error["type"] in _PRESENCE, declared=declared)
         details.setdefault(path, []).append(FieldError(code=error["type"], message=message))
     if (more := len(errors) - MAX_DETAILED_ERRORS) > 0:
         counted = f"…and {more} more problem{'' if more == 1 else 's'}"
@@ -246,18 +312,86 @@ _PRESENCE: Final = frozenset({"missing", "extra_forbidden"})
 one the input does not take, so it cannot index into the submitted value and is kept all the same."""
 
 
-def field_path(loc: "Sequence[str | int]", submitted: object, *, presence: bool = False) -> str:
+@functools.cache
+def input_names(model: type) -> frozenset[str]:
+    """Framework-internal: every name `model` declares for its input, nested types included: each field's name, its
+    `alias` and the strings of its `validation_alias`, through Pydantic models, dataclasses and TypedDicts anywhere in
+    the annotations (inside lists, unions, dicts' values). The names a `details` path may show as they are
+    (`field_path`)."""
+    from pydantic import BaseModel  # here: `bast.errors` is imported before anything else
+
+    names: set[str] = set()
+    seen: set[int] = set()
+
+    def walk(tp: object) -> None:
+        if id(tp) in seen:
+            return
+        seen.add(id(tp))
+        for arg in typing.get_args(tp):
+            walk(arg)
+        if isinstance(tp, type) and issubclass(tp, BaseModel):
+            for name, info in tp.model_fields.items():
+                names.add(name)
+                if isinstance(info.alias, str):
+                    names.add(info.alias)
+                names.update(_alias_strings(info.validation_alias))
+                walk(info.annotation)
+        elif isinstance(tp, type) and (typing.is_typeddict(tp) or dataclasses.is_dataclass(tp)):
+            try:
+                hints = typing.get_type_hints(tp, include_extras=True)
+            except Exception:  # an unresolvable annotation: its names stay unknown, so shown only as names
+                hints = {}
+            names.update(hints)
+            for hint in hints.values():
+                walk(hint)
+
+    walk(model)
+    return frozenset(names)
+
+
+def _alias_strings(alias: object) -> "list[str]":
+    """The strings of a `validation_alias`: itself, an `AliasPath`'s parts, an `AliasChoices`' choices."""
+    from pydantic import AliasChoices, AliasPath
+
+    if isinstance(alias, str):
+        return [alias]
+    if isinstance(alias, AliasPath):
+        return [part for part in alias.path if isinstance(part, str)]
+    if isinstance(alias, AliasChoices):
+        return [found for choice in alias.choices for found in _alias_strings(choice)]
+    return []
+
+
+_SHOWN_NAME: Final = re.compile(r"[_A-Za-z][_0-9A-Za-z]{0,63}")
+
+
+def shown_name(key: object) -> bool:
+    """Framework-internal: whether a key the caller chose (one the input does not take, or a key of a mapping it
+    does) may be named in an error answer: a GraphQL-style name of at most 64 characters. Any other key could be data
+    (an email, a token), so it is left out: the error is reported under the key's parent."""
+    return type(key) is str and _SHOWN_NAME.fullmatch(key) is not None
+
+
+def field_path(
+    loc: "Sequence[str | int]", submitted: object, *, presence: bool = False, declared: "Collection[str]" = ()
+) -> str:
     """Framework-internal: `loc` as a field path, its parts joined with `.` (`items.0.name`), or `ROOT_FIELD` when it
     names none.
 
     Pydantic also puts in a part for each branch of a union it tried (`either.int`, `either.str`) and `[key]` for
     a dict key's own error; neither is a field. A part is kept when it indexes into the submitted value (a key of
     the object there, an index of the list), or, for an error about a field's `presence` (missing, or not taken),
-    when it is the last part, a name under an object or an index under a list; the rest are dropped."""
+    when it is the last part, a name under an object or an index under a list; the rest are dropped.
+
+    A key is named only when the input declares it (one of `declared`, its field names and aliases) or `shown_name`
+    allows it: a key of a mapping the input takes, or one it does not take, is the caller's, and could be data (an
+    email). At the first that may not be named the path stops, so the problem is under that key's parent."""
     parts: list[str] = []
     here: object = submitted  # JSON from a door (dicts and lists), or a trusted caller's mapping
     last = len(loc) - 1
     for at, part in enumerate(loc):
+        if type(part) is str and part not in declared and not shown_name(part) and _as_mapping(here) is not None:
+            break
         if (mapping := _as_mapping(here)) is not None:
             if part in mapping:
                 here = mapping[part]

@@ -136,8 +136,8 @@ its list of [detail codes](https://bast.readthedocs.io/en/latest/reference/error
 and your own actions through `check_new_password`) now refuses one holding a control character (NUL, a tab, a
 newline, DEL, a C1 control) or a lone surrogate: `422 validation_error`, `details.password` (`details.new_password`
 for change password) `[{"code": "password_invalid_character", "message": "Must not contain control characters"}]`,
-whatever `password_policy` you set. A client that let a user type a tab or paste a newline into a new password
-should say so. Existing passwords are not affected: an account whose password holds one still signs in, and can
+whatever `password_policy` you set. A client that lets a user type a tab or paste a newline into a new password
+should show this error, or stop such a character being entered. Existing passwords are not affected: an account whose password holds one still signs in, and can
 change it. See [Password policy](docs/features/auth.md#password-policy).
 
 ### Passwords follow a policy, and new addresses follow Django's rule

@@ -171,4 +171,5 @@ async def test_the_realtime_door_refuses_a_lone_surrogate_as_not_json(client: Te
         await socket.send_text('{"type": "call", "id": "1", "action": "register", "input": ' + _register_body(SURROGATE_JSON).decode() + "}")
         answer = await socket.receive_json()
     assert answer["type"] == "error", answer
+    assert (answer["error"]["code"], answer["error"]["message"]) == ("bad_request", "The message is not valid JSON")
     assert await users() == []

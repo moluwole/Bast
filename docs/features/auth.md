@@ -496,6 +496,14 @@ order:
                            {"code": "password_no_digit", "message": "Must contain a digit"}]}}}
 ```
 
+Change password names `new_password` instead. An empty password, or one over 1024 characters, is
+refused before the policy runs, with the usual input-validation list (`string_too_short`,
+`string_too_long`). The policy runs before anything is written or spent: a refused reset leaves its token
+usable, and a refused change is checked before the current password, so it is never a password guess. A
+rule that raises, or returns anything but a message, an entry or `None`, is a bug in the app and answers `500`; a
+class given instead of an instance (`MinimumLength`, not `MinimumLength(12)`) is refused at start-up.
+`password_policy=[]` is a policy of no rules (any password from 1 to 1024 characters), not the default.
+
 **Control characters are always refused.** Before any rule, and whatever the policy (even
 `password_policy=[]`), a new password holding a control character (NUL, a tab, a newline, DEL, a C1 control:
 Unicode category `Cc`) or a lone surrogate (`Cs`) is refused with one entry, and no rule sees it:
@@ -512,14 +520,6 @@ or input that is not text), and an action's input refuses it as `string_unicode`
 `check_new_password` answers when your own code passes one. An account whose password was set with a control
 character before this check keeps it: sign-in, the current password of change password and change email, and an
 invitation's proof still accept it, so the user signs in and is refused only when they set a new one.
-
-Change password names `new_password` instead. An empty password, or one over 1024 characters, is
-refused before the policy runs, with the usual input-validation list (`string_too_short`,
-`string_too_long`). The policy runs before anything is written or spent: a refused reset leaves its token
-usable, and a refused change is checked before the current password, so it is never a password guess. A
-rule that raises, or returns anything but a message, an entry or `None`, is a bug in the app and answers `500`; a
-class given instead of an instance (`MinimumLength`, not `MinimumLength(12)`) is refused at start-up.
-`password_policy=[]` is a policy of no rules (any password from 1 to 1024 characters), not the default.
 
 Reset password and accepting an invitation check the password while they hold a row lock on the token, so
 keep an async rule quick and give its network call a timeout of its own: a slow breached-password service

@@ -1133,7 +1133,8 @@ A global model whose rows still belong to an organization through a column gets 
 `Organization`. So on such a model `update()` is refused with `ConfigurationError`, naming the model and the
 column, unless the query filters that column itself: `Membership.where(organization_id=org_id, user_id=uid)`.
 The filter must be `=` or `__in`, and outside any `Q(...) | Q(...)`. This holds in every context, a system
-job's too. Reads are unchanged.
+job's too. Reads are unchanged. A model with two belongs-to `Organization` relations is guarded through the
+first one declared only.
 
 `update()` also keeps the rules a save keeps:
 
@@ -1167,7 +1168,7 @@ These are refused outright with `ConfigurationError`, because one statement can'
 | A model with realtime `subscriptions` | Save each record, so subscribers see each change |
 | A [searchable](features/search.md) model, when the values touch a searched, filter or facet field | Save each record, so its search entry is rewritten. Other fields update as usual |
 | A query with `order_by` or `limit` | Narrow it with filters |
-| A global model whose rows belong to an organization, when the query doesn't filter that column with `=` or `__in` | Add the filter: `where(organization_id=...)` |
+| A global model whose rows belong to an organization, when the query doesn't filter that column with `=` or `__in` | Filter that column, which the error names: `where(organization_id=...)` |
 
 Records already loaded in the context read the new values after the update. Changes you made to records but
 have not saved yet are written before it. There is no bulk delete: load the rows and delete each one.

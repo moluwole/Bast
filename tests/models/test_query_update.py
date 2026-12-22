@@ -560,11 +560,12 @@ async def test_an_update_of_an_organization_s_rows_must_filter_its_organization(
     model = models[key]
     one, two = await make_org("one"), await make_org("two")
     await seats(model, column, one, two)
+    value = {"role": "admin"} if key == "seat" else {"level": 2}
     async with context(actor=SYSTEM, org=one if org_in_context else None):
         with pytest.raises(ConfigurationError, match=rf"{model.__name__}.*{column}"):
-            await model.query().update(**{"role" if key == "seat" else "level": "admin" if key == "seat" else 2})
+            await model.query().update(**value)
         with pytest.raises(ConfigurationError, match=column):
-            await model.where(Q(**{column: one}) | Q(id=1)).update(id=None)  # an OR does not hold it to one
+            await model.where(Q(**{column: one}) | Q(id=1)).update(**value)  # an OR does not hold it to one
 
 
 async def test_a_filter_on_the_organization_column_lets_the_update_run(models: dict[str, Any], database: Database) -> None:

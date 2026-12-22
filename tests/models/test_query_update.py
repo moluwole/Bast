@@ -77,8 +77,30 @@ def models() -> Iterator[dict[str, Any]]:
             class Meta:
                 global_model = True
 
+        class UpSeat(Model):  # a global model whose rows belong to an organization, as Membership's do
+            organization: Organization
+            role: str = "member"
+
+            class Meta:
+                global_model = True
+
+        class UpGrant(Model):  # the same, through a column of another name
+            owner_org: Organization
+            level: int = 1
+
+            class Meta:
+                global_model = True
+
         registry.configure(features=frozenset(ALL_FEATURES))
-        yield {"ticket": UpTicket, "code": UpCode, "logged": UpLogged, "watched": UpWatched, "stamped": UpStamped}
+        yield {
+            "ticket": UpTicket,
+            "code": UpCode,
+            "logged": UpLogged,
+            "watched": UpWatched,
+            "stamped": UpStamped,
+            "seat": UpSeat,
+            "grant": UpGrant,
+        }
 
 
 async def make_org(slug: str) -> int:
@@ -516,3 +538,55 @@ async def test_an_or_naming_another_organization_s_row_never_writes_it(database:
         assert await Order.where(Q(id=foreign) | Q(id=own)).update(status="approved") == 1
     assert await statuses(mine) == {own: "approved"}
     assert await statuses(theirs) == {foreign: "pending"}
+
+
+
+# --- global models whose rows belong to an organization ----------------------------------------
+
+
+async def seats(model: type[Model], column: str, *orgs: int) -> list[int]:
+    async with context(actor=SYSTEM, org=None):
+        made = [model(**{column: org}) for org in orgs]
+        for record in made:
+            await record.save()
+        return [record.id for record in made]
+
+
+@pytest.mark.parametrize(("key", "column"), [("seat", "organization_id"), ("grant", "owner_org_id")])
+@pytest.mark.parametrize("org_in_context", [True, False])
+async def test_an_update_of_an_organization_s_rows_must_filter_its_organization(
+    models: dict[str, Any], database: Database, key: str, column: str, org_in_context: bool
+) -> None:
+    model = models[key]
+    one, two = await make_org("one"), await make_org("two")
+    await seats(model, column, one, two)
+    async with context(actor=SYSTEM, org=one if org_in_context else None):
+        with pytest.raises(ConfigurationError, match=rf"{model.__name__}.*{column}"):
+            await model.query().update(**{"role" if key == "seat" else "level": "admin" if key == "seat" else 2})
+        with pytest.raises(ConfigurationError, match=column):
+            await model.where(Q(**{column: one}) | Q(id=1)).update(id=None)  # an OR does not hold it to one
+
+
+async def test_a_filter_on_the_organization_column_lets_the_update_run(models: dict[str, Any], database: Database) -> None:
+    seat, grant = models["seat"], models["grant"]
+    one, two = await make_org("one"), await make_org("two")
+    mine, theirs = await seats(seat, "organization_id", one, two)
+    await seats(grant, "owner_org_id", one, two)
+    async with context(actor=SYSTEM, org=one):
+        assert await seat.where(organization_id=one).update(role="admin") == 1
+        assert await seat.where(Q(organization_id=one) & Q(role="admin")).update(role="owner") == 1
+        assert await seat.where(organization_id__in=[one]).update(role="owner") == 1
+        assert await grant.where(owner_org_id=one).update(level=2) == 1
+    async with context(actor=SYSTEM, org=None):
+        assert {s.id: s.role for s in await seat.query().get()} == {mine: "owner", theirs: "member"}
+        assert sorted(g.level for g in await grant.query().get()) == [1, 2]
+
+
+async def test_an_update_never_moves_an_organization_s_row(models: dict[str, Any], database: Database) -> None:
+    grant = models["grant"]
+    one, two = await make_org("one"), await make_org("two")
+    await seats(grant, "owner_org_id", one)
+    async with context(actor=SYSTEM, org=None):
+        with pytest.raises(InvalidInput) as caught:
+            await grant.where(owner_org_id=one).update(owner_org_id=two)
+    assert caught.value.details == {"owner_org_id": "Cannot be updated"}

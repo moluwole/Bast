@@ -24,6 +24,12 @@ and, on a searchable model, values touching a field its search entry holds (`Met
 Values touching none leave every entry as it is, so the search layer's bulk-write warning is not logged for them
 (`SEARCH_SAFE`). A query with `order_by` or `limit` is refused too: an UPDATE with a LIMIT is not portable.
 
+A global model whose rows belong to an organization through a column (`organization_id`, or a belongs-to
+`Organization`, as `Membership` and `Invitation` do: `extensions.organization_column`) gets no organization filter,
+for a read as for an update. So `update()` on one is refused (ConfigurationError naming the model and the column)
+unless the query itself filters that column, with `=` or `in` outside any OR, in every context, a system job's
+too. Its value is never set either: a row does not move to another organization.
+
 Pending changes in the session are flushed first, through the flush's checks. Records of the model already loaded in
 the session read the new values afterwards (`synchronize_session="fetch"`). A value the database refuses (a unique
 clash) is InvalidInput, as for a save. The count is the rows the WHERE matched: each of them is written, since
@@ -35,8 +41,9 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Final, cast
 from uuid import UUID
 
-from sqlalchemy import CursorResult, Numeric, update
+from sqlalchemy import BinaryExpression, BooleanClauseList, ColumnElement, CursorResult, Numeric, update
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.sql import operators
 
 from bast._context import current_context
 from bast.database.refusal import is_constraint_refusal, refused_input, refusal_of
@@ -69,7 +76,8 @@ async def update_rows(query: "Query[Any]", values: dict[str, Any]) -> int:
         raise PolicyDenied(f"A {model.__name__} belongs to an organization, and this context has none")
     if not values:
         raise InvalidInput("update() needs at least one value")
-    written = {name: _value(model, name, value) for name, value in values.items()}
+    owned_by = _organization_column(model)
+    written = {name: _value(model, name, value, owned_by) for name, value in values.items()}
     for name, value in written.items():
         spec = info.fields[name]
         if spec.relation is not None and value is not None:
@@ -116,10 +124,42 @@ def _refuse_model(query: "Query[Any]", values: dict[str, Any]) -> None:
             raise ConfigurationError(
                 f"{name}.{touched[0]} is in its search entry: update() would leave the entry stale; save each record"
             )
+    owned_by = _organization_column(model)
+    if owned_by is not None and not _holds_to_one_organization(query, owned_by):
+        raise ConfigurationError(
+            f"{name} rows belong to an organization through {owned_by}, and a global model gets no organization "
+            f"filter: update() needs the query to filter {owned_by} (`where({owned_by}=...)`)"
+        )
     if query._ordering:  # pyright: ignore[reportPrivateUsage]
         raise ConfigurationError("update() takes no order_by: it writes every matching row")
     if query._limit is not None:  # pyright: ignore[reportPrivateUsage]
         raise ConfigurationError("update() takes no limit: it writes every matching row")
+
+
+def _organization_column(model: type["Model"]) -> str | None:
+    """The column tying each row of a global model to an organization, or None (a tenant model's own filter
+    covers it)."""
+    from bast.models.extensions import organization_column
+
+    return None if model.__bast__.tenant else organization_column(model)
+
+
+def _holds_to_one_organization(query: "Query[Any]", column_name: str) -> bool:
+    """Whether the query's own filters fix `column_name` with `=` or `in`: a condition every row must meet,
+    so one outside any OR (an AND of them is looked into)."""
+    column = query.model.__table__.c[column_name]
+    pending: list[ColumnElement[Any]] = list(query._conditions)  # pyright: ignore[reportPrivateUsage]
+    while pending:
+        condition = pending.pop()
+        if isinstance(condition, BooleanClauseList) and condition.operator is operators.and_:
+            pending.extend(condition.clauses)  # pyright: ignore[reportArgumentType]
+        elif (
+            isinstance(condition, BinaryExpression)
+            and condition.left is column
+            and condition.operator in (operators.eq, operators.in_op)
+        ):
+            return True
+    return False
 
 
 def _search_columns(model: type["Model"], held: set[str]) -> set[str]:
@@ -133,9 +173,10 @@ def _search_columns(model: type["Model"], held: set[str]) -> set[str]:
     return columns
 
 
-def _value(model: type["Model"], name: str, value: Any) -> Any:
-    """`value`, if `update()` may write it to field `name`; else InvalidInput naming the field."""
-    if name in NOT_UPDATED:
+def _value(model: type["Model"], name: str, value: Any, owned_by: str | None) -> Any:
+    """`value`, if `update()` may write it to field `name`; else InvalidInput naming the field. `owned_by` is the
+    column tying a global model's rows to an organization, which is never set."""
+    if name in NOT_UPDATED or name == owned_by:
         hint = ": use soft_delete() or restore()" if name == "is_deleted" else ""
         raise InvalidInput(f"update() cannot set {name}{hint}", details={name: "Cannot be updated"})
     spec = model.__bast__.fields.get(name)

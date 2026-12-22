@@ -1124,9 +1124,18 @@ Because the condition is part of the one statement, a filter on a value that mus
 compare-and-set. Two contexts can't both see the old value and both write: the second matches nothing and
 gets 0.
 
-`update()` changes the same rows `get()` would return. It applies the organization filter, the actor's scopes,
-and leaves out soft-deleted rows unless the query has `with_deleted()` or `only_deleted()`. It also keeps the
-rules a save keeps:
+`update()` changes the same rows `get()` would return. On a model that belongs to an organization it applies the
+organization filter. It applies the actor's scopes, and leaves out soft-deleted rows unless the query has
+`with_deleted()` or `only_deleted()`.
+
+A global model whose rows still belong to an organization through a column gets no organization filter, for
+`get()` as for `update()`. Examples are `Membership`, `Invitation`, and a model of yours with a belongs-to
+`Organization`. So on such a model `update()` is refused with `ConfigurationError`, naming the model and the
+column, unless the query filters that column itself: `Membership.where(organization_id=org_id, user_id=uid)`.
+The filter must be `=` or `__in`, and outside any `Q(...) | Q(...)`. This holds in every context, a system
+job's too. Reads are unchanged.
+
+`update()` also keeps the rules a save keeps:
 
 - It needs a context. A read-only context (an action with `mutates = False`) refuses it with
   `ConfigurationError`.
@@ -1146,7 +1155,7 @@ enforce `read_only`.
 | Refused | Why |
 |---|---|
 | No values, or a name the model has no field for | Nothing, or nothing known, to set |
-| `id`, `created_at`, `updated_at`, `organization_id` | Bast sets these. A row never moves to another organization |
+| `id`, `created_at`, `updated_at`, `organization_id`, and the organization column of a global model whose rows belong to one | Bast sets these. A row never moves to another organization |
 | `is_deleted` | Use `soft_delete()` and `restore()`, which run the model's hooks |
 | A value not of the field's type: `"5"` for an `int`, a string not in a `Literal`, text over `max_length`, `None` for a required field | Values are written as given, never converted (an `int` is a number for a `float` or `Decimal` field, as for a save) |
 
@@ -1158,6 +1167,7 @@ These are refused outright with `ConfigurationError`, because one statement can'
 | A model with realtime `subscriptions` | Save each record, so subscribers see each change |
 | A [searchable](features/search.md) model, when the values touch a searched, filter or facet field | Save each record, so its search entry is rewritten. Other fields update as usual |
 | A query with `order_by` or `limit` | Narrow it with filters |
+| A global model whose rows belong to an organization, when the query doesn't filter that column with `=` or `__in` | Add the filter: `where(organization_id=...)` |
 
 Records already loaded in the context read the new values after the update. Changes you made to records but
 have not saved yet are written before it. There is no bulk delete: load the rows and delete each one.

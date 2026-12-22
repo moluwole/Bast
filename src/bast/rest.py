@@ -66,6 +66,7 @@ from bast.errors import (
     BastError,
     Busy,
     ConfigurationError,
+    FieldError,
     InvalidInput,
     RateLimitUnavailable,
     TooLarge,
@@ -397,13 +398,13 @@ def _read_input(  # noqa: PLR0917
         raw = {}
         for key, value in request.query_params.multi_items():
             if key in raw:
-                raise InvalidInput(f"Query parameter {key!r} was sent more than once", details={key: {"code": "sent_more_than_once", "message": "Sent more than once"}})
+                raise InvalidInput(f"Query parameter {key!r} was sent more than once", details={key: FieldError(code="sent_more_than_once", message="Sent more than once")})
             raw[key] = value
     if route.id_field is not None:
         if route.id_field in raw:
             raise InvalidInput(
                 f"{route.id_field} is given by the URL and may not be sent again",
-                details={route.id_field: {"code": "given_by_url", "message": "Given by the URL"}},
+                details={route.id_field: FieldError(code="given_by_url", message="Given by the URL")},
             )
         raw[route.id_field] = record_id
     return raw

@@ -19,7 +19,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, cast
 
-from bast.errors import ConfigurationError, InvalidInput
+from bast.errors import ConfigurationError, FieldError, InvalidInput
 from bast.search.terms import Terms
 
 if TYPE_CHECKING:
@@ -92,7 +92,7 @@ def encode_cursor(offset: int, key: str) -> str:
 
 
 def _refused(code: str, reason: str) -> InvalidInput:
-    return InvalidInput(f"Invalid cursor: {reason}", details={"after": {"code": code, "message": reason}})
+    return InvalidInput(f"Invalid cursor: {reason}", details={"after": FieldError(code=code, message=reason)})
 
 
 def decode_cursor(cursor: str, key: str) -> int:

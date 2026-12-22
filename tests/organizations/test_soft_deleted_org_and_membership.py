@@ -456,7 +456,7 @@ async def test_a_plain_save_over_an_existing_membership_is_refused_naming_add_me
             with pytest.raises(InvalidInput) as refused:
                 await Membership(user_id=user_id, organization_id=acme.id, role="viewer", is_deleted=deleted).save()
             assert "bast.organizations.add_member" in refused.value.message, (user_id, deleted)
-            assert refused.value.details == {"user_id": [REFUSED_SAVE]}, (user_id, deleted)
+            assert refused.value.details == {"user_id": [{"code": "already_member", "message": REFUSED_SAVE}]}, (user_id, deleted)
         await add_member(bo.id, acme.id, "viewer")
     assert (await client.as_user(bo, org=acme).call("who_am_i")).ok()["roles"] == ["viewer"]
     assert (await client.as_user(ada, org=acme).call("who_am_i")).ok()["roles"] == ["owner"]

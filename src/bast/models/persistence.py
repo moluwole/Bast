@@ -49,6 +49,7 @@ from bast.errors import (
     BastError,
     ConfigurationError,
     DatabaseRefusal,
+    FieldError,
     InvalidInput,
     MissingContextError,
     NotFound,
@@ -403,7 +404,7 @@ async def related(obj: Model, name: str) -> Any:
     relation = type(obj).__bast__.relations.get(name)
     if relation is None:
         raise InvalidInput(
-            f"{type(obj).__name__} has no relation {name!r}", details={name: {"code": "unknown_relation", "message": "Unknown relation"}}
+            f"{type(obj).__name__} has no relation {name!r}", details={name: FieldError(code="unknown_relation", message="Unknown relation")}
         )
     target = _target(relation.target)
     if relation.kind == "belongs_to":
@@ -436,10 +437,10 @@ async def load_related(records: Sequence[Model], name: str) -> list[Any]:
         return []
     model = type(records[0])
     if any(type(record) is not model for record in records):
-        raise InvalidInput("load_related needs records of one model", details={"records": {"code": "mixed_models", "message": "Mixed models"}})
+        raise InvalidInput("load_related needs records of one model", details={"records": FieldError(code="mixed_models", message="Mixed models")})
     relation = model.__bast__.relations.get(name)
     if relation is None:
-        raise InvalidInput(f"{model.__name__} has no relation {name!r}", details={name: {"code": "unknown_relation", "message": "Unknown relation"}})
+        raise InvalidInput(f"{model.__name__} has no relation {name!r}", details={name: FieldError(code="unknown_relation", message="Unknown relation")})
     ctx = current_context()
     target = _target(relation.target)
     if relation.kind == "belongs_to":
@@ -706,7 +707,7 @@ def _check_references(session: Session, ctx: Context | None, obj: Model, state: 
                 if column_changed and relation_changed and column_value not in (None, assigned_id):
                     raise InvalidInput(
                         f"{relation.column} and {relation.name} disagree; set only one of them",
-                        details={relation.column: {"code": "relation_mismatch", "message": f"Disagrees with {relation.name}"}},
+                        details={relation.column: FieldError(code="relation_mismatch", message=f"Disagrees with {relation.name}")},
                     )
                 candidates.append(assigned_id)
         for target_id in dict.fromkeys(candidates):
@@ -717,7 +718,7 @@ def _missing_reference(column: str, target: type[Model], target_id: Any) -> Inva
     named = "" if target.__bast__.public_id is not None else f" {target_id}"  # a client never sees a public model's key
     return InvalidInput(
         f"{column}: no {target.__name__} with id{named}",
-        details={column: {"code": "not_found", "message": f"No {target.__name__} with this id"}},
+        details={column: FieldError(code="not_found", message=f"No {target.__name__} with this id")},
     )
 
 
@@ -749,7 +750,7 @@ def _check_pending_reference(
     if not written or any(isinstance(value, bool) or value != ctx.organization_id for value in written):
         raise InvalidInput(
             f"{column}: no {target.__name__} with this id",
-            details={column: {"code": "not_found", "message": f"No {target.__name__} with this id"}},
+            details={column: FieldError(code="not_found", message=f"No {target.__name__} with this id")},
         )
 
 

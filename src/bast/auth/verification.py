@@ -58,7 +58,7 @@ from bast.auth.actions import _sign_out_everywhere  # pyright: ignore[reportPriv
 from bast.auth.actions import check_password
 from bast.auth.models import EmailVerification, PasswordReset, User, account_live, email_verified
 from bast.auth.tokens import hash_token, new_opaque_token
-from bast.errors import DatabaseRefusal, InvalidInput, PolicyDenied
+from bast.errors import DatabaseRefusal, FieldError, InvalidInput, PolicyDenied
 from bast.settings import get_settings
 
 logger = logging.getLogger("bast.auth")
@@ -69,12 +69,12 @@ type Purpose = Literal["register", "change"]
 
 
 def _refused() -> InvalidInput:
-    return InvalidInput(BAD_VERIFICATION, details={"token": {"code": "invalid_or_expired", "message": "Invalid or expired"}})
+    return InvalidInput(BAD_VERIFICATION, details={"token": FieldError(code="invalid_or_expired", message="Invalid or expired")})
 
 
 def _taken() -> InvalidInput:
     """The answer when another account holds the address: Register's, word for word."""
-    return InvalidInput(EMAIL_TAKEN, details={"email": {"code": "already_registered", "message": "Already registered"}})
+    return InvalidInput(EMAIL_TAKEN, details={"email": FieldError(code="already_registered", message="Already registered")})
 
 
 def _lifetime(seconds: int) -> str:
@@ -373,9 +373,9 @@ class ChangeEmail(Action):
     async def handle(self, ctx: Context, password: Password, new_email: Email) -> dict[str, Any]:
         user = await _signed_in_user(ctx)
         if not await check_password(ctx, user, password):
-            raise InvalidInput("Incorrect password", details={"password": {"code": "wrong_password", "message": "Incorrect password"}})
+            raise InvalidInput("Incorrect password", details={"password": FieldError(code="wrong_password", message="Incorrect password")})
         if new_email == user.email:
-            raise InvalidInput("This is already the account's email", details={"new_email": {"code": "unchanged", "message": "Unchanged"}})
+            raise InvalidInput("This is already the account's email", details={"new_email": FieldError(code="unchanged", message="Unchanged")})
         if await email_holder(new_email) is not None:  # a soft-deleted account's too
             return {"ok": True}  # confirming would be refused; a signed-in caller learns nothing new from it
         # A mail that cannot be handed over fails the action: the caller asked for it and can try again.

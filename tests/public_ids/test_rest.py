@@ -115,14 +115,14 @@ async def test_the_list_cursor_shows_no_primary_key(client: httpx.AsyncClient) -
     forged = base64.urlsafe_b64encode(b'{"id":1}').decode().rstrip("=")
     refused = await client.get("/api/customers", params={"after": forged}, headers=member.headers)
     assert refused.status_code == 422
-    assert refused.json()["error"]["details"] == {"after": ["Invalid cursor"]}
+    assert refused.json()["error"]["details"] == {"after": [{"code": "invalid_cursor", "message": "Invalid cursor"}]}
 
 
 async def test_the_organization_header_takes_the_public_id_and_refuses_the_integer(client: httpx.AsyncClient) -> None:
     member = await make_member("owner@shop.io")
     by_int = await client.get("/api/customers", headers={**member.headers, "X-Organization": str(member.org.id)})
     assert by_int.status_code == 422
-    assert by_int.json()["error"]["details"] == {"X-Organization": ["Must be an organization id"]}
+    assert by_int.json()["error"]["details"] == {"X-Organization": [{"code": "not_an_organization_id", "message": "Must be an organization id"}]}
     other = await make_member("other@shop.io")
     theirs = await client.get("/api/customers", headers={**member.headers, "X-Organization": other.org_uid})
     unknown = await client.get("/api/customers", headers={**member.headers, "X-Organization": "00000000-0000-4000-8000-000000000000"})

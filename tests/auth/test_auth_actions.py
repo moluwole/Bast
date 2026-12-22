@@ -117,8 +117,8 @@ async def test_register_slug_is_unique_and_email_is_unique(database: Database) -
 @pytest.mark.parametrize(
     ("constraint", "answer"),
     [
-        ("ck_users_email_lower", ("Invalid input", {"email": ["Must be an email address"]})),
-        (None, ("An account with this email already exists", {"email": ["Already registered"]})),
+        ("ck_users_email_lower", ("Invalid input", {"email": [{"code": "not_an_email", "message": "Must be an email address"}]})),
+        (None, ("An account with this email already exists", {"email": [{"code": "already_registered", "message": "Already registered"}]})),
     ],
     ids=["check-named", "unnamed"],
 )
@@ -158,12 +158,12 @@ async def test_the_lower_case_check_s_real_refusal_is_answered_on_email(database
     dialect = database.engine.dialect.name
     if dialect in ("postgresql", "sqlite"):
         assert found.constraint == "ck_users_email_lower"
-        assert answer == ("Invalid input", {"email": ["Must be an email address"]})
+        assert answer == ("Invalid input", {"email": [{"code": "not_an_email", "message": "Must be an email address"}]})
     elif dialect in ("mysql", "mariadb"):
         assert found.error == "OperationalError"
         assert answer == ("This User conflicts with existing data or is missing a required value", None)
     else:
-        assert answer == ("An account with this email already exists", {"email": ["Already registered"]})
+        assert answer == ("An account with this email already exists", {"email": [{"code": "already_registered", "message": "Already registered"}]})
 
 
 async def test_register_rejects_short_password_and_bad_email(database: Database) -> None:

@@ -209,7 +209,7 @@ async def test_first_is_capped_and_checked(searchshop: Bast) -> None:
     await make_contract(org, "Late fee")
     with pytest.raises(InvalidInput) as refused:
         await search(CLERK, org, "late fee", first=0)
-    assert refused.value.details == {"first": ["Must be a positive integer"]}
+    assert refused.value.details == {"first": [{"code": "must_be_positive", "message": "Must be a positive integer"}]}
 
 
 async def test_cursor_for_other_query_refused(searchshop: Bast) -> None:

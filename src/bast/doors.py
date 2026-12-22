@@ -17,7 +17,7 @@ from bast._action_chain import ActionCall, run_chain
 from bast._context import ANONYMOUS, Via, caller_lookup, user_agent_of
 from bast._redaction import audit_inputs
 from bast.actions import ActionSpec, runs_with
-from bast.errors import BastError, ConfigurationError, CredentialExpired, InvalidInput, PolicyDenied, Unauthenticated, bare_copy
+from bast.errors import BastError, ConfigurationError, CredentialExpired, FieldError, InvalidInput, PolicyDenied, Unauthenticated, bare_copy
 from bast.hooks import (
     AuditRecord,
     Caller,
@@ -121,7 +121,7 @@ def organizations_disabled(settings: Settings) -> InvalidInput:
     header = settings.organization_header
     return InvalidInput(
         f"organizations are not enabled in this app; remove the {header} header",
-        details={header: {"code": "organizations_disabled", "message": "Organizations are not enabled"}},
+        details={header: FieldError(code="organizations_disabled", message="Organizations are not enabled")},
     )
 
 
@@ -203,7 +203,7 @@ def organization_claim(
     assert field is not None
     claimed = argument_organization(spec, raw_input)
     if claimed is None:
-        raise InvalidInput(f"{field} must be an organization id", details={field: {"code": "not_an_organization_id", "message": "Must be an organization id"}})
+        raise InvalidInput(f"{field} must be an organization id", details={field: FieldError(code="not_an_organization_id", message="Must be an organization id")})
     header = settings.organization_header
     sent = headers.getlist(header)
     # An id must be sent exactly as the argument has it; a public id in any form naming the same one.
@@ -211,7 +211,7 @@ def organization_claim(
     if sent and not same:
         raise InvalidInput(
             f"{header} and {field} name different organizations",
-            details={field: {"code": "organization_mismatch", "message": f"Must be the organization {header} names"}},
+            details={field: FieldError(code="organization_mismatch", message=f"Must be the organization {header} names")},
         )
     return claimed
 

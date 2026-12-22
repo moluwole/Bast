@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, ClassVar, Final, cast
 
 from bast.auth.models import User
-from bast.errors import InvalidInput
+from bast.errors import FieldError, InvalidInput
 from bast.models.base import Model
 from bast.models.fields import field
 from bast.models.soft_delete import SoftDelete
@@ -95,7 +95,7 @@ class Membership(SoftDelete):
                     "This user already has a membership in this organization: add members with"
                     " bast.organizations.add_member, which restores a removed one",
                     details={
-                        "user_id": {"code": "already_member", "message": "This user already has a membership row in this organization: add members with add_member"}
+                        "user_id": FieldError(code="already_member", message="This user already has a membership row in this organization: add members with add_member")
                     },
                 )
         await super().save()

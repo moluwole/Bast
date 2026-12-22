@@ -354,7 +354,7 @@ async def test_bad_part_content_type_invalid(client: httpx.AsyncClient, spools: 
     # StoreMany has no Accept rules: the type would reach `save()` and its disk unchecked.
     response = await client.post("/api/store-many", files={"files": ("a.txt", b"a", "text plain, evil")})
     assert response.status_code == 422, response.text
-    assert response.json()["error"]["details"] == {"files": ["Not a valid content type"]}
+    assert response.json()["error"]["details"] == {"files": [{"code": "invalid_content_type", "message": "Not a valid content type"}]}
     assert spools == [] or all(s.closed for s in spools)
 
 

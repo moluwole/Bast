@@ -290,7 +290,7 @@ async def test_error_format_unauthenticated_and_validation(client: httpx.AsyncCl
 
     repeated = await client.get("/api/customers?name=a&name=b", headers=auth)
     assert repeated.status_code == 422
-    assert repeated.json()["error"]["details"] == {"name": ["Sent more than once"]}
+    assert repeated.json()["error"]["details"] == {"name": [{"code": "sent_more_than_once", "message": "Sent more than once"}]}
     unknown_param = await client.get("/api/customers", params={"colour": "red"}, headers=auth)
     assert unknown_param.status_code == 422
     bad_page = await client.get("/api/customers", params={"first": "many"}, headers=auth)

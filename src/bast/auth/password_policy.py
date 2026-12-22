@@ -51,7 +51,7 @@ class MinimumLength:
         if len(password) >= self.min_length:
             return None
         unit = "character" if self.min_length == 1 else "characters"
-        return {"code": "password_too_short", "message": f"Must be at least {self.min_length} {unit}"}
+        return FieldError(code="password_too_short", message=f"Must be at least {self.min_length} {unit}")
 
 
 class MaximumLength:
@@ -66,7 +66,7 @@ class MaximumLength:
         if len(password) <= self.max_length:
             return None
         unit = "character" if self.max_length == 1 else "characters"
-        return {"code": "password_too_long", "message": f"Must be at most {self.max_length} {unit}"}
+        return FieldError(code="password_too_long", message=f"Must be at most {self.max_length} {unit}")
 
 
 def _too_long_to_match(password: str, max_similarity: float, value: str) -> bool:
@@ -100,7 +100,7 @@ class UserAttributeSimilarity:
                 if _too_long_to_match(password, self.max_similarity, part):
                     continue
                 if SequenceMatcher(a=password, b=part).quick_ratio() >= self.max_similarity:
-                    return {"code": "password_too_similar", "message": f"Too similar to the {attribute}"}
+                    return FieldError(code="password_too_similar", message=f"Too similar to the {attribute}")
         return None
 
 
@@ -120,7 +120,7 @@ class CommonPassword:
 
     def __call__(self, password: str, user: object | None) -> FieldError | None:
         if password.lower().strip() in self.passwords:
-            return {"code": "password_too_common", "message": "Too common"}
+            return FieldError(code="password_too_common", message="Too common")
         return None
 
 
@@ -129,7 +129,7 @@ class NumericPassword:
 
     def __call__(self, password: str, user: object | None) -> FieldError | None:
         if password.isdigit():
-            return {"code": "password_entirely_numeric", "message": "Must not be entirely numeric"}
+            return FieldError(code="password_entirely_numeric", message="Must not be entirely numeric")
         return None
 
 
@@ -160,12 +160,12 @@ async def check_new_password(password: str, user: object | None = None, *, field
 def _entry(rule: object, returned: object) -> FieldError:
     """A failing rule's `returned` as an entry: a bare message gets the code `invalid`."""
     if isinstance(returned, str) and returned:
-        return {"code": DEFAULT_CODE, "message": returned}
+        return FieldError(code=DEFAULT_CODE, message=returned)
     if isinstance(returned, Mapping):
         entry = cast(Mapping[object, object], returned)
         code, message = entry.get("code"), entry.get("message")
         if len(entry) == 2 and isinstance(code, str) and code and isinstance(message, str) and message:
-            return {"code": code, "message": message}
+            return FieldError(code=code, message=message)
     # The type, never the value: a buggy rule's return may hold the password.
     raise TypeError(
         f"password rule {rule!r} returned a {type(cast(object, returned)).__name__}: return a message, a code and message,"

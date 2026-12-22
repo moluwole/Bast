@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Literal
 
 from bast._context import current_context
-from bast.errors import ConfigurationError, InvalidInput
+from bast.errors import ConfigurationError, FieldError, InvalidInput
 
 if TYPE_CHECKING:
     from bast.models.base import Model
@@ -67,23 +67,23 @@ async def search(
     runtime()  # ConfigurationError when the search feature is off
     models: list[type[Model]] = list(dict.fromkeys(in_))
     if not models:
-        raise InvalidInput("in_ must name at least one model", details={"in_": {"code": "no_models", "message": "Name at least one model"}})
+        raise InvalidInput("in_ must name at least one model", details={"in_": FieldError(code="no_models", message="Name at least one model")})
     for model in models:
         if model.__bast__.search is None:
             raise ConfigurationError(f"{model.__name__} is not searchable: declare what it searches in Meta.search")
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:  # pyright: ignore[reportUnnecessaryIsInstance]
-        raise InvalidInput("limit must be a positive integer", details={"limit": {"code": "must_be_positive", "message": "Must be a positive integer"}})
+        raise InvalidInput("limit must be a positive integer", details={"limit": FieldError(code="must_be_positive", message="Must be a positive integer")})
     max_size = get_settings().max_page_size
     if limit > max_size:
         raise InvalidInput(
-            f"limit must be at most {max_size} (max_page_size)", details={"limit": {"code": "above_maximum", "message": f"At most {max_size}"}}
+            f"limit must be at most {max_size} (max_page_size)", details={"limit": FieldError(code="above_maximum", message=f"At most {max_size}")}
         )
     if str(per) == "passage":
         raise InvalidInput(
-            'per="passage" arrives with documents: only per="record" is available', details={"per": {"code": "not_supported", "message": "Not yet available"}}
+            'per="passage" arrives with documents: only per="record" is available', details={"per": FieldError(code="not_supported", message="Not yet available")}
         )
     if per != "record":  # pyright: ignore[reportUnnecessaryComparison]
-        raise InvalidInput(f'per must be "record", not {per!r}', details={"per": {"code": "invalid_choice", "message": 'Must be "record"'}})
+        raise InvalidInput(f'per must be "record", not {per!r}', details={"per": FieldError(code="invalid_choice", message='Must be "record"')})
 
     from bast.search.database import Ranked, RankedPage, finish, rank_model
 

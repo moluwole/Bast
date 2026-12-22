@@ -226,7 +226,7 @@ async def _check_invitable(ctx: Context, organization_id: int, email: str, *, be
     if member.first() is not None:
         raise InvalidInput(
             "This address is already a member of the organization",
-            details={"email": {"code": "already_member", "message": "This address is already a member of the organization"}},
+            details={"email": FieldError(code="already_member", message="This address is already a member of the organization")},
         )
     open_invitation = await ctx.session.execute(
         select(invitations.c.id)
@@ -247,7 +247,7 @@ async def _check_invitable(ctx: Context, organization_id: int, email: str, *, be
     if open_invitation.first() is not None:
         raise InvalidInput(
             "An invitation to this address is already open",
-            details={"email": {"code": "invitation_open", "message": "An invitation to this address is already open"}},
+            details={"email": FieldError(code="invitation_open", message="An invitation to this address is already open")},
         )
 
 
@@ -263,7 +263,7 @@ async def _proven(ctx: Context, user: User, password: str | None) -> User:
     user row is locked last, as on every other path."""
     missing = InvalidInput(
         "This invitation is for an existing account: sign in as that account, or send its password",
-        details={"password": {"code": "proof_required", "message": "Sign in as the invited account, or send its password"}},
+        details={"password": FieldError(code="proof_required", message="Sign in as the invited account, or send its password")},
     )
     if user_id_of(ctx.actor) == user.id:
         signed_in = await locked_user(ctx, user.id)
@@ -273,7 +273,7 @@ async def _proven(ctx: Context, user: User, password: str | None) -> User:
     if password is None:
         raise missing
     verified_hash = user.password_hash
-    incorrect = InvalidInput("Incorrect password", details={"password": {"code": "wrong_password", "message": "Incorrect password"}})
+    incorrect = InvalidInput("Incorrect password", details={"password": FieldError(code="wrong_password", message="Incorrect password")})
     keys = await lockout.counted(ctx, user.email)  # counted as a sign-in is (`LOGIN_LOCKOUT_ATTEMPTS`)
     if not await verify_password_async(password, verified_hash):
         raise incorrect
@@ -304,7 +304,7 @@ async def _spend(ctx: Context, invitation: Invitation, now: datetime) -> None:
         .values(accepted_at=now)
     )
     if cast(CursorResult[Any], spent).rowcount != 1:
-        raise InvalidInput("Invalid or expired invitation", details={"token": {"code": "invalid_or_expired", "message": "Invalid or expired"}})
+        raise InvalidInput("Invalid or expired invitation", details={"token": FieldError(code="invalid_or_expired", message="Invalid or expired")})
 
 
 def _acceptable(invitation: Invitation | None, now: datetime) -> TypeGuard[Invitation]:
@@ -403,18 +403,18 @@ class AcceptInvitation(Action):
         invitation = await locked_by_hash(ctx, Invitation, hash_token(token))
         now = utcnow()
         if not _acceptable(invitation, now) or await _organization_deleted(ctx, invitation.organization_id):
-            raise InvalidInput("Invalid or expired invitation", details={"token": {"code": "invalid_or_expired", "message": "Invalid or expired"}})
+            raise InvalidInput("Invalid or expired invitation", details={"token": FieldError(code="invalid_or_expired", message="Invalid or expired")})
         # A soft-deleted account's too: its address is still its own, and it is refused as an inactive one is.
         user = await email_holder(invitation.email)
         if user is not None and not account_live(user):
-            raise InvalidInput("This account is disabled", details={"token": {"code": "account_disabled", "message": "Account disabled"}})
+            raise InvalidInput("This account is disabled", details={"token": FieldError(code="account_disabled", message="Account disabled")})
         if user is not None:
             user = await _proven(ctx, user, password)
             created = False
         else:
             if password is None or name is None:
                 given = (("password", password), ("name", name))
-                missing: dict[str, FieldError] = {field: {"code": "missing", "message": "Required to create the account"} for field, value in given if value is None}
+                missing: dict[str, FieldError] = {field: FieldError(code="missing", message="Required to create the account") for field, value in given if value is None}
                 raise InvalidInput("A password and a name are needed to create the account", details=missing)
             await check_new_password(password, User(email=invitation.email, name=name))
             # The invitation was mailed to this address and its token presented: the address is proven, and the
@@ -492,9 +492,9 @@ async def _still_held(inviter: InviteMember, ctx: Context, invitation: Invitatio
 
 def _refuse_closed(invitation: Invitation) -> None:
     if invitation.accepted_at is not None:
-        raise InvalidInput("This invitation has been accepted", details={"invitation_id": {"code": "already_accepted", "message": "Already accepted"}})
+        raise InvalidInput("This invitation has been accepted", details={"invitation_id": FieldError(code="already_accepted", message="Already accepted")})
     if invitation.cancelled_at is not None:
-        raise InvalidInput("This invitation has been cancelled", details={"invitation_id": {"code": "cancelled", "message": "Cancelled"}})
+        raise InvalidInput("This invitation has been cancelled", details={"invitation_id": FieldError(code="cancelled", message="Cancelled")})
 
 
 class ResendInvitation(Action):
@@ -527,7 +527,7 @@ class ResendInvitation(Action):
             await inviter.check(ctx, draft, _resend_extra(inviter))
         if invitation.delivery_status == DeliveryStatus.HELD and await _still_held(inviter, ctx, invitation):
             raise InvalidInput(
-                "This invitation is held until the app releases it", details={"invitation_id": {"code": "held", "message": "Held"}}
+                "This invitation is held until the app releases it", details={"invitation_id": FieldError(code="held", message="Held")}
             )
         cooldown = get_settings().invitation_resend_cooldown
         if invitation.last_delivered_at is not None:
@@ -554,7 +554,7 @@ class CancelInvitation(Action):
         await _locked_organization(ctx, organization_id)
         invitation = await _locked_invitation(ctx, organization_id, invitation_id)
         if invitation.accepted_at is not None:
-            raise InvalidInput("This invitation has been accepted", details={"invitation_id": {"code": "already_accepted", "message": "Already accepted"}})
+            raise InvalidInput("This invitation has been accepted", details={"invitation_id": FieldError(code="already_accepted", message="Already accepted")})
         if invitation.cancelled_at is None:
             invitation.cancelled_at = utcnow()
             await invitation.save()
@@ -906,7 +906,7 @@ async def _owners_left(ctx: Context, organization_id: int) -> int:
 
 def _refuse_last_owner() -> InvalidInput:
     return InvalidInput(
-        "An organization must keep at least one owner", details={"user_id": {"code": "last_owner", "message": "The last owner cannot be removed"}}
+        "An organization must keep at least one owner", details={"user_id": FieldError(code="last_owner", message="The last owner cannot be removed")}
     )
 
 
@@ -1105,7 +1105,7 @@ class RemoveMember(Action):
         if user_id_of(ctx.actor) == user_id:
             raise InvalidInput(
                 "You cannot remove yourself from the organization",
-                details={"user_id": {"code": "cannot_remove_self", "message": "You cannot remove yourself"}},
+                details={"user_id": FieldError(code="cannot_remove_self", message="You cannot remove yourself")},
             )
         await _locked_organization(ctx, organization_id)  # first: the order of every invitation and member flow
         scoped = await _scoped_membership(ctx, organization_id, user_id)
@@ -1158,7 +1158,7 @@ async def _change_status(ctx: Context, user_id: int, status: str, event: str, *,
     if membership is None:
         raise NotFound("Member not found")
     if suspending and membership.role == "owner":
-        raise InvalidInput("An owner cannot be suspended", details={"user_id": {"code": "owner_not_suspendable", "message": "An owner cannot be suspended"}})
+        raise InvalidInput("An owner cannot be suspended", details={"user_id": FieldError(code="owner_not_suspendable", message="An owner cannot be suspended")})
     if suspending:  # every time, so a suspension made another way first is closed off too
         await _cancel_sent_invitations(ctx, organization_id, user_id)
     if membership.status != status:
@@ -1204,7 +1204,7 @@ class SuspendMember(Action):
     async def handle(self, ctx: Context, user_id: UserId) -> dict[str, Any]:
         key = await _member_key(user_id)
         if user_id_of(ctx.actor) == key:
-            raise InvalidInput("You cannot suspend yourself", details={"user_id": {"code": "cannot_suspend_self", "message": "You cannot suspend yourself"}})
+            raise InvalidInput("You cannot suspend yourself", details={"user_id": FieldError(code="cannot_suspend_self", message="You cannot suspend yourself")})
         return await _change_status(ctx, key, MembershipStatus.SUSPENDED, "member.suspended", suspending=True)
 
 

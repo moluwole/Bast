@@ -329,7 +329,7 @@ async def test_missing_organization_name_is_a_validation_error_with_organization
             assert r.status_code == 422
             assert r.json()["error"]["code"] == "validation_error"
             details = r.json()["error"]["details"]
-            assert details == {"organization_name": ["Field required"]}
+            assert details == {"organization_name": [{"code": "missing", "message": "Field required"}]}
     finally:
         async with engine.begin() as conn:
             await conn.run_sync(registry.metadata.drop_all)

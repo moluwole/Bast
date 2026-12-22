@@ -40,7 +40,7 @@ from starlette.requests import Request
 
 from bast import _json
 from bast.body_limit import too_large
-from bast.errors import InvalidInput, UnsupportedMediaType
+from bast.errors import FieldError, InvalidInput, UnsupportedMediaType
 from bast.json_depth import too_deep, too_deep_message
 from bast.uploads.upload import SpooledPart
 
@@ -133,7 +133,7 @@ class _Collector:
             if _FILENAME_STAR.search(disposition):  # the parser ignores it: not a text field either
                 raise InvalidInput(
                     f"{self._name!r} names its file only with filename*: send filename",
-                    details={self._name: {"code": "filename_required", "message": "Send filename, not only filename*"}},
+                    details={self._name: FieldError(code="filename_required", message="Send filename, not only filename*")},
                 )
             return
         if self._name not in self.file_fields:
@@ -148,7 +148,7 @@ class _Collector:
         if self._part is None:
             if len(self._data) + end - start > MAX_FIELD_BYTES:  # decoded as JSON later: bounded here
                 raise InvalidInput(
-                    f"{self._name!r} is larger than {MAX_FIELD_BYTES} bytes", details={self._name: {"code": "too_large", "message": "Too large"}}
+                    f"{self._name!r} is larger than {MAX_FIELD_BYTES} bytes", details={self._name: FieldError(code="too_large", message="Too large")}
                 )
             self._data += data[start:end]
         else:
@@ -181,7 +181,7 @@ class _Collector:
             if self.base is not None:
                 raise _duplicate(name)
             if not isinstance(value, dict):
-                raise InvalidInput(f"The {BASE_FIELD} part must be a JSON object", details={BASE_FIELD: {"code": "not_a_json_object", "message": "Not a JSON object"}})
+                raise InvalidInput(f"The {BASE_FIELD} part must be a JSON object", details={BASE_FIELD: FieldError(code="not_a_json_object", message="Not a JSON object")})
             self.base = value  # pyright: ignore[reportUnknownMemberType]
             return
         self._unique(name)
@@ -220,7 +220,7 @@ class _Collector:
 def not_upload_field(name: str) -> InvalidInput:
     """The refusal of a file sent for `name`, which is not an upload field."""
     return InvalidInput(
-        f"{name!r} is not an upload field: only an upload field takes a file", details={name: {"code": "not_an_upload_field", "message": "Not an upload field"}}
+        f"{name!r} is not an upload field: only an upload field takes a file", details={name: FieldError(code="not_an_upload_field", message="Not an upload field")}
     )
 
 
@@ -235,7 +235,7 @@ def part_content_type(name: str, sent: str) -> str:
         check_content_type(content_type)
     except ValueError:
         raise InvalidInput(
-            f"{name!r} has a file part whose content type is not valid", details={name: {"code": "invalid_content_type", "message": "Not a valid content type"}}
+            f"{name!r} has a file part whose content type is not valid", details={name: FieldError(code="invalid_content_type", message="Not a valid content type")}
         ) from None
     return content_type
 
@@ -246,7 +246,7 @@ def part_filename(name: str, filename: str) -> str:
     if len(filename.encode("utf-8", "surrogatepass")) > MAX_FILENAME_BYTES:
         raise InvalidInput(
             f"{name!r} has a file part whose filename is longer than {MAX_FILENAME_BYTES} bytes",
-            details={name: {"code": "filename_too_long", "message": "Filename too long"}},
+            details={name: FieldError(code="filename_too_long", message="Filename too long")},
         )
     return filename
 
@@ -258,7 +258,7 @@ def not_sent(part: SpooledPart) -> bool:
 
 
 def _duplicate(name: str) -> InvalidInput:
-    return InvalidInput(f"{name!r} was sent more than once", details={name: {"code": "sent_more_than_once", "message": "Sent more than once"}})
+    return InvalidInput(f"{name!r} was sent more than once", details={name: FieldError(code="sent_more_than_once", message="Sent more than once")})
 
 
 def _text(value: bytes) -> str:
@@ -277,7 +277,7 @@ def _value(name: str, text: str, max_depth: int, exact: "type[BaseModel] | None"
     the field `name` (`bast._json.exact_field`; for the `_json` part, the whole input: `exact_input`), and JSON
     too costly to read so is refused (`bast._json.TOO_COSTLY_MESSAGE`)."""
     if too_deep(text, max_depth):
-        raise InvalidInput(too_deep_message(max_depth), details={name: {"code": "nested_too_deeply", "message": "Nested too deeply"}})
+        raise InvalidInput(too_deep_message(max_depth), details={name: FieldError(code="nested_too_deeply", message="Nested too deeply")})
     try:
         value = _json.loads(text, exact_fractions=exact is not None)
         if exact is None:
@@ -289,7 +289,7 @@ def _value(name: str, text: str, max_depth: int, exact: "type[BaseModel] | None"
     except _json.JSONDecodeError:
         return text
     # too costly to read exactly; raised outside the `except`, so the exception has no __context__ (the field)
-    raise InvalidInput(_json.TOO_COSTLY_MESSAGE, details={name: {"code": "too_many_values", "message": "Too many values"}})
+    raise InvalidInput(_json.TOO_COSTLY_MESSAGE, details={name: FieldError(code="too_many_values", message="Too many values")})
 
 
 async def _flush(collector: _Collector, *, final: bool = False) -> None:

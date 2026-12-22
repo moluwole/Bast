@@ -70,7 +70,7 @@ async def password_hash(email: str) -> str:
 async def test_register_refuses_a_short_password_under_the_default_and_writes_nothing(database: Database) -> None:
     with pytest.raises(InvalidInput) as refused:
         await register(password="x" * 11)
-    assert (refused.value.message, refused.value.details) == (POLICY, {"password": ["Must be at least 12 characters"]})
+    assert (refused.value.message, refused.value.details) == (POLICY, {"password": [{"code": "password_too_short", "message": "Must be at least 12 characters"}]})
     assert await users() == []
     await register(password="x" * 12)
 
@@ -79,7 +79,7 @@ async def test_register_applies_the_apps_rules(database: Database, policy: Any) 
     policy(NumericPassword(), MinimumLength(8))
     with pytest.raises(InvalidInput) as refused:
         await register(password="1234")
-    assert refused.value.details == {"password": ["Must not be entirely numeric", "Must be at least 8 characters"]}
+    assert refused.value.details == {"password": [{"code": "password_entirely_numeric", "message": "Must not be entirely numeric"}, {"code": "password_too_short", "message": "Must be at least 8 characters"}]}
     await register(password="abcd1234")
 
 
@@ -87,14 +87,14 @@ async def test_register_checks_similarity_against_the_inputs(database: Database,
     policy(UserAttributeSimilarity())
     with pytest.raises(InvalidInput) as refused:
         await register(email="ada.lovelace@example.com", password="lovelace1234", name="Ada")
-    assert refused.value.details == {"password": ["Too similar to the email"]}
+    assert refused.value.details == {"password": [{"code": "password_too_similar", "message": "Too similar to the email"}]}
 
 
 async def test_the_policy_runs_before_the_taken_address_check(database: Database) -> None:
     await register()
     with pytest.raises(InvalidInput) as refused:
         await register(password="short")
-    assert refused.value.details == {"password": ["Must be at least 12 characters"]}
+    assert refused.value.details == {"password": [{"code": "password_too_short", "message": "Must be at least 12 characters"}]}
 
 
 async def _reset_token() -> str:
@@ -108,7 +108,7 @@ async def test_reset_refuses_a_weak_password_and_leaves_the_token_unspent(databa
     policy(UserAttributeSimilarity(), MinimumLength(12))
     with pytest.raises(InvalidInput) as refused:
         await run(ResetPassword, {"token": token, "password": "owner"})
-    assert refused.value.details == {"password": ["Too similar to the email", "Must be at least 12 characters"]}
+    assert refused.value.details == {"password": [{"code": "password_too_similar", "message": "Too similar to the email"}, {"code": "password_too_short", "message": "Must be at least 12 characters"}]}
     async with context(actor=SYSTEM, org=None):
         assert (await PasswordReset.where(token_hash=hash_token(token)).first_or_fail()).used_at is None
     assert await run(ResetPassword, {"token": token, "password": "an entirely new passphrase"}) == {"ok": True}
@@ -117,7 +117,7 @@ async def test_reset_refuses_a_weak_password_and_leaves_the_token_unspent(databa
 async def test_reset_with_a_bad_token_answers_the_token_first(database: Database) -> None:
     with pytest.raises(InvalidInput) as refused:
         await run(ResetPassword, {"token": "bogus", "password": "short"})
-    assert refused.value.details == {"token": ["Invalid or expired"]}
+    assert refused.value.details == {"token": [{"code": "invalid_or_expired", "message": "Invalid or expired"}]}
 
 
 async def test_change_password_checks_the_policy_before_the_current_password(database: Database) -> None:
@@ -125,7 +125,7 @@ async def test_change_password_checks_the_policy_before_the_current_password(dat
     before = await password_hash("owner@example.com")
     with pytest.raises(InvalidInput) as refused:
         await run(ChangePassword, {"current_password": "wrong password", "new_password": "short"}, actor=owner(user_id))
-    assert refused.value.details == {"new_password": ["Must be at least 12 characters"]}
+    assert refused.value.details == {"new_password": [{"code": "password_too_short", "message": "Must be at least 12 characters"}]}
     assert await password_hash("owner@example.com") == before
 
 
@@ -134,7 +134,7 @@ async def test_change_password_checks_similarity_against_the_account(database: D
     policy(UserAttributeSimilarity())
     with pytest.raises(InvalidInput) as refused:
         await run(ChangePassword, {"current_password": PASSWORD, "new_password": "grace hopper"}, actor=owner(user_id))
-    assert refused.value.details == {"new_password": ["Too similar to the name"]}
+    assert refused.value.details == {"new_password": [{"code": "password_too_similar", "message": "Too similar to the name"}]}
     assert verify_password(PASSWORD, await password_hash("owner@example.com"))
 
 
@@ -146,10 +146,10 @@ async def test_accepting_an_invitation_checks_the_new_accounts_password(database
     policy(NumericPassword(), UserAttributeSimilarity())
     with pytest.raises(InvalidInput) as refused:
         await run(AcceptInvitation, {"token": token, "password": "123456789012", "name": "New"})
-    assert refused.value.details == {"password": ["Must not be entirely numeric"]}
+    assert refused.value.details == {"password": [{"code": "password_entirely_numeric", "message": "Must not be entirely numeric"}]}
     with pytest.raises(InvalidInput) as similar:
         await run(AcceptInvitation, {"token": token, "password": "new example", "name": "Someone"})
-    assert similar.value.details == {"password": ["Too similar to the email"]}
+    assert similar.value.details == {"password": [{"code": "password_too_similar", "message": "Too similar to the email"}]}
     assert await users() == ["owner@example.com"]
     await run(AcceptInvitation, {"token": token, "password": PASSWORD, "name": "New"})
 
@@ -178,7 +178,7 @@ async def test_reset_with_a_used_or_expired_token_answers_the_token_first(databa
         await reset.save()
     with pytest.raises(InvalidInput) as expired:
         await run(ResetPassword, {"token": token, "password": "short"})
-    assert expired.value.details == {"token": ["Invalid or expired"]}
+    assert expired.value.details == {"token": [{"code": "invalid_or_expired", "message": "Invalid or expired"}]}
 
 
 async def test_a_refused_password_is_not_in_the_audit_log(database: Database) -> None:

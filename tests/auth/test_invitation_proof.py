@@ -47,7 +47,11 @@ async def _refused(payload: dict[str, Any], message: str, *, actor: Actor | None
             await run(AcceptInvitation, payload, actor=actor)
     assert str(raised.value) == message
     assert raised.value.details == {
-        "password": ["Sign in as the invited account, or send its password" if message == MISSING_PROOF else INCORRECT]
+        "password": [
+            {"code": "proof_required", "message": "Sign in as the invited account, or send its password"}
+            if message == MISSING_PROOF
+            else {"code": "wrong_password", "message": INCORRECT}
+        ]
     }
     return raised.value
 
@@ -175,7 +179,7 @@ async def test_new_account_still_needs_long_password(database: Database) -> None
     with pytest.raises(InvalidInput) as raised:
         await run(AcceptInvitation, {"token": token, "password": "short", "name": "New"})
     assert str(raised.value) == "The password does not meet the password policy"
-    assert raised.value.details == {"password": ["Must be at least 12 characters"]}
+    assert raised.value.details == {"password": [{"code": "password_too_short", "message": "Must be at least 12 characters"}]}
     async with context(actor=SYSTEM, org=None):
         assert await User.where(email="new@example.com").count() == 0
     assert await run(AcceptInvitation, {"token": token, "password": PASSWORD, "name": "New"}) == {
@@ -202,7 +206,7 @@ async def test_disabled_account_refused_before_proof(database: Database) -> None
             else:
                 await run(AcceptInvitation, payload, actor=actor)
         assert str(raised.value) == "This account is disabled"
-        assert raised.value.details == {"token": ["Account disabled"]}
+        assert raised.value.details == {"token": [{"code": "account_disabled", "message": "Account disabled"}]}
     await _nothing_written(alice_id, org_id, token)
 
 

@@ -204,12 +204,12 @@ def _field_errors(details: object) -> dict[str, list[FieldError]]:
 
 def _field_error(field: str, given: object) -> FieldError:
     if isinstance(given, str):
-        return {"code": DEFAULT_CODE, "message": given}
+        return FieldError(code=DEFAULT_CODE, message=given)
     if isinstance(given, Mapping):
         entry = cast(Mapping[object, object], given)
         code, message = entry.get("code"), entry.get("message")
         if len(entry) == 2 and isinstance(code, str) and code and isinstance(message, str) and message:
-            return {"code": code, "message": message}
+            return FieldError(code=code, message=message)
     raise TypeError(
         f"InvalidInput details for {field!r}: each must be a message or a {{'code', 'message'}} entry of non-empty str"
     )
@@ -234,10 +234,10 @@ def validation_details(errors: "Sequence[ErrorDetails]", submitted: object) -> d
     for error in errors[:MAX_DETAILED_ERRORS]:
         message = error["msg"].removeprefix(_VALUE_ERROR_PREFIX)
         path = field_path(error["loc"], submitted, presence=error["type"] in _PRESENCE)
-        details.setdefault(path, []).append({"code": error["type"], "message": message})
+        details.setdefault(path, []).append(FieldError(code=error["type"], message=message))
     if (more := len(errors) - MAX_DETAILED_ERRORS) > 0:
         counted = f"…and {more} more problem{'' if more == 1 else 's'}"
-        details.setdefault(ROOT_FIELD, []).append({"code": TOO_MANY_ERRORS, "message": counted})
+        details.setdefault(ROOT_FIELD, []).append(FieldError(code=TOO_MANY_ERRORS, message=counted))
     return details
 
 

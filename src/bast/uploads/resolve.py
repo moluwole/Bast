@@ -19,7 +19,7 @@ details={<field>: message})`; no message names a reference, a path or a disk.
 import asyncio
 from typing import TYPE_CHECKING, Any, Final, cast
 
-from bast.errors import InvalidInput
+from bast.errors import FieldError, InvalidInput
 from bast.hooks import get_hooks
 from bast.uploads.references import InvalidReference, read_reference
 from bast.uploads.upload import INVALID_REFERENCE, PLACEHOLDER, Accept, SpooledPart, Upload, UploadParam, media_type
@@ -63,7 +63,7 @@ async def resolve_uploads(spec: "ActionSpec", values: dict[str, Any], ctx: "Cont
             elif value is not None:
                 resolved[name] = await _resolve(value, param, ctx, job=job)
         except _Refused as refused:
-            raise InvalidInput(refused.message, details={name: {"code": refused.code, "message": refused.message}}) from None
+            raise InvalidInput(refused.message, details={name: FieldError(code=refused.code, message=refused.message)}) from None
     return resolved
 
 

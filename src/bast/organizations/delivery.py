@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Final
 
 from bast._context import Context
 from bast.auth.tokens import new_opaque_token
-from bast.errors import InvalidInput
+from bast.errors import FieldError, InvalidInput
 from bast.mail.receipts import Receipt
 from bast.organizations.models import DeliveryStatus, Invitation, Organization
 from bast.settings import get_settings
@@ -93,7 +93,7 @@ class DeliveryRefused(InvalidInput):
     def __init__(self, reason: str, message: str = "The invitation could not be delivered now") -> None:
         if len(reason) > 64 or not _SNAKE_CASE.fullmatch(reason):
             raise ValueError("DeliveryRefused needs a snake_case reason of 1 to 64 characters, such as daily_cap")
-        super().__init__(message, details={"email": {"code": reason, "message": message}})
+        super().__init__(message, details={"email": FieldError(code=reason, message=message)})
         self.reason: str = reason
 
 
@@ -141,7 +141,7 @@ async def deliver(ctx: Context, action: "InviteMember", invitation: Invitation, 
     expiry when it starts at the hand-over); `delivered`. The caller has locked the organization, then the
     invitation, and checked it is open. A refusal anywhere rolls the caller back."""
     if closed(invitation):
-        raise InvalidInput("This invitation is accepted or cancelled", details={"invitation_id": {"code": "not_open", "message": "Accepted or cancelled"}})
+        raise InvalidInput("This invitation is accepted or cancelled", details={"invitation_id": FieldError(code="not_open", message="Accepted or cancelled")})
     await action.before_delivery(ctx, invitation)
     from bast.organizations.mail_cap import charge  # it imports `DeliveryRefused` from here
 

@@ -12,7 +12,7 @@ from pydantic import Field
 from bast._context import Actor, Context
 from bast.actions import Action
 from bast.auth.actions import Name, require_organization, utcnow
-from bast.errors import InvalidInput, NotFound
+from bast.errors import FieldError, InvalidInput, NotFound
 from bast.hooks import get_hooks
 from bast.mcp.tokens import McpToken, new_mcp_token
 from bast.models.ids import key_of, model_ref, shown_id, shown_key
@@ -67,7 +67,7 @@ class CreateMcpToken(Action):
             await expired.delete()
         if await McpToken.where(**_own(ctx), name=name).first() is not None:
             raise InvalidInput(
-                "You already have a token with this name", details={"name": {"code": "name_taken", "message": "You already have a token with this name"}}
+                "You already have a token with this name", details={"name": FieldError(code="name_taken", message="You already have a token with this name")}
             )
         cap = get_settings().mcp_token_max_per_user
         live = await McpToken.where(**_own(ctx), expires_at__isnull=True).count()

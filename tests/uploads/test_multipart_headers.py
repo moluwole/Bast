@@ -87,10 +87,10 @@ async def test_long_filename_refused_on_both_doors(client: httpx.AsyncClient) ->
     disposition = 'form-data; name="{}"; filename="' + long_name + '"'
     rest = await _rest(client, _part(disposition.format("file")))
     assert rest.status_code == 422, rest.text
-    assert rest.json()["error"]["details"] == {"file": ["Filename too long"]}
+    assert rest.json()["error"]["details"] == {"file": [{"code": "filename_too_long", "message": "Filename too long"}]}
     graphql = await _graphql(client, _part(disposition.format("0")))
     assert graphql.status_code == 200, graphql.text
-    assert graphql.json()["errors"][0]["extensions"]["details"] == {"file": ["Filename too long"]}
+    assert graphql.json()["errors"][0]["extensions"]["details"] == {"file": [{"code": "filename_too_long", "message": "Filename too long"}]}
 
 
 async def test_filename_at_the_limit_kept_on_both_doors(client: httpx.AsyncClient) -> None:

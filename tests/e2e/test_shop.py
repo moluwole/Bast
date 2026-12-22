@@ -476,7 +476,7 @@ async def test_checkout_errors_are_the_same_through_every_door(client: TestClien
     refused = await shop.manager.call("checkout", {"customer_id": shop.customer, "items": items}, via=door)
     assert refused.failed_with("validation_error"), refused
     # The REST keys and paths, whichever door the request came through.
-    assert refused.details == {"items.1.quantity": ["Input should be greater than 0"]}, refused.details
+    assert refused.details == {"items.1.quantity": [{"code": "greater_than", "message": "Input should be greater than 0"}]}, refused.details
 
 
 async def test_graphql_describes_object_inputs(client: TestClient) -> None:

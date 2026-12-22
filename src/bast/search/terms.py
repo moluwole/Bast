@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from functools import cache
 from typing import Final
 
-from bast.errors import InvalidInput
+from bast.errors import FieldError, InvalidInput
 
 MAX_QUERY_CHARS: Final = 200
 MAX_TERMS: Final = 32
@@ -102,7 +102,7 @@ def _span(text: str, start: int, end: int) -> Iterator[tuple[int, int, str]]:
 
 
 def _refuse(code: str, reason: str) -> InvalidInput:
-    return InvalidInput(f"The search text is not usable: {reason}", details={"q": {"code": code, "message": reason}})
+    return InvalidInput(f"The search text is not usable: {reason}", details={"q": FieldError(code=code, message=reason)})
 
 
 def parse_terms(q: str) -> Terms:

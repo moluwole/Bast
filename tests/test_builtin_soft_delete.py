@@ -426,7 +426,7 @@ async def test_registering_with_a_soft_deleted_users_email_answers_email_taken(d
     with pytest.raises(InvalidInput) as refused:
         await _register("Ada@example.test")
     assert str(refused.value) == EMAIL_TAKEN
-    assert refused.value.details == {"email": ["Already registered"]}
+    assert refused.value.details == {"email": [{"code": "already_registered", "message": "Already registered"}]}
 
 
 async def test_a_registration_losing_the_race_for_an_email_answers_email_taken(
@@ -447,7 +447,7 @@ async def test_a_registration_losing_the_race_for_an_email_answers_email_taken(
     with pytest.raises(InvalidInput) as refused:
         await _register("ada@example.test")
     assert str(refused.value) == EMAIL_TAKEN
-    assert refused.value.details == {"email": ["Already registered"]}
+    assert refused.value.details == {"email": [{"code": "already_registered", "message": "Already registered"}]}
     assert refused.value.database is not None  # the refusal is still named, without its values
 
 

@@ -306,10 +306,10 @@ async def test_an_external_cursor_is_sealed(notes: Bast) -> None:
     changed = cursor[:-2] + ("A" if cursor[-2] != "A" else "B") + cursor[-1]
     with pytest.raises(InvalidInput) as refused:
         await reader_search(org, "layoff", first=1, after=changed)
-    assert refused.value.details == {"after": ["Not a search cursor"]}
+    assert refused.value.details == {"after": [{"code": "invalid_cursor", "message": "Not a search cursor"}]}
     with pytest.raises(InvalidInput) as other:
         await reader_search(org, "mention", first=1, after=cursor)
-    assert other.value.details == {"after": ["This cursor belongs to a different search"]}
+    assert other.value.details == {"after": [{"code": "cursor_mismatch", "message": "This cursor belongs to a different search"}]}
 
 
 def memory_settings(tmp_path: Path, app_key: str | None) -> Settings:

@@ -22,9 +22,10 @@ from bast.testing import TestClient
 from bast.testing.database import create_tables, drop_tables, test_database_url
 from bast.testing.doors import MCP_HEADERS
 from bast.testing.result import Via
+from tests.auth.test_auth_actions import outbox, token_in
 
 APP = "tests.apps.password_doors"
-FEATURES = ("database", "auth", "organizations", "mcp", "realtime")
+FEATURES = ("database", "auth", "organizations", "mail", "mcp", "realtime")
 DOORS: tuple[Via, ...] = ("rest", "graphql", "tool", "websocket", "internal")
 REGISTER_DOORS: tuple[Via, ...] = ("rest", "graphql", "websocket", "internal")
 INVALID_CHARACTER = {"code": "password_invalid_character", "message": "Must not contain control characters"}
@@ -33,13 +34,12 @@ SURROGATE_JSON = '"correct horse\\ud800battery staple"'  # a JSON escape: the te
 SEED = system("seed")
 
 
-@pytest.fixture
-async def client(tmp_path: Path, settings: Settings, fresh_process: None) -> AsyncIterator[TestClient]:
+async def _running(tmp_path: Path, settings: Settings, features: tuple[str, ...]) -> AsyncIterator[TestClient]:
     sys.modules.pop(APP, None)
     configured = settings.model_copy(
         update={"database_url": test_database_url(tmp_path), "realtime_broker": "memory", "queue_driver": "memory"}
     )
-    app = Bast(modules=[APP], features=FEATURES, settings=configured)
+    app = Bast(modules=[APP], features=features, settings=configured)
     engine = app.database.engine
     try:
         await create_tables(engine)
@@ -51,6 +51,19 @@ async def client(tmp_path: Path, settings: Settings, fresh_process: None) -> Asy
         finally:
             await engine.dispose()
             bast_db.reset()
+
+
+@pytest.fixture
+async def client(tmp_path: Path, settings: Settings, fresh_process: None) -> AsyncIterator[TestClient]:
+    async for running in _running(tmp_path, settings, FEATURES):
+        yield running
+
+
+@pytest.fixture
+async def solo(tmp_path: Path, settings: Settings, fresh_process: None) -> AsyncIterator[TestClient]:
+    """The app without `organizations`: `register` is `RegisterWithoutOrganizations`."""
+    async for running in _running(tmp_path, settings, tuple(f for f in FEATURES if f != "organizations")):
+        yield running
 
 
 async def users() -> list[str]:
@@ -68,6 +81,25 @@ async def test_register_refuses_a_control_character_on_every_door(client: TestCl
     assert result.error == "validation_error", (via, result.error, result.message)
     assert result.details == {"password": [INVALID_CHARACTER]}
     assert await users() == []
+
+
+@pytest.mark.parametrize("via", REGISTER_DOORS)
+async def test_register_without_organizations_refuses_a_control_character_on_every_door(solo: TestClient, via: Via) -> None:
+    result = await solo.anonymous().call("register_without_organizations", {"email": "ada@example.com", "password": NUL, "name": "Ada"}, via=via)
+    assert result.error == "validation_error", (via, result.error, result.message)
+    assert result.details == {"password": [INVALID_CHARACTER]}
+    assert await users() == []
+
+
+@pytest.mark.parametrize("via", REGISTER_DOORS)
+async def test_reset_refuses_a_control_character_on_every_door_and_leaves_the_token_usable(client: TestClient, via: Via) -> None:
+    (await client.anonymous().call("register", _register("correct horse battery staple"), via="internal")).ok()
+    (await client.anonymous().call("request_password_reset", {"email": "ada@example.com"}, via="internal")).ok()
+    token = token_in(outbox()[-1].text or "")
+    result = await client.anonymous().call("reset_password", {"token": token, "password": NUL}, via=via)
+    assert result.error == "validation_error", (via, result.error, result.message)
+    assert result.details == {"password": [INVALID_CHARACTER]}
+    assert (await client.anonymous().call("reset_password", {"token": token, "password": "an entirely new passphrase"}, via=via)).ok() == {"ok": True}
 
 
 @pytest.mark.parametrize("via", DOORS)

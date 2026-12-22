@@ -9,7 +9,7 @@ import os
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import httpx
 import pytest
@@ -348,6 +348,13 @@ def refusal(body: dict[str, Any]) -> tuple[str, str]:
             {"invite": {"email": "a", "role": "SECRETVALUE"}},
             "Variable '$invite'",
         ),
+        ("mutation($r: Role = SECRETVALUE) { addMember(invite: {email: \"a\"}, role: $r) { role } }", {}, "Variable '$r'"),
+        ("mutation($r: Role = \"SECRETVALUE\") { addMember(invite: {email: \"a\"}, role: $r) { role } }", {}, "Variable '$r'"),
+        (
+            "mutation($invite: InviteInput!) { addMember(invite: $invite, role: MEMBER) { role } }",
+            {"invite": {"email": "a", "role": 7}},
+            "Variable '$invite'",
+        ),
     ],
 )
 async def test_an_unknown_value_is_bad_request_naming_where_it_came_not_the_value(
@@ -423,3 +430,23 @@ def test_an_enum_named_like_a_bast_scalar_is_a_configuration_error(name: str) ->
     Clash = enum.Enum(name, {"X": "x"})
     with pytest.raises(ConfigurationError, match=f"GraphQL type name clash: {name}"):
         sdl_for(_taking(Clash))
+
+
+def test_a_schema_whose_enum_types_were_not_swapped_fails_to_build(monkeypatch: pytest.MonkeyPatch) -> None:
+    """If Strawberry stops building `CustomGraphQLEnumType`s, the schema fails to build rather than echo values."""
+
+    class Elsewhere:
+        pass
+
+    monkeypatch.setattr(graphql_door, "CustomGraphQLEnumType", Elsewhere)
+    with pytest.raises(RuntimeError, match="could not take over the GraphQL enum types Role"):
+        sdl_for(_taking(Role))
+
+
+def test_strawberry_s_own_unfit_value_error_is_unfit() -> None:
+    """Strawberry raises a `ValueError` that repeats the value for a member of its copy no value of the type has."""
+    schema = graphql_door.build_schema([spec_for(_taking(Role))])
+    role = cast(Any, schema._schema.type_map["Role"])  # pyright: ignore[reportPrivateUsage]
+    role.values = {name: value for name, value in role.values.items() if name != "MEMBER"}
+    with pytest.raises(graphql_door.ScalarUnfit):
+        role.coerce_output_value(role.wrapped_cls.MEMBER)

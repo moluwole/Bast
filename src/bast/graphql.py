@@ -358,7 +358,7 @@ class _BastEnumType(CustomGraphQLEnumType):
     def coerce_output_value(self, output_value: Any) -> str:
         try:
             return super().coerce_output_value(output_value)
-        except GraphQLError:
+        except (GraphQLError, ValueError):  # Strawberry's `ValueError` repeats the value too
             raise ScalarUnfit(self.name) from None
 
     def coerce_input_value(self, input_value: Any, hide_suggestions: bool = False) -> Any:
@@ -2752,6 +2752,10 @@ def build_schema(
     for graphql_type in schema._schema.type_map.values():  # pyright: ignore[reportPrivateUsage]  # the graphql-core schema
         if isinstance(graphql_type, CustomGraphQLEnumType) and graphql_type.wrapped_cls in mirrors:
             graphql_type.__class__ = _BastEnumType  # refusals that never repeat the value
+            mirrors.discard(graphql_type.wrapped_cls)
+    if mirrors:  # never serve an enum whose refusals would repeat the value
+        names = ", ".join(sorted(cast(type, mirror).__name__ for mirror in mirrors))
+        raise RuntimeError(f"Bast could not take over the GraphQL enum types {names}: is Strawberry a version Bast supports?")
     return schema
 
 

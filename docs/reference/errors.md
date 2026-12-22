@@ -410,8 +410,8 @@ from field path to a list of entries, each a stable `code` and a readable `messa
   `PydanticCustomError("out_of_stock", "Not enough stock")` instead, and its type is the code.
 - **The message** is for people, in the order found; a field can have several entries (each password policy
   rule that fails, say). It is Pydantic's (without its `Value error, ` prefix) or your own, and can change
-  between releases. It never repeats what the caller sent: where Pydantic's own message would quote part of the
-  input (the character a UUID stops at, a type tag that matches no option, the length of a list, a date parser's
+  between releases. A message from validating the input never repeats what the caller sent: where Pydantic's
+  own message would quote part of the input (the character a UUID stops at, a type tag that matches no option, the length of a list, a date parser's
   note, a time zone or byte unit that is not known, an email validator's reason), Bast sends the rule alone
   (`Input should be a valid UUID`, `List should have at least 2 items after validation`, `Input should be a valid
   IANA time zone`, `value is not a valid email address`). The code stays Pydantic's. A validator's `ValueError` text is yours and passed on as written:

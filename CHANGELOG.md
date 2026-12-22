@@ -659,7 +659,7 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Security
 
-- **No error answer repeats the value the caller sent** (17tnw2bu3tv). A password, token or email sent in the
+- **Input validation and GraphQL value errors no longer repeat the value the caller sent** (17tnw2bu3tv). A password, token or email sent in the
   wrong field, or of the wrong type, no longer comes back in the error, where client error reporting, proxies and
   browser consoles keep it. GraphQL: a variable, a variable's default or a literal the schema refuses is
   `bad_request` with `<where>[ at <path>]: <rule>` (`Variable '$flag': a Boolean is true or false`,

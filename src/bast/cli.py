@@ -390,8 +390,7 @@ def migration_create(ctx: click.Context, message: str | None, allow_drop_tables:
     from bast.models import registry
     from bast.models.migrate import (
         RollbackFallback,
-        database_name,
-        fallback_reason,
+        fallback_warning,
         guard_organization_columns,
         portable_rollbacks,
         unfilled_columns,
@@ -437,13 +436,8 @@ def migration_create(ctx: click.Context, message: str | None, allow_drop_tables:
         click.echo("WARNING: this migration drops data: " + ", ".join(drops), err=True)
         click.echo("Review it before running `panther migration:run`.", err=True)
     if fallbacks:
-        name = database_name(generated_on[0])
         for fallback in fallbacks:
-            click.echo(
-                f"WARNING: the rollback of dropping {fallback.table}.{fallback.column} puts it back as {name} stores it "
-                f"({fallback_reason(fallback)}): this revision rolls back only on {name}",
-                err=True,
-            )
+            click.echo(fallback_warning(fallback, generated_on[0]), err=True)
         click.echo("See 'Dropped tables and columns' in the migration:create docs.", err=True)
     # An env.py that kept the `_unfilled` hook of an earlier build reports the same columns: each is said once.
     for column in dict.fromkeys([*unfilled, *config.attributes.get("unfilled", [])]):

@@ -450,9 +450,11 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   (`sa.Integer()`, `sa.SmallInteger()`, `sa.LargeBinary()`) when that type is written back exactly as the column
   was, and roll back on every database. A column with no form that works everywhere (a native enum, SQL Server's
   UNIQUEIDENTIFIER, an identity column that is not its table's id, a database default Bast does not write) comes
-  back as the database the revision was generated on stores it. `migration:create` prints a warning per column,
+  back whole (type, default, counting) as the database the revision was generated on stores it. `migration:create` prints a warning per column,
   the downgrade carries a comment, and it starts with a check that stops it, before any change, on another
-  database. Only a column the database reads back with no type at all is still refused. See
+  database. Two columns are refused by name: one the database reads back with no type at all, and one that
+  counts by itself but is not its table's key (a PostgreSQL `serial` or `bigserial`, a MySQL or MariaDB
+  AUTO_INCREMENT), which used to come back silently as a plain integer. See
   [Dropped tables and columns](https://bast.readthedocs.io/en/latest/cli/commands/#dropped-tables-and-columns).
 
 - **`validation_error` details have one shape, on every door** (17tnw2bv6up): an object from field path to a list

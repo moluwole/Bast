@@ -580,10 +580,12 @@ BYTEA, SQL Server's VARBINARY(max)). These roll back on every database too. On S
 same way, so there an INTEGER comes back as a Bast id.
 
 Some columns have no form that works on every database: a native enum (PostgreSQL, MySQL, MariaDB), SQL Server's
-UNIQUEIDENTIFIER, a binary column with a length (VARBINARY(16)), a MySQL MEDIUMBLOB, a PostgreSQL INTERVAL or array, a column that counts by itself (an identity
-column) but is not its table's id, and a database default Bast does not write (an expression, a function call, or
-any default on a text or JSON column). Such a column comes back as the database you generated on stores it, and
-the revision is still written, with its other changes. Three things tell you:
+UNIQUEIDENTIFIER, a binary column with a length (VARBINARY(16)), a MySQL MEDIUMBLOB, a PostgreSQL INTERVAL or
+array, an identity column that is not its table's id, and a database default Bast does not write (an expression, a
+function call, or any default on a text, JSON or binary column). Such a column comes back whole as the database you
+generated on stores it: its type, its default and its counting. A kept default is copied into the revision word
+for word, and runs again when the rollback puts the column back. The revision is still written, with its other
+changes. Three things tell you:
 
 - `migration:create` prints a warning for each such column:
 
@@ -593,8 +595,9 @@ the revision is still written, with its other changes. Three things tell you:
 
 - the downgrade has a comment above the line that puts it back, and one at the top listing every such column;
 - the downgrade starts with a check that stops it, before any change, on any other database, naming both. MySQL
-  and MariaDB count as one database here (they share their own types). PostgreSQL and CockroachDB count as two:
-  CockroachDB does not have all of PostgreSQL's types. See
+  and MariaDB count as one database here (they share their own types). Each also has a few types and default
+  spellings of its own (MariaDB's `uuid` and `inet6`), and a revision that uses one fails partway on the other.
+  PostgreSQL and CockroachDB count as two: CockroachDB does not have all of PostgreSQL's types. See
   [This rollback was generated on another database](troubleshooting.md#this-rollback-was-generated-on-another-database).
 
 On PostgreSQL a native enum's type stays in the database after its column is dropped, so the rollback uses it
@@ -604,8 +607,16 @@ If your app generates revisions on one database and runs them on another (SQLite
 production, say), such a revision rolls back only where it was generated. Generate it on the database it will run
 on, or edit the downgrade yourself.
 
-A column the database reads back with no type at all (SQLite does, for a type name SQLAlchemy does not know) is
-refused by name (exit code 1), and no revision is written: no database could be given it back. See
+Two kinds of column are refused by name (exit code 1), and no revision is written:
+
+- a column that counts by itself but is not its table's key: a PostgreSQL `serial` or `bigserial`, or a MySQL or
+  MariaDB AUTO_INCREMENT column. Its sequence is dropped with it, and AUTO_INCREMENT goes only on a key, so the
+  column the rollback put back would be a plain integer, with no value for the rows already there. Write that drop
+  by hand;
+- a column the database reads back with no type at all (SQLite does, for a column declared with no type): no
+  database could be given it back.
+
+See
 [The rollback of a dropped column can't be written](troubleshooting.md#the-rollback-of-a-dropped-column-cant-be-written).
 
 Related: [Database](../features/database.md).

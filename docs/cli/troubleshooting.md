@@ -228,8 +228,10 @@ Error: Cannot write the rollback of dropping legacy.photo: the database read its
 ```
 
 The revision drops a table or a column (here with `--allow-drop-tables`), and its downgrade would have to put
-back a column whose type the database did not say: SQLite reads back a type name SQLAlchemy does not know with no
-type at all. Panther wrote no revision, so the other changes in your models wait too. See
+back a column whose type the database did not say: SQLite reads back a column declared with no type with no type
+at all. The same refusal names a column that counts by itself but is not its table's key (a PostgreSQL `serial` or
+`bigserial`, a MySQL or MariaDB AUTO_INCREMENT): put back, it would no longer count. Panther wrote no revision, so
+the other changes in your models wait too. See
 [Dropped tables and columns](commands.md#dropped-tables-and-columns).
 
 **Fix.** Drop that table or column in a revision you write yourself (`migrations/versions/`), with the downgrade

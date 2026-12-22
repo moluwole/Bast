@@ -14,6 +14,7 @@ import pytest
 import sqlalchemy as sa
 from click.testing import CliRunner, Result
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from bast import cli
@@ -211,7 +212,7 @@ def test_a_refused_delete_names_the_owner_role(project: Path, monkeypatch: pytes
     import bast.audit_retention as retention
 
     async def refused(**_: Any) -> Any:
-        raise sa.exc.ProgrammingError("DELETE FROM bast_audit_entries", {}, Exception("permission denied for table bast_audit_entries"))
+        raise ProgrammingError("DELETE FROM bast_audit_entries", {}, Exception("permission denied for table bast_audit_entries"))
 
     monkeypatch.setattr(retention, "prune_audit_log", refused)
     result = invoke("audit:prune", "--older-than", "30")

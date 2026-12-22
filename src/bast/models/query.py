@@ -1,7 +1,8 @@
 """`Query`: the only way to read models. Every query runs in the current `Context`.
 
     orders = await Order.where(total__gte=Decimal("10")).order_by("-total").get()
-    page = await Order.query().paginate(first=25, after=cursor)
+    page = await Order.query().paginate(first=25, after=cursor)        # keyset: items, next_cursor
+    numbered = await Order.query().page(number=2, size=25)             # offset: items, total_count, page, ...
 
 A query is an immutable builder: every method returns a new query, so a shared
 base query can be narrowed freely. When it runs, a tenant model (with the
@@ -113,6 +114,40 @@ class Page[M: "Model"]:
 
     items: list[M]
     next_cursor: str | None
+
+
+@dataclass(frozen=True)
+class OffsetPage[M: "Model"]:
+    """One numbered page of results, with the total: what `Query.page(number, size)` returns.
+
+    `items` are the page's records; `total_count` is how many records the query matches (every page, not this
+    one); `page` and `page_size` are the page asked for; `has_next_page` says whether a page after this one holds
+    any record. A page past the last is not an error: it has no items and the real total."""
+
+    items: list[M]
+    total_count: int
+    page: int
+    page_size: int
+    has_next_page: bool
+
+
+def page_bounds(number: Any, size: Any) -> tuple[int, int]:
+    """The page `number` and `size` that `Query.page` takes, checked: each an int of at least 1 (not a bool), the size
+    `DEFAULT_PAGE_SIZE` when None and at most `MAX_PAGE_SIZE` (refused above it, never capped: a client counts its
+    pages from the size it asked for), and the rows skipped no more than a BIGINT. `InvalidInput` naming `page` or
+    `page_size` otherwise. For framework use too (a generated list answers an empty page through it)."""
+    settings = get_settings()
+    size = settings.default_page_size if size is None else size
+    if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+        raise InvalidInput("page must be a positive integer", details={"page": FieldError(code="must_be_positive", message="Must be a positive integer")})
+    if isinstance(size, bool) or not isinstance(size, int) or size < 1:
+        raise InvalidInput("page_size must be a positive integer", details={"page_size": FieldError(code="must_be_positive", message="Must be a positive integer")})
+    if size > settings.max_page_size:
+        maximum = settings.max_page_size
+        raise InvalidInput(f"page_size must be at most {maximum} (max_page_size)", details={"page_size": FieldError(code="above_maximum", message=f"At most {maximum} (max_page_size)")})
+    if (number - 1) * size > BIGINT_MAX:
+        raise InvalidInput("page is too deep", details={"page": FieldError(code="above_maximum", message="The page starts past the most rows a list can skip")})
+    return number, size
 
 
 @dataclass(frozen=True)
@@ -298,6 +333,28 @@ class Query[M: "Model"]:
         items = rows[:size]
         next_cursor = self._encode_cursor(items[-1]) if len(rows) > size else None
         return Page(items=items, next_cursor=next_cursor)
+
+    async def page(self, number: int = 1, size: int | None = None) -> OffsetPage[M]:
+        """Page `number` (from 1) of `size` records (default `default_page_size`, at most `max_page_size`), with the
+        total: `OffsetPage(items, total_count, page, page_size, has_next_page)`.
+
+        Two statements, both scoped like `get()` (the organization filter, the actor's scopes, the soft-delete
+        filter): a `COUNT` of every matching record, then, unless the page starts past them, the page's rows in the
+        query's order (`id` last, so pages are stable) with `LIMIT size OFFSET (number - 1) * size`. A `limit` or
+        `offset` already on the query is ignored, as `paginate()` ignores `limit`. A bad `number` or `size`, or a
+        `size` over `max_page_size`, is `InvalidInput` (`page`, `page_size`).
+
+        The database still reads every row an offset skips, so a deep page costs more than an early one, and the
+        count reads every matching row; rows written between two calls shift the pages. `paginate()` has neither
+        cost nor shift: prefer it for large or fast-changing lists, feeds and exports."""
+        number, size = page_bounds(number, size)
+        whole = Query(self._model, self._conditions, self._ordering, None, self._deleted)
+        total = await whole.count()
+        skipped = (number - 1) * size
+        items: list[M] = []
+        if skipped < total:
+            items = await whole.offset(skipped).limit(size).get()
+        return OffsetPage(items=items, total_count=total, page=number, page_size=size, has_next_page=number * size < total)
 
     async def update(self, **values: Any) -> int:
         """Set `values` on every record the query matches, in one UPDATE; return how many rows it changed.

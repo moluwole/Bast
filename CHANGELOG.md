@@ -14,6 +14,15 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **The sign-in protections check requires only what guards something served** (17tnw2bvm2x). Outside
+  `APP_ENV=local` and `test`, `EMAIL_VERIFICATION` is required only while Bast's `register` is served,
+  `LOGIN_LOCKOUT_ATTEMPTS` only while something of Bast's checks a password (`login`, `change_password`,
+  `change_email`, `accept_invitation`, the views sign-in form), and `SESSION_MAX_AGE` only while `refresh` is
+  served with `login` or `register`. An app that signs people in another way and switches those actions off no
+  longer names them in `AUTH_PROTECTIONS_OFF` or turns on `mail` and `rate_limits` for them. The refusal names
+  what each protection guards; an action that is or inherits a built-in (an override, a plain subclass) counts as
+  that built-in served, an app's own action under a built-in's name does not. A protection that guards nothing served is not logged. See [In production: the sign-in
+  protections](https://bast.readthedocs.io/en/latest/features/auth/#in-production-the-sign-in-protections).
 - **OR in queries, and conditional and bulk updates** (`bast.Q`, `Query.update()`, 17tnw2bv7wd).
   `where(Q(a) | Q(b))` matches either filter, and `&` and parentheses group; the organization filter and the
   scopes still wrap it. `update(**values)` sets values on every row the query matches in one `UPDATE` and returns

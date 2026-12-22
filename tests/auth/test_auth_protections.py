@@ -10,7 +10,9 @@ from typing import Any
 import pytest
 from pydantic import SecretStr, ValidationError
 
-from bast import Bast
+from bast import Action, Bast
+from bast._context import Context
+from bast.auth.actions import Login, RegisterWithoutOrganizations
 from bast.errors import ConfigurationError
 from bast.settings import Settings
 
@@ -172,3 +174,191 @@ def test_a_lower_case_name_in_auth_protections_off_is_refused() -> None:
     # A name is the setting's own, exactly as the refusal prints it: no near misses.
     with pytest.raises(ValidationError, match="session_max_age"):
         _settings(auth_protections_off=["session_max_age"])
+
+
+# --- 17tnw2bvm2x: a protection is required only while a Bast action it guards is served --------------------------
+
+PASSWORD_ACTIONS_OFF: dict[str, bool] = {"login": False, "change_password": False, "change_email": False}
+"""Every built-in that checks a password, off (`accept_invitation` needs `organizations`, not in `FEATURES`)."""
+
+
+def _own_login() -> type[Action]:
+    """An app's own `login` (Bast's switched off): something that signs in, which checks no password of Bast's."""
+
+    class OwnLogin(Action):
+        """Sign in with a code from the app's identity provider."""
+
+        name = "login"
+        policy = "public"
+
+        async def handle(self, ctx: Context, email: str, code: str) -> str:
+            return code
+
+    return OwnLogin
+
+
+def _start_with(
+    settings: Settings, auth_actions: dict[str, bool], features: tuple[str, ...] = FEATURES, **more: Any
+) -> Bast:
+    return Bast(modules=[], features=features, settings=settings, auth_actions=auth_actions, **more)
+
+
+def test_email_verification_off_starts_while_register_is_switched_off(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.DEBUG, logger="bast.auth"):
+        _start_with(_settings(**{**ON, "email_verification": "off"}), {"register": False})
+    assert not [record for record in caplog.records if record.name == "bast.auth"]  # nothing to warn about
+
+
+def test_email_verification_off_refuses_while_register_is_served_naming_it() -> None:
+    with pytest.raises(ConfigurationError) as raised:
+        _start_with(_settings(**{**ON, "email_verification": "off"}), {"login": False})
+    message = str(raised.value)
+    assert "EMAIL_VERIFICATION is 'off'" in message
+    assert "guards register" in message
+
+
+@pytest.mark.parametrize("served", ["login", "change_password", "change_email"])
+def test_the_lockout_is_required_while_any_password_action_is_served(served: str) -> None:
+    switch = {**PASSWORD_ACTIONS_OFF, served: True}
+    if served != "login":
+        _own_login()
+    with pytest.raises(ConfigurationError) as raised:
+        _start_with(_settings(**{**ON, "login_lockout_attempts": 0}), switch)
+    message = str(raised.value)
+    assert "LOGIN_LOCKOUT_ATTEMPTS is 0" in message
+    assert f"guards {served}" in message
+    assert "EMAIL_VERIFICATION is" not in message
+    assert "SESSION_MAX_AGE is" not in message
+
+
+def test_the_lockout_is_not_required_with_every_password_action_off(caplog: pytest.LogCaptureFixture) -> None:
+    _own_login()  # the app signs people in its own way: Bast checks no password
+    with caplog.at_level(logging.DEBUG, logger="bast.auth"):
+        _start_with(
+            _settings(**{**ON, "login_lockout_attempts": 0}, auth_protections_off=["LOGIN_LOCKOUT_ATTEMPTS"]),
+            PASSWORD_ACTIONS_OFF,
+        )
+    assert not [record for record in caplog.records if record.name == "bast.auth"]  # named, yet guards nothing
+
+
+def test_an_override_of_login_counts_as_login_served() -> None:
+    class CodeLogin(Login, override=True):
+        """Bast's login, with the app's hooks."""
+
+    with pytest.raises(ConfigurationError, match="LOGIN_LOCKOUT_ATTEMPTS is 0.*guards login"):
+        _start_with(_settings(**{**ON, "login_lockout_attempts": 0}), {**PASSWORD_ACTIONS_OFF, "login": True})
+    del CodeLogin
+
+
+def test_accept_invitation_requires_the_lockout() -> None:
+    _own_login()
+    with pytest.raises(ConfigurationError, match="LOGIN_LOCKOUT_ATTEMPTS is 0.*guards accept_invitation"):
+        _start_with(
+            _settings(**{**ON, "login_lockout_attempts": 0}),
+            PASSWORD_ACTIONS_OFF,
+            features=(*FEATURES, "organizations"),
+        )
+
+
+def test_without_accept_invitation_an_organizations_app_needs_no_lockout() -> None:
+    _own_login()
+    _start_with(
+        _settings(**{**ON, "login_lockout_attempts": 0}),
+        PASSWORD_ACTIONS_OFF,
+        features=(*FEATURES, "organizations"),
+        organization_actions={"invite_member": False, "accept_invitation": False},
+    )
+
+
+def test_the_views_sign_in_form_requires_the_lockout_with_login_off() -> None:
+    with pytest.raises(ConfigurationError, match="LOGIN_LOCKOUT_ATTEMPTS is 0.*guards the views sign-in form"):
+        _start_with(
+            _settings(**{**ON, "login_lockout_attempts": 0}), PASSWORD_ACTIONS_OFF, features=(*FEATURES, "views")
+        )
+
+
+@pytest.mark.parametrize(
+    ("switch", "guarded"),
+    [({"register": False}, "login"), ({"login": False}, "register")],
+)
+def test_the_sign_in_cap_is_required_while_refresh_and_a_token_sign_in_are_served(
+    switch: dict[str, bool], guarded: str
+) -> None:
+    if guarded == "register":
+        _own_login()
+    with pytest.raises(ConfigurationError) as raised:
+        _start_with(_settings(**{**ON, "session_max_age": None}), switch)
+    message = str(raised.value)
+    assert "SESSION_MAX_AGE is unset" in message
+    assert f"guards {guarded}" in message and "refresh" in message
+
+
+def test_the_sign_in_cap_is_not_required_with_refresh_off() -> None:
+    _start_with(_settings(**{**ON, "session_max_age": None}), {"refresh": False})
+
+
+def test_the_sign_in_cap_is_not_required_with_login_and_register_off() -> None:
+    _own_login()
+    _start_with(_settings(**{**ON, "session_max_age": None}), {"login": False, "register": False})
+
+
+def test_an_app_with_no_password_sign_in_or_sign_up_starts_with_every_protection_off(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _own_login()  # say a sign-in through an identity provider, with accounts an admin makes
+    with caplog.at_level(logging.DEBUG, logger="bast.auth"):
+        _start_with(_settings(), {**PASSWORD_ACTIONS_OFF, "register": False})
+    assert not [record for record in caplog.records if record.name == "bast.auth"]
+
+
+def test_a_named_protection_that_guards_a_served_action_is_still_warned_about(caplog: pytest.LogCaptureFixture) -> None:
+    _own_login()
+    with caplog.at_level(logging.WARNING, logger="bast.auth"):
+        _start_with(
+            _settings(**{**ON, "login_lockout_attempts": 0}, auth_protections_off=["LOGIN_LOCKOUT_ATTEMPTS"]),
+            {"login": False},
+        )
+    warned = [record.getMessage() for record in caplog.records if record.name == "bast.auth"]
+    assert len(warned) == 1 and "LOGIN_LOCKOUT_ATTEMPTS" in warned[0]
+
+
+def test_user_only_sign_up_still_requires_email_verification() -> None:
+    # REGISTER_ORGANIZATION=off serves RegisterWithoutOrganizations under `register`: still a sign-up (17tnw2bv5tj).
+    with pytest.raises(ConfigurationError, match="EMAIL_VERIFICATION is 'off'.*guards register"):
+        _start(
+            _settings(**{**ON, "email_verification": "off"}, register_organization="off"),
+            features=(*FEATURES, "organizations"),
+        )
+
+
+def test_a_plain_subclass_of_login_counts_as_login_served() -> None:
+    # Not an override: an action of its own name that runs Bast's login, password check and tokens included.
+    class StaffLogin(Login):
+        """Bast's login, for staff."""
+
+        name = "staff_login"
+        path = "/staff/login"
+
+    _own_login()
+    with pytest.raises(ConfigurationError) as raised:
+        _start_with(
+            _settings(**{**ON, "login_lockout_attempts": 0, "session_max_age": None}),
+            {**PASSWORD_ACTIONS_OFF, "register": False},
+        )
+    message = str(raised.value)
+    assert "LOGIN_LOCKOUT_ATTEMPTS is 0" in message and "guards login" in message
+    assert "SESSION_MAX_AGE is unset" in message
+    del StaffLogin
+
+
+def test_a_plain_subclass_of_register_counts_as_register_served() -> None:
+    class SignUp(RegisterWithoutOrganizations):
+        """Bast's sign-up, under another name."""
+
+        name = "sign_up"
+        path = "/sign-up"
+        graphql_name = "signUp"
+
+    with pytest.raises(ConfigurationError, match="EMAIL_VERIFICATION is 'off'.*guards register"):
+        _start_with(_settings(**{**ON, "email_verification": "off"}), {"register": False})
+    del SignUp

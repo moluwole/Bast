@@ -34,7 +34,8 @@ Three protections are off by default, and each one fails open: with `EMAIL_VERIF
 with no verification date, which counts as verified for good, even after verification is turned on later;
 with `LOGIN_LOCKOUT_ATTEMPTS=0` nothing stops password guessing per account; with `SESSION_MAX_AGE` unset a
 client that keeps refreshing stays signed in forever. So, outside the local and test environments, an app with
-`auth` refuses to start (a `ConfigurationError` that names every setting left off) until each one is on:
+`auth` refuses to start (a `ConfigurationError` that names every setting left off, and what each one guards)
+until each one that guards something the app serves is on:
 
 ```sh
 EMAIL_VERIFICATION=required   # or optional; needs the mail feature
@@ -42,13 +43,31 @@ LOGIN_LOCKOUT_ATTEMPTS=10     # needs the rate_limits feature
 SESSION_MAX_AGE=2592000       # 30 days
 ```
 
+Each protection is required only while Bast serves something it guards:
+
+| Protection | Required while the app serves |
+|---|---|
+| `EMAIL_VERIFICATION` | `register` |
+| `LOGIN_LOCKOUT_ATTEMPTS` | anything of Bast's that checks a password: `login`, `change_password`, `change_email`, `accept_invitation`, or the [views](views.md) sign-in form |
+| `SESSION_MAX_AGE` | `refresh`, with `login` or `register` (the token sign-ins it keeps alive) |
+
+So an app that signs people in another way and switches those actions off ([`auth_actions`](#turning-built-in-actions-off),
+`organization_actions`) needs none of them: say one with its own `login` for an identity provider and accounts an
+admin creates, `auth_actions={"login": False, "register": False, "change_password": False, "change_email": False}`.
+An action whose class is or inherits a built-in (an override with `override=True`, or a plain subclass under a name
+of its own) runs Bast's code, so it counts as that built-in served. An action of the app's own under a built-in's
+name, with Bast's switched off, is not Bast's: if it checks a password, its protections are
+the app's to keep (call `check_password`, which counts against the lockout, and keep `LOGIN_LOCKOUT_ATTEMPTS`
+on). A protection that guards nothing the app serves is neither required nor logged.
+
 `APP_ENV` says where the app runs. Only `local` and `test` skip the check; anything else (`production`,
 `staging`, ...) is held to it, and **unset it is `production`**, so a deployment that never set it is checked.
 `panther new` writes `APP_ENV=local` into the project's `.env` (not into `.env.example`), and the
 [testing plugin](../testing/index.md) builds its settings with `APP_ENV=test`. Do not deploy with either.
 
 To leave a protection off on purpose, name its setting in `AUTH_PROTECTIONS_OFF` (comma-separated). An unknown
-name is refused, and start-up logs a warning (logger `bast.auth`) for each protection that is off this way:
+name is refused, and start-up logs a warning (logger `bast.auth`) for each protection that is off this way and
+guards something the app serves:
 
 ```sh
 AUTH_PROTECTIONS_OFF=EMAIL_VERIFICATION   # say an admin creates every account and vouches for its address
@@ -990,7 +1009,8 @@ Also:
   an unknown address, so timing does not tell whether an account exists.
 - **Refresh-token theft is detected**: presenting a rotated token again signs the user out everywhere.
 - **Outside local and test, the sign-in protections are on or named.** Start-up refuses an `auth` app with email
-  verification off, no lockout or no sign-in cap unless `AUTH_PROTECTIONS_OFF` names it
+  verification off, no lockout or no sign-in cap, while it serves what that protection guards, unless
+  `AUTH_PROTECTIONS_OFF` names it
   ([the sign-in protections](#in-production-the-sign-in-protections)). `APP_ENV=local` or `test` skips the check,
   so never deploy either.
 - **No CAPTCHA, and no lockout unless you turn it on.** Turn on the [`rate_limits`](rate-limiting.md) feature to limit login,
@@ -1111,7 +1131,7 @@ The cookie sign-in has a "Keep me signed in" box; see [Cookie sign-in](sign-in.m
 | `401 unauthenticated`: `Invalid or expired refresh token` | refresh | the token was used, logged out, expired, from before a sign-out, or the sign-in reached `SESSION_MAX_AGE` (`REMEMBER_SESSION_MAX_AGE`); sign in again |
 | `429 login_locked`: `Too many sign-in attempts; try again later` | login, cookie sign-in, change password, change email, accept invitation | [the lockout](#lockout): wait `Retry-After` seconds, or reset the password |
 | `LOGIN_LOCKOUT_ATTEMPTS needs the 'rate_limits' feature, ...` | start-up | add `rate_limits`, or set `LOGIN_LOCKOUT_ATTEMPTS=0` |
-| `APP_ENV is 'production' and the 'auth' feature is on, but sign-in protections are off: ...` | start-up | turn on each setting it names ([the sign-in protections](#in-production-the-sign-in-protections)), or name it in `AUTH_PROTECTIONS_OFF`; on a developer's machine set `APP_ENV=local` |
+| `APP_ENV is 'production' and the 'auth' feature is on, but sign-in protections are off: ...` | start-up | turn on each setting it names ([the sign-in protections](#in-production-the-sign-in-protections)), switch off the actions it says the setting guards, or name it in `AUTH_PROTECTIONS_OFF`; on a developer's machine set `APP_ENV=local` |
 | `AUTH_PROTECTIONS_OFF names X, which is not a sign-in protection; ...` | start-up | use `EMAIL_VERIFICATION`, `LOGIN_LOCKOUT_ATTEMPTS` or `SESSION_MAX_AGE`, spelled as shown |
 | `credential_steps needs the 'auth' feature: ...`, `... needs at least one step ...`, `... needs an async def authenticate(self, headers) method`, `credential_steps takes an instance of each step ...`, `BUILTIN_CREDENTIALS may appear only once ...`, `BUILTIN_CREDENTIALS must be last ...` | start-up | fix `Bast(credential_steps=...)` ([your own credentials](#your-own-credentials)) |
 | `401 unauthenticated`: `Invalid credentials` | any door | with `credential_steps`, no step recognised the `Authorization` or `X-API-Key` header (Bast's own tokens are off unless `BUILTIN_CREDENTIALS` is listed) |

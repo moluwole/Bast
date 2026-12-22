@@ -160,7 +160,8 @@ class Settings(BaseSettings):
     """The sign-in protections the app leaves off on purpose outside `APP_ENV=local` and `test`
     (`AUTH_PROTECTIONS_OFF`, comma-separated): any of `EMAIL_VERIFICATION`, `LOGIN_LOCKOUT_ATTEMPTS`,
     `SESSION_MAX_AGE`. With the `auth` feature, start-up refuses an app whose email verification is `off`, whose
-    lockout is 0 or whose sign-in cap is unset, unless this names the setting; each one left off is logged."""
+    lockout is 0 or whose sign-in cap is unset, while it serves an action that protection guards
+    (`bast.auth.protections`), unless this names the setting; each one left off that guards one is logged."""
     debug: bool = False
     log_exception_messages: bool = False
     """Whether a log line Bast's formatters write for an exception holds the exception's message

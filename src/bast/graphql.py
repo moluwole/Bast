@@ -44,7 +44,8 @@ Enums: an `Enum` of strings (`_string_enum`: a `StrEnum`, a `str` mixin, a plain
 arguments, input fields or results is a GraphQL enum named after the class (or `bast.graphql_name`), one per class
 (`_Builder.enum_type`). Its values are the members' names, each standing for the member's value: an argument reaches
 the input model as the value (`plain`), as over REST; a result is shown by its value. A value the client sends that
-is no member is `bad_request`, "Argument 'role': not one of Role's values" (or the variable), never the value; a
+is no member is `bad_request`, "Argument 'role': not one of Role's values" (or the variable, and the field path inside
+it), never the value; a
 result that is none fails its field as "The value of Query.myRole does not fit Role" (`_BastEnumType`). An `IntEnum`,
 or any enum with a value that is not a string, stays `JSON`; model fields cannot be enums.
 
@@ -52,7 +53,7 @@ Numbers: `Decimal` is sent as a decimal string, never with an exponent (`format(
 string or an integer; a float, as a literal or a variable, is refused. `BigInt` is sent as a string of base-10
 digits and takes one or an integer, within 64 bits. `Int` stays graphql-core's 32-bit scalar. A value one of them
 refuses is `bad_request` with the rule after the argument or variable it came in ("Argument 'total': a Decimal is a
-decimal string or an integer"), never the value (`_refusal_message`). A result `Int` or `BigInt` cannot hold fails
+decimal string or an integer"), never the value (`_value_message`). A result `Int` or `BigInt` cannot hold fails
 its field as `internal_error`, "The value of <Type.field> does not fit Int" (or `BigInt`), logged as a warning with the
 coordinate only (`_Schema.process_errors`). When the app serves this door, each model field declared plain `int`
 logs a warning once per process (`_warn_plain_int`): keys, hidden fields, `BigInt` and `Int32` are left out.
@@ -97,7 +98,13 @@ Errors: a `BastError` becomes a GraphQL error with its message and `extensions.c
 `extensions.details` for `validation_error`); errors in the request itself (syntax, unknown
 fields, bad variables, and so a value the schema refuses: a wrong scalar, an unknown or missing
 non-null input field) get code `bad_request`; anything else is logged on the `bast.graphql`
-logger and shown only as "Internal server error" with code `internal_error`.
+logger and shown only as "Internal server error" with code `internal_error`. A value the schema refuses is never
+repeated (17tnw2bu3tv): its message is `<where>[ at <path>]: <rule>`, the variable or argument it came in, the field
+path inside it (`items.0.qty`, as REST's `details`) and the rule ("Variable '$flag': a Boolean is true or false"),
+built from document and schema names only and never from graphql-core's text, which quotes the value (a variable's in
+`_Schema._value_errors`, a literal's or a variable default's in `_ValuesOfCorrectType`; an unrecognised refusal is
+"not a valid value"). A key the input does not take is named only when `bast.errors.shown_name` allows it. A syntax
+error stops before the first string, number or character it would quote (`_syntax_message`).
 
 Uploads: an action's `Upload` parameter (see `bast.uploads`) is an argument of the `Upload` scalar
 (`Upload!`, `Upload` for `Upload | None`, `[Upload!]!` for `list[Upload]`). The scalar is in the
@@ -136,7 +143,7 @@ import inspect
 import logging
 import re
 import types
-from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -167,12 +174,15 @@ import strawberry
 from cross_web import HTTPException as StrawberryHTTPException
 from graphql import (
     BREAK,
+    ArgumentNode,
     FieldNode,
     FragmentSpreadNode,
     GraphQLError,
+    GraphQLInputObjectType,
     InlineFragmentNode,
     IntValueNode,
     Node,
+    ObjectFieldNode,
     OperationDefinitionNode,
     SelectionSetNode,
     StringValueNode,
@@ -184,7 +194,12 @@ from graphql import (
     Visitor,
     visit,
 )
+from graphql import SKIP, ValueNode, VisitorAction
+# graphql-core's signature names `GraphQLList[Unknown]` (its type parameter is not public), hence the ignore:
+from graphql.utilities.validate_input_value import validate_input_literal  # pyright: ignore[reportUnknownVariableType]
+from graphql.validation import ValuesOfCorrectTypeRule
 from cross_web import AsyncHTTPRequestAdapter
+
 from pydantic_core import PydanticSerializationError
 from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -223,7 +238,7 @@ from bast.doors import (
     served,
     switch_hint,
 )
-from bast.errors import BastError, Busy, ConfigurationError, InvalidInput, TooLarge, public_code
+from bast.errors import BastError, Busy, ConfigurationError, InvalidInput, TooLarge, public_code, shown_name
 from bast.hooks import Caller, get_hooks
 from bast.json_depth import too_deep, too_deep_message
 from bast.types import BIGINT_MAX, BIGINT_MIN, INT32_MAX, INT32_MIN, ApiMarker, api_marker, bigint_text, parse_bigint
@@ -340,7 +355,7 @@ def _serialize_upload(value: object) -> NoReturn:
 
 class ScalarRefused(ValueError):
     """A value one of Bast's scalars refuses: the scalar's name and the rule it broke. Neither holds the value sent.
-    The client is told the rule with the argument or variable it came in (`_refusal_message`)."""
+    The client is told the rule with the argument or variable it came in (`_value_message`)."""
 
     def __init__(self, scalar: str, reason: str) -> None:
         super().__init__(reason)
@@ -1347,31 +1362,236 @@ def _input_holding(node: Node) -> str | None:
     return None
 
 
-def _refusal_message(error: GraphQLError) -> str | None:
-    """The message for a value one of Bast's scalars (`ScalarRefused`) or graphql-core's `Int` (`_int_refused`)
-    refused, else None: the rule, after the argument or variable the value came in, never graphql-core's
-    `found: <value>`. A value inside an input object or a list names the argument or variable holding it; a list or
-    object literal sent for an `Int` names none, as graphql-core refuses a copy of it with no location. graphql-core keeps the refusal as `original_error`: a
-    literal's error is on its value node (its argument read from the tokens before it), a variable's wraps the one
-    about its value and is on the variable's definition."""
+_NAME_PATTERN: Final = r"[_A-Za-z][_0-9A-Za-z]*"
+_TYPE_PATTERN: Final = r"[\[\]!_0-9A-Za-z]+"
+_LOOSE_INVALID: Final = re.compile(
+    rf"(?P<where>Variable (?P<q>['\"])\${_NAME_PATTERN}(?P=q)|Argument (?P<a>['\"]){_NAME_PATTERN}(?P=a))\W.*\binvalid\b",
+    re.IGNORECASE | re.DOTALL,
+)
+"""A refusal of a variable's or an argument's value in words `_HAS_INVALID` does not know: answered "not a valid
+value", so a graphql-core rewording never lets its text (and the value in it) through."""
+
+_HAS_INVALID: Final = re.compile(
+    rf"(?P<where>Variable '\${_NAME_PATTERN}'(?: defined by fragment '{_NAME_PATTERN}')?|Argument '{_NAME_PATTERN}')"
+    rf" has invalid (?:default )?value(?: at (?P<path>(?:\.{_NAME_PATTERN}|\[\d+\])+))?: "
+)
+"""graphql-core's prefix for a variable's (or, at execution, an argument's) value it refused: where the value came, and
+the path inside it, which holds only the schema's field names and list indexes (`execution.values`). The rest of the
+message is the refusal, read by `_value_rule` and never passed on."""
+_PATH_PART: Final = re.compile(rf"\.({_NAME_PATTERN})|\[(\d+)\]")
+
+_BUILTIN_RULES: Final = {
+    "Boolean": "a Boolean is true or false",
+    "String": "a String is a string",
+    "Float": "a Float is a number",
+    "ID": "an ID is a string or an integer",
+}
+"""The rule of each of graphql-core's own scalars but `Int` (`_INT_RULE`), whose refusals begin "<name> cannot
+represent" and then repeat the value."""
+_BUILTIN_REFUSED: Final = re.compile(r"(Boolean|String|Float|ID) cannot represent ")
+_NOT_AN_OBJECT: Final = re.compile(rf"Expected value of type '({_NAME_PATTERN})' to be an object,")
+_REQUIRED_FIELD: Final = re.compile(
+    rf"Expected value of type '({_NAME_PATTERN})' to include required field '({_NAME_PATTERN})',"
+)
+_UNKNOWN_FIELD: Final = re.compile(rf"Expected value of type '({_NAME_PATTERN})' not to include unknown field ")
+_NOT_NULL: Final = re.compile(rf"Expected value of non-null type '{_TYPE_PATTERN}' not to be None\.")
+_NOT_PROVIDED: Final = re.compile(rf"Expected a value of non-null type '{_TYPE_PATTERN}' to be provided\.")
+_ONE_OF: Final = re.compile(
+    rf"Within OneOf Input Object type '{_NAME_PATTERN}', exactly one field must be specified, and the value for that"
+    r" field must be non-null\."
+)
+_NOT_VALID: Final = re.compile(rf"Expected value of type '({_TYPE_PATTERN})'[,.]")
+"""graphql-core's wordings `_value_rule` reads (`utilities.validate_input_value`; a test calling graphql-core pins
+each): only a type name, a schema field name, or a whole fixed message is taken from them."""
+
+
+def _article(name: str) -> str:
+    return f"an {name}" if name[:1] in "AEIOU" else f"a {name}"
+
+
+def _innermost(error: GraphQLError) -> BaseException | None:
+    """The first exception under `error`'s chain of `GraphQLError`s, if any."""
+    cause: BaseException | None = error.original_error
+    while isinstance(cause, GraphQLError):
+        cause = cause.original_error
+    return cause
+
+
+def _value_rule(refusal: GraphQLError, key: str | None) -> str | None:
+    """The rule a value broke, from graphql-core's refusal of it (the inner error of a variable's, or a literal's own
+    error), or None when `refusal` is not about a value. `key` is the unknown field to name, when it may be named
+    (`shown_name`). Nothing of graphql-core's text is kept but a type or schema field name: an unrecognised refusal is
+    "not a valid value"."""
+    message = refusal.message
+    if isinstance(cause := _innermost(refusal), ScalarRefused):
+        return cause.reason
+    if _int_refused(refusal):
+        return _INT_RULE
+    if (builtin := _BUILTIN_REFUSED.match(message)) is not None:
+        return _BUILTIN_RULES[builtin[1]]
+    if (found := _NOT_AN_OBJECT.match(message)) is not None:
+        return f"{_article(found[1])} is an object"
+    if (found := _REQUIRED_FIELD.match(message)) is not None:
+        return f"{found[1]} needs the field '{found[2]}'"
+    if (found := _UNKNOWN_FIELD.match(message)) is not None:
+        return f"{found[1]} has no such field" if key is None else f"{found[1]} has no field '{key}'"
+    if _NOT_NULL.match(message) is not None:
+        return "must not be null"
+    if _NOT_PROVIDED.match(message) is not None:
+        return "a value is required"
+    if _ONE_OF.fullmatch(message) is not None:
+        return message
+    if (found := _NOT_VALID.match(message)) is not None:
+        return f"not a valid {found[1]}"
+    return None
+
+
+def _unknown_field(refusal: GraphQLError) -> str | None:
+    """The input type `refusal` says has no such field, when it is that refusal."""
+    found = _UNKNOWN_FIELD.match(refusal.message)
+    return None if found is None else found[1]
+
+
+def _placed(where: str | None, path: "Sequence[str | int]", rule: str) -> str:
+    """`<where>[ at <path>]: <rule>`, the path as REST spells it (`items.0.qty`); the rule alone, capitalised, when
+    where the value came is not known."""
+    if where is None:
+        return rule[:1].upper() + rule[1:]
+    return f"{where} at {'.'.join(str(part) for part in path)}: {rule}" if path else f"{where}: {rule}"
+
+
+def _value_message(
+    error: GraphQLError, *, unknown_key: "Callable[[str, list[str], str], str | None] | None" = None
+) -> str | None:
+    """Bast's message for a value the client sent that GraphQL refused, else None: where it came, the input field path
+    inside it and the rule it broke, never the value (`_value_rule`). A variable's refusal is graphql-core's
+    `_HAS_INVALID` prefix around the inner refusal. A literal's (or a variable default's) is reported by
+    `_ValuesOfCorrectType` already; one met here (an unexpected path) is the refusal itself on its value node, its
+    argument or variable read from the tokens before it (`_input_holding`). `unknown_key(where, path, type)` gives
+    an unknown field's key when it may be named; without it, none is."""
     if error.path is not None:  # a result's, or a resolver's: not a value the client sent
         return None
-    refusal: BaseException | None = error.original_error
-    while isinstance(refusal, GraphQLError):
-        refusal = refusal.original_error
-    if isinstance(refusal, ScalarRefused):
-        reason = refusal.reason
-    elif _int_refused(error):
-        reason = _INT_RULE
-    else:
-        return None
+    if (prefix := _HAS_INVALID.match(error.message)) is not None:
+        refusal = error.original_error if isinstance(error.original_error, GraphQLError) else error
+        if refusal is error:  # graphql-core always chains the inner refusal: without it nothing is read
+            return _placed(prefix["where"], [], "not a valid value")
+        path = [name or index for name, index in _PATH_PART.findall(prefix["path"] or "")]  # an index stays digits
+        type_name = _unknown_field(refusal)
+        key = None if type_name is None or unknown_key is None else unknown_key(prefix["where"], path, type_name)
+        return _placed(prefix["where"], path, _value_rule(refusal, key) or "not a valid value")
+    if (loose := _LOOSE_INVALID.match(error.message)) is not None:  # graphql-core reworded its prefix: fail closed
+        return _placed(loose["where"].replace("\"", "'"), [], "not a valid value")
+    rule_key: str | None = None
     node = error.nodes[0] if error.nodes else None
+    if isinstance(node, ObjectFieldNode) and _unknown_field(error) is not None:
+        rule_key = node.name.value if shown_name(node.name.value) else None
+    rule = _value_rule(error, rule_key)
+    if rule is None:
+        return None
     if isinstance(node, VariableDefinitionNode):
-        return f"Variable '${node.variable.name.value}': {reason}"
-    holder = None if node is None else _input_holding(node)
-    if holder is not None:
-        return f"{holder}: {reason}"
-    return reason[:1].upper() + reason[1:]
+        return _placed(f"Variable '${node.variable.name.value}'", [], rule)
+    return _placed(None if node is None else _input_holding(node), [], rule)
+
+
+def _unknown_key(
+    schema: Any, variables: object, name: str, path: "Sequence[str]", type_name: str, index: int
+) -> str | None:
+    """The `index`-th key of the object at `path` in variable `name` that input type `type_name` has no field for (in
+    the order graphql-core refuses them), when it may be named (`shown_name`), else None. A part of `path` that is
+    digits is a list index (a GraphQL name never starts with one)."""
+    here: object = cast("dict[object, object]", variables).get(name) if isinstance(variables, dict) else None
+    for part in path:
+        if isinstance(here, dict) and not part.isdigit():
+            here = cast("dict[object, object]", here).get(part)
+        elif isinstance(here, list) and part.isdigit():
+            here = next((item for at, item in enumerate(cast("list[object]", here)) if str(at) == part), None)
+        else:
+            return None
+    target = schema.get_type(type_name)
+    if not isinstance(here, dict) or not isinstance(target, GraphQLInputObjectType):
+        return None
+    unknown = [key for key in cast("dict[object, object]", here) if key not in target.fields]
+    key = unknown[index] if index < len(unknown) else None
+    return key if isinstance(key, str) and shown_name(key) else None
+
+
+class _ValuesOfCorrectType(ValuesOfCorrectTypeRule):
+    """graphql-core's rule for a literal's (or a variable default's) type, in its place (`_ValueLiterals`): each
+    refusal is reported with Bast's message (where, the path inside the value, the rule; `_value_rule`), marked
+    `bad_request`, never graphql-core's text, which repeats the literal. graphql-core hands this rule the path inside
+    the value; a copy of an object or list literal it refuses has no location, so the value node is reported."""
+
+    _where: str | None = None
+
+    def enter_argument(self, node: ArgumentNode, *_args: Any) -> None:
+        self._where = f"Argument '{node.name.value}'"
+
+    def leave_argument(self, *_args: Any) -> None:
+        self._where = None
+
+    def enter_variable_definition(self, node: VariableDefinitionNode, *_args: Any) -> None:
+        self._where = f"Variable '${node.variable.name.value}'"
+
+    def leave_variable_definition(self, *_args: Any) -> None:
+        self._where = None
+
+    def is_valid_value_node(self, node: ValueNode, input_type: Any) -> VisitorAction:  # graphql-core's GraphQLInputType
+        if input_type:
+            where = self._where
+
+            def on_error(error: GraphQLError, path: list[str | int]) -> None:
+                target = error.nodes[0] if error.nodes else None
+                key = None
+                if isinstance(target, ObjectFieldNode) and _unknown_field(error) is not None:
+                    key = target.name.value if shown_name(target.name.value) else None
+                rule = _value_rule(error, key) or "not a valid value"
+                nodes = error.nodes if target is not None and target.loc is not None else [node]
+                self.report_error(
+                    GraphQLError(_placed(where, path, rule), nodes, extensions={"code": public_code("bad_request")})
+                )
+
+            validate_input_literal(node, input_type, on_error, None, None, self.context.hide_suggestions)
+        return SKIP
+
+
+class _ValueLiterals(SchemaExtension):
+    """Puts `_ValuesOfCorrectType` in place of graphql-core's `ValuesOfCorrectTypeRule` in the rules the request is
+    validated with (`bast._graphql_shape.ShapeLimiter` runs them)."""
+
+    def on_operation(self) -> Iterator[None]:
+        context = self.execution_context
+        context.validation_rules = tuple(
+            _ValuesOfCorrectType if rule is ValuesOfCorrectTypeRule else rule for rule in context.validation_rules
+        )
+        yield
+
+
+_SYNTAX_ERROR: Final = "Syntax Error: "
+_QUOTED: Final = re.compile(r"""['"]|U\+[0-9A-Fa-f]""")
+_DANGLING: Final = re.compile(r"(?:[\s:,(]|\bbut got|\bfound)+$")
+_PUNCTUATOR: Final = re.compile(r"'(?:\.\.\.|[!$&():=@\[\]{|}])'")
+"""A quoted punctuator graphql-core names (`Expected ':'`): the document's syntax, never a value, so kept."""
+
+_NAMES_A_PUNCTUATOR: Final = re.compile(r"(?:\bExpected|\bUnexpected|\bfound) $")
+"""What graphql-core writes just before a punctuator it quotes. A quote after a token kind (`found String '...'`) is
+a value, even one that starts like a punctuator, and is cut."""
+
+
+def _syntax_message(message: str) -> str:
+    """graphql-core's syntax error up to the first quote or code point it prints (a string, a number, an escape or a
+    character of the document; a quoted punctuator is kept), so none of the document's values is repeated: `Syntax Error: Expected Name, found
+    String.` The location still says where."""
+    at = 0
+    while (
+        (cut := _QUOTED.search(message, at)) is not None
+        and _NAMES_A_PUNCTUATOR.search(message, 0, cut.start()) is not None
+        and (punctuator := _PUNCTUATOR.match(message, cut.start())) is not None
+    ):
+        at = punctuator.end()
+    if cut is None:
+        return message
+    kept = _DANGLING.sub("", message[: cut.start()]).removesuffix(".")
+    return f"{kept}."
 
 
 def _format_error(error: GraphQLError) -> dict[str, Any]:
@@ -1379,7 +1599,7 @@ def _format_error(error: GraphQLError) -> dict[str, Any]:
     code = (error.extensions or {}).get("code")
     if code is not None:
         return formatted
-    refused = _refusal_message(error)
+    refused = _value_message(error)
     if refused is not None:
         formatted["message"] = refused
         formatted["extensions"] = {"code": public_code("bad_request")}
@@ -1387,6 +1607,8 @@ def _format_error(error: GraphQLError) -> dict[str, Any]:
     if error.path is None:
         # The request itself is wrong (syntax, validation, variables): GraphQL's message is about
         # the query, never about the server.
+        if error.message.startswith(_SYNTAX_ERROR):
+            formatted["message"] = _syntax_message(error.message)
         formatted["extensions"] = {"code": public_code("bad_request")}
         return formatted
     formatted["message"] = _INTERNAL_MESSAGE
@@ -1502,12 +1724,39 @@ class _Schema(strawberry.Schema):
                     logger.warning("The value of %s does not fit %s", where, scalar)
                 else:
                     logger.warning("The value of %s does not fit %s (%d values)", where, scalar, count)
+        self._value_errors(errors, execution_context)
         named = {id(error) for error, _ in unfit}
         for error in errors:
             original = error.original_error
             if id(error) in named or error.path is None or original is None or isinstance(original, GraphQLError):
                 continue
             logger.error("Unhandled error at %s", ".".join(str(key) for key in error.path), exc_info=original)
+
+    def _value_errors(self, errors: list[GraphQLError], execution_context: ExecutionContext | None) -> None:
+        """Give each refusal of a value the client sent Bast's message (`_value_message`), before the errors are
+        answered on any door: where it came, the path inside it, the rule, and an unknown field's key only when the
+        raw variables show it and it may be named (`shown_name`). Marked `bad_request`, so `_format_error` passes them
+        on as they are."""
+        requested = [error for error in errors if error.path is None and not (error.extensions or {}).get("code")]
+        if not requested:
+            return
+        raw: object = None if execution_context is None else execution_context.variables
+        seen: dict[tuple[str, tuple[str, ...], str], int] = {}
+
+        def unknown_key(where: str, path: list[str], type_name: str) -> str | None:
+            if not where.startswith("Variable '$") or " defined by fragment " in where:
+                return None
+            at = (where, tuple(path), type_name)
+            index = seen.get(at, 0)
+            seen[at] = index + 1
+            return _unknown_key(self._schema, raw, where[len("Variable '$") : -1], path, type_name, index)
+
+        code = public_code("bad_request")
+        for error in requested:
+            message = _value_message(error, unknown_key=unknown_key)
+            if message is not None:
+                error.message = message
+                error.extensions = {"code": code}
 
     def _coordinates(self, errors: list[GraphQLError], execution_context: ExecutionContext | None) -> dict[int, str]:
         """`Type.field` of the field node each of `errors` is on, by the node's id: one walk of the document with
@@ -2742,6 +2991,7 @@ def build_schema(
             lambda: _OneOperation(),  # before the operation is picked: a document of several must name one
             lambda: QueryDepthLimiter(max_depth=max_depth),
             lambda: AddValidationRules([root_limit]),
+            lambda: _ValueLiterals(),  # a literal's refusal never repeats it
         ],
         execution_context_class=executor,
     )

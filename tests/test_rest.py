@@ -294,6 +294,11 @@ async def test_error_format_unauthenticated_and_validation(client: httpx.AsyncCl
     repeated = await client.get("/api/customers?name=a&name=b", headers=auth)
     assert repeated.status_code == 422
     assert repeated.json()["error"]["details"] == {"name": [{"code": "sent_more_than_once", "message": "Sent more than once"}]}
+    secret = await client.get("/api/customers?owner%40tenant.example=a&owner%40tenant.example=b", headers=auth)
+    assert secret.status_code == 422  # a key the caller chose is named only when it is a name (17tnw2bu3tv)
+    assert "owner@tenant.example" not in secret.text
+    assert secret.json()["error"]["message"] == "A query parameter was sent more than once"
+    assert secret.json()["error"]["details"] == {"__root__": [{"code": "sent_more_than_once", "message": "Sent more than once"}]}
     unknown_param = await client.get("/api/customers", params={"colour": "red"}, headers=auth)
     assert unknown_param.status_code == 422
     bad_page = await client.get("/api/customers", params={"first": "many"}, headers=auth)

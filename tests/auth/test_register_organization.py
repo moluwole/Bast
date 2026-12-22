@@ -12,6 +12,7 @@ from bast import Bast, Context, ExtraInput, Settings
 from bast._context import context, system
 from bast.auth import User
 from bast.auth.actions import Register, RegisterWithoutOrganizations
+from bast.errors import ConfigurationError
 from bast.organizations import Membership, Organization
 from tests.auth.test_auth_actions_switch import FEATURES, ORGANIZATIONS, _app, _mutations, _names, _running  # pyright: ignore[reportPrivateUsage]
 
@@ -90,6 +91,7 @@ async def test_off_signs_up_without_an_organization(settings: Settings, tmp_path
 
 class _Terms(ExtraInput):
     accept_terms: Literal[True]
+    referral_code: str | None = None
 
 
 @pytest.mark.parametrize("register_organization", ["required", "off"])
@@ -105,7 +107,8 @@ async def test_an_override_extra_on_every_door_through_the_test_client(
         Extra = _Terms
 
         async def new_account(self, ctx: Context, user: User, extra: ExtraInput) -> None:
-            seen.append(user.email)
+            assert isinstance(extra, _Terms)
+            seen.append(f"{user.email} {extra.referral_code}")
 
     configured = settings.model_copy(update={"register_organization": register_organization})
     app = _app(configured, tmp_path, features=ORGANIZATIONS)
@@ -118,21 +121,19 @@ async def test_an_override_extra_on_every_door_through_the_test_client(
         answered = await client.rest.post("/api/auth/register", json={**payload, "accept_terms": True})
         assert answered.status_code == 200, answered.text
         org = ', organizationName: "Beta"' if builtin is Register else ""
-        sign_up = f'email: "grace@example.com", password: "{PASSWORD}", name: "Grace"{org}, acceptTerms: true'
+        sign_up = f'email: "grace@example.com", password: "{PASSWORD}", name: "Grace"{org}, acceptTerms: true, referralCode: "R-1"'
         result = await client.graphql(f"mutation {{ register({sign_up}) }}")
         assert "errors" not in result, result
-    assert seen == ["ada@example.com", "grace@example.com"]
+    assert seen == ["ada@example.com None", "grace@example.com R-1"]
 
 
-async def test_register_run_directly_under_off_is_refused_by_name(
-    database: Any, settings: Settings, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from bast import run_action, settings as bast_settings
+async def test_register_run_directly_under_off_is_refused_by_name(database: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    from bast import run_action
     from bast._context import ANONYMOUS
     from bast.actions import spec_for
-    from bast.errors import ConfigurationError
+    from bast.hooks import get_hooks
 
-    monkeypatch.setattr(bast_settings, "_settings", settings.model_copy(update={"register_organization": "off"}))
+    monkeypatch.setattr(get_hooks(), "register_user_only", True)  # as an app built with REGISTER_ORGANIZATION=off
     with pytest.raises(ConfigurationError, match="^register is not served when REGISTER_ORGANIZATION is 'off'"):
         await run_action(
             spec_for(Register), {**SIGN_UP, "organization_name": "Acme"}, actor=ANONYMOUS, organization_id=None, via="internal"
@@ -140,3 +141,51 @@ async def test_register_run_directly_under_off_is_refused_by_name(
     # and the user-only one runs, with organizations on
     answered = await run_action(spec_for(RegisterWithoutOrganizations), SIGN_UP, actor=ANONYMOUS, organization_id=None, via="internal")
     assert "access_token" in answered
+
+
+async def test_the_app_decides_when_it_is_built_not_from_later_process_settings(
+    settings: Settings, tmp_path: Path, fresh_process: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bast import settings as bast_settings
+
+    user_only = _app(settings.model_copy(update={"register_organization": "off"}), tmp_path, features=ORGANIZATIONS)
+    # the process settings change after the app is built (Bast.__init__ made them the app's)
+    monkeypatch.setattr(bast_settings, "_settings", bast_settings.get_settings().model_copy(update={"register_organization": "required"}))
+    async with _running(user_only) as client:
+        answered = await client.rest.post("/api/auth/register", json=SIGN_UP)
+        assert answered.status_code == 200, answered.text
+        assert "organization_id" not in answered.json()
+
+
+@pytest.mark.parametrize(
+    ("register_organization", "builtin", "served"),
+    [("off", Register, "RegisterWithoutOrganizations"), ("required", RegisterWithoutOrganizations, "Register")],
+)
+def test_an_override_of_the_register_the_setting_does_not_serve_is_refused(
+    settings: Settings,
+    tmp_path: Path,
+    fresh_process: None,
+    register_organization: str,
+    builtin: type[Register] | type[RegisterWithoutOrganizations],
+    served: str,
+) -> None:
+    class MismatchedRegister(builtin, override=True):  # type: ignore[valid-type,misc]
+        """Sign up the app's way."""
+
+    configured = settings.model_copy(update={"register_organization": register_organization})
+    with pytest.raises(ConfigurationError) as raised:
+        _app(configured, tmp_path, features=ORGANIZATIONS)
+    message = str(raised.value)
+    assert "MismatchedRegister" in message and f"REGISTER_ORGANIZATION is {register_organization!r}" in message
+    assert f"override {served} instead" in message
+
+
+def test_a_mismatched_override_is_not_refused_when_register_is_switched_off(
+    settings: Settings, tmp_path: Path, fresh_process: None
+) -> None:
+    class UnusedRegister(Register, override=True):  # pyright: ignore[reportUnusedClass]
+        """Sign up the app's way."""
+
+    configured = settings.model_copy(update={"register_organization": "off"})
+    app = _app(configured, tmp_path, features=ORGANIZATIONS, auth_actions={"register": False})
+    assert [spec for spec in app.specs if spec.switch == "register"] == []

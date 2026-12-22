@@ -161,11 +161,17 @@ async def test_a_refusal_in_new_account_writes_nothing(database: Database) -> No
     await _nothing_written("owner@example.com")
 
 
+@pytest.mark.parametrize("verification", ["optional", "required"])
 @pytest.mark.parametrize(("email", "error"), [("late@example.com", InvalidInput), ("crash@example.com", RuntimeError)])
 async def test_any_exception_in_created_rolls_the_whole_sign_up_back(
-    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch, email: str, error: type[Exception]
+    database: Database,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    email: str,
+    error: type[Exception],
+    verification: str,
 ) -> None:
-    _use(settings, monkeypatch, email_verification="optional")
+    _use(settings, monkeypatch, email_verification=verification)
     cls = _register_override()
 
     with pytest.raises(error):
@@ -201,9 +207,11 @@ async def test_without_an_override_no_hook_runs_and_the_audit_is_unchanged(datab
 
 
 @pytest.fixture
-def user_only(settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`REGISTER_ORGANIZATION=off`: the user-only register is served with organizations on."""
-    _use(settings, monkeypatch, register_organization="off")
+def user_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """As an app built with `REGISTER_ORGANIZATION=off`: the user-only register is served with organizations on."""
+    from bast.hooks import get_hooks
+
+    monkeypatch.setattr(get_hooks(), "register_user_only", True)
 
 
 async def test_user_only_register_hooks_get_no_organization(database: Database, user_only: None) -> None:
@@ -227,3 +235,17 @@ async def test_a_refusal_in_user_only_created_rolls_the_account_back(database: D
         await _register(cls, email="late@example.com", accept_terms=True)
 
     await _nothing_written("late@example.com")
+
+
+def test_an_extra_field_cannot_take_organization_name() -> None:
+    from bast.errors import ConfigurationError
+
+    class Clash(ExtraInput):
+        organization_name: str
+
+    with pytest.raises(ConfigurationError, match="organization_name"):
+
+        class ClashingRegister(Register, override=True):  # pyright: ignore[reportUnusedClass]
+            """Sign up."""
+
+            Extra = Clash

@@ -274,6 +274,9 @@ class Bast:
     organization_actions_off: frozenset[str]
     """Bast's built-in organization actions this app turns off (`bast.auth.switch.ORGANIZATION_ACTIONS` names):
     `Bast(organization_actions=...)`, else `organization_actions` in `config/app.py`, else none. Like `auth_actions_off`."""
+    register_user_only: bool
+    """`REGISTER_ORGANIZATION=off` with `organizations` on: `register` is the user-only `RegisterWithoutOrganizations`
+    (decided when the app is built; the pipeline reads it from the app's hooks, never the process settings)."""
     served_doors: frozenset[str]
     """Every door this app serves (`bast.middleware.DOORS`, the names `Middleware(doors=...)` takes): its action doors,
     `health` always, and `mcp`, `storage` and `realtime` with their features."""
@@ -381,10 +384,17 @@ class Bast:
 
             self.auth_actions_off = checked_auth_actions(switch, switch_where)
             self.organization_actions_off = checked_organization_actions(org_switch, org_switch_where)
+            self.register_user_only = (
+                "organizations" in self.features and self.settings.register_organization == "off"
+            )
             runnable = chosen_specs(
-                actions.candidates(), self.features, self.auth_actions_off | self.organization_actions_off
+                actions.candidates(),
+                self.features,
+                self.auth_actions_off | self.organization_actions_off,
+                register_user_only=self.register_user_only,
             )
         else:  # no built-in auth action runs, so an app action that took one's name is simply the app's
+            self.register_user_only = False
             self.auth_actions_off = frozenset()
             self.organization_actions_off = frozenset()
             runnable = [spec for spec in actions.candidates() if runs_with(spec, self.features)]
@@ -403,7 +413,7 @@ class Bast:
             ensure_input_complete(spec)
             renderer_of(spec)  # a return type Pydantic cannot serialize: refused now, naming the action
         policies.ensure_registered(spec.policy for spec in runnable)
-        self.specs = served(runnable, self.features)
+        self.specs = served(runnable)  # `runnable` is chosen for the features (and `REGISTER_ORGANIZATION`) already
         if self.auth_actions_off or self.organization_actions_off:  # only with `auth`
             from bast.auth.credentials import BUILTIN_CREDENTIALS
             from bast.auth.switch import check_switched_off
@@ -433,6 +443,7 @@ class Bast:
 
         self._hooks = install_modules(self.features, self)
         self._hooks.membership_check = self.membership_check
+        self._hooks.register_user_only = self.register_user_only
         self._hooks.password_policy = self.password_policy
         self._hooks.client_addresses = ClientAddresses.from_settings(self.settings)
         if csrf is not None:

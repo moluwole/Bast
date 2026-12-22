@@ -682,19 +682,14 @@ def _feature_names(cls: type[Action], attribute: str) -> tuple[str, ...]:
     return cast(tuple[str, ...], names)
 
 
-def runs_with(spec: ActionSpec, features: frozenset[str]) -> bool:
-    """Whether an app with `features` serves `spec`: its `requires` are on and its `excluded_by` are off. The two
-    `register` built-ins (and their overrides) are matched as if `organizations` were off when
-    `REGISTER_ORGANIZATION=off`: sign-up then serves the user-only one."""
-    features = _register_features(spec, features)
+def runs_with(spec: ActionSpec, features: frozenset[str], *, register_user_only: bool = False) -> bool:
+    """Whether an app with `features` serves `spec`: its `requires` are on and its `excluded_by` are off. With
+    `register_user_only` (the app's `REGISTER_ORGANIZATION=off`, decided when it is built: `Hooks.register_user_only`)
+    the two `register` built-ins and their overrides are matched as if `organizations` were off, so sign-up serves
+    the user-only one."""
+    if register_user_only and spec.switch == "register":
+        features = features - {"organizations"}
     return set(spec.requires) <= features and not set(spec.excluded_by) & features
-
-
-def _register_features(spec: ActionSpec, features: frozenset[str]) -> frozenset[str]:
-    """`features` as `spec` is matched against: without `organizations` for a `register` built-in under
-    `REGISTER_ORGANIZATION=off`."""
-    if spec.switch != "register" or "organizations" not in features:
-        return features
     from bast.settings import get_settings
 
     if get_settings().register_organization == "off":

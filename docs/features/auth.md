@@ -590,6 +590,8 @@ from bast import Context, ExtraInput
 from bast.auth import Register, User
 from bast.organizations import Membership, Organization
 
+from myapp.models import RolePermission  # a tenant model of your own
+
 
 class ShopRegister(Register, override=True):
     """Sign up, accepting the terms, and open a new shop."""
@@ -599,7 +601,7 @@ class ShopRegister(Register, override=True):
         referral: str | None = None
 
     async def new_account(self, ctx: Context, user: User, extra: ExtraInput) -> None:
-        user.terms_accepted_at = datetime.now(UTC)  # an extension field: saved with the account
+        user.terms_accepted_at = datetime.now(UTC)  # an extension field (see below): saved with the account
 
     async def created(
         self,
@@ -623,7 +625,9 @@ sign-up back: the account, the organization, the membership and every row the ho
 (`InvalidInput`, `PolicyDenied`, `NotFound`, `Busy`) is answered as itself; any other exception is an internal
 error. The verification mail is only queued inside the action and handed over when it commits,
 so a rolled-back sign-up mails nothing. A hook can add refusals and writes; it cannot remove Bast's checks, which run
-before it.
+before it. So `new_account` must not change `user.email` or `user.password_hash`: Bast checked the address and the
+password before the hook ran. Fields of your own on `users` are declared with `model_extensions` ([Your own fields
+on users](#your-own-fields-on-users)).
 
 **`scoped`.** `Register` is public and runs in no organization. `created` gets a child context in the new
 organization, acting as the new user with the owner role, sharing the action's transaction: a tenant row saved
@@ -667,7 +671,10 @@ REGISTER_ORGANIZATION=off
 The new user belongs to no organization until one is made for them: accepting an [invitation](organizations.md)
 adds them to one, or the app's own action creates one (Bast has no built-in action for that yet: ticket
 17tnw2bvm1a). To extend this sign-up, override `RegisterWithoutOrganizations` (see [Extending
-sign-up](#extending-sign-up)). Without `organizations` the setting has no effect: sign-up is user-only already.
+sign-up](#extending-sign-up)). With `organizations` on, an override of the class the setting does not serve (of
+`Register` under `off`, of `RegisterWithoutOrganizations` under `required`) is refused at start-up with a
+`ConfigurationError`, so its hooks and `Extra` are never dropped silently. The choice is made when the app is built,
+from the app's settings. Without `organizations` the setting has no effect: sign-up is user-only already.
 
 The setting takes `required` (the default) and `off`. A third value, where `organization_name` is optional and the
 organization is made only when it is given, is left out until an app needs it; adding it later changes nothing for

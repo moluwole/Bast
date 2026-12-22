@@ -71,9 +71,9 @@ type _Phase = Literal["load", "run"]
 logger = logging.getLogger(__name__)
 
 
-def _ensure_available(spec: ActionSpec, features: frozenset[str]) -> None:
+def _ensure_available(spec: ActionSpec, features: frozenset[str], *, register_user_only: bool = False) -> None:
     """Refuse an action the app does not serve (its `requires` off, or an `excluded_by` on), as the doors do."""
-    if runs_with(spec, features):
+    if runs_with(spec, features, register_user_only=register_user_only):
         return
     missing = [name for name in spec.requires if name not in features]
     if missing:
@@ -126,7 +126,7 @@ async def run_action(
     secret sat when it was queued, which the opened inputs no longer show (a `SecretStr` passed in a
     `dict[str, Any]` comes back a plain `str`)."""
     hooks = get_hooks()
-    _ensure_available(spec, hooks.features)
+    _ensure_available(spec, hooks.features, register_user_only=hooks.register_user_only)
     if (running := current_context_or_none()) is not None and running.parent is not None:
         raise ConfigurationError(
             f"{spec.name} cannot run inside a hook's child context (an override's `accepted`): write the rows directly"

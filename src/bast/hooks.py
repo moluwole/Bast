@@ -384,6 +384,8 @@ active membership, wherever one is resolved; only `True` lets the member act (se
 @dataclass
 class Hooks:
     features: frozenset[str] = frozenset()
+    register_user_only: bool = False
+    """`REGISTER_ORGANIZATION=off` with `organizations` on, as the app was built: `register` is the user-only one."""
     session: SessionProvider | None = None
     records: RecordLoader | None = None
     organization_claims: OrganizationClaims | None = None

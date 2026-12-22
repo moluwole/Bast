@@ -866,7 +866,7 @@ async def test_a_long_decimal_is_refused_as_a_dict_key_in_a_named_tuple_and_in_a
     assert (await client.call("decimal_shapes", sent(fits), via=via)).ok() in (1, 2)
     refused = await client.call("decimal_shapes", sent(long), via=via)
     _refused_naming_no_value(refused, via)
-    assert refused.details is not None and refused.details[0]["loc"][0] == where, refused.details
+    assert refused.details is not None and all(path.split(".")[0] == where for path in refused.details), refused.details
 
 
 @pytest.mark.parametrize("via", CLIENT_DOORS)

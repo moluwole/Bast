@@ -46,7 +46,7 @@ async def test_graphql_validation_error_has_rest_details(client: TestClient) -> 
     through_rest = await client.call("create_gizmo", {"name": "x" * 41})
     assert (through_graphql.error, through_graphql.status) == ("validation_error", 200)
     assert through_graphql.details == through_rest.details
-    assert isinstance(through_graphql.details, list) and through_graphql.details
+    assert isinstance(through_graphql.details, dict) and list(through_graphql.details) == ["name"]
 
 
 async def test_graphql_delete_gives_none(client: TestClient) -> None:

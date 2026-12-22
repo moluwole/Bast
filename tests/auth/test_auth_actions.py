@@ -117,13 +117,13 @@ async def test_register_slug_is_unique_and_email_is_unique(database: Database) -
 @pytest.mark.parametrize(
     ("constraint", "answer"),
     [
-        ("ck_users_email_lower", ("Invalid input", {"email": "Must be an email address"})),
-        (None, ("An account with this email already exists", {"email": "Already registered"})),
+        ("ck_users_email_lower", ("Invalid input", {"email": ["Must be an email address"]})),
+        (None, ("An account with this email already exists", {"email": ["Already registered"]})),
     ],
     ids=["check-named", "unnamed"],
 )
 async def test_register_refused_by_the_lower_case_check_is_not_taken(
-    database: Database, monkeypatch: pytest.MonkeyPatch, constraint: str | None, answer: tuple[str, dict[str, str]]
+    database: Database, monkeypatch: pytest.MonkeyPatch, constraint: str | None, answer: tuple[str, dict[str, list[str]]]
 ) -> None:
     """A refusal by `ck_users_email_lower` (the database's `lower()` folds a character Python's left) is not a
     taken address: a 422 on `email` with the address's own message. A driver that does not name the constraint
@@ -158,12 +158,12 @@ async def test_the_lower_case_check_s_real_refusal_is_answered_on_email(database
     dialect = database.engine.dialect.name
     if dialect in ("postgresql", "sqlite"):
         assert found.constraint == "ck_users_email_lower"
-        assert answer == ("Invalid input", {"email": "Must be an email address"})
+        assert answer == ("Invalid input", {"email": ["Must be an email address"]})
     elif dialect in ("mysql", "mariadb"):
         assert found.error == "OperationalError"
         assert answer == ("This User conflicts with existing data or is missing a required value", None)
     else:
-        assert answer == ("An account with this email already exists", {"email": "Already registered"})
+        assert answer == ("An account with this email already exists", {"email": ["Already registered"]})
 
 
 async def test_register_rejects_short_password_and_bad_email(database: Database) -> None:

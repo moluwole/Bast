@@ -117,7 +117,7 @@ async def test_reset_refuses_a_weak_password_and_leaves_the_token_unspent(databa
 async def test_reset_with_a_bad_token_answers_the_token_first(database: Database) -> None:
     with pytest.raises(InvalidInput) as refused:
         await run(ResetPassword, {"token": "bogus", "password": "short"})
-    assert refused.value.details == {"token": "Invalid or expired"}
+    assert refused.value.details == {"token": ["Invalid or expired"]}
 
 
 async def test_change_password_checks_the_policy_before_the_current_password(database: Database) -> None:
@@ -178,7 +178,7 @@ async def test_reset_with_a_used_or_expired_token_answers_the_token_first(databa
         await reset.save()
     with pytest.raises(InvalidInput) as expired:
         await run(ResetPassword, {"token": token, "password": "short"})
-    assert expired.value.details == {"token": "Invalid or expired"}
+    assert expired.value.details == {"token": ["Invalid or expired"]}
 
 
 async def test_a_refused_password_is_not_in_the_audit_log(database: Database) -> None:

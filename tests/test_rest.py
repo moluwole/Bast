@@ -276,7 +276,7 @@ async def test_error_format_unauthenticated_and_validation(client: httpx.AsyncCl
     assert missing.status_code == 422
     body = missing.json()["error"]
     assert body["code"] == "validation_error" and body["message"] == "Invalid input"
-    assert [d["loc"] for d in body["details"]] == [["email"]]
+    assert list(body["details"]) == ["email"]
 
     unknown_field = await client.post("/api/customers", json={"name": "A", "email": "a@x", "x": 1}, headers=auth)
     assert unknown_field.status_code == 422
@@ -290,7 +290,7 @@ async def test_error_format_unauthenticated_and_validation(client: httpx.AsyncCl
 
     repeated = await client.get("/api/customers?name=a&name=b", headers=auth)
     assert repeated.status_code == 422
-    assert repeated.json()["error"]["details"] == {"name": "Sent more than once"}
+    assert repeated.json()["error"]["details"] == {"name": ["Sent more than once"]}
     unknown_param = await client.get("/api/customers", params={"colour": "red"}, headers=auth)
     assert unknown_param.status_code == 422
     bad_page = await client.get("/api/customers", params={"first": "many"}, headers=auth)
@@ -457,7 +457,7 @@ async def test_crud_create_and_update_enforce_max_length(client: httpx.AsyncClie
     refused = await client.post("/api/customers", json={"name": too_long, "email": "a@x.io"}, headers=auth)
     assert refused.status_code == 422, refused.text
     assert refused.json()["error"]["code"] == "validation_error"
-    assert [d["loc"] for d in refused.json()["error"]["details"]] == [["name"]]
+    assert list(refused.json()["error"]["details"]) == ["name"]
 
     created = await client.post("/api/customers", json={"name": at_limit, "email": "a@x.io"}, headers=auth)
     assert created.status_code == 201, created.text
@@ -466,7 +466,7 @@ async def test_crud_create_and_update_enforce_max_length(client: httpx.AsyncClie
     patched = await client.patch(f"/api/customers/{customer_id}", json={"name": too_long}, headers=auth)
     assert patched.status_code == 422, patched.text
     assert patched.json()["error"]["code"] == "validation_error"
-    assert [d["loc"] for d in patched.json()["error"]["details"]] == [["name"]]
+    assert list(patched.json()["error"]["details"]) == ["name"]
 
     unchanged = await client.get(f"/api/customers/{customer_id}", headers=auth)
     assert unchanged.json()["name"] == at_limit

@@ -305,7 +305,7 @@ async def test_graphql_bad_part_content_type_invalid(client: httpx.AsyncClient) 
     )
     body = response.json()
     assert codes(body) == ["validation_error"], response.text
-    assert body["errors"][0]["extensions"]["details"] == {"files": "Not a valid content type"}
+    assert body["errors"][0]["extensions"]["details"] == {"files": ["Not a valid content type"]}
 
 
 async def test_graphql_empty_file_input_counts_as_not_sent(
@@ -334,7 +334,7 @@ async def test_graphql_file_outside_an_upload_argument_refused(client: httpx.Asy
     )
     body = response.json()
     assert codes(body) == ["validation_error"], response.text
-    assert body["errors"][0]["extensions"]["details"] == {"data": "Not an upload field"}
+    assert body["errors"][0]["extensions"]["details"] == {"data": ["Not an upload field"]}
 
 
 async def test_graphql_file_in_a_typed_argument_is_a_bad_request(client: httpx.AsyncClient) -> None:

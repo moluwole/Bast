@@ -768,7 +768,7 @@ What the generated endpoints give you without extra code:
 - **Validation from the field types.** Wrong types, missing required fields, read-only fields and
   unknown fields are refused:
   ```json
-  {"error":{"code":"validation_error","message":"Invalid input","details":[{"type":"extra_forbidden","loc":["colour"],"msg":"Extra inputs are not permitted"}]}}
+  {"error":{"code":"validation_error","message":"Invalid input","details":{"colour":["Extra inputs are not permitted"]}}}
   ```
 - **Filtering.** A list takes an exact-match query parameter for each field that is not hidden
   and not JSON: `GET /api/notebooks?name=Work`.

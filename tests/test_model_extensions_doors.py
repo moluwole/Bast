@@ -467,7 +467,7 @@ async def test_a_sibling_row_cannot_point_at_another_organizations_record(client
         with pytest.raises(InvalidInput) as raised:
             async with context(actor=SYSTEM, org=acme.id):
                 await row.save()
-        assert raised.value.details == {column: f"No {model} with this id"}, raised.value.details
+        assert raised.value.details == {column: [f"No {model} with this id"]}, raised.value.details
     async with context(actor=SYSTEM, org=acme.id):
         assert await app.XaInvitationZone.query().get() == []
         assert await app.XaMembershipZone.query().get() == []
@@ -510,7 +510,7 @@ async def test_a_sibling_row_cannot_bring_a_new_record_of_another_organization(c
     with pytest.raises(InvalidInput) as raised:
         async with context(actor=SYSTEM, org=acme.id):
             await app.XaInvitationZone(invitation=foreign, zone=zone).save()
-    assert raised.value.details == {"invitation_id": "No Invitation with this id"}
+    assert raised.value.details == {"invitation_id": ["No Invitation with this id"]}
     async with context(actor=SYSTEM, org=None):
         assert await Invitation.where(email="pending@example.test").first() is None
     async with context(actor=SYSTEM, org=acme.id):
@@ -598,7 +598,7 @@ async def test_the_same_organization_check_reads_a_belongs_to_organization(clien
     with pytest.raises(InvalidInput) as raised:
         async with context(actor=SYSTEM, org=acme.id):
             await app.XaBranchZone(branch_id=theirs.id, zone_id=zone.id).save()
-    assert raised.value.details == {"branch_id": "No XaBranch with this id"}
+    assert raised.value.details == {"branch_id": ["No XaBranch with this id"]}
     async with context(actor=SYSTEM, org=acme.id):
         assert [row.branch_id for row in await app.XaBranchZone.query().get()] == [ours.id]
 
@@ -616,7 +616,7 @@ async def test_a_link_to_a_row_of_no_organization_is_refused(client: TestClient)
     with pytest.raises(InvalidInput) as raised:
         async with context(actor=SYSTEM, org=acme.id):
             await app.XaTemplateUse(template_id=shared.id).save()
-    assert raised.value.details == {"template_id": "No XaTemplate with this id"}
+    assert raised.value.details == {"template_id": ["No XaTemplate with this id"]}
     async with context(actor=SYSTEM, org=acme.id):
         await app.XaTemplateUse(template_id=ours.id).save()
         assert [row.template_id for row in await app.XaTemplateUse.query().get()] == [ours.id]

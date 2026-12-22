@@ -23,6 +23,39 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   models, values in a searchable model's search entry, and queries with `order_by` or `limit`. On a global
   model whose rows belong to an organization (`Membership`, `Invitation`), it needs the query to filter that
   organization column. See [Updating many rows at once](https://bast.readthedocs.io/en/latest/models/#updating-many-rows-at-once-update).
+- **GraphQL enums from Python enums** (17tnw2bv7e7). An `Enum` of strings (a `StrEnum`, a `str` mixin or a plain
+  `Enum` of strings) in an action's parameters, input classes or results is a GraphQL `enum` named after the class
+  (or `bast.graphql_name`), its values the members' names: `role: ADMINISTRATOR` reaches the action as
+  `Role.ADMINISTRATOR`, whose stored value is `"admin"`. An unknown value is `bad_request` before the action runs,
+  naming the argument or variable and never the value. REST, MCP and the WebSocket still take and send the value.
+  An `IntEnum` stays `JSON` and a `Literal` stays `String`; model fields cannot be enums yet. See
+  [Enums](https://bast.readthedocs.io/en/latest/how-to/rest-and-graphql/#enums).
+- **After-action hooks** (`Bast(after_actions=[AfterAction(work, ...)])`, `bast.AfterAction`, `bast.Finished`,
+  17tnw2bv7e8). App work, `async def work(ctx, finished)`, that runs once a call through a door (REST, GraphQL, an
+  MCP tool, the WebSocket, a page) has succeeded, been audited and given its connection back, in a writable context
+  of its own as the call's actor and organization: so a read-only action can be followed by a write, such as a
+  member's `last_active_at`. Mutating actions only unless `reads=True`; signed-in callers only unless
+  `anonymous=True`; `every=timedelta(...)` runs it at most once per actor and organization per window, in each
+  process. They run inline, all of a call's hooks within 5 seconds. Audited like a failed action's follow-up; a hook
+  that raises is logged and the action's answer stands.
+  Also read from `after_actions` in `config/app.py`. See [After-action
+  hooks](https://bast.readthedocs.io/en/latest/actions/#after-action-hooks).
+- **`bast.organizations.add_member(user_id, organization_id, role)`** (17tnw2bv7e9): the public way to add a member
+  from app code, returning `(membership, added)`. A removed (soft-deleted) member comes back on the same row (same
+  id and public id) with the new role, `active` and a new join date, as an accepted invitation and
+  `panther users:grant --organization` already did; a live member is left unchanged. It checks no actor, role or
+  liveness: the calling action does. A plain new `Membership(...).save()` for a user who has a row in the
+  organization, removed or live, is now refused before anything is written, with one 422 naming `add_member`,
+  instead of the unique-key refusal that ended the context. See [Adding a member from your
+  code](https://bast.readthedocs.io/en/latest/features/organizations/#adding-a-member-from-your-code).
+- **`APP_ENV` and the sign-in protections start-up check** (`AUTH_PROTECTIONS_OFF`, 17tnw2bv6un). `APP_ENV` says
+  where the app runs (`local`, `test`, or anything else; unset, `production`). Outside `local` and `test`, start-up
+  refuses an `auth` app whose `EMAIL_VERIFICATION` is `off`, whose `LOGIN_LOCKOUT_ATTEMPTS` is 0 or whose
+  `SESSION_MAX_AGE` is unset, with one `ConfigurationError` naming each, unless `AUTH_PROTECTIONS_OFF` names that
+  setting (logged at start-up). `panther new` writes `APP_ENV=local` into the local `.env`, and the testing plugin's
+  `bast_settings` is `APP_ENV=test`. A breaking change for deployed `auth` apps: see the upgrade guide. See [In
+  production: the sign-in
+  protections](https://bast.readthedocs.io/en/latest/features/auth/#in-production-the-sign-in-protections).
 - **One rate-limit counter shared by several actions** (`RateLimit(..., scope="onboarding")`, 17tnw2bv7wf). Limits
   with the same `scope` count together, whichever action they are on: two actions with
   `RateLimit("60/10minutes", by="ip", scope="onboarding")` allow 60 calls per address in all, not 60 each. It works
@@ -411,6 +444,16 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `Int32` fields are not named. Keys of a model without a public id stay `Int` (a follow-up, 17tnw2bujnw).
 
 ### Changed
+
+- **`validation_error` details have one shape, on every door** (17tnw2bv6up): an object from field path to a list
+  of messages (`{"title": ["String should have at least 1 character"]}`, `items.0.name` for a nested field,
+  `__root__` for the input as a whole), or `null`, on REST, GraphQL, MCP, the WebSocket and `bast.testing`.
+  Breaking for clients: a failed input check was pydantic's list of `{type, loc, msg}`; Bast's own field errors
+  were a single string (`{"email": "Already registered"}`, now `["Already registered"]`); `limit` and `first` held
+  the submitted number, now a message; at most 100 problems are named, the rest counted under `__root__`
+  (`"…and N more problems"`). `InvalidInput(details=...)` takes a message or a list of messages per field
+  and raises `TypeError` for any other shape (a `500` where it was raised). `bast.errors.validation_details` turns a
+  pydantic `ValidationError`'s `errors()` into the shape. See the upgrade guide.
 
 - **A refused password answers the policy's shape** (17tnw2bv188). `422 validation_error`, message "The password
   does not meet the password policy", `details.password` (`details.new_password` for change password) a list of

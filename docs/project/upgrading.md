@@ -31,6 +31,62 @@ for where the notes are.
 
 These changes are on `main` after 2.0.0a1.
 
+### An `auth` app outside local and test must turn on the sign-in protections, or name them
+
+**Likelihood of impact: high** for every deployed app with the `auth` feature. A new setting, `APP_ENV`, says
+where the app runs, and **unset it is `production`**. Outside `APP_ENV=local` and `APP_ENV=test`, start-up now
+refuses an `auth` app (a `ConfigurationError` naming each setting) whose `EMAIL_VERIFICATION` is `off`, whose
+`LOGIN_LOCKOUT_ATTEMPTS` is 0 or whose `SESSION_MAX_AGE` is unset. All three were the defaults, so an app that
+never set them no longer starts.
+
+- **A production sign-in app must turn on the `rate_limits` and `mail` features**, because the lockout needs
+  `rate_limits` and email verification needs `mail`, then set `EMAIL_VERIFICATION` (`optional` or `required`),
+  `LOGIN_LOCKOUT_ATTEMPTS` and `SESSION_MAX_AGE`. **Or opt out by name:** list each protection the app leaves off
+  on purpose in `AUTH_PROTECTIONS_OFF` (`EMAIL_VERIFICATION`, `LOGIN_LOCKOUT_ATTEMPTS`, `SESSION_MAX_AGE`); start-up
+  logs a warning for each. Every `panther` command that builds the app is refused the same way, so a deploy
+  step that runs `panther migration:run` or `panther key:rotate` needs the settings too.
+- On a developer's machine, set `APP_ENV=local` in `.env`. A project from `panther new` has it already in new
+  projects; add it to an older project's `.env` (never to what you deploy).
+- Test suites on the `bast_settings` fixture need nothing for the apps it builds: it sets `APP_ENV=test`. A suite
+  that builds its own `Settings(...)` passes `app_env="test"`, and a `tests/conftest.py` that imports an `app.py`
+  building `app = create_app()` at import sets `os.environ["APP_ENV"] = "test"` before it, as `panther new`'s does.
+- **An existing project's own `tests/conftest.py` needs one line**, next to the other `os.environ[...]` lines
+  `panther new` wrote there: `os.environ["APP_ENV"] = "test"`. New projects have it. Without it, a run with no
+  `.env` (a fresh clone, CI) imports `app.py` as `production` and its `auth` app is refused.
+- See [In production: the sign-in protections](../features/auth.md#in-production-the-sign-in-protections).
+
+### `validation_error` details have one shape: field to messages
+
+**Likelihood of impact: high** for a client that reads `details` of a `422 validation_error`, and for an app that
+raises `InvalidInput` with `details` of its own.
+
+`details` is now always an object from field path to a list of messages, or `null`, on REST, GraphQL
+(`extensions.details`), MCP tools, the WebSocket and `bast.testing`'s `Result`. See
+[Validation error details](https://bast.readthedocs.io/en/latest/reference/errors/#validation-error-details).
+
+- **A failed input check is no longer pydantic's list.** `[{"type": "string_too_short", "loc": ["title"], "msg":
+  "String should have at least 1 character"}]` is now `{"title": ["String should have at least 1 character"]}`.
+  A nested field's path joins its parts with `.` (`items.0.name`), and a problem with the input as a whole is
+  under `__root__`. The `type` is gone, and pydantic's `Value error, ` prefix is removed from messages. The same
+  holds for an oversized `Decimal`, and for `InvalidInput` raised by a job's `dispatch`. Update a client that
+  reads `type`, `loc` or `msg`.
+- **At most 100 problems are named.** A request with more failed checks names the first 100, and adds
+  `"__root__": ["…and N more problems"]` for the rest. Before, every problem was listed.
+- **Bast's own field errors are lists.** `{"email": "Already registered"}` is now `{"email": ["Already
+  registered"]}`, and so for every refusal Bast names a field in (tokens, invitations, members, organization
+  headers, uploads, queries). Update a client that reads the value as a string. The password policy's details
+  were already lists and are unchanged.
+- **`limit` and `first` name the problem, not the number.** A query's, aggregate's or search's `{"limit": -1}` or
+  `{"first": 0}` is now `{"limit": ["Must be a non-negative integer"]}` or `{"first": ["Must be a positive
+  integer"]}`.
+- **`InvalidInput(details=...)` takes only that shape.** Give each field one message or a list of messages:
+  `details={"title": "Already used"}` still works, and comes back as a list of one. Any other shape (a list, a
+  nested object, a number, an empty list) is a `TypeError` where the error is built, so the request answers
+  `500 internal_error` until the raise is changed. The same applies to `DeliveryRefused`, which already used
+  this shape.
+- **Unchanged:** the code, status and message of every error, `details: null` for a request refused as a whole,
+  and `rate_limited`'s `{"retry_after": n}`.
+
 ### Logout ends that sign-in's access token at once: run a migration
 
 **Likelihood of impact: high** for every app with the `auth` feature. `refresh_tokens` has a new nullable column,

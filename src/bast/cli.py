@@ -1011,10 +1011,14 @@ def _check_project_name(name: str) -> None:
 
 
 def _development_env(example: str) -> str:
-    """The new project's own .env: `.env.example` with DEBUG on, since it is the developer's local file."""
+    """The new project's own .env: `.env.example` with DEBUG on and APP_ENV=local, since it is the developer's
+    local file."""
     env, count = re.subn(r"^# DEBUG=false$", "DEBUG=true", example, count=1, flags=re.M)
     if count != 1:  # the template is ours: a test keeps the line there
         raise RuntimeError("the project template's .env.example has no '# DEBUG=false' line")
+    env, count = re.subn(r"^# APP_ENV=production$", "APP_ENV=local", env, count=1, flags=re.M)
+    if count != 1:
+        raise RuntimeError("the project template's .env.example has no '# APP_ENV=production' line")
     return env
 
 
@@ -1691,10 +1695,10 @@ async def _grant(app: Bast, email: str, role: str, organization: str | None) -> 
             org = await Organization.where(slug=organization).first()
             if org is None:
                 raise GrantError(f"No organization with the slug {organization}")
-            from bast.organizations.actions import restore_membership
+            from bast.organizations.actions import add_member
 
             # A removed member's soft-deleted row is restored (with `role`, active, joined now), as a fresh add.
-            membership, added = await restore_membership(user.id, org.id, role)
+            membership, added = await add_member(user.id, org.id, role)
             if not added:
                 membership.role = role
                 await membership.save()

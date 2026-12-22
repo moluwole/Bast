@@ -435,7 +435,7 @@ async def test_explicit_null_is_passed_as_none(client: httpx.AsyncClient) -> Non
     # `colour` is not nullable in the model: null reaches Pydantic (exactly as over REST) and fails there.
     assert codes(body) == ["validation_error"]
     details = body["errors"][0]["extensions"]["details"]
-    assert [d["loc"] for d in details] == [["items", 0, "colour"]]
+    assert list(details) == ["items.0.colour"]
 
 
 async def test_invalid_item_is_a_validation_error_at_its_index(client: httpx.AsyncClient) -> None:
@@ -444,7 +444,7 @@ async def test_invalid_item_is_a_validation_error_at_its_index(client: httpx.Asy
     )
     assert codes(body) == ["validation_error"]
     details = body["errors"][0]["extensions"]["details"]
-    assert sorted(tuple(d["loc"]) for d in details) == [("items", 1, "price"), ("items", 1, "quantity")]
+    assert sorted(details) == ["items.1.price", "items.1.quantity"]
     assert received == []
 
 
@@ -474,11 +474,7 @@ async def test_rest_and_graphql_give_the_same_details(client: httpx.AsyncClient)
     body = await gql(client, TAKE, items=graphql_items)
     assert codes(body) == ["validation_error"]
     assert body["errors"][0]["extensions"]["details"] == rest_details
-    assert sorted(tuple(d["loc"]) for d in rest_details) == [
-        ("items", 0, "sku"),
-        ("items", 1, "price"),
-        ("items", 1, "quantity"),
-    ]
+    assert sorted(rest_details) == ["items.0.sku", "items.1.price", "items.1.quantity"]
 
 
 async def test_typed_dict_aliases_behave_as_over_rest(client: httpx.AsyncClient) -> None:
@@ -497,7 +493,7 @@ async def test_typed_dict_aliases_behave_as_over_rest(client: httpx.AsyncClient)
     rest_details = rest_invalid.json()["error"]["details"]
     assert codes(invalid) == ["validation_error"]
     assert invalid["errors"][0]["extensions"]["details"] == rest_details
-    assert sorted(tuple(d["loc"]) for d in rest_details) == [("priced", 0, "price"), ("priced", 0, "sku")]
+    assert sorted(rest_details) == ["priced.0.price", "priced.0.sku"]
 
 
 def test_typed_dict_alias_path_stays_json() -> None:
@@ -545,7 +541,7 @@ async def test_typed_dict_alias_generators_behave_as_over_rest(client: httpx.Asy
     rest_details = rest_invalid.json()["error"]["details"]
     assert codes(invalid) == ["validation_error"]
     assert invalid["errors"][0]["extensions"]["details"] == rest_details
-    assert sorted(tuple(d["loc"]) for d in rest_details) == [("camel_priced", 0, "unitPrice"), ("shouted", "UNIT_PRICE")]
+    assert sorted(rest_details) == ["camel_priced.0.unitPrice", "shouted.UNIT_PRICE"]
 
 
 def test_recursive_typed_dict_is_an_input_object() -> None:
@@ -730,7 +726,7 @@ async def test_inherited_aliasing_behaves_as_over_rest(inherit_client: httpx.Asy
     rest_details = rest_invalid.json()["error"]["details"]
     assert codes(invalid) == ["validation_error"]
     assert invalid["errors"][0]["extensions"]["details"] == rest_details
-    assert {tuple(d["loc"]) for d in rest_details} >= {("parent", "firstPlain", "unitPrice"), ("plain", "unitPrice")}
+    assert set(rest_details) >= {"parent.firstPlain.unitPrice", "plain.unitPrice"}
 
 
 async def test_default_config_keeps_the_typed_dict_typed(inherit_client: httpx.AsyncClient) -> None:
@@ -748,7 +744,7 @@ async def test_default_config_keeps_the_typed_dict_typed(inherit_client: httpx.A
     rest_details = rest_invalid.json()["error"]["details"]
     assert codes(invalid) == ["validation_error"]
     assert invalid["errors"][0]["extensions"]["details"] == rest_details
-    assert sorted(tuple(d["loc"]) for d in rest_details) == [("other", "first_plain", "unit_price"), ("plain", 0, "unit_price")]
+    assert sorted(rest_details) == ["other.first_plain.unit_price", "plain.0.unit_price"]
 
 
 # --- cycles of required input objects -------------------------------------------------------------
@@ -1026,7 +1022,7 @@ async def test_a_json_closing_field_behaves_as_over_rest(cycle_client: httpx.Asy
         body = await gql(client, TAKE_CYCLE, a=graphql_a, chain=chain)
         assert codes(body) == ["validation_error"], body
         assert body["errors"][0]["extensions"]["details"] == rest_details
-        assert any(tuple(d["loc"][:3]) == ("a", "b", "a") for d in rest_details), rest_details
+        assert any(path == "a.b.a" or path.startswith("a.b.a.") for path in rest_details), rest_details
     assert received == []
 
 
@@ -1392,4 +1388,4 @@ async def test_forward_referenced_inputs_behave_as_over_rest(forward_client: tup
     rest_details = rest_invalid.json()["error"]["details"]
     assert codes(invalid) == ["validation_error"]
     assert invalid["errors"][0]["extensions"]["details"] == rest_details
-    assert sorted(tuple(d["loc"]) for d in rest_details) == [("order", "customer", "name"), ("order", "ref")]
+    assert sorted(rest_details) == ["order.customer.name", "order.ref"]

@@ -75,7 +75,7 @@ async def _rest(client: TestClient, body: str) -> Any:
 
 def _field_named(details: Any, field: str) -> None:
     assert details, details
-    assert all(detail["loc"][0] == field for detail in details), details
+    assert all(path.split(".")[0] == field for path in details), details
 
 
 @pytest.mark.parametrize(("field", "number"), REFUSED)

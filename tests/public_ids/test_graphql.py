@@ -106,9 +106,7 @@ async def test_a_guessed_integer_or_another_organizations_uuid_is_not_found(clie
     assert foreign["errors"][0]["message"] == unknown["errors"][0]["message"]
     approve = await gql(client, "mutation($id: ID!) { approveOrder(orderId: $id) { id } }", member.headers, id=str(order.id))
     assert codes(approve) == ["validation_error"]
-    assert approve["errors"][0]["extensions"]["details"] == [
-        {"type": "uuid_parsing", "loc": ["order_id"], "msg": "Input should be a valid Order id (a UUID)"}
-    ]
+    assert approve["errors"][0]["extensions"]["details"] == {"order_id": ["Input should be a valid Order id (a UUID)"]}
 
 
 def _flipped(cursor: str) -> str:

@@ -96,7 +96,7 @@ async def test_rest_removing_yourself_is_refused_with_details(client: httpx.Asyn
     assert response.json()["error"] == {
         "code": "validation_error",
         "message": "You cannot remove yourself from the organization",
-        "details": {"user_id": "You cannot remove yourself"},
+        "details": {"user_id": ["You cannot remove yourself"]},
     }
 
 
@@ -148,7 +148,7 @@ async def test_rest_removing_an_admin_cancels_the_invitation_they_sent(client: h
     assert accepted.json()["error"] == {
         "code": "validation_error",
         "message": "Invalid or expired invitation",
-        "details": {"token": "Invalid or expired"},
+        "details": {"token": ["Invalid or expired"]},
     }
 
 
@@ -156,9 +156,7 @@ async def test_rest_invite_refuses_a_client_sent_inviter(client: httpx.AsyncClie
     response = await _invite(client, world, world.admin, "friend@example.com", invited_by_id=world.owner)
 
     assert response.status_code == 422, response.text
-    assert [(d["type"], d["loc"]) for d in response.json()["error"]["details"]] == [
-        ("extra_forbidden", ["invited_by_id"])
-    ]
+    assert response.json()["error"]["details"] == {"invited_by_id": ["Extra inputs are not permitted"]}
     assert await _invitations(world) == []
     assert outbox() == []
 
@@ -193,7 +191,7 @@ async def test_graphql_remove_member_mutation(client: httpx.AsyncClient, world: 
         "You cannot remove yourself from the organization",
         "validation_error",
     )
-    assert error["extensions"]["details"] == {"user_id": "You cannot remove yourself"}
+    assert error["extensions"]["details"] == {"user_id": ["You cannot remove yourself"]}
 
 
 async def test_graphql_removing_an_admin_cancels_the_invitation_they_sent(
@@ -213,5 +211,5 @@ async def test_graphql_removing_an_admin_cancels_the_invitation_they_sent(
     [error] = refused["errors"]
     assert (error["message"], error["extensions"]["details"]) == (
         "Invalid or expired invitation",
-        {"token": "Invalid or expired"},
+        {"token": ["Invalid or expired"]},
     )

@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from bast.events import on
     from bast.jobs import Job, Schedule, daily, every_minutes, hourly, monthly, weekly
     from bast._action_chain import ActionMiddleware, CallNext
+    from bast._after_actions import AfterAction, Finished
     from bast.middleware import ActionCall, Middleware
     from bast.models import ChangeLogged, Check, HasMany, Index, Lower, Model, SoftDelete, TestFlag, Trigger, field
     from bast.models.query import Page, Q, Query
@@ -52,6 +53,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "ActionCall": "bast.middleware",
     "ActionMiddleware": "bast._action_chain",
     "ActionSpec": "bast.actions",
+    "AfterAction": "bast._after_actions",
     "Actor": "bast._context",
     "AuditEntry": "bast.audit",
     "ChangeEntry": "bast.change_log",
@@ -66,6 +68,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "CredentialExpired": "bast.errors",
     "Context": "bast._context",
     "ExtraInput": "bast.actions",
+    "Finished": "bast._after_actions",
     "ErrorCodes": "bast.problems",
     "HasMany": "bast.models",
     "InAppContent": "bast.notifications",
@@ -151,6 +154,7 @@ __all__ = [
     "ActionCall",
     "ActionMiddleware",
     "ActionSpec",
+    "AfterAction",
     "Actor",
     "AuditEntry",
     "Bast",
@@ -166,6 +170,7 @@ __all__ = [
     "Context",
     "ErrorCodes",
     "ExtraInput",
+    "Finished",
     "HasMany",
     "InAppContent",
     "Index",

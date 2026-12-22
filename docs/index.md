@@ -80,7 +80,7 @@ When you run this, Bast logs a warning that it found no `config/app.py` and that
 
     ```json
     {"error": {"code": "validation_error", "message": "Invalid input",
-               "details": [{"type": "missing", "loc": ["name"], "msg": "Field required"}]}}
+               "details": {"name": ["Field required"]}}}
     ```
 
 Run it with `panther run` from the project directory. [Installation](get-started/installation.md)

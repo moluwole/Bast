@@ -27,9 +27,10 @@ Three rules for production:
    you find out when you deploy, not at the first request. See
    [troubleshooting](../cli/troubleshooting.md#features-and-settings).
 
-A blank variable (empty, or only spaces) counts as unset, so a platform that passes a declared but unset
-variable as an empty string, as Coolify and docker-compose do, gets the default rather than a refusal. To mean an
-empty list, write `[]`. And a setting Bast refuses never shows its value: the start-up error names the variable
+A blank variable (empty, or only spaces) means the setting's default, so a platform that passes a declared but
+unset variable as an empty string, as Coolify and docker-compose do, gets the default rather than a refusal. A
+blank real variable still hides `.env`'s value, so a `.env` left in an image by mistake does not fill it. To mean
+an empty list, write `[]`. And a setting Bast refuses never shows its value: the start-up error names the variable
 and the rule it broke, so a password in `DATABASE_URL` or `REDIS_URL` does not reach your logs. See
 [how settings are loaded](../reference/settings.md#how-settings-are-loaded).
 

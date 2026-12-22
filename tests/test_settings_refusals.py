@@ -186,3 +186,37 @@ def test_the_cli_reports_a_refused_setting_without_its_value(tmp_path: Path, mon
     assert "REDIS_URL" in result.output and "DATABASE_POOL_SIZE" in result.output
     for fragment in (SECRET, "pw7Q", "r3st"):
         assert fragment not in result.output
+
+
+def test_a_dotenv_that_is_not_utf8_is_refused_without_its_content(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / ".env").write_bytes(f"APP_KEY={SECRET}\n".encode() + b"\xff\xfe\n")
+    monkeypatch.chdir(tmp_path)
+    error = _refusal()
+    assert ".env" in str(error) and "UTF-8" in str(error)
+    _assert_withheld(error)
+    assert error.__traceback__ is not None
+    frame = error.__traceback__.tb_frame
+    assert all(SECRET not in repr(value) for value in frame.f_locals.values())
+
+
+def test_env_refuses_a_dotenv_that_is_not_utf8_without_its_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bast.settings import env
+
+    (tmp_path / ".env").write_bytes(f"APP_KEY={SECRET}\n".encode() + b"\xff\xfe\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("SOME_PROVIDER_KEY", raising=False)
+    with pytest.raises(ConfigurationError) as info:
+        env("SOME_PROVIDER_KEY")
+    _assert_withheld(info.value)
+
+
+def test_values_given_in_code_are_not_kept_in_the_refusing_frame() -> None:
+    with pytest.raises(ConfigurationError) as info:
+        Settings(database_pool_size=SECRET)  # pyright: ignore[reportArgumentType]
+    traceback = info.value.__traceback__
+    while traceback is not None and traceback.tb_frame.f_code.co_name != "__init__":
+        traceback = traceback.tb_next
+    assert traceback is not None
+    assert all(SECRET not in repr(value) for value in traceback.tb_frame.f_locals.values())

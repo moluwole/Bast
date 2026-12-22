@@ -15,13 +15,15 @@ settings in your own code, call `bast.settings.get_settings()`.
   fields. Read your own variables yourself.
 - Every setting is optional in `Settings`. Each feature checks the ones it needs when the app is built, and
   refuses to start with a message naming what is missing ([build](../architecture/build.md#feature-resolution)).
-- **A blank value counts as unset.** A variable that is empty or only whitespace, in the environment or in
-  `.env`, is read as if it were not there: a blank real variable falls through to `.env`, then to the default. So
-  a platform that passes a declared but unset variable as an empty string (Coolify, docker-compose) gets the
-  default. For a list, write `[]` to mean an empty one. Values given in code (`Settings(...)`) are kept as given.
+- **A blank value means the default.** A variable that is empty or only whitespace, in the environment or in
+  `.env`, gives the setting's default. So a platform that passes a declared but unset variable as an empty string
+  (Coolify, docker-compose) gets the default. A blank real variable still hides `.env`'s value, as any real
+  variable does. For a list, write `[]` to mean an empty one. Values given in code (`Settings(...)`) are kept as
+  given.
 - A value that cannot be parsed or breaks a limit below is a `ConfigurationError` when `Settings` is created. It
   names each refused variable and the rule it broke, never the value, and has no exception chained to it, so no
-  traceback, log line or error tracker shows the value: `Invalid settings (values withheld): DEBUG: Input should
+  traceback, log line or error tracker shows a value from the environment or `.env` (a `.env` that is not UTF-8
+  is refused the same way): `Invalid settings (values withheld): DEBUG: Input should
   be a valid boolean, unable to interpret input`.
 - `REDIS_URL` is read as redis-py reads it when the settings are created (when redis is installed), so a URL it
   cannot read is refused then, by name.

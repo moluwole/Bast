@@ -57,16 +57,17 @@ never set them no longer starts.
   `.env` (a fresh clone, CI) imports `app.py` as `production` and its `auth` app is refused.
 - See [In production: the sign-in protections](../features/auth.md#in-production-the-sign-in-protections).
 
-### A blank setting reads as unset, and a refused setting is a `ConfigurationError` that withholds its value
+### A blank setting means its default, and a refused setting is a `ConfigurationError` that withholds its value
 
 **Likelihood of impact: medium** for an app or test that catches the error `Settings(...)` raises, or that sets a
 variable to an empty value on purpose.
 
-- **A blank value counts as unset.** A variable that is empty or only whitespace, in the environment or in `.env`,
-  now reads as if it were not there: a blank real variable falls through to `.env`, then to the setting's default.
-  Coolify and docker-compose hand a declared but unset variable to the app as an empty string; `DEBUG=`,
-  `GRAPHQL_MAX_TOKENS=` and `ERROR_CODES=` used to stop the app at start-up, and now give the default. Values given
-  in code (`Settings(app_name="")`) are kept as they are, and `bast.settings.env(name)` follows the same rule.
+- **A blank value means the setting's default.** A variable that is empty or only whitespace, in the environment
+  or in `.env`, now gives the default. Coolify and docker-compose hand a declared but unset variable to the app as an
+  empty string; `DEBUG=`, `GRAPHQL_MAX_TOKENS=` and `ERROR_CODES=` used to stop the app at start-up, and now give
+  the default. A blank real variable still hides `.env`'s value, as any real variable does: a `.env` left in a
+  container by mistake never fills it. Values given in code (`Settings(app_name="")`) are kept as they are, and
+  `bast.settings.env(name)` follows the same rule (a blank variable is `None`).
 - **An empty value that meant something now means the default.** Write it another way:
     - `CORS_ALLOWED_METHODS`, `CORS_ALLOWED_HEADERS` and `CORS_EXPOSED_HEADERS`: empty was an empty list. Write `[]`
       for one now (a JSON list is already accepted).
@@ -84,10 +85,13 @@ variable to an empty value on purpose.
 - **`Settings(...)` raises `ConfigurationError`, not pydantic's `ValidationError`** (or pydantic-settings'
   `SettingsError` for a JSON setting that is not JSON). The message names each refused variable and the rule it
   broke, never its value: `Invalid settings (values withheld): DATABASE_POOL_SIZE: Input should be greater than or
-  equal to 1`. Nothing is chained to it, so a traceback or an error tracker shows no value either. Bast's own
+  equal to 1`. Nothing is chained to it, so a traceback or an error tracker shows no value from the environment or `.env`
+  either (a value your own code passes to `Settings(...)` is still in your code's frames). Bast's own
   messages no longer quote the value (an unknown `ERROR_CODES` key or `AUTH_PROTECTIONS_OFF` name, a
   `TRUSTED_PROXIES` entry, the numbers behind a `GRAPHQL_MAX_CONNECTIONS` refusal). Catch `ConfigurationError`
   (`bast.errors`) where you caught `ValidationError`, and match on the variable's name in capitals.
+- **A `.env` that is not UTF-8** is refused the same way (`.env is not valid UTF-8`), rather than with a decoding
+  error that holds the whole file.
 - **`REDIS_URL` is checked when the settings are read**, as redis-py reads it (when redis is installed). A URL it
   cannot read (another scheme, a port that is not a number, a bad option) is refused at start-up by name, instead of
   failing when a feature connects with a message that could quote part of the password.

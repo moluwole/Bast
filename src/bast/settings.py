@@ -190,6 +190,8 @@ def _refusal(exc: ValidationError) -> str:
     return "; ".join(lines)
 
 
+_UNREADABLE_DOTENV: Final = ".env is not valid UTF-8"
+
 _DECODED_FIELD: Final = re.compile(r'field "([a-z0-9_]+)"')
 
 
@@ -223,7 +225,10 @@ class Settings(BaseSettings):
             refusal = _refusal(exc)
         except SettingsError as exc:
             refusal = _decode_refusal(exc)
+        except UnicodeDecodeError:  # its `object` and repr hold the whole file
+            refusal = _UNREADABLE_DOTENV
         if refusal is not None:  # raised outside the `except`, so nothing holding the value is chained to it
+            del args, values  # nor kept in this frame, whose locals an error tracker records
             raise ConfigurationError(f"Invalid settings (values withheld): {refusal}")
 
     app_name: str = "Bast"
@@ -576,12 +581,20 @@ class Settings(BaseSettings):
         dotenv_settings: PydanticBaseSettingsSource,
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
-        """pydantic-settings' sources in its order, except that a blank value (empty, or only whitespace) in the
-        environment or `.env` is left out, so it counts as unset: a blank variable falls through to `.env`, then to
-        the default. Values given in code are not the environment and are kept."""
-        for source in (env_settings, dotenv_settings):  # the dotenv source is an EnvSettingsSource too
-            if isinstance(source, EnvSettingsSource):
-                source.env_vars = {name: value for name, value in source.env_vars.items() if not _is_blank(value)}
+        """pydantic-settings' sources in its order, except that a blank value (empty, or only whitespace) means the
+        setting's default: it is left out of the environment and `.env`, and a blank real variable also hides
+        `.env`'s value, as any real variable does (a stray `.env` in a container never fills a blank production
+        variable). Values given in code are not the environment and are kept."""
+        blank: set[str] = set()
+        if isinstance(env_settings, EnvSettingsSource):
+            blank = {name for name, value in env_settings.env_vars.items() if _is_blank(value)}
+            env_settings.env_vars = {name: value for name, value in env_settings.env_vars.items() if name not in blank}
+        if isinstance(dotenv_settings, EnvSettingsSource):  # the dotenv source is an EnvSettingsSource too
+            dotenv_settings.env_vars = {
+                name: value
+                for name, value in dotenv_settings.env_vars.items()
+                if name not in blank and not _is_blank(value)
+            }
         return init_settings, env_settings, dotenv_settings, file_secret_settings
 
     @field_validator("storage_allow_http_endpoint")
@@ -616,11 +629,18 @@ class Settings(BaseSettings):
 def env(name: str) -> SecretStr | None:
     """The variable `name` from the environment, else from the app's `.env` (the working directory's), as a
     `SecretStr`; `None` when it is unset. A blank value (empty, or only whitespace) counts as unset, as it does for
-    every setting: a blank variable falls through to `.env`. For `config/ai.py` keys: Bast's settings ignore names
-    they do not declare, and `os.environ` alone misses `.env`."""
+    every setting, and a blank real variable hides `.env`'s value. For `config/ai.py` keys: Bast's settings ignore
+    names they do not declare, and `os.environ` alone misses `.env`. A `.env` that is not UTF-8 is a
+    `ConfigurationError` that withholds its content."""
     value = os.environ.get(name)
-    if value is None or _is_blank(value):
-        value = dotenv_values(".env", encoding="utf-8").get(name)
+    if value is None:
+        unreadable = False
+        try:
+            value = dotenv_values(".env", encoding="utf-8").get(name)
+        except UnicodeDecodeError:  # its `object` and repr hold the whole file
+            unreadable = True
+        if unreadable:  # raised outside the `except`: nothing holding the file is chained to it
+            raise ConfigurationError(f"Invalid settings (values withheld): {_UNREADABLE_DOTENV}")
     return None if value is None or _is_blank(value) else SecretStr(value)
 
 

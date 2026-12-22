@@ -1123,7 +1123,7 @@ page.total_count    # every matching row, not just this page's
 page.page, page.page_size, page.has_next_page
 ```
 
-`page()` returns a `bast.OffsetPage`. `number` starts at 1 and `size` defaults to `DEFAULT_PAGE_SIZE` (25).
+`page()` returns a `bast.OffsetPage`. `number` starts at 1 and `size` defaults to `DEFAULT_PAGE_SIZE` (25, or `MAX_PAGE_SIZE` if that is lower).
 A `number` or `size` below 1 is `InvalidInput` (`must_be_positive`, under `page` or `page_size`), and so is a
 `size` over `MAX_PAGE_SIZE` (100, `above_maximum`). The size is refused rather than capped, because a client works
 out its page numbers from the size it asked for. A page after the last one is not an error: it has no items and

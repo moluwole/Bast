@@ -504,6 +504,23 @@ rule that raises, or returns anything but a message, an entry or `None`, is a bu
 class given instead of an instance (`MinimumLength`, not `MinimumLength(12)`) is refused at start-up.
 `password_policy=[]` is a policy of no rules (any password from 1 to 1024 characters), not the default.
 
+**Control characters are always refused.** Before any rule, and whatever the policy (even
+`password_policy=[]`), a new password holding a control character (NUL, a tab, a newline, DEL, a C1 control:
+Unicode category `Cc`) or a lone surrogate (`Cs`) is refused with one entry, and no rule sees it:
+
+```json
+{"error": {"code": "validation_error", "message": "The password does not meet the password policy",
+  "details": {"password": [{"code": "password_invalid_character", "message": "Must not contain control characters"}]}}}
+```
+
+Every other character is left to the policy: spaces, emoji, zero-width and private-use characters are accepted,
+and a password is never normalised. A lone surrogate rarely gets this far: a network door refuses a body holding
+one as it would any malformed text (REST, MCP and the realtime door as not valid JSON, GraphQL as a syntax error
+or input that is not text), and an action's input refuses it as `string_unicode`; the entry above is what
+`check_new_password` answers when your own code passes one. An account whose password was set with a control
+character before this check keeps it: sign-in, the current password of change password and change email, and an
+invitation's proof still accept it, so the user signs in and is refused only when they set a new one.
+
 Reset password and accepting an invitation check the password while they hold a row lock on the token, so
 keep an async rule quick and give its network call a timeout of its own: a slow breached-password service
 holds that lock, and a database connection, until it answers.

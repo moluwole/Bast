@@ -367,7 +367,9 @@ def audit_record(
     redacted from `inputs` (secret-like key names; with `spec`, the action's hidden fields and secret-typed inputs),
     then the app's personal-data keys (`Bast(audit_redaction=...)`) removed, masked or hashed, and `client_address`
     kept, shortened to its network or dropped (`AUDIT_CLIENT_ADDRESS`). Every entry Bast builds comes from here; build
-    an entry of your own with it too, so it follows the same policy, then hand it to your sink."""
+    an entry of your own with it too, so it follows the same policy, then hand it to your sink. Pass `inputs` as plain
+    JSON (dicts, lists, strings, numbers, booleans, None): the policy reads mappings and lists, so a model or a
+    dataclass inside them is not looked into (`model_dump()` it first)."""
     privacy = get_hooks().audit_privacy
     return AuditRecord(
         actor=actor,

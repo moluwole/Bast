@@ -182,7 +182,7 @@ def test_the_change_log(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CHANGE_LOG_RETENTION_DAYS", "100")
     _seed_changes(project, 200, 150, 50)
     _seed_audit(project, 200)
-    result = invoke("audit:prune", "--change-log")
+    result = invoke("audit:prune", "--change-log", "--yes")  # --yes: needed on MySQL and MariaDB, accepted elsewhere
     assert result.exit_code == 0, result.output
     assert result.output.startswith("Deleted 2 change log entries older than ")
     assert _count(project, "bast_changes") == 1
@@ -205,7 +205,7 @@ def test_older_than_must_be_positive(project: Path) -> None:
 def test_needs_the_audit_feature(project: Path) -> None:
     result = CliRunner().invoke(cli.main, ["--app", "kernelapp:app", "audit:prune"])
     assert result.exit_code != 0
-    assert "audit" in result.output
+    assert "This command needs the 'audit' feature" in result.output
 
 
 def test_a_refused_delete_names_the_owner_role(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -229,6 +229,16 @@ def test_mysql_without_yes_is_refused(project: Path, monkeypatch: pytest.MonkeyP
     result = invoke("audit:prune", "--change-log", "--older-than", "30")
     assert result.exit_code == 2
     assert "pass --yes" in result.output
+
+
+def test_mysql_with_yes_prunes(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import bast.database.retention as retention
+
+    _seed_changes(project, 200, 10)
+    monkeypatch.setattr(retention, "_dialect", lambda: "mysql")
+    result = invoke("audit:prune", "--change-log", "--older-than", "30", "--yes")
+    assert result.exit_code == 0, result.output
+    assert _count(project, "bast_changes") == 1
 
 
 def test_the_help_says_nothing_prunes_on_its_own() -> None:

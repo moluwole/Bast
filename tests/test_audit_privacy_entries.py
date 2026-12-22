@@ -171,6 +171,15 @@ async def test_rate_limit_and_caller_refusal_entries_follow_the_policy(build: Bu
     assert (limited.client_address, caller.client_address) == (NETWORK, NETWORK)
 
 
+async def test_the_rate_limit_counts_the_whole_address_while_entries_keep_the_network(build: Build) -> None:
+    # Truncation is for what the log stores: two clients in one /24 still count apart.
+    async with build() as (_, client):
+        for address in ("198.51.100.7", "198.51.100.8"):
+            assert (await client.post("/api/ap/limited", headers={"X-Forwarded-For": address})).status_code == 200
+        stored = {e.client_address for e in await entries("ap_limited")}
+    assert stored == {NETWORK}
+
+
 async def test_a_sink_set_after_the_app_is_built_gets_the_applied_entry(build: Build) -> None:
     async with build() as (_, client):
         sink = ListSink()

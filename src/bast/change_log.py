@@ -293,7 +293,7 @@ async def record_event(
     `action` is 1 to 64 characters of ASCII letters, digits and `_.:-`, starting with a letter, and not one of the
     automatic names (`AUTOMATIC_ACTIONS`): `InvalidInput`. `target` is a saved record, or None for an event about no
     row. `before` and `after` are diffed and masked as an automatic entry's (the target's hidden fields included), and
-    `metadata` has its secret-named keys masked at any depth.
+    `metadata` has its secret-named keys masked at any depth, then the app's personal-data keys (`audit_redaction`).
 
     The entry's organization is the context's. Passing another is `PolicyDenied`; passing None records none, except for
     a tenant target, which needs the context's organization and must belong to it (`PolicyDenied` otherwise)."""

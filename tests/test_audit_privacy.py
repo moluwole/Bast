@@ -129,3 +129,15 @@ def test_stored_user_agent() -> None:
     assert stored_user_agent("curl/8", "keep") == "curl/8"
     assert stored_user_agent("curl/8", "drop") is None
     assert stored_user_agent(None, "keep") is None
+
+
+@pytest.mark.parametrize("mode", ["remove", "mask", "hash"])
+def test_none_stays_none(mode: str) -> None:
+    # An empty optional field is not a value: a first phone number must not read as if one was there before.
+    privacy = AuditPrivacy(keys={"phone": mode}, hash_key=b"k" * 32)  # type: ignore[dict-item]
+    assert redact_personal({"phone": None}, privacy) == {"phone": None}
+
+
+def test_a_6to4_address_keeps_only_the_network_of_its_ipv4_address() -> None:
+    # 2002:cb00:7107::/48 holds all of 203.0.113.7: truncating it to /48 would keep the whole client address.
+    assert stored_address("2002:cb00:7107::1", "truncate") == "2002:cb00:7100::"

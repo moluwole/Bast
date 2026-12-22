@@ -26,8 +26,24 @@ async def prune_audit_log(**options: Any) -> Pruned:
 
 
 async def prune_change_log(**options: Any) -> Pruned:
-    """As `panther audit:prune --change-log` runs it."""
+    """As `panther audit:prune --change-log --yes` runs it (`--yes` is needed on MySQL and MariaDB, refused there
+    without it: `test_mysql_and_mariadb_need_the_unguarded_window_accepted`)."""
+    options.setdefault("confirm_unguarded", True)
     return await prune(ChangeEntry.__table__, triggers=APPEND_ONLY, **options)  # pyright: ignore[reportAttributeAccessIssue]
+
+
+async def _refuses_delete(database: Database) -> None:
+    """The change log's append-only triggers are in place: deleting any row is refused."""
+    async with context(actor=SYSTEM, org=None):
+        ids = [entry.id for entry in await ChangeEntry.query().get()]
+    with pytest.raises(DBAPIError, match="bast_changes is append-only"):
+        async with database.engine.begin() as conn:
+            await conn.execute(sa.text("DELETE FROM bast_changes WHERE id = :id"), {"id": ids[0]})
+
+
+async def _prune_entries() -> list[AuditEntry]:
+    async with context(actor=SYSTEM, org=None):
+        return list(await AuditEntry.where(action="audit.prune").get())
 
 
 def _audit_row(created: datetime, **values: Any) -> dict[str, Any]:
@@ -156,5 +172,98 @@ async def test_mysql_and_mariadb_need_the_unguarded_window_accepted(database: Da
     for name in ("mysql", "mariadb"):
         monkeypatch.setattr(retention, "_dialect", lambda: name)
         with pytest.raises(PruneRefused, match="--yes"):
-            await prune_change_log(older_than_days=365, now=NOW)
+            await prune_change_log(older_than_days=365, now=NOW, confirm_unguarded=False)
     assert await _ages(ChangeEntry) == [900]
+
+
+async def test_an_entry_newer_than_the_cut_off_stays_whatever_its_id(database: Database) -> None:
+    # A clock set back, or rows imported with their own dates: ids do not always rise with created_at.
+    await _seed(database, AuditEntry.__table__, [_audit_row(NOW - timedelta(days=d)) for d in (500, 1, 2000, 0)])
+    assert (await prune_audit_log(older_than_days=365, now=NOW, dry_run=True)).deleted == 2
+    assert (await prune_audit_log(older_than_days=365, batch=1, now=NOW)).deleted == 2
+    assert await _ages(AuditEntry) == [1, 0]
+
+
+async def test_a_change_log_entry_newer_than_the_cut_off_stays_whatever_its_id(database: Database) -> None:
+    await _seed(database, ChangeEntry.__table__, [_change_row(NOW - timedelta(days=d)) for d in (500, 1, 2000)])
+    assert (await prune_change_log(older_than_days=365, now=NOW)).deleted == 2
+    assert await _ages(ChangeEntry) == [1]
+
+
+async def test_a_prune_that_fails_partway_records_what_it_deleted(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import bast.database.retention as retention
+
+    await _seed(database, AuditEntry.__table__, [_audit_row(NOW - timedelta(days=d)) for d in (900, 800, 10)])
+    calls = 0
+    real = retention._delete_range  # pyright: ignore[reportPrivateUsage]
+
+    async def failing(*args: Any, **kwargs: Any) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("lost the connection")
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(retention, "_delete_range", failing)
+    with pytest.raises(RuntimeError, match="lost the connection"):
+        await prune_audit_log(older_than_days=365, batch=1, now=NOW)
+    [entry] = await _prune_entries()
+    assert (entry.outcome, entry.error, entry.inputs["deleted"]) == ("failed", "RuntimeError", 1)
+
+
+async def test_a_prune_that_fails_before_deleting_records_nothing(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import bast.database.retention as retention
+
+    await _seed(database, AuditEntry.__table__, [_audit_row(NOW - timedelta(days=900))])
+
+    async def failing(*args: Any, **kwargs: Any) -> int:
+        raise RuntimeError("lost the connection")
+
+    monkeypatch.setattr(retention, "_delete_range", failing)
+    with pytest.raises(RuntimeError):
+        await prune_audit_log(older_than_days=365, now=NOW)
+    assert await _prune_entries() == []
+
+
+async def _drop_trigger(database: Database, name: str) -> None:
+    async with database.engine.begin() as conn:
+        await conn.execute(sa.text(f"DROP TRIGGER {name}"))
+
+
+async def test_on_mysql_a_trigger_left_missing_is_restored_before_the_prune(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A run killed between its drop and its create (MySQL commits DDL as it runs) left the table unguarded: the next
+    # run puts the triggers back first instead of failing on the drop of one that is not there.
+    import bast.database.retention as retention
+
+    if database.engine.dialect.name != "sqlite":
+        pytest.skip("simulates MySQL's committed DDL on SQLite")
+    await _seed(database, ChangeEntry.__table__, [_change_row(NOW - timedelta(days=d)) for d in (900, 10)])
+    await _drop_trigger(database, "bast_changes_no_delete")
+    monkeypatch.setattr(retention, "_dialect", lambda: "mysql")
+    assert (await prune_change_log(older_than_days=365, now=NOW)).deleted == 1
+    await _refuses_delete(database)
+
+
+async def test_on_mysql_a_failed_batch_restores_the_triggers(database: Database, monkeypatch: pytest.MonkeyPatch) -> None:
+    # On SQLite without its BEGIN the drop commits at once, as on MySQL: the restore after the failure is what puts
+    # the triggers back.
+    import bast.database.retention as retention
+
+    if database.engine.dialect.name != "sqlite":
+        pytest.skip("simulates MySQL's committed DDL on SQLite")
+    await _seed(database, ChangeEntry.__table__, [_change_row(NOW - timedelta(days=d)) for d in (900, 800, 10)])
+    monkeypatch.setattr(retention, "_dialect", lambda: "mysql")
+
+    async def failing(*args: Any, **kwargs: Any) -> int:
+        raise RuntimeError("lost the connection")
+
+    monkeypatch.setattr(retention, "_delete_range", failing)
+    with pytest.raises(RuntimeError, match="lost the connection"):
+        await prune_change_log(older_than_days=365, now=NOW)
+    await _refuses_delete(database)

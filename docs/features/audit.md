@@ -171,12 +171,21 @@ app = Bast(audit_redaction={**bast.DEFAULT_AUDIT_REDACTION, "phone": "mask", "na
 - **`remove`** stores `"[redacted]"`, as for a secret.
 - **`mask`** keeps a hint: an email keeps its first character and its domain (`ada@example.com` is
   `a***@example.com`), another text its last two characters (`5551234567` is `***67`, and a text under five
-  characters is `***`); a number, a list or an object is `"[redacted]"`.
+  characters is `***`); a number, a list or an object is `"[redacted]"`. The domain stays whole, so a personal
+  domain (`ada@lovelace.family`) still points at one person: use `remove` or `hash` for those.
 - **`hash`** stores `hmac:` and 32 hex digits, an HMAC-SHA256 keyed from `APP_KEY`: the same value always gives the
   same digest, so you can still find one person's entries without the log holding the value: the digest to search for is
   `bast.hooks.audit_record(..., inputs={"tax_id": value}).inputs["tax_id"]`. A digest is still personal data (pseudonymous, not
   anonymous), and rotating `APP_KEY` changes every digest from then on. `hash` needs `APP_KEY`; start-up refuses it
   without one.
+  - Search with that recipe in a process where your app has been built: `audit_record` applies the app's policy
+    once `Bast(...)` has installed it, and the default one before.
+  - A digest is case-sensitive: lower-case an email (as Bast stores it) before you hash it to search.
+  - For a value with few possibilities (a phone number, a national id), anyone holding `APP_KEY` can find it by
+    hashing every candidate: use `remove` there if that matters.
+
+An empty value (`None`) stays `None` in every mode: it is no personal data, and a field filled for the first time
+must not read as if it had a value before.
 
 A key matches by its exact name in any case (`email`, `Email`), at any depth (`{"members": [{"email": ...}]}`), never
 by part of a name: `name` does not match `organization_name`. Your mapping replaces the default; start from
@@ -207,14 +216,20 @@ role keeps `INSERT` and `SELECT` only:
   batch and an app's write waits for one batch at most. On MySQL and MariaDB that DDL commits as it runs, so the table
   is unguarded while a batch runs: the command refuses there unless you pass `--yes` (add it to the cron line once you
   accept that).
+  Before its first batch there, it puts back any trigger a killed run left missing; after a failed batch it does
+  the same, and if that fails too it logs that the triggers may be missing (the next run puts them back).
 - Each prune that deleted leaves one audit entry of its own: action `audit.prune`, actor `system:audit-prune`, inputs
-  `{"table": ..., "older_than": ..., "deleted": ...}`.
-- Run as the app's `INSERT` and `SELECT` role, the database refuses the delete, and the command says so.
-- The cut-off is by id: the newest entry older than the cut-off, and every entry before it, go. Entries written by
-  servers whose clocks disagree by a few seconds can land on either side.
+  `{"table": ..., "older_than": ..., "deleted": ...}`. A prune that fails after some batches committed records what
+  they deleted, with outcome `failed` and the error's class, then raises the error.
+- Run as the app's `INSERT` and `SELECT` role, the database refuses the delete (or, for the change log, the trigger
+  drop), and the command says so.
+- An entry goes only if its `created_at` is before the cut-off. The ids bound each batch, so an entry with a newer
+  `created_at` stays whatever its id (a server whose clock was set back, rows imported with their own dates).
 
 **Erasing one person** (a right-to-erasure request) is not a command: delete or update their rows as the owner role,
-narrowed to their `actor_id` and the `record_id`s of their records, and search `inputs` for their other details. For
+narrowed to their `actor_id` and the `record_id`s of their records, and search `inputs` for their other details.
+Entries with a masked email or a shortened address no longer pick out one person (`a***@example.com` matches many),
+so an entry with no actor, such as a failed sign-in, may not be found. For
 the change log, see [Retention and erasure](../how-to/change-log.md#retention-and-erasure).
 
 ### Custom audit sinks
@@ -280,7 +295,7 @@ same policy applies; an `AuditRecord(...)` you build by hand is handed over as i
 | `audit_redaction's 'hash' needs APP_KEY (at least 32 bytes)` | a key is hashed and `APP_KEY` is unset or short | set `APP_KEY`, or use `mask` or `remove` |
 | `audit_redaction needs the 'audit' feature` | `Bast(audit_redaction=...)` without `audit` | turn `audit` on, or drop the argument |
 | `Entries are kept for ever (AUDIT_RETENTION_DAYS=0): pass --older-than DAYS to prune.` | `panther audit:prune` with a retention of `0` | pass `--older-than`, or set the retention |
-| `The prune failed (run it as the role that owns the tables ...)` with `permission denied` | the command ran as the app's `INSERT` and `SELECT` role | run it with `DATABASE_URL` naming the owner role |
+| `The prune failed (run it as the role that owns the tables ...)` with `permission denied` (or, for `--change-log` on PostgreSQL, `must be owner of relation bast_changes`) | the command ran as the app's `INSERT` and `SELECT` role | run it with `DATABASE_URL` naming the owner role |
 | `On MySQL and MariaDB the change log is unguarded while each batch runs ...: pass --yes` | `audit:prune --change-log` on MySQL or MariaDB | pass `--yes` once you accept it |
 
 ## Settings

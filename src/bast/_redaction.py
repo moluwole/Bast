@@ -440,6 +440,8 @@ def _personal(value: Any, privacy: AuditPrivacy, seen: set[int]) -> Any:
                 mode = privacy.keys.get(str(key).casefold())  # pyright: ignore[reportUnknownArgumentType]
                 if mode is None:
                     out[key] = _personal(item, privacy, seen)
+                elif item is None:
+                    out[key] = None  # an empty field is no personal data, and must not read as a value
                 elif item == REDACTED or mode == "remove":
                     out[key] = REDACTED
                 elif mode == "mask":
@@ -463,7 +465,7 @@ def redact_personal(value: Any, privacy: AuditPrivacy) -> Any:
 
 def stored_address(address: str | None, mode: AddressMode) -> str | None:
     """What an entry keeps of the caller's address: all of it (`keep`), none (`drop`), or its network (`truncate`:
-    IPv4 /24, IPv6 /48, an IPv4-mapped address as IPv4; a value that is no IP address is not kept)."""
+    IPv4 /24, IPv6 /48, an IPv4-mapped address as IPv4, a 6to4 address with its IPv4 address's /24; a value that is no IP address is not kept)."""
     if address is None or mode == "keep":
         return address
     if mode == "drop":
@@ -474,6 +476,10 @@ def stored_address(address: str | None, mode: AddressMode) -> str | None:
         return None
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address) and ip.sixtofour is not None:
+        # 6to4 (2002::/16) carries the whole client IPv4 address in the /48 that would be kept: keep its /24.
+        network = int(ipaddress.ip_network(f"{ip.sixtofour}/24", strict=False).network_address)
+        return str(ipaddress.IPv6Address((0x2002 << 112) | (network << 80)))
     prefix = 24 if isinstance(ip, ipaddress.IPv4Address) else 48
     return str(ipaddress.ip_network(f"{ip}/{prefix}", strict=False).network_address)
 

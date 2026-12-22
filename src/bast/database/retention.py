@@ -21,6 +21,7 @@ This module is part of the database layer: it imports only the kernel, and is ha
 """
 
 import asyncio
+import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -48,6 +49,8 @@ class Guard(Protocol):
     @property
     def drop(self) -> Statements: ...
 
+
+_log = logging.getLogger("bast.audit")
 
 BATCH: Final = 10_000
 """Ids per batch (each its own transaction)."""
@@ -79,23 +82,25 @@ def _cutoff(older_than_days: int, now: datetime | None) -> datetime:
 
 
 async def _bounds(table: sa.Table, cutoff: datetime) -> tuple[int | None, int | None]:
-    """The smallest id, and the largest id of an entry created before `cutoff` (None, None: nothing to prune)."""
+    """The smallest and the largest id of an entry created before `cutoff` (None, None: nothing to prune)."""
     async with get_database().engine.connect() as conn:
-        last = (await conn.execute(sa.select(sa.func.max(table.c.id)).where(table.c.created_at < cutoff))).scalar()
-        if last is None:
-            return None, None
-        first = (await conn.execute(sa.select(sa.func.min(table.c.id)))).scalar()
+        older = sa.select(sa.func.min(table.c.id), sa.func.max(table.c.id)).where(table.c.created_at < cutoff)
+        first, last = (await conn.execute(older)).one()
     return first, last
 
 
-async def _count(table: sa.Table, last: int) -> int:
+async def _count(table: sa.Table, cutoff: datetime) -> int:
     async with get_database().engine.connect() as conn:
-        return int((await conn.execute(sa.select(sa.func.count()).select_from(table).where(table.c.id <= last))).scalar() or 0)
+        older = sa.select(sa.func.count()).select_from(table).where(table.c.created_at < cutoff)
+        return int((await conn.execute(older)).scalar() or 0)
 
 
-async def _delete_range(conn: AsyncConnection, table: sa.Table, start: int, stop: int, last: int) -> int:
-    """Delete the ids in `[start, stop)` that are at most `last`; how many went."""
-    result = await conn.execute(table.delete().where(table.c.id >= start, table.c.id < stop, table.c.id <= last))
+async def _delete_range(conn: AsyncConnection, table: sa.Table, start: int, stop: int, cutoff: datetime) -> int:
+    """Delete the entries created before `cutoff` with ids in `[start, stop)`; how many went. The id range bounds
+    the statement; `created_at` keeps an entry newer than the cut-off whatever its id (a clock set back, an import)."""
+    result = await conn.execute(
+        table.delete().where(table.c.id >= start, table.c.id < stop, table.c.created_at < cutoff)
+    )
     return result.rowcount
 
 
@@ -109,12 +114,15 @@ async def _run(conn: AsyncConnection, statements: Sequence[str]) -> None:
         await conn.execute(sa.text(statement))
 
 
-async def _record(table: str, cutoff: datetime, deleted: int) -> None:
+async def _record(table: str, cutoff: datetime, deleted: int, error: BaseException | None = None) -> None:
+    """The prune's own entry: `succeeded`, or `failed` with the error's class when a batch failed after others had
+    committed (what went is still recorded)."""
     sink = get_hooks().audit
     if sink is None:
         return
     entry = audit_record(
-        actor=ACTOR, organization_id=None, action=ACTION, via="internal", outcome="succeeded",
+        actor=ACTOR, organization_id=None, action=ACTION, via="internal",
+        outcome="succeeded" if error is None else "failed", error=None if error is None else type(error).__name__,
         inputs={"table": table, "older_than": cutoff.isoformat(), "deleted": deleted},
     )
     await asyncio.shield(sink.record(entry))
@@ -133,7 +141,8 @@ async def prune(
     """Delete the rows of `table` created more than `older_than_days` days before `now` (UTC), `batch` ids a
     transaction, `triggers` dropped and recreated in each one; with `dry_run`, only count them. `PruneRefused` with
     `triggers` on MySQL and MariaDB without `confirm_unguarded` (their DDL commits as it runs)."""
-    dialect = _dialect()
+    dialect = _dialect()  # decides what is safe: the refusal, the BEGIN, the restore
+    sql = get_database().engine.dialect.name  # picks each statement's SQL (the same database outside the tests)
     if triggers and dialect in MYSQL_FAMILY and not dry_run and not confirm_unguarded:
         raise PruneRefused(
             f"On MySQL and MariaDB {table.name} is unguarded while each batch runs (their DDL commits as it runs): "
@@ -144,40 +153,67 @@ async def prune(
     if first is None or last is None:
         return Pruned(table.name, cutoff, 0)
     if dry_run:
-        return Pruned(table.name, cutoff, await _count(table, last))
-    drop = [s for trigger in triggers for s in _statements(trigger.drop, dialect)]
-    create = [s for trigger in triggers for s in _statements(trigger.create, dialect)]
+        return Pruned(table.name, cutoff, await _count(table, cutoff))
+    drop = [s for trigger in triggers for s in _statements(trigger.drop, sql)]
+    create = [s for trigger in triggers for s in _statements(trigger.create, sql)]
+    unguarded = bool(triggers) and dialect in MYSQL_FAMILY
+    if unguarded:
+        # A run killed between a drop and its create left a trigger missing (the drop had committed): put it back
+        # first, so this run neither leaves the table unguarded nor fails on dropping a trigger that is not there.
+        await _restore_triggers(table, triggers)
     deleted = 0
-    for start in range(first, last + 1, batch):
-        try:
-            async with get_database().engine.begin() as conn:
-                if triggers and dialect == "sqlite":
-                    # Python's sqlite3 opens a transaction only before a DML statement: begin it here, so the
-                    # trigger drop is part of it and rolls back with a failed batch.
-                    await conn.execute(sa.text("BEGIN"))
-                await _run(conn, drop)
-                deleted += await _delete_range(conn, table, start, start + batch, last)
-                await _run(conn, create)
-        except BaseException:
-            if triggers and dialect in MYSQL_FAMILY:
-                await _restore_triggers(table, triggers)
-            raise
+    try:
+        for start in range(first, last + 1, batch):
+            try:
+                async with get_database().engine.begin() as conn:
+                    if triggers and dialect == "sqlite":
+                        # Python's sqlite3 opens a transaction only before a DML statement: begin it here, so the
+                        # trigger drop is part of it and rolls back with a failed batch.
+                        await conn.execute(sa.text("BEGIN"))
+                    await _run(conn, drop)
+                    deleted += await _delete_range(conn, table, start, start + batch, cutoff)
+                    await _run(conn, create)
+            except BaseException:
+                if unguarded:
+                    await _restore_after_failure(table, triggers)
+                raise
+    except BaseException as exc:
+        if deleted:
+            await _record(table.name, cutoff, deleted, exc)
+        raise
     await _record(table.name, cutoff, deleted)
     return Pruned(table.name, cutoff, deleted)
 
 
-async def _restore_triggers(table: sa.Table, triggers: Sequence[Guard]) -> None:
-    """After a failed batch on MySQL or MariaDB, where the drop has already committed: create whichever append-only
-    trigger is missing."""
-    async with get_database().engine.begin() as conn:
-        found = await conn.execute(
-            sa.text(
-                "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS "
-                "WHERE EVENT_OBJECT_TABLE = :table AND TRIGGER_SCHEMA = DATABASE()"
-            ),
-            {"table": table.name},
+async def _restore_after_failure(table: sa.Table, triggers: Sequence[Guard]) -> None:
+    """`_restore_triggers` after a failed batch: if it fails too (the same lost connection), say so and let the
+    batch's own error be the one raised."""
+    try:
+        await _restore_triggers(table, triggers)
+    except Exception:
+        _log.exception(
+            "%s may be missing its append-only triggers: the next 'panther audit:prune --change-log --yes' puts them back",
+            table.name,
         )
-        present = {row[0] for row in found}
+
+
+async def _present(conn: AsyncConnection, table: sa.Table) -> set[str]:
+    """The names of the triggers on `table`."""
+    if conn.dialect.name == "sqlite":
+        query = "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = :table"
+    else:
+        query = (
+            "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS "
+            "WHERE EVENT_OBJECT_TABLE = :table AND TRIGGER_SCHEMA = DATABASE()"
+        )
+    return {row[0] for row in await conn.execute(sa.text(query), {"table": table.name})}
+
+
+async def _restore_triggers(table: sa.Table, triggers: Sequence[Guard]) -> None:
+    """On MySQL and MariaDB, where a drop commits as it runs: create whichever of `triggers` is missing (before a
+    run, after a killed one; after a failed batch)."""
+    async with get_database().engine.begin() as conn:
+        present = await _present(conn, table)
         for trigger in triggers:
             if trigger.name not in present:
                 await _run(conn, _statements(trigger.create, conn.dialect.name))

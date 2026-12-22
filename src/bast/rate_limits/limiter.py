@@ -21,10 +21,9 @@ from bast import _json
 from bast._action_chain import PASSED, ActionCall, ActionMiddleware, CallNext
 from bast._client import address_bucket
 from bast._context import Actor
-from bast._redaction import audit_inputs
 from bast.actions import ActionSpec
 from bast.errors import RateLimited, RateLimitUnavailable
-from bast.hooks import AuditRecord, get_hooks
+from bast.hooks import audit_record, get_hooks
 from bast.rate_limits.limits import Fail, RateLimit, RateLimitResult
 from bast.rate_limits.store import MICROS, Hit, Store, StoreUnavailable
 from bast.rate_limits.table import LimiterConfig, decimal_input_keys
@@ -321,13 +320,12 @@ class Limiter:
             # No inputs: they may hold the very values (an email) the limiter keeps only as digests; only the marker
             # of a limit passed to the action. No credential name either: an action call does not carry the MCP
             # token's name.
-            entry = AuditRecord(
+            entry = audit_record(
                 actor=call.actor,
                 organization_id=None,
                 action=call.action,
                 via=call.via,
-                record_id=None,
-                inputs=audit_inputs({"rate_limit": "passed"} if passed else {}),
+                inputs={"rate_limit": "passed"} if passed else {},
                 outcome="denied",
                 error="RateLimited",
                 client_address=call.client_address,

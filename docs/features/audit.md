@@ -12,7 +12,7 @@ an action asks for it. Turn it on when you need to answer "who did what, and whe
 features = ["database", "audit"]
 ```
 
-Needs: `database`. No settings, no extra install. Create the table with
+Needs: `database`. No extra install; the [settings](#settings) say what is kept of personal data and for how long. Create the table with
 `panther migration:create` and `panther migration:run`. Without the feature, nothing is recorded.
 
 The feature also brings the **change log** (`bast_changes`): one append-only entry per row changed, for the models
@@ -76,12 +76,12 @@ An entry has these columns:
 | `action` | the action's name, such as `invite_member` |
 | `via` | the door: `rest`, `graphql`, `tool` ([MCP](mcp.md)), `websocket` ([Realtime](realtime.md)), `job` or `internal` (a `bast.context()` block) |
 | `record_id` | the id of the first record parameter, or of the record the action returned |
-| `inputs` | the action's inputs as JSON, with secrets redacted |
+| `inputs` | the action's inputs as JSON, with secrets redacted and [personal data](#personal-data) masked as the app says (emails, by default) |
 | `outcome` | `succeeded`, `denied` or `failed` |
 | `error` | the exception's class name on `failed` and `denied` (never its message; cut at 200 characters) |
 | `credential` | the name of the [personal MCP token](mcp-tokens.md) a call came through; empty (`NULL`) for every other call |
 | `chunks` | for a job attempt that ran a [chunked loop](jobs.md#chunked-commits) (`ctx.chunks`), the number of chunks it committed (`0` if it committed none); empty (`NULL`) for a job that never started one and for every other action |
-| `client_address` | the caller's address after `TRUSTED_PROXIES` (`ctx.client_address`): the client behind a trusted proxy, otherwise the peer. Up to 45 characters. Empty (`NULL`) for a job and for any call with no network caller. Recorded on succeeded, denied, failed and refused-caller entries, and on the entries of a failed action's follow-ups. |
+| `client_address` | the caller's address after `TRUSTED_PROXIES` (`ctx.client_address`): the client behind a trusted proxy, otherwise the peer, kept as `AUDIT_CLIENT_ADDRESS` says: by default only its network (`203.0.113.0` for `203.0.113.7`; see [personal data](#personal-data)). Up to 45 characters. Empty (`NULL`) for a job and for any call with no network caller. Recorded on succeeded, denied, failed and refused-caller entries, and on the entries of a failed action's follow-ups. |
 | `created_at`, `updated_at` | when |
 
 What gets an entry:
@@ -141,9 +141,97 @@ the key stays:
   the job's stored copy, redacted where each secret sat when it was queued.
 
 The real `register` entry above stored
-`{"email": "ada@example.com", "password": "[redacted]", "name": "Ada", "organization_name": "Acme"}`.
+`{"email": "a***@example.com", "password": "[redacted]", "name": "Ada", "organization_name": "Acme"}`: the password
+as a secret, the email masked as [personal data](#personal-data).
 
 Secrets written inside free-text values are not redacted.
+
+### Personal data
+
+The audit log and the [change log](../how-to/change-log.md) keep personal data only as the app says. Bast's default
+is the safer one:
+
+| What | Default | To keep it whole |
+|---|---|---|
+| Keys masked in `inputs` (and in the change log's `changes` and `metadata`) | `email` and `new_email` (`bast.DEFAULT_AUDIT_REDACTION`) | `Bast(audit_redaction={})` |
+| `client_address` (both logs) | its network: IPv4 `/24`, IPv6 `/48` (`AUDIT_CLIENT_ADDRESS=truncate`) | `AUDIT_CLIENT_ADDRESS=keep` |
+| The change log's `user_agent` | kept (`AUDIT_USER_AGENT=keep`) | (it is kept) |
+| How long entries are kept | 365 days (`AUDIT_RETENTION_DAYS`, `CHANGE_LOG_RETENTION_DAYS`), pruned only by [`panther audit:prune`](#retention-and-pruning) | `0` (for ever) |
+
+Name the keys your app's personal data travels under, and what to do with each:
+
+```python
+# app.py
+import bast
+from bast import Bast
+
+app = Bast(audit_redaction={**bast.DEFAULT_AUDIT_REDACTION, "phone": "mask", "name": "remove", "tax_id": "hash"})
+```
+
+- **`remove`** stores `"[redacted]"`, as for a secret.
+- **`mask`** keeps a hint: an email keeps its first character and its domain (`ada@example.com` is
+  `a***@example.com`), another text its last two characters (`5551234567` is `***67`, and a text under five
+  characters is `***`); a number, a list or an object is `"[redacted]"`. The domain stays whole, so a personal
+  domain (`ada@lovelace.family`) still points at one person: use `remove` or `hash` for those.
+- **`hash`** stores `hmac:` and 32 hex digits, an HMAC-SHA256 keyed from `APP_KEY`: the same value always gives the
+  same digest, so you can still find one person's entries without the log holding the value: the digest to search for is
+  `bast.hooks.audit_record(..., inputs={"tax_id": value}).inputs["tax_id"]`. A digest is still personal data (pseudonymous, not
+  anonymous), and rotating `APP_KEY` changes every digest from then on. `hash` needs `APP_KEY`; start-up refuses it
+  without one.
+  - Search with that recipe in a process where your app has been built: `audit_record` applies the app's policy
+    once `Bast(...)` has installed it, and the default one before.
+  - A digest is case-sensitive: lower-case an email (as Bast stores it) before you hash it to search.
+  - For a value with few possibilities (a phone number, a national id), anyone holding `APP_KEY` can find it by
+    hashing every candidate: use `remove` there if that matters.
+
+An empty value (`None`) stays `None` in every mode: it is no personal data, and a field filled for the first time
+must not read as if it had a value before.
+
+A key matches by its exact name in any case (`email`, `Email`), at any depth (`{"members": [{"email": ...}]}`), never
+by part of a name: `name` does not match `organization_name`. Your mapping replaces the default; start from
+`bast.DEFAULT_AUDIT_REDACTION` to keep masking emails. Secrets are redacted first, and stay `"[redacted]"`.
+
+What is stored changes; what the app sees does not. `ctx.client_address`, the rate limiter and the sign-in lockout
+still see the whole address. The policy applies to the entries written from then on: entries already stored are not
+rewritten. A personal value inside free text (`note: "call Ada on 555 0100"`) is not seen.
+
+### Retention and pruning
+
+Entries are deleted only when `panther audit:prune` runs: the retention settings are the cut-off it uses, never a
+timer. Schedule it, as the database role that **owns** the tables (the role your migrations run as), so the app's own
+role keeps `INSERT` and `SELECT` only:
+
+```bash
+# crontab: every night at 03:00
+0 3 * * * cd /srv/app && DATABASE_URL="$OWNER_DATABASE_URL" panther audit:prune
+5 3 * * * cd /srv/app && DATABASE_URL="$OWNER_DATABASE_URL" panther audit:prune --change-log
+```
+
+- Without options it deletes the audit log entries older than `AUDIT_RETENTION_DAYS` days (365 by default);
+  `--older-than DAYS` overrides it. `--change-log` prunes the change log by `CHANGE_LOG_RETENTION_DAYS` instead.
+  A setting of `0` keeps entries for ever: the command then refuses unless you pass `--older-than`.
+- `--dry-run` prints how many entries would go and deletes nothing.
+- It deletes in batches of 10,000 ids, each in its own transaction. For the change log, each batch drops the
+  append-only triggers, deletes and recreates them (Bast's own statements), so the triggers are back after every
+  batch and an app's write waits for one batch at most. On MySQL and MariaDB that DDL commits as it runs, so the table
+  is unguarded while a batch runs: the command refuses there unless you pass `--yes` (add it to the cron line once you
+  accept that).
+  Every run there first puts back any trigger a killed run left missing, even with nothing to prune; after a failed
+  batch it does the same, and if that fails too it logs that the triggers may be missing (the next run puts them back).
+- Each prune that deleted leaves one audit entry of its own: action `audit.prune`, actor `system:audit-prune`, inputs
+  `{"table": ..., "older_than": ..., "deleted": ...}`. A prune that fails after some batches committed records what
+  they deleted, with outcome `failed` and the error's class, then raises the error (if that entry cannot be written
+  either, the count is logged instead).
+- Run as the app's `INSERT` and `SELECT` role, the database refuses the delete (or, for the change log, the trigger
+  drop), and the command says so.
+- An entry goes only if its `created_at` is before the cut-off. The ids bound each batch, so an entry with a newer
+  `created_at` stays whatever its id (a server whose clock was set back, rows imported with their own dates).
+
+**Erasing one person** (a right-to-erasure request) is not a command: delete or update their rows as the owner role,
+narrowed to their `actor_id` and the `record_id`s of their records, and search `inputs` for their other details.
+Entries with a masked email or a shortened address no longer pick out one person (`a***@example.com` matches many),
+so an entry with no actor, such as a failed sign-in, may not be found. For
+the change log, see [Retention and erasure](../how-to/change-log.md#retention-and-erasure).
 
 ### Custom audit sinks
 
@@ -155,9 +243,10 @@ then only converts the inputs to JSON; it does not redact a second time. The sin
 copy built from plain dicts and lists: a tuple arrives as a list, a mapping subclass as a dict, and
 a structure that contains itself shows as `"[circular]"`.
 
-This holds for every entry Bast builds. If your own code builds an `AuditRecord` and hands it to a
-sink, Bast is not in that path: redact the inputs yourself, by key name and by hidden field, before
-you hand the record to the sink.
+This holds for every entry Bast builds: they all come from one builder, `bast.hooks.audit_record(...)`, which
+redacts secrets, applies the app's [personal data](#personal-data) policy and its address mode. If your own code
+builds an entry for a sink, build it with `audit_record` too (it takes the `AuditRecord` fields by name), so the
+same policy applies; an `AuditRecord(...)` you build by hand is handed over as it is.
 
 ## Advanced use
 
@@ -167,13 +256,14 @@ you hand the record to the sink.
 - **Audit your own contexts.** Give a script `bast.context(actor=bast.system("seed"), org=None,
   label="seed")` and its writes are recorded under that label ([scripts and seeds](../how-to/scripts-and-seeds.md)).
 - **Filter in SQL.** The table is plain: index it, partition it, or archive old rows with your
-  database's own tools. Bast never deletes entries.
+  database's own tools. Bast deletes entries only when [`panther audit:prune`](#retention-and-pruning) runs.
 
 ## Security considerations
 
-- **The log holds personal data:** actor ids, record ids, the inputs of every write, and the client's IP address
-  (`client_address`). Restrict who
-  can read the table, and decide how long to keep it.
+- **The log holds personal data:** actor ids, record ids, the inputs of every write, and the client's network
+  (`client_address`). By default emails are masked, the address is cut to its network and entries are kept 365 days,
+  pruned when `panther audit:prune` runs. List the other keys your app's personal data travels under
+  ([personal data](#personal-data)), restrict who can read the table, and schedule the prune.
 - **Redaction is by key name, and happens before any sink.** A secret passed under an ordinary key
   (`note`, `body`) or inside a free-text string is stored as written. Name secret fields
   `password`, `token` and so on, or mark them `field(hidden=True)`: that is redacted whether or not
@@ -191,7 +281,7 @@ you hand the record to the sink.
 - Mutating actions only, by default. Changes made through raw SQL or outside Bast are not seen.
 - No before-and-after values: an entry records the inputs and the outcome, not the row's old and new
   contents.
-- No retention, export or viewer; no REST or GraphQL access to the log.
+- No export or viewer; no REST or GraphQL access to the log. Retention is a command you schedule, not a timer.
 - A `bast.context()` block records one entry for all its writes, not one per write.
 
 ## Common errors
@@ -203,10 +293,22 @@ you hand the record to the sink.
 | Every audited request is a `500` after an upgrade; the database says `bast_audit_entries` has no column `chunks`, `credential` or `client_address` | the table predates the column, and every entry writes it | run `panther migration:create` and `migration:run` ([`UPGRADE.md`](https://github.com/moluwole/Bast/blob/main/UPGRADE.md)) |
 | `ValueError: Audit error must be an exception class name, not exception text` | code calling `bast.audit.record` (internal) passed text as `error` | pass the class name; you should not need to call it |
 | Entries missing for a read | the action is `mutates = False` | set `audit_reads = True` on it |
+| `audit_redaction's 'hash' needs APP_KEY (at least 32 bytes)` | a key is hashed and `APP_KEY` is unset or short | set `APP_KEY`, or use `mask` or `remove` |
+| `audit_redaction needs the 'audit' feature` | `Bast(audit_redaction=...)` without `audit` | turn `audit` on, or drop the argument |
+| `Entries are kept for ever (AUDIT_RETENTION_DAYS=0): pass --older-than DAYS to prune.` | `panther audit:prune` with a retention of `0` | pass `--older-than`, or set the retention |
+| `The prune failed (run it as the role that owns the tables ...)` with `permission denied` (or, for `--change-log` on PostgreSQL, `must be owner of relation bast_changes`) | the command ran as the app's `INSERT` and `SELECT` role | run it with `DATABASE_URL` naming the owner role |
+| `On MySQL and MariaDB the change log is unguarded while each batch runs ...: pass --yes` | `audit:prune --change-log` on MySQL or MariaDB | pass `--yes` once you accept it |
 
 ## Settings
 
-None.
+| Setting | Default | Meaning |
+|---|---|---|
+| `AUDIT_CLIENT_ADDRESS` | `truncate` | What both logs keep of the caller's address: `truncate` (IPv4 `/24`, IPv6 `/48`; a value that is no IP address is not kept), `keep`, or `drop` |
+| `AUDIT_USER_AGENT` | `keep` | Whether the change log keeps the caller's `User-Agent`: `keep` or `drop` |
+| `AUDIT_RETENTION_DAYS` | `365` | Days an audit log entry is kept, the cut-off of `panther audit:prune`; `0` for ever |
+| `CHANGE_LOG_RETENTION_DAYS` | `365` | Days a change log entry is kept, the cut-off of `panther audit:prune --change-log`; `0` for ever |
+
+And in code, `Bast(audit_redaction={...})`: the keys masked, removed or hashed ([personal data](#personal-data)).
 
 ## Related
 

@@ -156,10 +156,13 @@ as a consistency edge on the [transactions and events](transactions-and-events.m
 
 ### What an entry holds
 
-The entry records the actor, organization, action name, `via`, record id, outcome, error class and the
-inputs. The inputs are cleaned twice before the entry reaches any audit sink, the database sink or a
-custom one installed through `bast.hooks`. Both steps run in one internal kernel helper,
-`audit_inputs` in `_redaction.py`, which is not public API.
+The entry records the actor, organization, action name, `via`, record id, outcome, error class, the
+inputs and the client address. Every entry is built by `bast.hooks.audit_record`, which applies the app's
+policy before the entry reaches any audit sink, the database sink or a custom one installed through
+`bast.hooks`. The inputs are cleaned twice for secrets, in one internal kernel helper, `audit_inputs` in
+`_redaction.py`, which is not public API; then the app's personal-data keys
+([`audit_redaction`](../features/audit.md#personal-data)) are removed, masked or hashed, and the address is
+kept, shortened or dropped (`AUDIT_CLIENT_ADDRESS`).
 
 - **Hidden fields.** The value of every `field(hidden=True)` of the action's models is replaced by
   `[redacted]`. Bast finds them by name at any depth of the inputs, whatever the field is called

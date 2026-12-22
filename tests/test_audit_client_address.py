@@ -15,7 +15,8 @@ from bast.auth import User, issue_access_token
 from bast.audit import CLIENT_ADDRESS_LENGTH, AuditEntry, DatabaseAuditSink, record
 from bast.database import engine as bast_db
 from bast.errors import PolicyDenied, Unauthenticated
-from bast.hooks import AuditRecord
+from bast._redaction import AuditPrivacy
+from bast.hooks import AuditRecord, get_hooks
 from bast.jobs import run_pending
 from bast.models import registry
 from bast.testing.lifespan import running
@@ -125,7 +126,7 @@ async def build(tmp_path: Path, fresh_process: None) -> AsyncIterator[Build]:
         url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/audit_client.db"
         options: dict[str, Any] = {
             "database_url": url, "app_key": SECRET, "queue_driver": "memory", "rate_limit_store": "memory",
-            "realtime_broker": "memory", **settings,
+            "realtime_broker": "memory", "audit_client_address": "keep", **settings,
         }
         app = Bast(features=FEATURES, settings=Settings(**options))
         async with app.database.engine.begin() as conn:
@@ -283,7 +284,13 @@ async def test_a_job_entry_has_no_address(build: Build) -> None:
     assert entry.client_address is None
 
 
-async def test_record_cuts_a_long_address(database: Any) -> None:
+@pytest.fixture
+def keep_addresses(monkeypatch: pytest.MonkeyPatch) -> None:
+    # This file tests how the address travels; tests/test_audit_privacy*.py test the policy.
+    monkeypatch.setattr(get_hooks(), "audit_privacy", AuditPrivacy(client_address="keep"))
+
+
+async def test_record_cuts_a_long_address(database: Any, keep_addresses: None) -> None:
     await record(
         ctx_actor=SYSTEM, organization_id=None, action="x.long", via="rest", record_id=None, inputs={},
         outcome="succeeded", client_address="x" * 500,
@@ -303,10 +310,19 @@ async def test_the_sink_cuts_a_long_address(database: Any) -> None:
     assert entry.client_address == "y" * 45
 
 
-async def test_an_ipv6_address_round_trips(database: Any) -> None:
+async def test_an_ipv6_address_round_trips(database: Any, keep_addresses: None) -> None:
     await record(
         ctx_actor=SYSTEM, organization_id=None, action="x.v6", via="rest", record_id=None, inputs={},
         outcome="succeeded", client_address="2001:db8::1",
     )
     [entry] = await entries("x.v6")
     assert entry.client_address == "2001:db8::1"
+
+
+async def test_the_default_keeps_the_network_only(database: Any) -> None:
+    await record(
+        ctx_actor=SYSTEM, organization_id=None, action="x.net", via="rest", record_id=None, inputs={},
+        outcome="succeeded", client_address=ADDRESS,
+    )
+    [entry] = await entries("x.net")
+    assert entry.client_address == "198.51.100.0"

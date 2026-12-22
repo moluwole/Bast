@@ -127,6 +127,15 @@ nothing is written. See [`worker`](../cli/commands.md#worker) and
 | `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` | integer, at least 1 | `8192` | GraphQL subscriptions (`realtime`) | The largest document (the `query` string, counted in UTF-8 bytes) one WebSocket `subscribe` to `/graphql` may carry. A larger one is answered `error` with `bad_request` before it is parsed or validated, both of which run on the event loop. Whichever of it and `REALTIME_MAX_MESSAGE_BYTES` is smaller applies. It bounds size; `GRAPHQL_MAX_TOKENS`, `GRAPHQL_MAX_SELECTIONS` and `GRAPHQL_MAX_OVERLAPS` bound validation, on this door and on HTTP |
 | `GRAPHQL_IDE` | true or false | none | GraphQL | Serve GraphiQL at `GET /graphql`. No fixed default: unset or empty, it follows `DEBUG`; `true` or `false` overrides it. Introspection is always on |
 
+## Audit
+
+| Variable | Type | Default | Used by | Description |
+|---|---|---|---|---|
+| `AUDIT_CLIENT_ADDRESS` | `keep`, `truncate` or `drop` | `truncate` | `audit` | What the audit log and the change log keep of the caller's address: its network (IPv4 `/24`, IPv6 `/48`; a value that is no IP address is not kept), all of it, or none. What the app sees (`ctx.client_address`, rate limits) is unchanged |
+| `AUDIT_USER_AGENT` | `keep` or `drop` | `keep` | `audit` | Whether the change log keeps the caller's `User-Agent` |
+| `AUDIT_RETENTION_DAYS` | integer, at least 0 | `365` | `audit` | Days an audit log entry is kept, the cut-off of `panther audit:prune`; `0` for ever. Nothing is deleted until the command runs |
+| `CHANGE_LOG_RETENTION_DAYS` | integer, at least 0 | `365` | `audit` | Days a change log entry is kept, the cut-off of `panther audit:prune --change-log`; `0` for ever |
+
 ## Jobs
 
 | Variable | Type | Default | Used by | Description |
@@ -286,7 +295,7 @@ Keys for providers are not settings: read them in `config/ai.py` with `bast.sett
 | `database` | `DATABASE_URL` |
 | `auth` | `APP_KEY` of at least 32 bytes. Outside `APP_ENV=local` and `test`: `EMAIL_VERIFICATION` on (with `mail`), `LOGIN_LOCKOUT_ATTEMPTS` above 0 (with `rate_limits`) and `SESSION_MAX_AGE`, each while the app serves an action it guards, or each named in `AUTH_PROTECTIONS_OFF` |
 | `organizations` | Nothing of its own (needs `auth`) |
-| `audit` | Nothing of its own (needs `database`) |
+| `audit` | Nothing of its own (needs `database`); `APP_KEY` when `audit_redaction` hashes a key |
 | `jobs` | `REDIS_URL`, unless `QUEUE_DRIVER=memory`. `APP_KEY` for signing envelopes: without it (or if shorter than 32 bytes) envelopes are unsigned |
 | `mail` | `MAIL_MAILER` and what that mailer needs. With `jobs`, also `APP_KEY` and the `cryptography` package |
 | `realtime` | `REDIS_URL`, unless `REALTIME_BROKER=memory` (which fans out within one process only). `APP_URL` and `CORS_ALLOWED_ORIGINS` for browsers on other origins |

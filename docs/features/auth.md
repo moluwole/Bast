@@ -492,20 +492,66 @@ Your own actions that set a password call the same check: `await check_new_passw
 ### Email addresses
 
 A new address (registering, inviting, changing the address with `ChangeEmail`) is trimmed and
-lower-cased, then must pass two rules:
+lower-cased, then must pass the app's address policy, then the mail check.
 
-- **Django's `validate_email`** (`bast.validation.clean_email`): an ASCII local part, and a domain that is
-  `localhost`, a hostname whose last label is two or more letters or `xn--` punycode, or an IP literal.
-  An international domain (`ada@bücher.de`) is kept as given, lower-cased, never converted to punycode.
-  One deliberate departure from Django: the local part must be ASCII once lower-cased, so the look-alikes
-  `ſam@x.com` and `ıd@x.com`, which Django accepts, are refused.
-- **The rule `mail` uses for every recipient**: a bare address (`ada@example.com`, never
-  `Ada <ada@example.com>`), with no quoted local part (`"a b"@x.com`) and no IP literal
-  (`a@[127.0.0.1]`), so every account can be mailed. At most 320 characters.
+**The address policy** is a list of rules, `Bast(email_policy=[...])`. Without one it is `[DefaultAddress()]`,
+Bast's default rule (`bast.validation.clean_email`): an ASCII local part, and a domain that is `localhost`, a
+hostname whose last label is two or more letters or `xn--` punycode, or an IP literal. An international domain
+(`ada@bücher.de`) is kept as given, lower-cased, never converted to punycode. The look-alikes `ſam@x.com` and
+`ıd@x.com` are refused: the local part must be ASCII once lower-cased. It refuses `a@intranet`, `a@x.c0`,
+`a@exa_mple.com` and `josé@example.com`.
 
-An address already on an account is checked by the mail rule alone wherever it is typed again (signing
-in, requesting a password reset or a new verification link), so an account saved before Django's rule
-(`a@intranet`) keeps signing in and getting reset mail.
+**The mail check** always runs, whatever the policy: a bare address (`ada@example.com`, never
+`Ada <ada@example.com>`), with no quoted local part (`"a b"@x.com`) and no IP literal
+(`a@[127.0.0.1]`), so every account can be mailed. At most 320 characters. An app cannot turn it off, nor the
+lower-casing.
+
+A rule is a function `rule(address) -> message | None`, or an `async def` one. It gets the address trimmed and
+lower-cased, and returns the field's message when it refuses it ("Must be ..."), None when it accepts it. A rule
+never changes the address: what it gets is what is stored.
+
+```python title="app.py"
+from bast import Bast
+from bast.auth import DefaultAddress
+
+
+def company_only(address: str) -> str | None:
+    return None if address.endswith("@example.com") else "Must be an example.com address"
+
+
+# Bast's default rule, and more. An intranet app gives `email_policy=[]` instead.
+app = Bast(email_policy=[DefaultAddress(), company_only])
+```
+
+`[]` leaves only the mail check: an intranet or on-premises app accepts single-label domains (`a@intranet`), and
+internationalised local parts (`josé@example.com`). Mailing a non-ASCII local part needs a mail server that
+supports SMTPUTF8.
+
+**When a rule is answered.** The rules run in list order, and the first refusal is the answer (`422`, on `email`, or
+`new_email` for `ChangeEmail`):
+
+- A sync rule (the default included) runs with the other inputs, so its refusal comes in the same `422` as theirs:
+  a bad address and a short password are answered together.
+- An `async def` rule (a DNS lookup, a table of allowed domains, a disposable-address service) runs in the action,
+  once every input and every sync rule has passed:
+    - at `Register`, before the password policy and the address-taken check;
+    - at `InviteMember`, after the role check and before the organization row is locked, so a lookup never runs
+      while that lock is held;
+    - at `ChangeEmail`, after the current password is checked.
+
+  Give its network call a timeout of its own.
+
+A rule that raises, or returns anything but a non-empty message or None, is a bug in the app and raises; so does a
+sync rule that returns an awaitable (make it `async def`). `Bast(email_policy=...)` needs the `auth` feature, and
+each rule must be a callable instance (`DefaultAddress()`, never `DefaultAddress`), else `ConfigurationError`.
+
+Your own actions that take a new address call the same check: `email = await check_new_email(address)` (from
+`bast.auth`; pass `field="..."` to name another input). It runs every rule, sync and async, then the mail check, and
+returns the address trimmed and lower-cased.
+
+An address already on an account is checked by the mail check alone wherever it is typed again (signing
+in, requesting a password reset or a new verification link), never by the policy, so an account saved before
+(`a@intranet`, or under another policy) keeps signing in and getting reset mail.
 
 The database holds every account's address lower-case too: the `users` table's check `ck_users_email_lower` (`email = lower(email)`)
 refuses a row saved directly or written by SQL whose email is not: `save()` raises `InvalidInput` (its

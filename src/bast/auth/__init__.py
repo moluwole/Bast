@@ -49,6 +49,7 @@ from bast.auth.lockout import LoginLocked
 from bast.auth.models import ApiKey, EmailVerification, PasswordReset, RefreshToken, User, UserRole
 from bast.auth.policies import MANAGER_ROLES, is_verified  # importing it registers the built-in policies
 from bast.auth.passwords import hash_password, verify_password
+from bast.auth.email_policy import DefaultAddress, EmailRule, check_new_email
 from bast.auth.password_policy import (
     CommonPassword,
     MaximumLength,
@@ -91,8 +92,10 @@ __all__ = [
     "ConfirmEmail",
     "CreateApiKey",
     "CreatedBy",
+    "DefaultAddress",
     "Credential",
     "CredentialStep",
+    "EmailRule",
     "EmailVerification",
     "Headers",
     "ListApiKeys",
@@ -120,6 +123,7 @@ __all__ = [
     "UserRole",
     "credential_refusal",
     "UserStamps",
+    "check_new_email",
     "check_new_password",
     "check_password",
     "AccessSubject",

@@ -14,6 +14,14 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **An app's own address rules** (`Bast(email_policy=[...])`, 17tnw2bvm2w). A new address (Register, InviteMember,
+  ChangeEmail) must pass the app's list of rules, each `rule(address) -> message | None`, sync or async. The default
+  is `[DefaultAddress()]`, Bast's default rule, unchanged. `[]` keeps only the mail check, so `a@intranet` and
+  `josé@example.com` are accepted; `[DefaultAddress(), my_rule]` refuses more. Bast always lower-cases first and
+  applies the mail check after the rules. Sync rules are answered in the same 422 as the other inputs; async rules
+  run in the action once every input has passed. `check_new_email(address)` applies the policy in an app's own
+  action. Login and password reset never apply it. See
+  [Email addresses](https://bast.readthedocs.io/en/latest/features/auth/#email-addresses).
 - **OR in queries, and conditional and bulk updates** (`bast.Q`, `Query.update()`, 17tnw2bv7wd).
   `where(Q(a) | Q(b))` matches either filter, and `&` and parentheses group; the organization filter and the
   scopes still wrap it. `update(**values)` sets values on every row the query matches in one `UPDATE` and returns

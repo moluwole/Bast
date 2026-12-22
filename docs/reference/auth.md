@@ -90,6 +90,25 @@ Import these from `bast.auth` (the `auth` feature).
 
 ::: bast.auth.password_policy.PasswordValidator
 
+### Address policy
+
+`Bast(email_policy=[...])` decides which new addresses `Register`, `InviteMember` and `ChangeEmail` accept (the
+guide: [Email addresses](../features/auth.md#email-addresses)). Bast lower-cases the address before the rules and
+applies the mail check after them, whatever the policy.
+
+- **Sync rules** run in the `Email` input type: a refusal comes in the same `422` as the other inputs' errors.
+- **Async rules** run in the action, once every input and every sync rule has passed.
+- **The first refusal** in each of the two stages is the answer: one message on the field.
+- **Where the async rules run:** at `Register`, before the password policy and the address-taken check; at
+  `InviteMember`, after the role check and before the organization row is locked, so a lookup never runs while that
+  lock is held; at `ChangeEmail`, after the current password is checked.
+
+::: bast.auth.email_policy.check_new_email
+
+::: bast.auth.email_policy.DefaultAddress
+
+::: bast.auth.email_policy.EmailRule
+
 ## Constants
 
 - `MANAGER_ROLES` = `('owner', 'admin')`

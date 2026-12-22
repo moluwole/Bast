@@ -124,7 +124,7 @@ class _Ordering:
 class Query[M: "Model"]:
     """A scoped, immutable query over one model. Build with `Model.query()` / `Model.where(...)`."""
 
-    __slots__ = ("_model", "_conditions", "_ordering", "_limit", "_deleted")
+    __slots__ = ("_model", "_conditions", "_ordering", "_limit", "_deleted", "_offset")
 
     def __init__(
         self,
@@ -133,12 +133,14 @@ class Query[M: "Model"]:
         ordering: tuple[_Ordering, ...] = (),
         limit: int | None = None,
         deleted: Deleted = "hide",
+        offset: int | None = None,
     ) -> None:
         self._model = model
         self._conditions = conditions
         self._ordering = ordering
         self._limit = limit
         self._deleted: Deleted = deleted
+        self._offset = offset
 
     @property
     def model(self) -> type[M]:
@@ -160,11 +162,11 @@ class Query[M: "Model"]:
                 raise TypeError(f"where() takes filters as keywords, or bast.Q groups; got {type(group).__name__}")
         added = tuple(self._group_condition(group) for group in groups)
         added += tuple(self._condition(key, value) for key, value in filters.items())
-        return Query(self._model, self._conditions + added, self._ordering, self._limit, self._deleted)
+        return Query(self._model, self._conditions + added, self._ordering, self._limit, self._deleted, self._offset)
 
     def _and(self, condition: ColumnElement[bool]) -> "Query[M]":
         """This query with one more SQL `condition` (for Bast's own code; apps use `where`)."""
-        return Query(self._model, self._conditions + (condition,), self._ordering, self._limit, self._deleted)
+        return Query(self._model, self._conditions + (condition,), self._ordering, self._limit, self._deleted, self._offset)
 
     def order_by(self, *fields: str) -> "Query[M]":
         """Replace the ordering: `order_by("-total", "id")`; `-` sorts descending. Nulls sort last."""
@@ -176,13 +178,24 @@ class Query[M: "Model"]:
             if is_json_dict(self._python_type(column.name)):
                 raise InvalidInput(f"Cannot order by {name!r}", details={name: FieldError(code="not_orderable", message="Not orderable")})
             ordering.append(_Ordering(column.name, descending))
-        return Query(self._model, self._conditions, tuple(ordering), self._limit, self._deleted)
+        return Query(self._model, self._conditions, tuple(ordering), self._limit, self._deleted, self._offset)
 
     def limit(self, n: int) -> "Query[M]":
         """Return at most `n` rows from `get()` (ignored by `paginate()`, which has its own page size)."""
         if isinstance(n, bool) or not isinstance(n, int) or n < 0:  # pyright: ignore[reportUnnecessaryIsInstance]
             raise InvalidInput("limit must be a non-negative integer", details={"limit": FieldError(code="must_be_non_negative", message="Must be a non-negative integer")})
-        return Query(self._model, self._conditions, self._ordering, n, self._deleted)
+        return Query(self._model, self._conditions, self._ordering, n, self._deleted, self._offset)
+
+    def offset(self, n: int) -> "Query[M]":
+        """Skip the first `n` rows of `get()`, `first()` and `count()`, in the query's order (ignored by `paginate()`
+        and `page()`, which place their own pages). The rows skipped are this query's rows: the organization filter,
+        the actor's scopes and the soft-delete filter apply first. A deep offset still reads every row it skips;
+        see `page()`."""
+        if isinstance(n, bool) or not isinstance(n, int) or n < 0:  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise InvalidInput("offset must be a non-negative integer", details={"offset": FieldError(code="must_be_non_negative", message="Must be a non-negative integer")})
+        if n > BIGINT_MAX:
+            raise InvalidInput(f"offset must be at most {BIGINT_MAX}", details={"offset": FieldError(code="above_maximum", message=f"At most {BIGINT_MAX}")})
+        return Query(self._model, self._conditions, self._ordering, self._limit, self._deleted, n)
 
     def with_deleted(self) -> "Query[M]":
         """Read every row of a `bast.SoftDelete` model, deleted or not. `ConfigurationError` on any other model."""
@@ -198,7 +211,7 @@ class Query[M: "Model"]:
         return self._with("hide")
 
     def _with(self, deleted: Deleted) -> "Query[M]":
-        return Query(self._model, self._conditions, self._ordering, self._limit, deleted)
+        return Query(self._model, self._conditions, self._ordering, self._limit, deleted, self._offset)
 
     def _soft_delete_state(self, deleted: Deleted) -> Deleted:
         from bast.models.soft_delete import is_soft_delete
@@ -232,6 +245,8 @@ class Query[M: "Model"]:
         statement = self._select(ctx).order_by(*ordering)
         if self._limit is not None:
             statement = statement.limit(self._limit)
+        if self._offset:
+            statement = statement.offset(self._offset)
         result = await _execute(ctx.session, statement)
         return cast(list[M], list(result.scalars().all()))
 
@@ -255,13 +270,13 @@ class Query[M: "Model"]:
         return item
 
     async def count(self) -> int:
-        """How many records match (at most the query's `limit`, if it has one), scoped like `get()`."""
+        """How many records match (after the query's `offset` and at most its `limit`), scoped like `get()`."""
         ctx = current_context()
         table = self._model.__table__
         inner = select(table.c.id).where(*self._scoped_conditions(ctx))
-        if self._limit is not None:
+        if self._limit is not None or self._offset:
             ordering = self._order_clauses(self._full_ordering(), dialect_name(ctx.session))
-            inner = inner.order_by(*ordering).limit(self._limit)
+            inner = inner.order_by(*ordering).limit(self._limit).offset(self._offset or None)
         result = await _execute(ctx.session, select(func.count()).select_from(inner.subquery()))
         return int(result.scalar_one())
 

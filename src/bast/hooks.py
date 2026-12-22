@@ -31,6 +31,8 @@ hook here:
   its server-error handling and outside the app's own middleware; the first is the outermost;
 - `action_middleware`: action middleware (`bast.ActionMiddleware`) around each action a
   door runs, outside the app's own (`Bast(action_middleware=...)`); the first is the outermost;
+- `after_actions`: the app's after-action hooks (`Bast(after_actions=...)`, `bast.AfterAction`), run by the
+  pipeline once a door's action has succeeded, in order;
 - `client_addresses`: the resolver of the client's address behind trusted proxies, built by the app from
   `TRUSTED_PROXIES` and `TRUSTED_PROXY_HEADER` (the kernel's, not a module's).
 
@@ -57,6 +59,7 @@ if TYPE_CHECKING:
     from starlette.datastructures import Headers
     from starlette.routing import BaseRoute
 
+    from bast._after_actions import AfterAction
     from bast._context import Context
     from bast.actions import ActionSpec
     from bast.actors import ActorRef
@@ -411,6 +414,8 @@ class Hooks:
     shutdown: tuple[Callable[[], Awaitable[None]], ...] = ()
     middleware: tuple["Middleware", ...] = ()
     action_middleware: tuple["ActionMiddleware", ...] = ()
+    after_actions: tuple["AfterAction", ...] = ()
+    """The app's after-action hooks (`Bast(after_actions=...)`, see `bast._after_actions`), in order."""
     membership_check: MembershipCheck | None = None
     password_policy: tuple[Callable[[str, object | None], Any], ...] | None = None
     """The app's password rules (`Bast(password_policy=...)`, see `bast.auth.password_policy`); None means the default

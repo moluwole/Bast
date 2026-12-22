@@ -362,7 +362,9 @@ In REST and MCP the request's database session is already open when the caller i
 middleware runs **while the request holds a database connection**. Keep it quick: an in-memory or Redis
 counter, a log line, a span. It runs outside the action's context, and it **must not open
 `bast.context(...)`**: that would take a second connection from the pool while the request holds one,
-and under load the pool runs dry. Middleware that needs the database is not supported yet.
+and under load the pool runs dry. For work that must write after a call (a "last active" stamp, say), use an
+[after-action hook](../actions.md#after-action-hooks): it runs after the action, in a context of its own,
+once the request's connection is free.
 
 A slow middleware holds that connection for as long as it waits. Put a time limit on any call it makes
 outside the process (a Redis counter, a remote check), so that a slow service cannot hold connections
@@ -450,7 +452,8 @@ unless `CSRF_PROTECTION=false` (see [Refuse cross-site requests (CSRF)](../how-t
   (1 MiB), and a body over it is answered `413 too_large`. The cap is raised for an upload route only
   when the route runs, so a middleware that reads every body caps uploads at `REQUEST_MAX_BYTES` too.
 - Action middleware cannot change an action's input or replace its result.
-- Action middleware cannot use the database (see [The database connection](#the-database-connection)).
+- Action middleware cannot use the database (see [The database connection](#the-database-connection)). An
+  [after-action hook](../actions.md#after-action-hooks) can.
 - It does not run for jobs, scheduled jobs or `run_action` calls from your own code.
 - Middleware cannot be added after the app is built.
 - There is no `async def (request, call_next)` form at the request layer. Write a pure ASGI class (as

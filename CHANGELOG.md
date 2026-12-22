@@ -14,6 +14,16 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **After-action hooks** (`Bast(after_actions=[AfterAction(work, ...)])`, `bast.AfterAction`, `bast.Finished`,
+  17tnw2bv7e8). App work, `async def work(ctx, finished)`, that runs once a call through a door (REST, GraphQL, an
+  MCP tool, the WebSocket, a page) has succeeded, been audited and given its connection back, in a writable context
+  of its own as the call's actor and organization: so a read-only action can be followed by a write, such as a
+  member's `last_active_at`. Mutating actions only unless `reads=True`; signed-in callers only unless
+  `anonymous=True`; `every=timedelta(...)` runs it at most once per actor and organization per window, in each
+  process. They run inline, all of a call's hooks within 5 seconds. Audited like a failed action's follow-up; a hook
+  that raises is logged and the action's answer stands.
+  Also read from `after_actions` in `config/app.py`. See [After-action
+  hooks](https://bast.readthedocs.io/en/latest/actions/#after-action-hooks).
 - **Extending sign-up** (17tnw2bv5tj): `Register` and `RegisterWithoutOrganizations` can be overridden with
   `override=True`, as `Login`, `InviteMember` and `AcceptInvitation` are. An override may declare `class
   Extra(ExtraInput)` (fields of the app's own, such as `accept_terms`, joining `register`'s input on every door) and

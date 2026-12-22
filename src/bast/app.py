@@ -95,10 +95,13 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from bast import actions, policies
 from bast._client import ClientAddresses
 from bast.actions import ActionSpec, ensure_input_complete, runs_with
+from bast._after_actions import AfterAction
+from bast._after_actions import after_actions as _after_actions
 from bast.serialization import renderer_of
 from bast.body_limit import RequestBodyLimit, body_limits
 from bast.config import (
     find_auth_actions,
+    find_after_actions,
     find_doors,
     find_features,
     find_middleware,
@@ -293,6 +296,7 @@ class Bast:
         config_package: str | None = None,
         middleware: Iterable[object] | None = None,
         action_middleware: Iterable[object] | None = None,
+        after_actions: Iterable[AfterAction] | None = None,
         mcp_caller_steps: Sequence[CallerStep] | None = None,
         credential_steps: "Sequence[CredentialStep | BuiltinCredentials] | None" = None,
         public_ids: str | None = None,
@@ -358,6 +362,11 @@ class Bast:
             )
         app_middleware = request_middleware(middleware or (), served_doors)
         self._action_entries = _action_middleware(action_middleware or ())
+        # Read like `middleware`: the argument, else the config package's `app.py`, else none.
+        configured_after: object = after_actions
+        if configured_after is None and self.config_package is not None:
+            configured_after = find_after_actions(self.config_package)
+        self.after_actions = _after_actions(configured_after or (), self.features)
         configure_settings(self.settings)
         cors = cors_config(self.settings)  # a bad CORS_ALLOWED_ORIGINS entry fails here, before any import
         csrf = csrf_config(self.settings, cors)  # and a bad CSRF_TRUSTED_ORIGINS entry
@@ -469,6 +478,7 @@ class Bast:
             self._hooks.middleware = (Middleware(CorsLayer, config=cors), *self._hooks.middleware)
         feature_middleware = request_middleware(self._hooks.middleware, served_doors)
         self._hooks.action_middleware = (*_action_middleware(self._hooks.action_middleware), *self._action_entries)
+        self._hooks.after_actions = self.after_actions
         self.middleware = (*feature_middleware, *app_middleware)
         self._starlette = Starlette(
             routes=[*routes, *self._hooks.routes],

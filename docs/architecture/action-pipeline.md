@@ -29,7 +29,8 @@ flowchart TD
     flush --> commit[Commit]
     commit --> aud[Audit: succeeded]
     aud --> rel[Release request session]
-    rel --> ev[Dispatch events]
+    rel --> aa[After-action hooks<br/>door calls only]
+    aa --> ev[Dispatch events]
     ev --> out([return result])
 
     handle -. any error .-> rb[Rollback]
@@ -176,10 +177,21 @@ patterns reaches the audit sinks, and is stored in the audit log, as it was sent
 needed only for a generated create or update, or `Model.input_model()`, to accept the value, not for
 redaction. It also lets anyone allowed to update replace the value.
 
-## 10. Release, then events
+## 10. Release, after-action hooks, then events
 
-On success, `_release_request` returns the request session's connection to the pool. Only then are
-the events dispatched, so a slow event handler does not hold a database connection.
+On success, `_release_request` returns the request session's connection to the pool. Then, for a call a
+door served (`rest`, `graphql`, `tool`, `websocket`, `page`; never `internal` or `job`), the app's
+[after-action hooks](../actions.md#after-action-hooks) run, each in a writable context of its own. Only
+then are the events dispatched, the action's first and then the hooks', so a slow event handler does not
+hold a database connection.
+
+A hook is audited as a follow-up is: `succeeded` under its name if it wrote, nothing if it did not,
+`failed` with the error class if it raised. An ordinary exception in a hook is logged on the
+`bast.after_actions` logger, the next hook runs, and the action's result is returned unchanged. The hooks
+of one call share one time limit (5 seconds); the one running when it ends fails with `TimeoutError` and
+the rest are skipped. A cancellation is audited and propagates, after the events of the action and of the
+hooks that committed are dispatched. A read-only action audited `failed` for a write it caught runs no
+hooks.
 
 Plain events are in-process and run in registration order (a handler registered with `queued=True` is
 queued as a job instead, see [durable handlers](../features/events.md#durable-handlers)). A handler that

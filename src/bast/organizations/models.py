@@ -10,7 +10,6 @@ from datetime import datetime
 from typing import TYPE_CHECKING, ClassVar, Final, cast
 
 from bast.auth.models import User
-from bast.database.refusal import name_refusal
 from bast.errors import FieldError, InvalidInput
 from bast.models.base import Model
 from bast.models.fields import field
@@ -89,7 +88,7 @@ async def check_owner_free(organization_id: int, *, besides: int | None = None, 
         raise InvalidInput(OWNER_TAKEN, details={field: FieldError(code="owner_taken", message=OWNER_TAKEN)})
 
 
-def _owner_taken() -> InvalidInput | None:
+def owner_taken_answer() -> InvalidInput | None:
     """The answer to a write the one-owner index refused (a race past `check_owner_free`); None with "many"."""
     from bast.models import registry
 
@@ -97,12 +96,6 @@ def _owner_taken() -> InvalidInput | None:
         return None
     return InvalidInput(OWNER_TAKEN, details={"role": FieldError(code="owner_taken", message=OWNER_TAKEN)})
 
-
-# How each database names the index in its refusal (`bast.database.refusal.refusal_of`): its own name (PostgreSQL,
-# MariaDB, SQL Server), `table.name` (MySQL), the indexed column (SQLite: no other unique key is on it alone).
-name_refusal(
-    (ONE_OWNER_INDEX, f"memberships.{ONE_OWNER_INDEX}", "memberships.organization_id"), _owner_taken
-)
 
 
 class Membership(SoftDelete):

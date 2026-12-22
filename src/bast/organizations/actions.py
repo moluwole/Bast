@@ -41,6 +41,7 @@ from bast.auth.email_policy import check_async_rules
 from bast.auth.password_policy import check_new_password
 from bast.auth.tokens import hash_token, new_opaque_token
 from bast.database.dialect import for_update
+from bast.database.refusal import name_refusal
 from bast.errors import Busy, ConfigurationError, FieldError, InvalidInput, NotFound, PolicyDenied
 from bast.hooks import get_hooks
 from bast.policies import register_builtin as register_policy
@@ -59,12 +60,14 @@ from bast.organizations.delivery import (
     served_invite_member,
 )
 from bast.organizations.models import (
+    ONE_OWNER_INDEX,
     DeliveryStatus,
     Invitation,
     Membership,
     MembershipStatus,
     Organization,
     check_owner_free,
+    owner_taken_answer,
 )
 from bast.settings import get_settings
 
@@ -1271,3 +1274,12 @@ __all__ = [
     "SuspendMember",
     "release_invitations",
 ]
+
+
+# How each database names the one-owner index in its refusal (`bast.database.refusal.refusal_of`): its own name
+# (PostgreSQL, MariaDB, SQL Server), `table.name` (MySQL), the indexed column (SQLite: no other unique key is on it
+# alone). Registered here, where the data layer may be imported (`tests/architecture/test_doors.py`); the package
+# imports this module, so it is registered whenever the models are.
+name_refusal(
+    (ONE_OWNER_INDEX, f"memberships.{ONE_OWNER_INDEX}", "memberships.organization_id"), owner_taken_answer
+)

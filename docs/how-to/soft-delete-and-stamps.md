@@ -384,8 +384,8 @@ Bast's own `User`, `Organization` and `Membership` are `SoftDelete` models. Each
     `panther users:grant --organization` or from your code with `bast.organizations.add_member`, restores the same
     row (same id and public id) with the new role, an active status and a new join date, overwriting the old ones
     (the `member.removed` event carries the removed role). A plain new `Membership(...).save()` for a user who
-    has a row there, removed or live, is refused, naming `add_member`. A suspension from before the removal does
-    not come back, and neither do the old MCP tokens. A
+    has a row there, removed or live, is refused with one 422, the same for both: use `add_member`. A suspension
+    from before the removal does not come back, and neither do the old MCP tokens. A
     `restore()` of the row itself also deletes the member's MCP tokens there, cancels the unaccepted invitations
     there to and from the member, and sets a new join date, so a membership flagged by raw SQL comes back with no
     old token or invitation working.

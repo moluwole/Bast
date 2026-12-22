@@ -14,6 +14,22 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **OR in queries, and conditional and bulk updates** (`bast.Q`, `Query.update()`, 17tnw2bv7wd).
+  `where(Q(a) | Q(b))` matches either filter, and `&` and parentheses group; the organization filter and the
+  scopes still wrap it. `update(**values)` sets values on every row the query matches in one `UPDATE` and returns
+  how many rows changed, so `where(id=x, completed_at=None).update(...)` is a compare-and-set. It writes only the
+  rows `get()` returns. It keeps the save's rules (context, read-only, organization, references, `updated_at`,
+  `updated_by`) and writes values unconverted. It refuses change-logged, append-only and realtime-subscribed
+  models, values in a searchable model's search entry, and queries with `order_by` or `limit`. On a global
+  model whose rows belong to an organization (`Membership`, `Invitation`), it needs the query to filter that
+  organization column. See [Updating many rows at once](https://bast.readthedocs.io/en/latest/models/#updating-many-rows-at-once-update).
+- **GraphQL enums from Python enums** (17tnw2bv7e7). An `Enum` of strings (a `StrEnum`, a `str` mixin or a plain
+  `Enum` of strings) in an action's parameters, input classes or results is a GraphQL `enum` named after the class
+  (or `bast.graphql_name`), its values the members' names: `role: ADMINISTRATOR` reaches the action as
+  `Role.ADMINISTRATOR`, whose stored value is `"admin"`. An unknown value is `bad_request` before the action runs,
+  naming the argument or variable and never the value. REST, MCP and the WebSocket still take and send the value.
+  An `IntEnum` stays `JSON` and a `Literal` stays `String`; model fields cannot be enums yet. See
+  [Enums](https://bast.readthedocs.io/en/latest/how-to/rest-and-graphql/#enums).
 - **After-action hooks** (`Bast(after_actions=[AfterAction(work, ...)])`, `bast.AfterAction`, `bast.Finished`,
   17tnw2bv7e8). App work, `async def work(ctx, finished)`, that runs once a call through a door (REST, GraphQL, an
   MCP tool, the WebSocket, a page) has succeeded, been audited and given its connection back, in a writable context

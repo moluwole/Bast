@@ -145,6 +145,8 @@ kebab-case (`order_items` becomes `order-items`).
 - A pydantic or `TypedDict` parameter becomes an input type named `<ClassName>Input`.
 - A pydantic model, dataclass or `TypedDict` result becomes an object type named after the class, so the query
   selects its fields. A `dict` result is the `JSON` scalar. See [typed results](#typed-results-payloads-value-objects-and-read-models).
+- A Python `Enum` of strings in a parameter, an input class or a result is a GraphQL `enum`, its values the
+  members' names. See [Enums](#enums).
 - A record parameter becomes `<param>Id` on an action (`pinNote(noteId: 1)`) and `id` on a model's `get`.
 - A `Decimal` is the `Decimal` scalar, sent as a decimal string (`"12.50"`); a variable for one is declared
   `Decimal!`, and a float is refused. A `BigInt` is the `BigInt` scalar, a string of digits. An `int` is `Int`,
@@ -414,6 +416,63 @@ JSON as the text item. This holds when the return type is one object class. A to
   cannot tell which member the value is, and a `BigInt` there may be sent as a number.
 - A serializer that runs only in JSON mode, and a `ser_json_*` setting, are refused in a result class (see
   above), not applied.
+
+## Enums
+
+An `Enum` whose members' values are all strings (a `StrEnum`, a `str` mixin, or a plain `Enum` of strings) is a
+GraphQL `enum` wherever an action uses it: a parameter, a field of an input class, a field of a result class, the
+result itself, or a `list[...]` of any of these.
+
+```python
+import enum
+
+
+class Role(enum.Enum):
+    """What a member may do."""
+
+    ADMINISTRATOR = "admin"
+    MEMBER = "member"
+
+
+class AddMember(Action):
+    """Add a member."""
+
+    async def handle(self, ctx: Context, email: str, role: Role = Role.MEMBER) -> Role:
+        ...
+```
+
+```graphql
+"""What a member may do."""
+enum Role {
+  ADMINISTRATOR
+  MEMBER
+}
+
+type Mutation {
+  """Add a member."""
+  addMember(email: String!, role: Role): Role
+}
+```
+
+- **The GraphQL values are the members' names; the stored values are the members' values.** A client writes
+  `addMember(email: "a@example.com", role: ADMINISTRATOR)`, or sends `"ADMINISTRATOR"` in a variable. The action
+  receives `Role.ADMINISTRATOR`, and a result `Role.ADMINISTRATOR` (or its value, `"admin"`) is sent as
+  `ADMINISTRATOR`.
+- **REST, MCP and the WebSocket are unchanged.** They take and send the value (`"admin"`), and the JSON Schema
+  of the input lists the values (`"enum": ["admin", "member"]`).
+- **One class is one type,** named after the class and described by its docstring. `bast.graphql_name` renames
+  it, as for a result class. Two types with one name are a `ConfigurationError` when the app starts, and so is a
+  member named something GraphQL cannot take as a value (`true`, `false`, `null`, or a name starting with `__`).
+  The names of GraphQL's and Bast's own types (`String`, `JSON`, `Decimal`, `BigInt`, `Upload` and the like) are
+  taken. An alias (a second name for a value, `TOP = "high"` beside `HIGH = "high"`) is not a value of its own:
+  the type has `HIGH` only.
+- **An unknown value is refused before the action runs,** as `bad_request`, with the argument or variable it came
+  in and never the value: `Argument 'role': not one of Role's values`, `Variable '$invite': not one of Role's
+  values`. REST answers the same value with `validation_error`.
+- **A result that is not one of the values** fails its field as `internal_error`, "The value of Query.myRole does
+  not fit Role", logged with that coordinate only.
+- **What stays as it was:** an `IntEnum` or an enum with any value that is not a string is `JSON`, and a
+  `Literal` is `String`. A model field cannot be an `Enum` (see [Models](../models.md#field-types)).
 
 ## Subscribe to changes over GraphQL
 

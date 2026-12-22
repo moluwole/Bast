@@ -150,6 +150,12 @@ async def test_duplicate_or_bad_fields_invalid(
     assert all(s.closed for s in spools)  # httpx sends the fields first: `_json` may be refused before any file
 
 
+async def test_a_json_part_that_is_not_an_object_is_refused_naming_it(client: httpx.AsyncClient) -> None:
+    response = await client.post("/api/store-file", data={"_json": "[1]"}, files={"file": ("a.txt", b"a", "text/plain")})
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["details"] == {"_json": [{"code": "not_a_json_object", "message": "Not a JSON object"}]}
+
+
 async def test_content_length_over_cap_413_without_reading(app: Bast, tmp_path: Path) -> None:
     received: list[object] = []
 
@@ -354,7 +360,7 @@ async def test_bad_part_content_type_invalid(client: httpx.AsyncClient, spools: 
     # StoreMany has no Accept rules: the type would reach `save()` and its disk unchecked.
     response = await client.post("/api/store-many", files={"files": ("a.txt", b"a", "text plain, evil")})
     assert response.status_code == 422, response.text
-    assert response.json()["error"]["details"] == {"files": ["Not a valid content type"]}
+    assert response.json()["error"]["details"] == {"files": [{"code": "invalid_content_type", "message": "Not a valid content type"}]}
     assert spools == [] or all(s.closed for s in spools)
 
 

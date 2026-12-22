@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, ClassVar, Final, cast
 
 from bast.auth.models import User
-from bast.errors import InvalidInput
+from bast.errors import FieldError, InvalidInput
 from bast.models.base import Model
 from bast.models.fields import field
 from bast.models.soft_delete import SoftDelete
@@ -92,7 +92,7 @@ class Membership(SoftDelete):
             )
             if existing is not None:
                 refused = "This user already has a membership in this organization."
-                raise InvalidInput(refused, details={"user_id": refused})
+                raise InvalidInput(refused, details={"user_id": FieldError(code="already_member", message=refused)})
         await super().save()
 
     async def _bast_soft_deleted(self, ctx: "Context") -> None:

@@ -32,7 +32,7 @@ from sqlalchemy import ColumnElement, extract, func, select
 
 from bast._context import current_context
 from bast.database.dialect import dialect_name, nulls_last
-from bast.errors import ConfigurationError, InvalidInput
+from bast.errors import ConfigurationError, FieldError, InvalidInput
 
 if TYPE_CHECKING:
     from bast.models.base import Model
@@ -179,14 +179,14 @@ class Aggregate[M: "Model"]:
             descending = spec.startswith("-")
             name = spec[1:] if descending else spec
             if name not in by_name:
-                raise InvalidInput(f"Cannot order by {spec!r}", details={name: "Not an output of this aggregate"})
+                raise InvalidInput(f"Cannot order by {spec!r}", details={name: FieldError(code="not_an_aggregate_output", message="Not an output of this aggregate")})
             ordering.append((by_name[name], descending))
         return Aggregate(self._query, self._outputs, tuple(ordering), self._limit)
 
     def limit(self, n: int) -> "Aggregate[M]":
         """Return at most `n` rows (groups) from `get()`."""
         if isinstance(n, bool) or not isinstance(n, int) or n < 0:  # pyright: ignore[reportUnnecessaryIsInstance]
-            raise InvalidInput("limit must be a non-negative integer", details={"limit": "Must be a non-negative integer"})
+            raise InvalidInput("limit must be a non-negative integer", details={"limit": FieldError(code="must_be_non_negative", message="Must be a non-negative integer")})
         return Aggregate(self._query, self._outputs, self._ordering, n)
 
     async def get(self) -> list[dict[str, Any]]:
@@ -273,7 +273,7 @@ def _output(query: "Query[Any]", name: str, spec: "str | Measure | Bucket") -> _
     if isinstance(spec, Bucket):
         column = query._column(spec.field, f"Cannot bucket {spec.field!r}")  # pyright: ignore[reportPrivateUsage]
         if not _is_temporal(query, column.name):
-            raise InvalidInput(f"Cannot bucket {spec.field!r}", details={spec.field: "Not a date or datetime field"})
+            raise InvalidInput(f"Cannot bucket {spec.field!r}", details={spec.field: FieldError(code="not_a_date_field", message="Not a date or datetime field")})
         names = spec.parts
         python_type = query._python_type(column.name)  # pyright: ignore[reportPrivateUsage]
         # Only a datetime has a zone to normalise; a plain date is already a calendar day, and

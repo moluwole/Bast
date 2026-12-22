@@ -141,6 +141,9 @@ async def test_crud_routes(client: httpx.AsyncClient) -> None:
     patched = await client.patch(f"/api/customers/{customer_id}", json={"nickname": "Countess"}, headers=auth)
     assert patched.status_code == 200, patched.text
     assert patched.json()["nickname"] == "Countess" and patched.json()["name"] == "Ada"
+    again = await client.patch(f"/api/customers/{customer_id}", json={"customer_id": customer_id, "nickname": "X"}, headers=auth)
+    assert again.status_code == 422
+    assert again.json()["error"]["details"] == {"customer_id": [{"code": "given_by_url", "message": "Given by the URL"}]}
 
     deleted = await client.delete(f"/api/customers/{customer_id}", headers=auth)
     assert deleted.status_code == 204
@@ -290,7 +293,7 @@ async def test_error_format_unauthenticated_and_validation(client: httpx.AsyncCl
 
     repeated = await client.get("/api/customers?name=a&name=b", headers=auth)
     assert repeated.status_code == 422
-    assert repeated.json()["error"]["details"] == {"name": ["Sent more than once"]}
+    assert repeated.json()["error"]["details"] == {"name": [{"code": "sent_more_than_once", "message": "Sent more than once"}]}
     unknown_param = await client.get("/api/customers", params={"colour": "red"}, headers=auth)
     assert unknown_param.status_code == 422
     bad_page = await client.get("/api/customers", params={"first": "many"}, headers=auth)

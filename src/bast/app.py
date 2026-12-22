@@ -232,7 +232,7 @@ def _checked_password_policy(
     """`policy` as a tuple, if the app may have it (see `_checked_rules`)."""
     return _checked_rules(
         "password_policy", policy, features, "the passwords accounts set", "MinimumLength(12)",
-        "rule(password, user) -> message or None",
+        "rule(password, user) -> entry, message or None",
     )
 
 

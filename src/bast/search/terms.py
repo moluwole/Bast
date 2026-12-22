@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from functools import cache
 from typing import Final
 
-from bast.errors import InvalidInput
+from bast.errors import FieldError, InvalidInput
 
 MAX_QUERY_CHARS: Final = 200
 MAX_TERMS: Final = 32
@@ -101,8 +101,8 @@ def _span(text: str, start: int, end: int) -> Iterator[tuple[int, int, str]]:
         yield start, end, "".join(words)
 
 
-def _refuse(reason: str) -> InvalidInput:
-    return InvalidInput(f"The search text is not usable: {reason}", details={"q": reason})
+def _refuse(code: str, reason: str) -> InvalidInput:
+    return InvalidInput(f"The search text is not usable: {reason}", details={"q": FieldError(code=code, message=reason)})
 
 
 def parse_terms(q: str) -> Terms:
@@ -110,9 +110,9 @@ def parse_terms(q: str) -> Terms:
     200 characters, has no word in it, or has more than 32 words and phrases."""
     q = q.strip()
     if not q:
-        raise _refuse("Enter something to search for")
+        raise _refuse("empty_query", "Enter something to search for")
     if len(q) > MAX_QUERY_CHARS:
-        raise _refuse(f"Use at most {MAX_QUERY_CHARS} characters")
+        raise _refuse("query_too_long", f"Use at most {MAX_QUERY_CHARS} characters")
     words: dict[str, str] = {}  # casefolded to as typed, insertion-ordered: the first spelling of a word counts
     phrases: dict[tuple[str, ...], tuple[str, ...]] = {}
 
@@ -131,9 +131,9 @@ def parse_terms(q: str) -> Terms:
         start = quoted.end()
     add_words(q[start:])  # an unclosed quote is a separator like any other
     if not words and not phrases:
-        raise _refuse("Use at least one letter or digit")
+        raise _refuse("no_words", "Use at least one letter or digit")
     if len(words) + len(phrases) > MAX_TERMS:
-        raise _refuse(f"Use at most {MAX_TERMS} words and quoted phrases")
+        raise _refuse("too_many_terms", f"Use at most {MAX_TERMS} words and quoted phrases")
     return Terms(
         words=tuple(words),
         phrases=tuple(phrases),

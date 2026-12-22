@@ -55,6 +55,6 @@ async def test_another_organizations_public_id_or_an_integer_is_refused_when_que
     with pytest.raises(InvalidInput) as refused:
         async with context(actor=SYSTEM, org=a.id):
             await job.dispatch(organization_id=a.id)
-    assert refused.value.details == {"organization_id": ["Input should be a valid Organization id (a UUID)"]}
+    assert refused.value.details == {"organization_id": [{"code": "uuid_parsing", "message": "Input should be a valid Organization id (a UUID)"}]}
 
     assert await queued() == []

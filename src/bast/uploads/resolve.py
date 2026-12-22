@@ -19,7 +19,7 @@ details={<field>: message})`; no message names a reference, a path or a disk.
 import asyncio
 from typing import TYPE_CHECKING, Any, Final, cast
 
-from bast.errors import InvalidInput
+from bast.errors import FieldError, InvalidInput
 from bast.hooks import get_hooks
 from bast.uploads.references import InvalidReference, read_reference
 from bast.uploads.upload import INVALID_REFERENCE, PLACEHOLDER, Accept, SpooledPart, Upload, UploadParam, media_type
@@ -41,8 +41,9 @@ NOT_ACCEPTED: Final = "The upload's content type is not accepted"
 
 
 class _Refused(Exception):
-    def __init__(self, message: str) -> None:
+    def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
+        self.code = code
         self.message = message
 
 
@@ -62,7 +63,7 @@ async def resolve_uploads(spec: "ActionSpec", values: dict[str, Any], ctx: "Cont
             elif value is not None:
                 resolved[name] = await _resolve(value, param, ctx, job=job)
         except _Refused as refused:
-            raise InvalidInput(refused.message, details={name: refused.message}) from None
+            raise InvalidInput(refused.message, details={name: FieldError(code=refused.code, message=refused.message)}) from None
     return resolved
 
 
@@ -150,7 +151,7 @@ async def _resolve(value: Any, param: UploadParam, ctx: "Context", *, job: bool)
     elif job and isinstance(value, dict):
         upload = await _from_stored(value, ctx)  # pyright: ignore[reportUnknownArgumentType]
     else:  # the input model lets nothing else through
-        raise _Refused(INVALID_REFERENCE)
+        raise _Refused("invalid_reference", INVALID_REFERENCE)
     _check_accept(upload, param.accept)
     return upload
 
@@ -159,17 +160,17 @@ async def _from_reference(token: str, ctx: "Context") -> Upload:
     try:
         claim = read_reference(token)
     except InvalidReference:
-        raise _Refused(INVALID_REFERENCE) from None
+        raise _Refused("invalid_reference", INVALID_REFERENCE) from None
     if (
         claim.organization_id != ctx.organization_id
         or claim.actor_type != ctx.actor.type
         or claim.actor_id != ctx.actor.id
     ):
-        raise _Refused(INVALID_REFERENCE)
+        raise _Refused("invalid_reference", INVALID_REFERENCE)
     raw = _raw_disk(claim.disk)
     info = await _info(raw, claim.path)
     if info.content_type != claim.content_type or info.size > claim.max_bytes:
-        raise _Refused(INVALID_REFERENCE)
+        raise _Refused("invalid_reference", INVALID_REFERENCE)
     return _upload(raw, claim.path, claim.organization_id, info)
 
 
@@ -177,7 +178,7 @@ async def _from_stored(value: dict[str, Any], ctx: "Context") -> Upload:
     try:
         return await _stored_upload(value, ctx)
     except _Refused:
-        raise _Refused(STORED_REFUSED) from None
+        raise _Refused("not_available", STORED_REFUSED) from None
 
 
 async def _stored_upload(value: dict[str, Any], ctx: "Context") -> Upload:
@@ -186,16 +187,16 @@ async def _stored_upload(value: dict[str, Any], ctx: "Context") -> Upload:
     organization_id = ctx.organization_id
     path: str = value["path"]
     if value["organization_id"] != organization_id:
-        raise _Refused(STORED_REFUSED)
+        raise _Refused("not_available", STORED_REFUSED)
     try:
         clean_path(path)
     except (TypeError, ValueError):
-        raise _Refused(STORED_REFUSED) from None
+        raise _Refused("not_available", STORED_REFUSED) from None
     if organization_id is None:
         if "organizations" in get_hooks().features:
-            raise _Refused(STORED_REFUSED)
+            raise _Refused("not_available", STORED_REFUSED)
     elif not path.startswith(f"org-{organization_id}/"):
-        raise _Refused(STORED_REFUSED)
+        raise _Refused("not_available", STORED_REFUSED)
     raw = _raw_disk(value["disk"])
     return _upload(raw, path, organization_id, await _info(raw, path))
 
@@ -204,7 +205,7 @@ def _raw_disk(name: str) -> "DiskView":
     """The disk `name` itself (unscoped); a refusal when the app has no such disk."""
     disks = get_hooks().storage
     if disks is None or name not in disks.names:
-        raise _Refused(INVALID_REFERENCE)
+        raise _Refused("invalid_reference", INVALID_REFERENCE)
     return disks.get(name)
 
 
@@ -213,9 +214,9 @@ async def _info(raw: "DiskView", path: str) -> "StoredFile":
     try:
         return await raw.info(path)
     except FileNotFoundError:
-        raise _Refused(NOT_ARRIVED) from None
+        raise _Refused("not_arrived", NOT_ARRIVED) from None
     except ValueError:  # a path the disk refuses
-        raise _Refused(INVALID_REFERENCE) from None
+        raise _Refused("invalid_reference", INVALID_REFERENCE) from None
 
 
 def _upload(raw: "DiskView", path: str, organization_id: int | None, info: "StoredFile") -> Upload:
@@ -233,7 +234,7 @@ def _check_accept(upload: Upload, accept: Accept | None) -> None:
     if accept.content_types and media_type(upload.content_type) not in {
         media_type(content_type) for content_type in accept.content_types
     }:
-        raise _Refused(NOT_ACCEPTED)
+        raise _Refused("not_accepted", NOT_ACCEPTED)
     if accept.max_bytes is not None and upload.size > accept.max_bytes:
-        raise _Refused(TOO_LARGE)
+        raise _Refused("too_large", TOO_LARGE)
 

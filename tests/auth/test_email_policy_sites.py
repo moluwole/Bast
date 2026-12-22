@@ -100,20 +100,20 @@ async def refusal(action: type[Action], payload: dict[str, Any], **who: Any) -> 
 
 async def test_by_default_register_answers_a_refused_address_with_the_other_fields(database: Database) -> None:
     details = await refusal(Register, {"email": "a@intranet", "password": "", "name": "Owner", "organization_name": "Acme"})
-    assert details is not None and details["email"] == [NOT_AN_EMAIL] and "password" in details
+    assert details is not None and details["email"] == [{"code": "not_an_email", "message": NOT_AN_EMAIL}] and "password" in details
     assert await emails() == []
 
 
 async def test_by_default_an_invitation_answers_a_refused_address_with_the_other_fields(database: Database) -> None:
     actor, org = await signed_in_owner()
     details = await refusal(InviteMember, {"email": "a@intranet"}, actor=actor, org=org)
-    assert details is not None and details["email"] == [NOT_AN_EMAIL] and "role" in details
+    assert details is not None and details["email"] == [{"code": "not_an_email", "message": NOT_AN_EMAIL}] and "role" in details
 
 
 async def test_by_default_change_email_answers_a_refused_address_with_the_other_fields(database: Database) -> None:
     actor, _ = await signed_in_owner()
     details = await refusal(ChangeEmail, {"password": "", "new_email": "a@intranet"}, actor=actor)
-    assert details is not None and details["new_email"] == [NOT_AN_EMAIL] and "password" in details
+    assert details is not None and details["new_email"] == [{"code": "not_an_email", "message": NOT_AN_EMAIL}] and "password" in details
 
 
 # An empty policy: only the mail check, so a single-label domain is accepted.
@@ -137,7 +137,7 @@ async def test_with_no_rules_the_mail_check_still_refuses(database: Database, po
     policy()
     for unmailable in ('"ab"@example.com', "a@[127.0.0.1]", "Ada <a@example.com>"):
         assert await refusal(Register, {"email": unmailable, "password": PASSWORD, "name": "O", "organization_name": "A"}) == {
-            "email": [NOT_AN_EMAIL]
+            "email": [{"code": "not_an_email", "message": NOT_AN_EMAIL}]
         }
     assert await emails() == []
 
@@ -163,7 +163,7 @@ async def test_with_no_rules_change_email_accepts_a_single_label_domain(database
 async def test_a_sync_rule_refuses_more_at_register_with_the_other_fields(database: Database, policy: Any) -> None:
     policy(DefaultAddress(), only_example_com)
     details = await refusal(Register, {"email": "a@other.com", "password": "", "name": "O", "organization_name": "A"})
-    assert details is not None and details["email"] == [ONLY_EXAMPLE] and "password" in details
+    assert details is not None and details["email"] == [{"code": "invalid", "message": ONLY_EXAMPLE}] and "password" in details
     await register("a@example.com")
     assert await emails() == ["a@example.com"]
 
@@ -171,7 +171,7 @@ async def test_a_sync_rule_refuses_more_at_register_with_the_other_fields(databa
 async def test_the_default_rule_kept_in_the_list_still_refuses_first(database: Database, policy: Any) -> None:
     policy(DefaultAddress(), only_example_com)
     assert await refusal(Register, {"email": "a@intranet", "password": PASSWORD, "name": "O", "organization_name": "A"}) == {
-        "email": [NOT_AN_EMAIL]
+        "email": [{"code": "not_an_email", "message": NOT_AN_EMAIL}]
     }
 
 
@@ -179,7 +179,7 @@ async def test_a_sync_rule_refuses_more_at_an_invitation(database: Database, pol
     actor, org = await signed_in_owner()
     policy(DefaultAddress(), only_example_com)
     assert await refusal(InviteMember, {"email": "a@other.com", "role": "member"}, actor=actor, org=org) == {
-        "email": [ONLY_EXAMPLE]
+        "email": [{"code": "invalid", "message": ONLY_EXAMPLE}]
     }
     assert await invitations() == []
 
@@ -188,7 +188,7 @@ async def test_a_sync_rule_refuses_more_at_change_email(database: Database, poli
     actor, _ = await signed_in_owner()
     policy(DefaultAddress(), only_example_com)
     assert await refusal(ChangeEmail, {"password": PASSWORD, "new_email": "a@other.com"}, actor=actor) == {
-        "new_email": [ONLY_EXAMPLE]
+        "new_email": [{"code": "invalid", "message": ONLY_EXAMPLE}]
     }
 
 
@@ -199,7 +199,7 @@ async def test_an_async_rule_refuses_at_register_and_writes_nothing(database: Da
     rule = NotDisposable()
     policy(DefaultAddress(), rule)
     assert await refusal(Register, {"email": "A@Mailinator.com", "password": PASSWORD, "name": "O", "organization_name": "A"}) == {
-        "email": [DISPOSABLE]
+        "email": [{"code": "invalid", "message": DISPOSABLE}]
     }
     assert rule.seen == ["a@mailinator.com"]
     assert await emails() == []
@@ -209,7 +209,7 @@ async def test_an_async_rule_refuses_at_register_and_writes_nothing(database: Da
 async def test_an_async_rule_runs_before_the_password_policy(database: Database, policy: Any) -> None:
     policy(NotDisposable())
     assert await refusal(Register, {"email": "a@mailinator.com", "password": "short", "name": "O", "organization_name": "A"}) == {
-        "email": [DISPOSABLE]
+        "email": [{"code": "invalid", "message": DISPOSABLE}]
     }
 
 
@@ -218,7 +218,7 @@ async def test_an_async_rule_runs_before_the_address_taken_check(database: Datab
         await User(email="a@mailinator.com", password_hash=hash_password(PASSWORD), name="Old").save()
     policy(NotDisposable())
     assert await refusal(Register, {"email": "a@mailinator.com", "password": PASSWORD, "name": "O", "organization_name": "A"}) == {
-        "email": [DISPOSABLE]
+        "email": [{"code": "invalid", "message": DISPOSABLE}]
     }
 
 
@@ -234,7 +234,7 @@ async def test_an_async_rule_is_not_run_when_a_sync_rule_refused(database: Datab
     rule = NotDisposable()
     policy(rule, only_example_com)
     assert await refusal(Register, {"email": "a@mailinator.com", "password": PASSWORD, "name": "O", "organization_name": "A"}) == {
-        "email": [ONLY_EXAMPLE]
+        "email": [{"code": "invalid", "message": ONLY_EXAMPLE}]
     }
     assert rule.seen == []
 
@@ -244,7 +244,7 @@ async def test_an_async_rule_refuses_at_register_without_organizations(
 ) -> None:
     policy(NotDisposable())
     assert await refusal(RegisterWithoutOrganizations, {"email": "a@mailinator.com", "password": PASSWORD, "name": "O"}) == {
-        "email": [DISPOSABLE]
+        "email": [{"code": "invalid", "message": DISPOSABLE}]
     }
     assert await emails() == []
 
@@ -254,7 +254,7 @@ async def test_an_async_rule_refuses_at_an_invitation_and_writes_nothing(databas
     policy(NotDisposable())
     outbox().clear()
     assert await refusal(InviteMember, {"email": "a@mailinator.com", "role": "member"}, actor=actor, org=org) == {
-        "email": [DISPOSABLE]
+        "email": [{"code": "invalid", "message": DISPOSABLE}]
     }
     assert await invitations() == []
     assert outbox() == []
@@ -265,7 +265,7 @@ async def test_an_async_rule_refuses_at_change_email_and_sends_nothing(database:
     policy(NotDisposable())
     outbox().clear()
     assert await refusal(ChangeEmail, {"password": PASSWORD, "new_email": "a@mailinator.com"}, actor=actor) == {
-        "new_email": [DISPOSABLE]
+        "new_email": [{"code": "invalid", "message": DISPOSABLE}]
     }
     assert outbox() == []
 
@@ -275,7 +275,7 @@ async def test_change_email_checks_the_password_before_an_async_rule(database: D
     rule = NotDisposable()
     policy(rule)
     details = await refusal(ChangeEmail, {"password": "wrong password", "new_email": "a@mailinator.com"}, actor=actor)
-    assert details == {"password": ["Incorrect password"]}
+    assert details == {"password": [{"code": "wrong_password", "message": "Incorrect password"}]}
     assert rule.seen == []
 
 
@@ -300,7 +300,7 @@ async def test_the_cap_holds_after_lower_casing_at_register(database: Database, 
     policy()
     assert len(LONGER_ONCE_LOWERED) <= 320 < len(LONGER_ONCE_LOWERED.lower())
     assert await refusal(Register, {"email": LONGER_ONCE_LOWERED, "password": PASSWORD, "name": "O", "organization_name": "A"}) == {
-        "email": [NOT_AN_EMAIL]
+        "email": [{"code": "not_an_email", "message": NOT_AN_EMAIL}]
     }
     assert await emails() == []
 
@@ -309,7 +309,7 @@ async def test_the_cap_holds_after_lower_casing_at_an_invitation(database: Datab
     actor, org = await signed_in_owner()
     policy()
     assert await refusal(InviteMember, {"email": LONGER_ONCE_LOWERED, "role": "member"}, actor=actor, org=org) == {
-        "email": [NOT_AN_EMAIL]
+        "email": [{"code": "not_an_email", "message": NOT_AN_EMAIL}]
     }
 
 
@@ -317,7 +317,7 @@ async def test_the_cap_holds_after_lower_casing_at_change_email(database: Databa
     actor, _ = await signed_in_owner()
     policy()
     assert await refusal(ChangeEmail, {"password": PASSWORD, "new_email": LONGER_ONCE_LOWERED}, actor=actor) == {
-        "new_email": [NOT_AN_EMAIL]
+        "new_email": [{"code": "not_an_email", "message": NOT_AN_EMAIL}]
     }
 
 

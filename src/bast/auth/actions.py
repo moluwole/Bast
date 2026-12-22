@@ -31,6 +31,7 @@ from functools import cache
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, cast
 
 from pydantic import AfterValidator, Field, StringConstraints
+from pydantic_core import PydanticCustomError
 from sqlalchemy import CursorResult, Select, delete, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
@@ -47,7 +48,7 @@ from bast.auth.models import (
     account_live,
     email_verified,
 )
-from bast.auth.email_policy import MAX_EMAIL_LENGTH, NOT_AN_EMAIL, check_async_rules, mailable, sync_refusal
+from bast.auth.email_policy import MAX_EMAIL_LENGTH, NOT_AN_EMAIL, check_async_rules, mailable, refusal, sync_refusal
 from bast.auth.password_policy import PASSWORD_MAX_LENGTH, check_new_password
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.tokens import (
@@ -62,7 +63,7 @@ from bast._context import Actor, Context, child_context, system
 from bast._redaction import SecretText
 from bast._naming import slugify
 from bast.hooks import get_hooks
-from bast.errors import DatabaseRefusal, InvalidInput, NotFound, PolicyDenied, Unauthenticated
+from bast.errors import DatabaseRefusal, FieldError, InvalidInput, NotFound, PolicyDenied, Unauthenticated
 from bast.events import CREDENTIALS_CHANGED
 from bast.models.base import Model
 from bast.models.ids import key_of, model_ref, shown_id, shown_key
@@ -98,10 +99,10 @@ def _new_email(value: str) -> str:
     (`check_async_rules`), once every input has passed."""
     email = value.strip().lower()
     if len(email) > MAX_EMAIL_LENGTH:  # lower-casing can lengthen it (`İ` becomes two characters): whatever the policy
-        raise ValueError(NOT_AN_EMAIL)
+        raise refusal(NOT_AN_EMAIL)
     message = sync_refusal(email)
     if message is not None:
-        raise ValueError(message)
+        raise refusal(message)
     return mailable(email)
 
 
@@ -124,7 +125,7 @@ def refused_address(refusal: DatabaseRefusal) -> InvalidInput | None:
     answer is `save`'s own."""
     if refusal.constraint != EMAIL_LOWER_CHECK:
         return None
-    refused = InvalidInput(details={"email": "Must be an email address"})
+    refused = InvalidInput(details={"email": FieldError(code="not_an_email", message="Must be an email address")})
     refused.database = refusal  # named, as `save` names it: never its values
     return refused
 
@@ -134,14 +135,16 @@ _ROLE_RE: Final = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 
 def _printable(value: str) -> str:
     if not value.isprintable():
-        raise ValueError("Must not contain control characters or line breaks")
+        raise PydanticCustomError("not_printable", "Must not contain control characters or line breaks")
     return value
 
 
 def _role(value: str) -> str:
     role = value.lower()
     if not _ROLE_RE.fullmatch(role):
-        raise ValueError("Must be a role name: a letter, then letters, digits, '_' or '-' (at most 64)")
+        raise PydanticCustomError(
+            "not_a_role_name", "Must be a role name: a letter, then letters, digits, '_' or '-' (at most 64)"
+        )
     return role
 
 
@@ -453,7 +456,7 @@ async def _create_user(
     await check_async_rules(email)
     await check_new_password(password, User(email=email, name=name))
     if await email_holder(email) is not None:  # a soft-deleted user's address stays taken
-        raise InvalidInput(EMAIL_TAKEN, details={"email": "Already registered"})
+        raise InvalidInput(EMAIL_TAKEN, details={"email": FieldError(code="already_registered", message="Already registered")})
     user = User(email=email, password_hash=await hash_new_password(password), name=name)
     if get_settings().email_verification != "off":
         user.email_verified = False
@@ -473,7 +476,7 @@ async def _create_user(
         not_an_address = refused_address(taken)
         if not_an_address is not None:
             raise not_an_address
-        refused = InvalidInput(EMAIL_TAKEN, details={"email": "Already registered"})
+        refused = InvalidInput(EMAIL_TAKEN, details={"email": FieldError(code="already_registered", message="Already registered")})
         refused.database = taken  # still named, as `save` names it: never its values
         raise refused
     return user
@@ -967,14 +970,14 @@ class ResetPassword(Action):
         now = utcnow()
         user = None if reset is None else await User.find(reset.user_id)
         if reset is None or reset.used_at is not None or reset.expires_at <= now or user is None:
-            raise InvalidInput("Invalid or expired reset token", details={"token": "Invalid or expired"})
+            raise InvalidInput("Invalid or expired reset token", details={"token": FieldError(code="invalid_or_expired", message="Invalid or expired")})
         await check_new_password(password, user)  # before the token is spent: a refused password leaves it usable
         password_hash = await hash_new_password(password)
         await _spend_unused_resets(ctx, user.id, now)
         # The new password and the session marker in one UPDATE, once the user row is locked: a token
         # rotated while the password was hashed is refused, even where the revocation misses it.
         if not await _sign_out_everywhere(ctx, user.id, password_hash=password_hash):
-            raise InvalidInput("Invalid or expired reset token", details={"token": "Invalid or expired"})
+            raise InvalidInput("Invalid or expired reset token", details={"token": FieldError(code="invalid_or_expired", message="Invalid or expired")})
         lockout.unlock(ctx, user.email)  # once this commits: the new password signs in at once
         return {"ok": True}
 
@@ -1013,7 +1016,7 @@ class ChangePassword(Action):
         verified_hash = user.password_hash
         keys = await lockout.counted(ctx, user.email)
         if not await _verify(current_password, verified_hash):
-            raise InvalidInput(WRONG_PASSWORD, details={"current_password": "Wrong password"})
+            raise InvalidInput(WRONG_PASSWORD, details={"current_password": FieldError(code="wrong_password", message="Wrong password")})
         lockout.forget(ctx, keys)
         password_hash = await hash_new_password(new_password)
         await _revoke_refresh_tokens(ctx, user_id)
@@ -1021,7 +1024,7 @@ class ChangePassword(Action):
         # the hash just verified: a reset or another change that committed meanwhile wins.
         locked = await locked_user(ctx, user_id)
         if locked is None or locked.password_hash != verified_hash or not account_live(locked):
-            raise InvalidInput(WRONG_PASSWORD, details={"current_password": "Wrong password"})
+            raise InvalidInput(WRONG_PASSWORD, details={"current_password": FieldError(code="wrong_password", message="Wrong password")})
         locked.password_hash = password_hash
         locked.session_generation = generation_of(locked) + 1
         await locked.save()

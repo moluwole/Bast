@@ -353,6 +353,7 @@ async def test_the_too_costly_refusal_in_a_multipart_body_repeats_no_value(
     response = await view.rest.request(route.method, route.path, content=body, headers={"Content-Type": content_type})
     assert response.status_code == 422, response.text[:300]
     assert response.json()["error"]["message"] == TOO_COSTLY_MESSAGE
+    assert response.json()["error"]["details"] == {"_json": [{"code": "too_many_values", "message": "Too many values"}]}
     assert "987654" not in response.text
     assert "987654" not in caplog.text
 

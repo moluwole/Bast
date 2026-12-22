@@ -495,20 +495,27 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   declares the ones it returns in its own subclass. `clean_phone_number` needs `field=`, as `clean_text` does,
   so it no longer defaults to the camelCase `"phoneNumber"`. See the
   [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
-- **`validation_error` details have one shape, on every door** (17tnw2bv6up): an object from field path to a list
-  of messages (`{"title": ["String should have at least 1 character"]}`, `items.0.name` for a nested field,
-  `__root__` for the input as a whole), or `null`, on REST, GraphQL, MCP, the WebSocket and `bast.testing`.
-  Breaking for clients: a failed input check was pydantic's list of `{type, loc, msg}`; Bast's own field errors
-  were a single string (`{"email": "Already registered"}`, now `["Already registered"]`); `limit` and `first` held
-  the submitted number, now a message; at most 100 problems are named, the rest counted under `__root__`
-  (`"…and N more problems"`). `InvalidInput(details=...)` takes a message or a list of messages per field
-  and raises `TypeError` for any other shape (a `500` where it was raised). `bast.errors.validation_details` turns a
-  pydantic `ValidationError`'s `errors()` into the shape. See the upgrade guide.
+- **`validation_error` details have one shape, on every door, with a code on each entry** (17tnw2bv6up,
+  17tnw2bvm2r): an object from field path to a list of entries, each a stable `code` and a `message`
+  (`{"title": [{"code": "string_too_short", "message": "String should have at least 1 character"}]}`,
+  `items.0.name` for a nested field, `__root__` for the input as a whole), or `null`, on REST, GraphQL, MCP, the
+  WebSocket and `bast.testing`. A type check's code is pydantic's error type; Bast's own refusals use the detail
+  codes listed in the errors reference (`already_registered`, `invalid_or_expired`, `password_too_short`, ...); a
+  validator's `ValueError` is `value_error`, and a `PydanticCustomError`'s type is its code; Bast's own
+  input types name theirs (`Email` `not_an_email`, `BigInt` `bigint_range`, ...). Breaking for clients:
+  a failed input check was pydantic's list of `{type, loc, msg}`; Bast's own field errors were a single string
+  (`{"email": "Already registered"}`, now `[{"code": "already_registered", "message": "Already registered"}]`);
+  `limit` and `first` held the submitted number, now an entry; at most 100 problems are named, the rest counted
+  under `__root__` (code `too_many_errors`, "…and N more problems"). `InvalidInput(details=...)` takes per field a
+  message (code `invalid`), a `bast.errors.FieldError` entry, or a list of them, and raises `TypeError` for any
+  other shape (a `500` where it was raised). A password rule may return an entry; the built-in rules return
+  Bast's codes. `DeliveryRefused`'s reason is its entry's code and must be snake_case. `bast.errors.validation_details`
+  turns a pydantic `ValidationError`'s `errors()` into the shape. See the upgrade guide.
 
 - **A refused password answers the policy's shape** (17tnw2bv188). `422 validation_error`, message "The password
   does not meet the password policy", `details.password` (`details.new_password` for change password) a list of
-  messages, instead of pydantic's `string_too_short` list (an empty password, or one over 1024 characters, keeps
-  pydantic's list); `AcceptInvitation`'s detail is now a list too. The input
+  entries (each rule's code and message), instead of pydantic's `string_too_short` list (an empty password, or
+  one over 1024 characters, keeps pydantic's list); `AcceptInvitation`'s detail is now a list too. The input
   schemas of register, reset and change password no longer carry `minLength: 12` (now 1; the maximum stays 1024),
   and the cookie change-password form no longer sets `minlength`.
 - **A new account address must pass Django's rule too** (17tnw2bv188): registering, inviting and `ChangeEmail`'s

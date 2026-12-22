@@ -162,7 +162,7 @@ async def test_a_relation_input_naming_another_organizations_record_is_the_unkno
         ]
         assert foreign.status_code == unknown.status_code == 422, (method, foreign.text)
         assert foreign.json() == unknown.json(), method
-        assert foreign.json()["error"]["details"] == {"rack_id": ["No Rack with this id"]}, foreign.text
+        assert foreign.json()["error"]["details"] == {"rack_id": [{"code": "not_found", "message": "No Rack with this id"}]}, foreign.text
     own = await relations.post("/api/crates", json={"title": "Theirs", "rack_id": theirs}, headers=other.headers)
     assert own.status_code == 201 and own.json()["rack_id"] == theirs, own.text
 

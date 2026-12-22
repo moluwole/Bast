@@ -120,10 +120,10 @@ async def api_error_handler(request: Request, exc: Exception) -> JSONResponse:
 
 async def validation_error_handler(request: Request, exc: Exception) -> JSONResponse:
     assert isinstance(exc, RequestValidationError)
-    details: dict[str, list[str]] = {}
-    for e in exc.errors():  # Bast's shape: field path (no "body" prefix) to messages
+    details: dict[str, list[dict[str, str]]] = {}
+    for e in exc.errors():  # Bast's shape: field path (no "body" prefix) to entries, each a code and a message
         path = ".".join(str(part) for part in e["loc"][1:]) or "__root__"
-        details.setdefault(path, []).append(e["msg"].removeprefix("Value error, "))
+        details.setdefault(path, []).append({"code": e["type"], "message": e["msg"].removeprefix("Value error, ")})
     return JSONResponse(envelope("validation_error", "Invalid input", details), 422)
 
 
@@ -195,9 +195,9 @@ def after_id(cursor: str | None) -> int | None:
         payload = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
         last = payload["id"]
     except (ValueError, KeyError, TypeError):
-        raise ApiError(422, "validation_error", "Invalid cursor", {"after": ["Invalid cursor"]}) from None
+        raise ApiError(422, "validation_error", "Invalid cursor", {"after": [{"code": "invalid_cursor", "message": "Invalid cursor"}]}) from None
     if not isinstance(last, int) or isinstance(last, bool):
-        raise ApiError(422, "validation_error", "Invalid cursor", {"after": ["Invalid cursor"]})
+        raise ApiError(422, "validation_error", "Invalid cursor", {"after": [{"code": "invalid_cursor", "message": "Invalid cursor"}]})
     return last
 
 
@@ -355,7 +355,7 @@ def organization_id_of(header: str | None) -> int | None:
             422,
             "validation_error",
             f"{ORGANIZATION_HEADER} must be an organization id",
-            {ORGANIZATION_HEADER: ["Must be an integer"]},
+            {ORGANIZATION_HEADER: [{"code": "not_an_organization_id", "message": "Must be an integer"}]},
         )
     return int(header)
 

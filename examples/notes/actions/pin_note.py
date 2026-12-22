@@ -17,7 +17,7 @@ class PinNote(Action):
         if pinned >= MAX_PINNED:
             raise InvalidInput(
                 f"A notebook can hold at most {MAX_PINNED} pinned notes",
-                details={"note_id": "Unpin another note in this notebook first"},
+                details={"note_id": {"code": "too_many_pinned", "message": "Unpin another note in this notebook first"}},
             )
         note.pinned = True
         await note.save()

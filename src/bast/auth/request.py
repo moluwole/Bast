@@ -16,7 +16,7 @@ from bast.actors import ActorRef, builtin_actor, check_organizations_enabled
 from bast.auth.models import ApiKey, RefreshToken, User, UserRole, account_columns, account_live
 from bast.auth.tokens import AccessSubject, decode_access_session, hash_token, parse_api_key
 from bast.doors import API_KEY_HEADER, organizations_disabled, user_check_deferred
-from bast.errors import ConfigurationError, InvalidInput, Unauthenticated
+from bast.errors import ConfigurationError, FieldError, InvalidInput, Unauthenticated
 from bast.hooks import Caller, CallerDenied, get_hooks, organization_refused, user_confirmed
 from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]  # the query API's error translation
 from bast.settings import Settings, get_settings
@@ -146,7 +146,7 @@ def single_valued(headers: Headers, guarded: Set[str]) -> dict[str, str]:
     for name, value in _pairs(headers):
         key = name.lower()
         if key in guarded and key in lowered:
-            raise InvalidInput(f"The {name} header must be sent only once", details={name: "Duplicate header"})
+            raise InvalidInput(f"The {name} header must be sent only once", details={name: FieldError(code="duplicate_header", message="Duplicate header")})
         lowered[key] = value
     return lowered
 

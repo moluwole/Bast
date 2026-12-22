@@ -24,7 +24,7 @@ from pydantic import GetCoreSchemaHandler, GetJsonSchemaHandler, TypeAdapter, Va
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import PydanticCustomError, core_schema
 
-from bast.errors import ConfigurationError, NotFound
+from bast.errors import ConfigurationError, FieldError, NotFound
 from bast.models.fields import UUID_TEXT_LENGTH, as_uuid
 
 if TYPE_CHECKING:
@@ -610,7 +610,7 @@ async def resolve_references(model: "type[Model]", values: dict[str, Any]) -> di
             continue
         pk = await _reference_pk(target, value)
         if pk is None:
-            raise InvalidInput(f"{column}: no {target.__name__} with this id", details={column: f"No {target.__name__} with this id"})
+            raise InvalidInput(f"{column}: no {target.__name__} with this id", details={column: FieldError(code="not_found", message=f"No {target.__name__} with this id")})
         resolved[column] = pk
     return resolved
 

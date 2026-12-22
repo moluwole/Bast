@@ -47,7 +47,7 @@ from sqlalchemy.sql import operators
 
 from bast._context import current_context
 from bast.database.refusal import is_constraint_refusal, refused_input, refusal_of
-from bast.errors import ConfigurationError, InvalidInput, PolicyDenied
+from bast.errors import ConfigurationError, FieldError, InvalidInput, PolicyDenied
 from bast.models.fields import FieldSpec, is_json_dict, literal_values
 
 if TYPE_CHECKING:
@@ -178,12 +178,12 @@ def _value(model: type["Model"], name: str, value: Any, owned_by: str | None) ->
     column tying a global model's rows to an organization, which is never set."""
     if name in NOT_UPDATED or name == owned_by:
         hint = ": use soft_delete() or restore()" if name == "is_deleted" else ""
-        raise InvalidInput(f"update() cannot set {name}{hint}", details={name: "Cannot be updated"})
+        raise InvalidInput(f"update() cannot set {name}{hint}", details={name: FieldError(code="cannot_be_updated", message="Cannot be updated")})
     spec = model.__bast__.fields.get(name)
     if spec is None:
-        raise InvalidInput(f"Cannot update {name!r}", details={name: f"Unknown field of {model.__name__}"})
+        raise InvalidInput(f"Cannot update {name!r}", details={name: FieldError(code="unknown_field", message=f"Unknown field of {model.__name__}")})
     if not _is_value_of(model, spec, value):
-        raise InvalidInput(f"Invalid value for {name!r}", details={name: "Invalid value"})
+        raise InvalidInput(f"Invalid value for {name!r}", details={name: FieldError(code="invalid_value", message="Invalid value")})
     return value
 
 

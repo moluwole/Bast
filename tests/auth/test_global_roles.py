@@ -109,6 +109,9 @@ async def test_assign_role_is_for_managers_only(client: httpx.AsyncClient, grant
     assert ok.status_code == 200
     bad = await client.post("/api/auth/roles", json={"user_id": user_id, "role": "Bad Role"}, headers=headers)
     assert bad.status_code == 422
+    assert bad.json()["error"]["details"] == {
+        "role": [{"code": "not_a_role_name", "message": "Must be a role name: a letter, then letters, digits, '_' or '-' (at most 64)"}]
+    }
     missing = await client.post("/api/auth/roles", json={"user_id": 99999, "role": "editor"}, headers=headers)
     assert missing.status_code == 404
 
@@ -329,7 +332,7 @@ async def test_missing_organization_name_is_a_validation_error_with_organization
             assert r.status_code == 422
             assert r.json()["error"]["code"] == "validation_error"
             details = r.json()["error"]["details"]
-            assert details == {"organization_name": ["Field required"]}
+            assert details == {"organization_name": [{"code": "missing", "message": "Field required"}]}
     finally:
         async with engine.begin() as conn:
             await conn.run_sync(registry.metadata.drop_all)

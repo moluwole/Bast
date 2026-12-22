@@ -979,6 +979,21 @@ async def test_an_int32_parameter_takes_its_limits_and_refuses_past_them(client:
         _int32_refused(await client.call("echo_small", {"value": value}, via=via), via, value)
 
 
+@pytest.mark.parametrize("via", ["rest", "tool", "websocket"])
+@pytest.mark.parametrize(
+    ("action", "value", "entry"),
+    [
+        ("echo_small", 2**31, {"code": "int32_range", "message": "An Int32 is a whole number from -2147483648 to 2147483647"}),
+        ("echo_bigint", "12a", {"code": "bigint_type", "message": "A BigInt is an integer, or a string of base-10 digits"}),
+        ("echo_bigint", True, {"code": "bigint_type", "message": "A BigInt is an integer, not a boolean"}),
+        ("echo_bigint", str(2**63), {"code": "bigint_range", "message": "A BigInt fits 64 bits, as a signed integer"}),
+        ("echo_decimal", "9876543210" * 100 + "1", {"code": "decimal_too_long", "message": "A Decimal is at most 1000 characters written out, without an exponent"}),
+    ],
+)
+async def test_a_bast_number_type_refuses_with_its_own_code(client: TestClient, via: Via, action: str, value: Any, entry: dict[str, str]) -> None:
+    (await client.call(action, {"value": value}, via=via)).assert_error("validation_error", details={"value": [entry]})
+
+
 @pytest.mark.parametrize("via", ["rest", "tool", "websocket", "internal"])
 async def test_an_int32_model_field_takes_its_limits_and_refuses_past_them(client: TestClient, via: Via) -> None:
     made: dict[str, Any] = {}

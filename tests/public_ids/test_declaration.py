@@ -215,3 +215,41 @@ def test_a_belongs_to_a_model_without_a_public_id_is_refused() -> None:
         with pytest.raises(ConfigurationError, match=r"Pet\.owner.*Owner has no public id"):
             registry.configure(features=ALL)
     registry.configure(features=ALL)
+
+
+def test_a_text_public_id_refuses_what_is_not_one() -> None:
+    """A text public id takes a non-empty str within its length; an int is never one, in or out."""
+    from pydantic import BaseModel, ValidationError
+
+    from bast.errors import validation_details
+    from bast.models.ids import model_ref, shown_ref
+
+    with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+
+        class Topic(Model):
+            slug: str = field(unique=True, max_length=60, read_only=True)
+
+            class Meta:
+                global_model = True
+                public_id = "slug"
+
+        registry.configure(features=ALL)
+
+        class In(BaseModel):
+            topic: model_ref("Topic")  # pyright: ignore[reportInvalidTypeForm]
+
+        class Out(BaseModel):
+            id: shown_ref("Topic")  # pyright: ignore[reportInvalidTypeForm]
+
+        for model, given, message in (
+            (In, {"topic": 7}, "Input should be a valid Topic id"),
+            (In, {"topic": "x" * 61}, "Input should be a valid Topic id"),
+            (Out, {"id": 7}, "A Topic id shown to a client is its public id"),
+        ):
+            with pytest.raises(ValidationError) as refused:
+                model.model_validate(given)
+            [field_name] = given
+            assert validation_details(refused.value.errors(include_input=False), given) == {
+                field_name: [{"code": "public_id", "message": message}]
+            }
+        assert In.model_validate({"topic": "hello"}).topic == "hello"

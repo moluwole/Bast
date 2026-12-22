@@ -2,7 +2,7 @@
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, Self, cast
+from typing import TYPE_CHECKING, Final, Self, TypedDict, cast
 
 if TYPE_CHECKING:
     from pydantic_core import ErrorDetails
@@ -149,40 +149,70 @@ ROOT_FIELD: Final = "__root__"
 `model_validator`, say)."""
 
 
+class FieldError(TypedDict):
+    """One problem with one field in `InvalidInput.details`: a stable machine `code` (snake_case, such as
+    `string_too_short` or `already_registered`) and a readable `message`."""
+
+    code: str
+    message: str
+
+
+DEFAULT_CODE: Final = "invalid"
+"""The code of an `InvalidInput.details` entry given as a bare message."""
+
+TOO_MANY_ERRORS: Final = "too_many_errors"
+"""The code of the `ROOT_FIELD` entry that counts the problems past `MAX_DETAILED_ERRORS`."""
+
+
 class InvalidInput(BastError):
     """The input was refused (422, `validation_error`); `details` says which fields and why.
 
-    `details` has one shape, on every door: an object from field path to a list of messages, such as
-    `{"email": ["Already registered"], "items.0.name": ["Field required"]}` (a path joins its fields and list
-    indexes with `.`; `__root__` is the input as a whole), or None when the request as a whole is refused. Give
-    each field one message or a list of them; any other shape is a `TypeError` here, where it is raised."""
+    `details` has one shape, on every door: an object from field path to a list of entries, each a `FieldError`
+    (`{"code": ..., "message": ...}`), such as `{"email": [{"code": "already_registered", "message": "Already
+    registered"}]}` (a path joins its fields and list indexes with `.`, as in `items.0.name`; `__root__` is the
+    input as a whole), or None when the request as a whole is refused. Give each field a message, a `FieldError`,
+    or a list of them; a bare message gets the code `DEFAULT_CODE` (`invalid`). Any other shape is a `TypeError`
+    here, where it is raised."""
 
     code = "validation_error"
     status = 422
     default_message = "Invalid input"
 
-    def __init__(self, message: str = "", details: "Mapping[str, str | Sequence[str]] | None" = None) -> None:
+    def __init__(
+        self,
+        message: str = "",
+        details: "Mapping[str, str | FieldError | Sequence[str | FieldError]] | None" = None,
+    ) -> None:
         super().__init__(message)
-        self.details: dict[str, list[str]] | None = None if details is None else _field_messages(details)
+        self.details: dict[str, list[FieldError]] | None = None if details is None else _field_errors(details)
 
 
-def _field_messages(details: object) -> dict[str, list[str]]:
-    """`details` as field path to messages, a copy; TypeError for any other shape."""
+def _field_errors(details: object) -> dict[str, list[FieldError]]:
+    """`details` as field path to entries, a copy; TypeError for any other shape."""
     if not isinstance(details, Mapping):
         raise TypeError(f"InvalidInput details must map field paths to messages, not {type(details).__name__}")
-    shaped: dict[str, list[str]] = {}
-    for field, messages in cast(Mapping[object, object], details).items():
+    shaped: dict[str, list[FieldError]] = {}
+    for field, given in cast(Mapping[object, object], details).items():
         if not isinstance(field, str):
             raise TypeError(f"InvalidInput details keys are field paths (str), not {type(field).__name__}")
-        listed = [messages] if isinstance(messages, str) else messages
-        if (
-            not isinstance(listed, Sequence)
-            or not listed
-            or not all(isinstance(m, str) for m in cast(Sequence[object], listed))
-        ):
-            raise TypeError(f"InvalidInput details for {field!r} must be a message or a non-empty list of messages")
-        shaped[field] = list(cast(Sequence[str], listed))
+        listed: object = [cast(object, given)] if isinstance(given, str | Mapping) else given
+        if not isinstance(listed, Sequence) or isinstance(listed, str | bytes) or not listed:
+            raise TypeError(f"InvalidInput details for {field!r} must be a message, an entry or a non-empty list of them")
+        shaped[field] = [_field_error(field, one) for one in cast(Sequence[object], listed)]
     return shaped
+
+
+def _field_error(field: str, given: object) -> FieldError:
+    if isinstance(given, str) and given:
+        return FieldError(code=DEFAULT_CODE, message=given)
+    if isinstance(given, Mapping):
+        entry = cast(Mapping[object, object], given)
+        code, message = entry.get("code"), entry.get("message")
+        if len(entry) == 2 and isinstance(code, str) and code and isinstance(message, str) and message:
+            return FieldError(code=code, message=message)
+    raise TypeError(
+        f"InvalidInput details for {field!r}: each must be a message or a {{'code', 'message'}} entry of non-empty str"
+    )
 
 
 MAX_DETAILED_ERRORS: Final = 100
@@ -194,19 +224,20 @@ _VALUE_ERROR_PREFIX: Final = "Value error, "
 """What Pydantic puts before the message of a `ValueError` raised in a validator."""
 
 
-def validation_details(errors: "Sequence[ErrorDetails]", submitted: object) -> dict[str, list[str]]:
+def validation_details(errors: "Sequence[ErrorDetails]", submitted: object) -> dict[str, list[FieldError]]:
     """Pydantic's `errors` (`ValidationError.errors(include_input=False)`) in `InvalidInput.details`' shape: each field
-    path (see `field_path`) to its messages, in Pydantic's order, without the "Value error, " prefix. Call it after
-    the `except` block, so nothing it raises chains the `ValidationError` (which holds the input). `submitted` is
-    only walked to tell a field from a union's branch. At most `MAX_DETAILED_ERRORS` are named; the rest are counted
-    under `ROOT_FIELD`."""
-    details: dict[str, list[str]] = {}
+    path (see `field_path`) to its entries, in Pydantic's order, each Pydantic's `type` as the code and its message
+    without the "Value error, " prefix. Call it after the `except` block, so nothing it raises chains the
+    `ValidationError` (which holds the input). `submitted` is only walked to tell a field from a union's branch. At
+    most `MAX_DETAILED_ERRORS` are named; the rest are counted under `ROOT_FIELD` (code `TOO_MANY_ERRORS`)."""
+    details: dict[str, list[FieldError]] = {}
     for error in errors[:MAX_DETAILED_ERRORS]:
         message = error["msg"].removeprefix(_VALUE_ERROR_PREFIX)
         path = field_path(error["loc"], submitted, presence=error["type"] in _PRESENCE)
-        details.setdefault(path, []).append(message)
+        details.setdefault(path, []).append(FieldError(code=error["type"], message=message))
     if (more := len(errors) - MAX_DETAILED_ERRORS) > 0:
-        details.setdefault(ROOT_FIELD, []).append(f"…and {more} more problem{'' if more == 1 else 's'}")
+        counted = f"…and {more} more problem{'' if more == 1 else 's'}"
+        details.setdefault(ROOT_FIELD, []).append(FieldError(code=TOO_MANY_ERRORS, message=counted))
     return details
 
 

@@ -29,7 +29,7 @@ from sqlalchemy import ColumnElement, Subquery, and_, func, select
 
 from bast._context import Context, current_context
 from bast.database.dialect import dialect_name
-from bast.errors import ConfigurationError, InvalidInput
+from bast.errors import ConfigurationError, FieldError, InvalidInput
 from bast.hooks import get_hooks
 from bast.search.declaration import SearchSpec
 from bast.search.drivers import RankedEntry
@@ -189,7 +189,7 @@ def _filters(model: "type[Model]", spec: SearchSpec, filters: Mapping[str, Any])
             declared = ", ".join(_public(model, name) for name in spec.filters) or "none"
             raise InvalidInput(
                 f"Cannot filter a search of {model.__name__} on {key!r}",
-                details={key: f"Not a search filter of {model.__name__} (filters: {declared})"},
+                details={key: FieldError(code="unknown_filter", message=f"Not a search filter of {model.__name__} (filters: {declared})")},
             )
         if value is not None:
             out[key] = (column, value)
@@ -204,7 +204,7 @@ def _filtered[M: "Model"](model: type[M], filters: Mapping[str, tuple[str, Any]]
         try:
             query = query.where(**{column: value})
         except InvalidInput:
-            raise InvalidInput(f"Invalid filter value for {key!r}", details={key: "Invalid value"}) from None
+            raise InvalidInput(f"Invalid filter value for {key!r}", details={key: FieldError(code="invalid_value", message="Invalid value")}) from None
     return query
 
 
@@ -223,7 +223,7 @@ def _facets(model: "type[Model]", spec: SearchSpec, facets: "bool | Sequence[str
             declared = ", ".join(_public(model, c) for c in spec.facets) or "none"
             raise InvalidInput(
                 f"Cannot count {model.__name__} search results by {name!r}",
-                details={"facets": f"{name!r} is not a facet of {model.__name__} (facets: {declared})"},
+                details={"facets": FieldError(code="unknown_facet", message=f"{name!r} is not a facet of {model.__name__} (facets: {declared})")},
             )
         out[_public(model, column)] = column
     return out
@@ -233,7 +233,7 @@ def _page_size(first: int | None) -> int:
     settings = get_settings()
     size = settings.default_page_size if first is None else first
     if isinstance(size, bool) or not isinstance(size, int) or size < 1:  # pyright: ignore[reportUnnecessaryIsInstance]
-        raise InvalidInput("first must be a positive integer", details={"first": "Must be a positive integer"})
+        raise InvalidInput("first must be a positive integer", details={"first": FieldError(code="must_be_positive", message="Must be a positive integer")})
     return min(size, settings.max_page_size)
 
 
@@ -339,7 +339,7 @@ async def _resolved(model: "type[Model]", by_key: dict[str, tuple[str, Any]]) ->
             try:
                 named[column] = public_filter_value(targets[column], value)
             except ValueError:
-                raise InvalidInput(f"Invalid filter value for {key!r}", details={key: "Invalid value"}) from None
+                raise InvalidInput(f"Invalid filter value for {key!r}", details={key: FieldError(code="invalid_value", message="Invalid value")}) from None
     if not named:
         return by_key
     resolved = await resolve_filters(model, named)

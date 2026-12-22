@@ -1,5 +1,5 @@
 """The built-in password validators (`bast.auth.password_policy`): Django's four rules and a maximum length, each a
-callable `(password, user) -> message | None`."""
+callable `(password, user) -> FieldError | None` (Bast's code and a message)."""
 
 import base64
 import gzip
@@ -18,24 +18,29 @@ from bast.auth.password_policy import (
     NumericPassword,
     UserAttributeSimilarity,
 )
+from bast.errors import FieldError
+
+def _e(code: str, message: str) -> FieldError:
+    return {"code": code, "message": message}
+
 
 ADA = SimpleNamespace(email="ada.lovelace@example.com", name="Ada Lovelace")
 
 
 def test_minimum_length_refuses_shorter_and_accepts_the_minimum() -> None:
     rule = MinimumLength(12)
-    assert rule("x" * 11, None) == "Must be at least 12 characters"
+    assert rule("x" * 11, None) == _e("password_too_short", "Must be at least 12 characters")
     assert rule("x" * 12, None) is None
 
 
 def test_minimum_length_defaults_to_twelve_and_says_character_for_one() -> None:
-    assert MinimumLength()("x" * 11, None) == "Must be at least 12 characters"
-    assert MinimumLength(1)("", None) == "Must be at least 1 character"
+    assert MinimumLength()("x" * 11, None) == _e("password_too_short", "Must be at least 12 characters")
+    assert MinimumLength(1)("", None) == _e("password_too_short", "Must be at least 1 character")
 
 
 def test_maximum_length_refuses_longer_and_accepts_the_maximum() -> None:
     rule = MaximumLength(128)
-    assert rule("x" * 129, None) == "Must be at most 128 characters"
+    assert rule("x" * 129, None) == _e("password_too_long", "Must be at most 128 characters")
     assert rule("x" * 128, None) is None
 
 
@@ -46,12 +51,12 @@ def test_length_bounds_out_of_range_raise(build: object) -> None:
 
 
 def test_similarity_refuses_a_password_close_to_a_part_of_the_email() -> None:
-    assert UserAttributeSimilarity()("lovelace1", ADA) == "Too similar to the email"
+    assert UserAttributeSimilarity()("lovelace1", ADA) == _e("password_too_similar", "Too similar to the email")
 
 
 def test_similarity_refuses_a_password_close_to_the_name() -> None:
     assert UserAttributeSimilarity()("ada lovelace", SimpleNamespace(email="z@example.com", name="Ada Lovelace")) == (
-        "Too similar to the name"
+        _e("password_too_similar", "Too similar to the name")
     )
 
 
@@ -80,7 +85,7 @@ def test_similarity_skips_the_matcher_for_a_long_password() -> None:
 
 def test_common_password_refuses_listed_after_lowering_and_stripping() -> None:
     rule = CommonPassword()
-    assert rule(" QWERTY ", None) == "Too common"
+    assert rule(" QWERTY ", None) == _e("password_too_common", "Too common")
     assert rule("correct horse battery staple", None) is None
 
 
@@ -90,13 +95,13 @@ def test_common_password_reads_a_plain_or_gzipped_file(tmp_path: Path) -> None:
     zipped = tmp_path / "list.txt.gz"
     with gzip.open(zipped, "wt", encoding="utf-8") as handle:
         handle.write("swordfish\n")
-    assert CommonPassword(plain)("LetMeIn", None) == "Too common"
+    assert CommonPassword(plain)("LetMeIn", None) == _e("password_too_common", "Too common")
     assert CommonPassword(plain)("qwerty", None) is None
-    assert CommonPassword(zipped)("swordfish", None) == "Too common"
+    assert CommonPassword(zipped)("swordfish", None) == _e("password_too_common", "Too common")
 
 
 def test_numeric_password_refuses_all_digits_only() -> None:
-    assert NumericPassword()("123456789012", None) == "Must not be entirely numeric"
+    assert NumericPassword()("123456789012", None) == _e("password_entirely_numeric", "Must not be entirely numeric")
     assert NumericPassword()("12345678901a", None) is None
 
 

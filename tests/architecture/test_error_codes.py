@@ -18,7 +18,12 @@ Static, read from the source of every `src/bast/**/*.py`:
   `[...]["error"|"extensions"|"data"]` it is assigned to, or of an `extensions=` keyword; and a write to a dict
   whose expression names `error`, `extensions` or `data` on its path (`body["extensions"]["code"] = ...`,
   `error.update(code=...)`, `body["error"].setdefault("code", ...)`). Any other dict with a `"code"` key (an
-  OAuth-like `{"code": ..., "expires_in": ...}`) is not an error payload. No exemptions.
+  OAuth-like `{"code": ..., "expires_in": ...}`) is not an error payload. One exclusion, by the owner's decision
+  (2026-12-22, ticket 17tnw2bvm2r): a validation-detail entry built as `bast.errors.FieldError(code=...,
+  message=...)` (`DETAIL_ENTRY`). Its code is a detail code from the fixed catalogue in `docs/reference/errors.md`,
+  which an app cannot rename, not an error code; `tests/architecture/test_detail_codes.py` holds those entries to
+  the catalogue and to being built only this way. The error's own code (`validation_error`) still goes through
+  `public_code`. A dict display with `code` and `message` keys stays in scope however it is used.
 - `test_the_scope_covers_every_wrapped_code`: every `"code"` entry Bast writes through `public_code(...)` is in that
   scope, so unwrapping any of them breaks the rule above.
 
@@ -44,6 +49,11 @@ PLANTED: Final = Path(__file__).resolve().parent / "fixtures" / "error_codes_sam
 BAST: Final = SRC / "bast"
 MIN_BAST_FILES: Final = 200
 """Fewer files scanned means the scan went wrong, not that Bast shrank this much."""
+
+DETAIL_ENTRY: Final = "FieldError"
+"""The one call excluded from the `public_code` rule (owner's decision, 2026-12-22, 17tnw2bvm2r): it builds a
+validation-detail entry, whose code is a fixed detail code (`tests/architecture/test_detail_codes.py`), not an
+error code."""
 
 PROTOCOL: Final = "realtime.protocol"
 """The module whose `error(id, code, ...)` writes a realtime error frame."""
@@ -290,11 +300,13 @@ def _is_error_payload(node: ast.Dict | ast.Call, parents: dict[ast.AST, ast.AST]
 
 @dataclass(frozen=True)
 class Entry:
-    """A `"code"` entry written into a dict: its value, and whether the dict is an error payload."""
+    """A `"code"` entry written into a dict: its value, whether the dict is an error payload, and whether it is a
+    validation-detail entry (`DETAIL_ENTRY(...)`)."""
 
     site: Site
     value: ast.expr
     in_scope: bool
+    detail: bool = False
 
 
 def code_entries(path: Path) -> Iterator[Entry]:
@@ -303,7 +315,8 @@ def code_entries(path: Path) -> Iterator[Entry]:
     parents = _parents(tree)
     for node in ast.walk(tree):
         found: list[tuple[ast.expr, bool]] = []
-        if isinstance(node, ast.Dict) or (isinstance(node, ast.Call) and _name(node.func) == "dict"):
+        detail = isinstance(node, ast.Call) and _name(node.func) == DETAIL_ENTRY
+        if isinstance(node, ast.Dict) or (isinstance(node, ast.Call) and _name(node.func) in ("dict", DETAIL_ENTRY)):
             value = _keys(node).get("code")
             if value is not None:
                 found = [(value, _is_error_payload(node, parents))]
@@ -318,13 +331,15 @@ def code_entries(path: Path) -> Iterator[Entry]:
                 if isinstance(target, ast.Subscript) and _literal(target.slice) == "code":
                     found.append((node.value, bool(_path_names(target.value) & ERROR_KEYS)))
         for value, in_scope in found:
-            yield Entry(Site(path, value.lineno, ast.unparse(node)), value, in_scope)
+            yield Entry(Site(path, value.lineno, ast.unparse(node)), value, in_scope, detail)
 
 
 def bare_codes(path: Path) -> Iterator[Site]:
     """Every `"code"` entry of an error payload written in `path` whose value is neither an int nor
-    `public_code(...)`."""
+    `public_code(...)`, leaving out a validation-detail entry (`DETAIL_ENTRY(...)`, see the module docstring)."""
     for entry in code_entries(path):
+        if entry.detail:
+            continue  # the owner's decision, 2026-12-22 (17tnw2bvm2r): a detail code, not an error code
         if entry.in_scope and not _is_int(entry.value) and not _through_public_code(entry.value):
             yield entry.site
 
@@ -366,6 +381,16 @@ def test_the_public_code_rule_finds_planted_dicts() -> None:
     found = unmapped_codes(_files(PLANTED))
     assert _lines(found) == _planted_lines("planted-dict"), found  # never `public_code(...)` nor an int code
     assert len(found) == 10, found
+
+
+def test_a_planted_detail_entry_is_excluded_by_name_only() -> None:
+    """The planted `FieldError(...)` entry is read as an error payload's code and left out by name; a dict display
+    with `code` and `message` keys is still found (`planted-dict: a code not through public_code`)."""
+    planted = _files(PLANTED)
+    details = [entry for path in planted for entry in code_entries(path) if entry.detail]
+    assert [entry.site.text for entry in details] == ["FieldError(code='made_up_detail', message='No')"], details
+    assert all(entry.in_scope for entry in details)
+    assert not any("made_up_detail" in site for site in unmapped_codes(planted))
 
 
 def test_the_planted_non_errors_are_out_of_scope() -> None:
@@ -429,6 +454,8 @@ def test_every_code_bast_writes_is_listed() -> None:
 
 
 def test_every_error_code_in_a_response_goes_through_public_code() -> None:
+    """Every error payload's code goes through `public_code`. Excluded, by name: a validation-detail entry built as
+    `FieldError(...)` (the owner's decision, 2026-12-22, 17tnw2bvm2r; see `DETAIL_ENTRY`)."""
     assert unmapped_codes(_files(BAST)) == []
 
 

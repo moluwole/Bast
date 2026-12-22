@@ -124,13 +124,13 @@ async def test_a_scope_may_use_q_itself(database: Database) -> None:
 def test_an_unknown_field_in_q_is_invalid_input() -> None:
     with pytest.raises(InvalidInput) as caught:
         Customer.where(Q(name="Ada") | Q(colour="red"))
-    assert caught.value.details == {"colour": ["Unknown field of Customer"]}
+    assert caught.value.details == {"colour": [{"code": "unknown_field", "message": "Unknown field of Customer"}]}
 
 
 def test_a_bad_value_in_q_is_invalid_input() -> None:
     with pytest.raises(InvalidInput) as caught:
         Customer.where(Q(name="Ada") | Q(id="seven"))
-    assert caught.value.details == {"id": ["Invalid value"]}
+    assert caught.value.details == {"id": [{"code": "invalid_value", "message": "Invalid value"}]}
 
 
 def test_an_empty_q_is_refused() -> None:

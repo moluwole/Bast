@@ -86,6 +86,7 @@ async def test_org_header_refused_without_organizations(client: httpx.AsyncClien
     assert r.status_code == 422 and "organizations are not enabled" in r.json()["error"]["message"]
     assert r.json()["error"]["code"] == "validation_error"
     assert r.json()["error"]["message"] == REFUSED
+    assert r.json()["error"]["details"] == {"X-Organization": [{"code": "organizations_disabled", "message": "Organizations are not enabled"}]}
 
 
 async def test_org_header_refused_for_public_actions_too(client: httpx.AsyncClient) -> None:

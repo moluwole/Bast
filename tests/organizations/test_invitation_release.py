@@ -157,7 +157,7 @@ async def test_a_resend_of_a_held_invitation_is_refused_while_hold_answers_true(
     invitation_id: Any = (await _rows())["a@example.com"].id
     with pytest.raises(InvalidInput) as refused:
         await run(ResendInvitation, {"invitation_id": invitation_id}, actor=user_actor(owner_id, "owner"), org=org_id)
-    assert refused.value.details == {"invitation_id": ["Held"]}
+    assert refused.value.details == {"invitation_id": [{"code": "held", "message": "Held"}]}
     assert outbox() == []
     assert (await _rows())["a@example.com"].delivery_status == DeliveryStatus.HELD
 

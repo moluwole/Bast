@@ -160,7 +160,9 @@ async def test_undeclared_filter_refused(searchshop: Bast) -> None:
     await make_contract(org, "Late fee")
     with pytest.raises(InvalidInput) as refused:
         await search(CLERK, org, "late fee", title="Late fee")
-    assert "title" in refused.value.details
+    assert refused.value.details == {
+        "title": [{"code": "unknown_filter", "message": "Not a search filter of Contract (filters: status, customer)"}]
+    }
     with pytest.raises(InvalidInput) as hidden:
         await search(CLERK, org, "late fee", internal_note="x")
     assert "internal_note" in hidden.value.details
@@ -169,7 +171,9 @@ async def test_undeclared_filter_refused(searchshop: Bast) -> None:
     assert "customer" in bad_value.value.details  # the key the caller gave, not the column behind it
     with pytest.raises(InvalidInput) as bad_facet:
         await search(CLERK, org, "late fee", facets=["customer"])
-    assert "facets" in bad_facet.value.details
+    assert bad_facet.value.details == {
+        "facets": [{"code": "unknown_facet", "message": "'customer' is not a facet of Contract (facets: status)"}]
+    }
 
 
 async def test_facet_counts(searchshop: Bast) -> None:
@@ -209,7 +213,7 @@ async def test_first_is_capped_and_checked(searchshop: Bast) -> None:
     await make_contract(org, "Late fee")
     with pytest.raises(InvalidInput) as refused:
         await search(CLERK, org, "late fee", first=0)
-    assert refused.value.details == {"first": ["Must be a positive integer"]}
+    assert refused.value.details == {"first": [{"code": "must_be_positive", "message": "Must be a positive integer"}]}
 
 
 async def test_cursor_for_other_query_refused(searchshop: Bast) -> None:
@@ -259,7 +263,7 @@ async def test_depth_cap(searchshop: Bast) -> None:
     key = cursor_key("Contract", parse_terms("late fee"), {}, ())
     with pytest.raises(InvalidInput) as refused:
         await search(CLERK, org, "late fee", after=encode_cursor(1000, key))
-    assert "after" in refused.value.details
+    assert refused.value.details == {"after": [{"code": "cursor_too_deep", "message": "A search shows at most the first 1000 hits"}]}
     with pytest.raises(InvalidInput):
         decode_cursor(encode_cursor(1000, key), key)
     page = await search(CLERK, org, "late fee", after=encode_cursor(999, key))

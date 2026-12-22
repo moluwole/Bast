@@ -26,7 +26,7 @@ from bast.auth.request import (
     with_session,
 )
 from bast.auth.tokens import AccessSubject
-from bast.errors import InvalidInput, Unauthenticated
+from bast.errors import FieldError, InvalidInput, Unauthenticated
 from bast.hooks import ActorResolver, Caller, CallerDenied, get_hooks, organization_refused, user_confirmed
 from bast.models.ids import (
     OrganizationClaim,
@@ -117,7 +117,7 @@ def claimed_organization(headers: Headers, settings: Settings) -> OrganizationCl
         pass
     header = settings.organization_header  # raised outside the `except`: no __context__
     detail = "Must be an integer" if organization_public_id() is None else "Must be an organization id"
-    raise InvalidInput(f"{header} must be an organization id", details={header: detail})
+    raise InvalidInput(f"{header} must be an organization id", details={header: FieldError(code="not_an_organization_id", message=detail)})
 
 
 async def claim_names(claim: OrganizationClaim, organization_id: int) -> bool:

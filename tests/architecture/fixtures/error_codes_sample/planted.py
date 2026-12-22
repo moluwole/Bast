@@ -3,7 +3,7 @@
 from enum import IntEnum
 from typing import Any
 
-from bast.errors import BastError, PolicyDenied
+from bast.errors import BastError, FieldError, PolicyDenied
 from bast.realtime.protocol import error as protocol_error
 
 
@@ -78,6 +78,7 @@ class Refuser:
         self._refuse(CloseCode.BAD_MESSAGE, "made_up_refuse", "No")  # planted-code: not listed
         return [
             {"code": exc.code, "message": "No"},  # planted-dict: a code not through public_code
+            FieldError(code="made_up_detail", message="No"),  # kept: a validation-detail entry, excluded by name
             {"jsonrpc": "2.0", "error": {"code": -32600, "data": {"code": exc.code}}},  # planted-dict: the data's code
             {"code": 1000},  # kept: a close code
             {"code": "abc123", "expires_in": 60},  # kept: an OAuth-like payload, not an error

@@ -96,7 +96,7 @@ async def test_a_belongs_to_filter_takes_the_targets_public_id(app: Bast) -> Non
     assert foreign.hits == unknown.hits == [] and foreign.facets == unknown.facets == {"customer": {}, "status": {}}
     with pytest.raises(InvalidInput) as refused:
         await _search(org, customer=ada.id)
-    assert refused.value.details == {"customer": ["Invalid value"]}
+    assert refused.value.details == {"customer": [{"code": "invalid_value", "message": "Invalid value"}]}
 
 
 async def test_a_belongs_to_facet_is_counted_by_public_id(app: Bast) -> None:

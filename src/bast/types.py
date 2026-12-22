@@ -14,7 +14,7 @@ This module imports no engine.
 """
 
 from dataclasses import dataclass
-from typing import Annotated, Any, Final, Literal, TypeAlias, get_args, get_origin
+from typing import Annotated, Any, Final, Literal, LiteralString, TypeAlias, get_args, get_origin
 
 from pydantic import (
     GetCoreSchemaHandler,
@@ -22,7 +22,7 @@ from pydantic import (
     ValidatorFunctionWrapHandler,
 )
 from pydantic.json_schema import JsonSchemaValue
-from pydantic_core import CoreSchema, core_schema
+from pydantic_core import CoreSchema, PydanticCustomError, core_schema
 
 from bast.errors import ConfigurationError
 
@@ -47,6 +47,8 @@ string is refused on its length, before it is read."""
 
 _BIGINT_FLOAT_MOST: Final = float(2**63)
 """Where a float holding a whole number is past 64 bits: `-2**63` too, as `-9223372036854775809` rounds to it."""
+_BIGINT_RANGE: Final = "A BigInt fits 64 bits, as a signed integer"
+"""Why a `BigInt` outside 64 bits is refused (detail code `bigint_range`; any other refusal is `bigint_type`)."""
 
 
 def parse_bigint(value: object) -> int:
@@ -64,7 +66,7 @@ def parse_bigint(value: object) -> int:
             raise ValueError("A BigInt is an integer, or a string of base-10 digits")
         significant = digits.lstrip("0")  # linear, and bounded by the request's size
         if len(significant) > _BIGINT_DIGITS_MOST:  # never read: `int()` costs the square of the length, unbounded
-            raise ValueError("A BigInt fits 64 bits, as a signed integer")
+            raise ValueError(_BIGINT_RANGE)
         number = int(significant or "0")
         if value.startswith("-"):
             number = -number
@@ -72,11 +74,11 @@ def parse_bigint(value: object) -> int:
         number = int(value)  # an `int` subclass (an `IntEnum` member) becomes a plain `int`
     elif isinstance(value, float) and value.is_integer() and abs(value) >= _BIGINT_FLOAT_MOST:
         # A JSON integer past 64 bits, which REST's `loads` reads as a float (a 64-bit one is read as an `int`).
-        raise ValueError("A BigInt fits 64 bits, as a signed integer")
+        raise ValueError(_BIGINT_RANGE)
     else:
         raise ValueError("A BigInt is an integer, or a string of base-10 digits")  # noqa: TRY004
     if not BIGINT_MIN <= number <= BIGINT_MAX:
-        raise ValueError("A BigInt fits 64 bits, as a signed integer")
+        raise ValueError(_BIGINT_RANGE)
     return number
 
 
@@ -86,30 +88,38 @@ def bigint_text(value: int) -> str:
     is a `ValueError` holding no part of it: a door refuses the result, never writes it."""
     number = int(value)
     if not BIGINT_MIN <= number <= BIGINT_MAX:
-        raise ValueError("A BigInt fits 64 bits, as a signed integer")
+        raise ValueError(_BIGINT_RANGE)
     return str(number)
 
 
 class _Refused:
-    """Stands in for a refused value in the validation error, so Pydantic's `input_value` shows no part of it."""
+    """Stands in for a refused value in the validation error, so Pydantic's `input_value` shows no part of it, with
+    the refusal's detail code and reason."""
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, code: LiteralString, reason: str) -> None:
+        self.code: LiteralString = code
         self.reason = reason
 
     def __repr__(self) -> str:
         return "<refused>"
 
 
+def _refused(value: "_Refused") -> PydanticCustomError:
+    # The reason is passed as context, never as the template: it is Bast's own text, but a template reads braces.
+    return PydanticCustomError(value.code, "{reason}", {"reason": value.reason})
+
+
 def _refuse(value: object) -> int:
     assert isinstance(value, _Refused)
-    raise ValueError(value.reason)
+    raise _refused(value)
 
 
 def _validate_bigint(value: object, handler: ValidatorFunctionWrapHandler) -> int:
     try:
         return parse_bigint(value)
     except ValueError as exc:
-        return handler(_Refused(str(exc)))  # raises: the error then names the stand-in, not the value
+        refused = _Refused("bigint_range", str(exc)) if str(exc) == _BIGINT_RANGE else _Refused("bigint_type", str(exc))
+        return handler(refused)  # raises: the error then names the stand-in, not the value
 
 
 @dataclass(frozen=True)
@@ -134,7 +144,7 @@ INT32_RULE: Final = f"An Int32 is a whole number from {INT32_MIN} to {INT32_MAX}
 
 def _refuse_stand_in(value: object, handler: ValidatorFunctionWrapHandler) -> int:
     if isinstance(value, _Refused):
-        raise ValueError(value.reason)  # noqa: TRY004 (Pydantic turns a ValueError into the refusal)
+        raise _refused(value)
     return handler(value)
 
 
@@ -143,7 +153,7 @@ def _validate_int32(value: object, handler: ValidatorFunctionWrapHandler) -> int
     number: int = handler(value)
     if INT32_MIN <= number <= INT32_MAX:
         return number
-    return handler(_Refused(INT32_RULE))  # raises: the error then names the stand-in, not the value
+    return handler(_Refused("int32_range", INT32_RULE))  # raises: the error then names the stand-in, not the value
 
 
 @dataclass(frozen=True)

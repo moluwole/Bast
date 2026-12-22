@@ -26,7 +26,9 @@ from functools import partial
 from typing import Final, cast
 
 from bast._address import check_address
-from bast.errors import InvalidInput
+from pydantic_core import PydanticCustomError
+
+from bast.errors import FieldError, InvalidInput
 from bast.hooks import get_hooks
 from bast.validation import clean_email
 
@@ -79,6 +81,22 @@ def _checked(rule: object, message: object) -> str | None:
     return message
 
 
+def entry(message: str) -> FieldError:
+    """A refusal's detail entry: `not_an_email` for Bast's own (`NOT_AN_EMAIL`), else `invalid`, as for any app rule's
+    message (a bare message's code, `bast.errors.DEFAULT_CODE`)."""
+    if message == NOT_AN_EMAIL:
+        return FieldError(code="not_an_email", message=NOT_AN_EMAIL)
+    return FieldError(code="invalid", message=message)
+
+
+def refusal(message: str) -> PydanticCustomError:
+    """A refusal raised in the `Email` type, with `entry`'s code. A rule's message is passed as context, never as
+    the template, so braces in it are kept as they are."""
+    if message == NOT_AN_EMAIL:
+        return PydanticCustomError("not_an_email", NOT_AN_EMAIL)
+    return PydanticCustomError("invalid", "{reason}", {"reason": message})
+
+
 def mailable(address: str) -> str:
     """`address` trimmed and lower-cased; ValueError unless the mail module can send to it (a bare address, never
     `Name <a@b.co>`). The rule for an address already on an account, and the check after every policy."""
@@ -86,7 +104,7 @@ def mailable(address: str) -> str:
     try:
         check_address("An email address", email, bare=True)
     except ValueError:
-        raise ValueError(NOT_AN_EMAIL) from None
+        raise refusal(NOT_AN_EMAIL) from None
     return email
 
 
@@ -128,14 +146,15 @@ async def check_async_rules(email: str, *, field: str = "email") -> None:
     the first refusal. With the default policy, none."""
     message = await async_refusal(email)
     if message is not None:
-        raise InvalidInput(_REFUSED, details={field: [message]})
+        raise InvalidInput(_REFUSED, details={field: [entry(message)]})
 
 
 async def check_new_email(address: str, *, field: str = "email") -> str:
     """Check a new address against the installed policy (`Bast(email_policy=...)`, else `[DefaultAddress()]`), for an
     app's own action taking a plain `str`, as the built-in actions do: trim and lower-case it (at most
     `MAX_EMAIL_LENGTH` characters), the sync rules in order, the mail check, then the async rules in order. Returns
-    the address; `InvalidInput` with `details={field: [message]}` (the first refusal) if
+    the address; `InvalidInput` with `details={field: [entry]}` (the first refusal: `not_an_email` for Bast's own,
+    `invalid` for an app rule's message) if
     refused. A rule that raises, or returns anything but a non-empty message or None (a sync one an awaitable), is a
     bug in the app and raises.
     A non-`str` raises `TypeError`."""
@@ -143,7 +162,7 @@ async def check_new_email(address: str, *, field: str = "email") -> str:
         raise TypeError(f"Expected text, got {type(address).__name__}")
     email = address.strip().lower()
     if len(email) > MAX_EMAIL_LENGTH:
-        raise InvalidInput(_REFUSED, details={field: [NOT_AN_EMAIL]})
+        raise InvalidInput(_REFUSED, details={field: FieldError(code="not_an_email", message=NOT_AN_EMAIL)})
     found = sync_refusal(email)
     if found is None:
         try:
@@ -153,7 +172,7 @@ async def check_new_email(address: str, *, field: str = "email") -> str:
     if found is None:
         found = await async_refusal(email)  # only ever an address the mail module can send to
     if found is not None:
-        raise InvalidInput(_REFUSED, details={field: [found]})
+        raise InvalidInput(_REFUSED, details={field: [entry(found)]})
     return email
 
 

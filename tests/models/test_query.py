@@ -206,7 +206,7 @@ async def test_save_rejects_cross_org_reference(database: Database) -> None:
     async with context(actor=SYSTEM, org=org1):
         with pytest.raises(InvalidInput) as raised:
             await Order(customer_id=other_customer, total=Decimal("1")).save()
-        assert raised.value.details == {"customer_id": ["No Customer with this id"]}
+        assert raised.value.details == {"customer_id": [{"code": "not_found", "message": "No Customer with this id"}]}
         with pytest.raises(InvalidInput):
             await Order(customer_id=987_654, total=Decimal("1")).save()
         for bad_id in [10**30, "1", True]:
@@ -603,7 +603,7 @@ async def test_global_model_reference_to_tenant_model(database: Database) -> Non
         await Announcement(title="Hello", author_id=own).save()
         with pytest.raises(InvalidInput) as raised:
             await Announcement(title="Foreign", author_id=other).save()
-        assert raised.value.details == {"author_id": ["No Customer with this id"]}
+        assert raised.value.details == {"author_id": [{"code": "not_found", "message": "No Customer with this id"}]}
     async with context(actor=SYSTEM, org=None):
         await Announcement(title="Anonymous", author_id=None).save()
         with pytest.raises(PolicyDenied, match="requires an organization context"):
@@ -707,16 +707,39 @@ async def test_conflicting_fk_column_and_relation_are_rejected(database: Databas
     first, second = await make_customer(org1, "Ada"), await make_customer(org1, "Grace")
     async with context(actor=SYSTEM, org=org1):
         customer = await Customer.find_or_fail(first)
-        with pytest.raises(InvalidInput, match="disagree"):
+        with pytest.raises(InvalidInput, match="disagree") as refused:
             await Order(customer=customer, customer_id=second, total=Decimal("1")).save()
+    assert refused.value.details == {"customer_id": [{"code": "relation_mismatch", "message": "Disagrees with customer"}]}
+
+
+def test_a_json_object_field_is_not_orderable() -> None:
+    from typing import Any
+
+    from bast import Model
+    from bast.models import registry
+    from tests.conftest import ALL_FEATURES
+
+    with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+
+        class Setting(Model):
+            data: dict[str, Any]
+
+            class Meta:
+                global_model = True
+
+        registry.configure(features=frozenset(ALL_FEATURES))
+        with pytest.raises(InvalidInput) as refused:
+            Setting.query().order_by("-data")
+    registry.configure(features=frozenset(ALL_FEATURES))
+    assert refused.value.details == {"data": [{"code": "not_orderable", "message": "Not orderable"}]}
 
 
 async def test_a_bad_limit_or_page_size_names_the_problem_not_the_number(database: Database) -> None:
     with pytest.raises(InvalidInput) as raised:
         Order.query().limit(-1)
-    assert raised.value.details == {"limit": ["Must be a non-negative integer"]}
+    assert raised.value.details == {"limit": [{"code": "must_be_non_negative", "message": "Must be a non-negative integer"}]}
     org1 = await make_org("one")
     async with context(actor=SYSTEM, org=org1):
         with pytest.raises(InvalidInput) as raised:
             await Order.query().paginate(first=0)
-    assert raised.value.details == {"first": ["Must be a positive integer"]}
+    assert raised.value.details == {"first": [{"code": "must_be_positive", "message": "Must be a positive integer"}]}

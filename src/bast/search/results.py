@@ -19,7 +19,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, cast
 
-from bast.errors import ConfigurationError, InvalidInput
+from bast.errors import ConfigurationError, FieldError, InvalidInput
 from bast.search.terms import Terms
 
 if TYPE_CHECKING:
@@ -91,8 +91,8 @@ def encode_cursor(offset: int, key: str) -> str:
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
-def _refused(reason: str) -> InvalidInput:
-    return InvalidInput(f"Invalid cursor: {reason}", details={"after": reason})
+def _refused(code: str, reason: str) -> InvalidInput:
+    return InvalidInput(f"Invalid cursor: {reason}", details={"after": FieldError(code=code, message=reason)})
 
 
 def decode_cursor(cursor: str, key: str) -> int:
@@ -100,20 +100,20 @@ def decode_cursor(cursor: str, key: str) -> int:
     over `MAX_CURSOR_CHARS` characters included), belongs to another search than `key`, or is `MAX_DEPTH` or more
     hits deep."""
     if not isinstance(cursor, str) or len(cursor) > MAX_CURSOR_CHARS:  # pyright: ignore[reportUnnecessaryIsInstance]
-        raise _refused("Not a search cursor")
+        raise _refused("invalid_cursor", "Not a search cursor")
     try:
         payload: Any = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
     except (ValueError, binascii.Error, UnicodeDecodeError):
-        raise _refused("Not a search cursor") from None
+        raise _refused("invalid_cursor", "Not a search cursor") from None
     if not isinstance(payload, dict) or set(cast(dict[str, Any], payload)) != {"o", "k"}:
-        raise _refused("Not a search cursor")
+        raise _refused("invalid_cursor", "Not a search cursor")
     offset, found = cast(dict[str, Any], payload)["o"], cast(dict[str, Any], payload)["k"]
     if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
-        raise _refused("Not a search cursor")
+        raise _refused("invalid_cursor", "Not a search cursor")
     if found != key:
-        raise _refused("This cursor belongs to a different search")
+        raise _refused("cursor_mismatch", "This cursor belongs to a different search")
     if offset >= MAX_DEPTH:
-        raise _refused(f"A search shows at most the first {MAX_DEPTH} hits")
+        raise _refused("cursor_too_deep", f"A search shows at most the first {MAX_DEPTH} hits")
     return offset
 
 
@@ -159,16 +159,16 @@ def open_cursor(cursor: str, key: str) -> int:
     from bast.keys import candidate_keys
 
     if not isinstance(cursor, str) or len(cursor) > MAX_CURSOR_CHARS:  # pyright: ignore[reportUnnecessaryIsInstance]
-        raise _refused("Not a search cursor")
+        raise _refused("invalid_cursor", "Not a search cursor")
     found, _, body = cursor.partition(".")
     if len(found) != _KEY_CHARS or not body:
-        raise _refused("Not a search cursor")
+        raise _refused("invalid_cursor", "Not a search cursor")
     if found != key:
-        raise _refused("This cursor belongs to a different search")
+        raise _refused("cursor_mismatch", "This cursor belongs to a different search")
     try:
         raw = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
     except (ValueError, binascii.Error):
-        raise _refused("Not a search cursor") from None
+        raise _refused("invalid_cursor", "Not a search cursor") from None
     cipher = aesgcm()
     from cryptography.exceptions import InvalidTag  # installed: aesgcm() found the package
 
@@ -180,6 +180,6 @@ def open_cursor(cursor: str, key: str) -> int:
             continue
         offset = int.from_bytes(opened, "big")
         if offset >= MAX_DEPTH:
-            raise _refused(f"A search shows at most the first {MAX_DEPTH} hits")
+            raise _refused("cursor_too_deep", f"A search shows at most the first {MAX_DEPTH} hits")
         return offset
-    raise _refused("Not a search cursor")
+    raise _refused("invalid_cursor", "Not a search cursor")

@@ -93,7 +93,7 @@ async def test_an_owner_cannot_be_suspended(database: Database, by: str) -> None
     with pytest.raises(InvalidInput, match="An owner cannot be suspended") as caught:
         await run(SuspendMember, {"user_id": second_owner}, actor=actor, org=org_id)
 
-    assert caught.value.details == {"user_id": ["An owner cannot be suspended"]}
+    assert caught.value.details == {"user_id": [{"code": "owner_not_suspendable", "message": "An owner cannot be suspended"}]}
     assert await _status(org_id, second_owner) == "active"
 
 
@@ -105,7 +105,7 @@ async def test_you_cannot_suspend_yourself(database: Database, role: str) -> Non
     with pytest.raises(InvalidInput, match="You cannot suspend yourself") as caught:
         await run(SuspendMember, {"user_id": caller}, actor=user_actor(caller, role), org=org_id)
 
-    assert caught.value.details == {"user_id": ["You cannot suspend yourself"]}
+    assert caught.value.details == {"user_id": [{"code": "cannot_suspend_self", "message": "You cannot suspend yourself"}]}
     assert await _status(org_id, caller) == "active"
 
 

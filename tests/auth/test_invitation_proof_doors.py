@@ -26,9 +26,9 @@ from tests.support.mcp_tokens import SYSTEM, bearer, built, database_url, make_t
 PASSWORD = "alice's own passphrase"
 ALICE = "alice@example.com"
 MISSING_PROOF = "This invitation is for an existing account: sign in as that account, or send its password"
-MISSING_DETAILS = {"password": ["Sign in as the invited account, or send its password"]}
+MISSING_DETAILS = {"password": [{"code": "proof_required", "message": "Sign in as the invited account, or send its password"}]}
 INCORRECT = "Incorrect password"
-INCORRECT_DETAILS = {"password": ["Incorrect password"]}
+INCORRECT_DETAILS = {"password": [{"code": "wrong_password", "message": "Incorrect password"}]}
 TOOL = "accept_invitation_tool"
 MUTATION = """
 mutation ($token: String!, $password: String) {
@@ -162,7 +162,7 @@ async def test_rest_new_account_with_a_short_password_is_refused(client: httpx.A
         ).save()
     response = await _rest(client, {"token": plaintext, "password": "short", "name": "New"})
     assert response.status_code == 422, response.text
-    assert response.json()["error"]["details"] == {"password": ["Must be at least 12 characters"]}
+    assert response.json()["error"]["details"] == {"password": [{"code": "password_too_short", "message": "Must be at least 12 characters"}]}
     async with context(actor=SYSTEM, org=None):
         assert await User.where(email="new@example.com").count() == 0
 

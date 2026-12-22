@@ -80,12 +80,19 @@ async def test_an_expired_invitation_is_resent_with_a_new_expiry(database: Datab
     await _accept(token_in(outbox()[-1].text or ""))
 
 
-@pytest.mark.parametrize("column", ["accepted_at", "cancelled_at"])
-async def test_a_closed_invitation_is_not_resent(database: Database, column: str) -> None:
+@pytest.mark.parametrize(
+    ("column", "entry"),
+    [
+        ("accepted_at", {"code": "already_accepted", "message": "Already accepted"}),
+        ("cancelled_at", {"code": "cancelled", "message": "Cancelled"}),
+    ],
+)
+async def test_a_closed_invitation_is_not_resent(database: Database, column: str, entry: dict[str, str]) -> None:
     owner, org_id, invitation_id = await _setup()
     await _set(**{column: utcnow()}, last_delivered_at=utcnow() - timedelta(days=1))
-    with pytest.raises(InvalidInput):
+    with pytest.raises(InvalidInput) as refused:
         await run(ResendInvitation, {"invitation_id": invitation_id}, actor=owner, org=org_id)
+    assert refused.value.details == {"invitation_id": [entry]}
     assert len(outbox()) == 1
 
 
@@ -107,6 +114,18 @@ async def test_a_member_may_not_resend_cancel_or_list(database: Database) -> Non
     for action, payload in ((ResendInvitation, {"invitation_id": invitation_id}), (CancelInvitation, {"invitation_id": invitation_id}), (ListInvitations, {})):
         with pytest.raises(PolicyDenied):
             await run(action, payload, actor=member, org=org_id)
+
+
+async def test_a_new_account_needs_a_password_and_a_name(database: Database) -> None:
+    await _setup()
+    token = token_in(outbox()[-1].text or "")
+    needed = [{"code": "missing", "message": "Required to create the account"}]
+    with pytest.raises(InvalidInput) as raised:
+        await run(AcceptInvitation, {"token": token})
+    assert raised.value.details == {"password": needed, "name": needed}
+    with pytest.raises(InvalidInput) as raised:
+        await run(AcceptInvitation, {"token": token, "password": PASSWORD})
+    assert raised.value.details == {"name": needed}
 
 
 # --- cancel ----------------------------------------------------------------------------------------------------
@@ -180,7 +199,7 @@ async def test_an_expired_invitation_is_not_resent_beside_a_newer_open_one(datab
     await run(InviteMember, {"email": "new@example.com", "role": "admin"}, actor=owner, org=org_id)
     with pytest.raises(InvalidInput) as refused:
         await run(ResendInvitation, {"invitation_id": expired_id}, actor=owner, org=org_id)
-    assert refused.value.details == {"email": ["An invitation to this address is already open"]}
+    assert refused.value.details == {"email": [{"code": "invitation_open", "message": "An invitation to this address is already open"}]}
     assert len(outbox()) == 2
 
 
@@ -194,7 +213,7 @@ async def test_an_invitation_is_not_resent_to_an_address_that_became_a_member(da
         await Membership(user_id=decode_access_token(joined["access_token"]), organization_id=org_id, role="member").save()
     with pytest.raises(InvalidInput) as refused:
         await run(ResendInvitation, {"invitation_id": invitation_id}, actor=owner, org=org_id)
-    assert refused.value.details == {"email": ["This address is already a member of the organization"]}
+    assert refused.value.details == {"email": [{"code": "already_member", "message": "This address is already a member of the organization"}]}
     assert len(outbox()) == 1
 
 

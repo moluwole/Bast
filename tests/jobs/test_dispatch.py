@@ -412,4 +412,4 @@ async def test_refused_dispatch_inputs_are_field_to_messages(build: Build) -> No
     await build()  # one shape for `InvalidInput.details` (17tnw2bv6up), as the doors answer it
     with pytest.raises(InvalidInput) as raised:
         await shop().RecordRun.dispatch(label=["not", "a", "string"], extra=1)
-    assert raised.value.details == {"label": ["Input should be a valid string"], "extra": ["Extra inputs are not permitted"]}
+    assert raised.value.details == {"label": [{"code": "string_type", "message": "Input should be a valid string"}], "extra": [{"code": "extra_forbidden", "message": "Extra inputs are not permitted"}]}

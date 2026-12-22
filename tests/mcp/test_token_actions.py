@@ -209,7 +209,7 @@ async def test_token_names_are_unique_per_user_in_an_organization(shop: Bast, wo
     refused = await create(shop, ada_a)
     assert refused.status_code == 422, refused.text
     error = refused.json()["error"]
-    assert (error["code"], error["details"]) == ("validation_error", {"name": ["You already have a token with this name"]})
+    assert (error["code"], error["details"]) == ("validation_error", {"name": [{"code": "name_taken", "message": "You already have a token with this name"}]})
     assert [row.id for row in await rows(user_id=world.ada, name="laptop")] == [first["id"]]
     # The same name in another organization, and another user's, is fine.
     assert (await create(shop, ada_b)).status_code == 200

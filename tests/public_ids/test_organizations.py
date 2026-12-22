@@ -97,7 +97,7 @@ async def test_the_header_takes_the_public_id_only(client: TestClient) -> None:
     assert by_public.ok()["notes"] == []
     by_integer = await client.with_headers({**token, "X-Organization": str(mine.id)}).rest.post("/api/header-notes", json={})
     assert by_integer.status_code == 422
-    assert by_integer.json()["error"]["details"] == {"X-Organization": ["Must be an organization id"]}
+    assert by_integer.json()["error"]["details"] == {"X-Organization": [{"code": "not_an_organization_id", "message": "Must be an organization id"}]}
     foreign = await client.with_headers({**token, "X-Organization": str(theirs.uid)}).rest.post("/api/header-notes", json={})
     unknown = await client.with_headers({**token, "X-Organization": UNKNOWN}).rest.post("/api/header-notes", json={})
     assert foreign.status_code == unknown.status_code == 403

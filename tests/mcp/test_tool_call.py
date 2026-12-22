@@ -340,9 +340,9 @@ async def test_bad_arguments_are_a_validation_tool_error(toolbox: Bast) -> None:
         assert found["code"] == "validation_error"
         assert "secret-input" not in _json.dumps(found).decode()  # no input echoed
         assert all(isinstance(messages, list) for messages in found["details"].values())
-    assert unknown["details"] == {"extra": ["Extra inputs are not permitted"]}
-    assert wrong["details"] == {"text": ["Input should be a valid string"]}
-    assert missing["details"] == {"text": ["Field required"]}
+    assert unknown["details"] == {"extra": [{"code": "extra_forbidden", "message": "Extra inputs are not permitted"}]}
+    assert wrong["details"] == {"text": [{"code": "string_type", "message": "Input should be a valid string"}]}
+    assert missing["details"] == {"text": [{"code": "missing", "message": "Field required"}]}
 
 
 async def test_policy_denied_is_a_forbidden_tool_error(toolbox: Bast) -> None:

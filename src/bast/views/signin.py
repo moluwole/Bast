@@ -332,15 +332,15 @@ async def switch_organization(page: Page) -> Redirect:
 
 def _input_message(exc: InvalidInput) -> str:
     """A readable message for a refused change-password form: a password-policy refusal names each rule it failed;
-    an input check, the first field's first message (`details` is field path to messages)."""
+    an input check, the first field's first message (`details` is field path to entries)."""
     details = exc.details or {}
     reasons = details.get("new_password")
     if reasons and exc.message != InvalidInput.default_message:
-        return f"{exc.message}: {'; '.join(reasons)}."
+        return f"{exc.message}: {'; '.join(reason['message'] for reason in reasons)}."
     if exc.message and exc.message != InvalidInput.default_message:
         return exc.message
-    for messages in details.values():
-        return messages[0]
+    for entries in details.values():
+        return entries[0]["message"]
     return "Check the form and try again"
 
 

@@ -94,7 +94,7 @@ async def test_an_amount_sent_as_a_number_is_refused_before_the_action_runs(
 ) -> None:
     result = await client.call("check_amount", {"amount": number}, via=via)
     result.assert_error("validation_error")
-    assert result.details == {"amount": ["Input should be a valid string"]}
+    assert result.details == {"amount": [{"code": "string_type", "message": "Input should be a valid string"}]}
 
 
 @pytest.mark.parametrize(

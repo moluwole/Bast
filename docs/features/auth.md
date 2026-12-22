@@ -454,10 +454,11 @@ feature (in `config/app.py`, as above); without it, `password_policy` is refused
 ```python title="app.py"
 from bast import Bast
 from bast.auth import CommonPassword, MaximumLength, MinimumLength, NumericPassword, UserAttributeSimilarity
+from bast.errors import FieldError
 
 
-def has_a_digit(password: str, user: object | None) -> str | None:
-    return None if any(c.isdigit() for c in password) else "Must contain a digit"
+def has_a_digit(password: str, user: object | None) -> FieldError | None:
+    return None if any(c.isdigit() for c in password) else {"code": "password_no_digit", "message": "Must contain a digit"}
 
 
 app = Bast(
@@ -472,32 +473,34 @@ app = Bast(
 )
 ```
 
-The built-in rules port Django's, with Django's defaults:
+The built-in rules port Django's, with Django's defaults. Each refusal carries Bast's code:
 
-| Rule | Refuses |
-|---|---|
-| `MinimumLength(min_length=12)` | fewer than `min_length` characters |
-| `MaximumLength(max_length)` | more than `max_length` characters (at most 1024, the bound every door keeps) |
-| `UserAttributeSimilarity(attributes=("email", "name"), max_similarity=0.7)` | a password too close to an attribute of the user, or to a part of one (`lovelace` in `ada.lovelace@example.com`) |
-| `CommonPassword(path=None)` | a password in Django's list of 19,640 common ones (shipped with Bast), or in your own file (gzipped or plain, one lower-case password a line), compared lower-cased and stripped |
-| `NumericPassword()` | a password of digits only |
+| Rule | Refuses | Code |
+|---|---|---|
+| `MinimumLength(min_length=12)` | fewer than `min_length` characters | `password_too_short` |
+| `MaximumLength(max_length)` | more than `max_length` characters (at most 1024, the bound every door keeps) | `password_too_long` |
+| `UserAttributeSimilarity(attributes=("email", "name"), max_similarity=0.7)` | a password too close to an attribute of the user, or to a part of one (`lovelace` in `ada.lovelace@example.com`) | `password_too_similar` |
+| `CommonPassword(path=None)` | a password in Django's list of 19,640 common ones (shipped with Bast), or in your own file (gzipped or plain, one lower-case password a line), compared lower-cased and stripped | `password_too_common` |
+| `NumericPassword()` | a password of digits only | `password_entirely_numeric` |
 
-A rule of your own is any callable `rule(password, user)` that returns a message when the password fails
-and `None` when it passes; an `async def` rule is awaited, so one can ask a breached-password service.
+A rule of your own is any callable `rule(password, user)` that returns, when the password fails, an entry
+(`{"code": ..., "message": ...}`, a `bast.errors.FieldError`) or a bare message (code `invalid`), and `None`
+when it passes; an `async def` rule is awaited, so one can ask a breached-password service.
 `user` is the account (reset, change), or an unsaved `User` holding the email and name given (register,
 accepting an invitation); read it with `getattr`. Every rule runs, and a refusal lists every failure in
 order:
 
 ```json
 {"error": {"code": "validation_error", "message": "The password does not meet the password policy",
-  "details": {"password": ["Must be at least 8 characters", "Must contain a digit"]}}}
+  "details": {"password": [{"code": "password_too_short", "message": "Must be at least 8 characters"},
+                           {"code": "password_no_digit", "message": "Must contain a digit"}]}}}
 ```
 
 Change password names `new_password` instead. An empty password, or one over 1024 characters, is
 refused before the policy runs, with the usual input-validation list (`string_too_short`,
 `string_too_long`). The policy runs before anything is written or spent: a refused reset leaves its token
 usable, and a refused change is checked before the current password, so it is never a password guess. A
-rule that raises, or returns anything but a message or `None`, is a bug in the app and answers `500`; a
+rule that raises, or returns anything but a message, an entry or `None`, is a bug in the app and answers `500`; a
 class given instead of an instance (`MinimumLength`, not `MinimumLength(12)`) is refused at start-up.
 `password_policy=[]` is a policy of no rules (any password from 1 to 1024 characters), not the default.
 
@@ -551,7 +554,8 @@ internationalised local parts (`josé@example.com`). Mailing a non-ASCII local p
 supports SMTPUTF8.
 
 **When a rule is answered.** The rules run in list order, and the first refusal is the answer (`422`, on `email`, or
-`new_email` for `ChangeEmail`):
+`new_email` for `ChangeEmail`). Its entry's code is `not_an_email` for Bast's default rule and the mail check, and
+`invalid` for your rule's message: `{"email": [{"code": "invalid", "message": "Must be an example.com address"}]}`.
 
 - A sync rule (the default included) runs with the other inputs, so its refusal comes in the same `422` as theirs:
   a bad address and a short password are answered together.

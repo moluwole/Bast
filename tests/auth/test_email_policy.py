@@ -65,7 +65,7 @@ async def test_check_new_email_trims_and_lower_cases_under_the_default(monkeypat
     assert await check_new_email("  Ada@Example.COM ") == "ada@example.com"
     with pytest.raises(InvalidInput) as refused:
         await check_new_email("a@intranet")
-    assert refused.value.details == {"email": [NOT_AN_EMAIL]}
+    assert refused.value.details == {"email": [{"code": "not_an_email", "message": NOT_AN_EMAIL}]}
 
 
 async def test_an_empty_policy_leaves_only_the_mail_check(policy: Callable[..., None]) -> None:
@@ -74,7 +74,7 @@ async def test_an_empty_policy_leaves_only_the_mail_check(policy: Callable[..., 
     for unmailable in ('"ab"@example.com', "a@[127.0.0.1]", "Ada <a@example.com>"):
         with pytest.raises(InvalidInput) as refused:
             await check_new_email(unmailable)
-        assert refused.value.details == {"email": [NOT_AN_EMAIL]}
+        assert refused.value.details == {"email": [{"code": "not_an_email", "message": NOT_AN_EMAIL}]}
 
 
 async def test_rules_get_the_trimmed_lower_cased_address(policy: Callable[..., None]) -> None:
@@ -98,7 +98,7 @@ async def test_the_first_refusal_is_the_answer_and_names_the_field(policy: Calla
     policy(DefaultAddress(), only_example_com, later)
     with pytest.raises(InvalidInput) as refused:
         await check_new_email("a@other.com", field="new_email")
-    assert refused.value.details == {"new_email": ["Must be an example.com address"]}
+    assert refused.value.details == {"new_email": [{"code": "invalid", "message": "Must be an example.com address"}]}
     assert called == []
 
 
@@ -110,7 +110,7 @@ async def test_an_async_rule_is_awaited(policy: Callable[..., None]) -> None:
     assert await check_new_email("a@intranet") == "a@intranet"
     with pytest.raises(InvalidInput) as refused:
         await check_new_email("a@mailinator.com")
-    assert refused.value.details == {"email": ["Must not be a disposable address"]}
+    assert refused.value.details == {"email": [{"code": "invalid", "message": "Must not be a disposable address"}]}
 
 
 async def test_the_mail_check_runs_after_the_rules(policy: Callable[..., None]) -> None:
@@ -120,7 +120,7 @@ async def test_the_mail_check_runs_after_the_rules(policy: Callable[..., None]) 
     policy(refuse_all)
     with pytest.raises(InvalidInput) as refused:
         await check_new_email("Ada <a@example.com>")
-    assert refused.value.details == {"email": ["Refused by the app"]}
+    assert refused.value.details == {"email": [{"code": "invalid", "message": "Refused by the app"}]}
 
 
 @pytest.mark.parametrize("returned", [0, "", b"no", ["no"]])
@@ -166,7 +166,7 @@ async def test_check_new_email_caps_the_address_at_320_characters_whatever_the_p
     assert await check_new_email(longest) == longest
     with pytest.raises(InvalidInput) as refused:
         await check_new_email("a" + longest)
-    assert refused.value.details == {"email": [NOT_AN_EMAIL]}
+    assert refused.value.details == {"email": [{"code": "not_an_email", "message": NOT_AN_EMAIL}]}
 
 
 @pytest.mark.parametrize("error", [ValueError("nope a@example.com"), AssertionError("nope"), UnicodeEncodeError("ascii", "é", 0, 1, "no")])
@@ -226,5 +226,5 @@ async def test_check_new_email_never_hands_an_async_rule_an_unmailable_address(p
     policy(lookup)
     with pytest.raises(InvalidInput) as refused:
         await check_new_email("Name <a@b.co>")
-    assert refused.value.details == {"email": [NOT_AN_EMAIL]}
+    assert refused.value.details == {"email": [{"code": "not_an_email", "message": NOT_AN_EMAIL}]}
     assert seen == []

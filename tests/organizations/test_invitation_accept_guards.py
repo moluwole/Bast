@@ -38,7 +38,7 @@ async def _accept(token: str) -> Any:
 
 def _refused(error: InvalidInput) -> None:
     assert error.message == "Invalid or expired invitation"
-    assert error.details == {"token": ["Invalid or expired"]}
+    assert error.details == {"token": [{"code": "invalid_or_expired", "message": "Invalid or expired"}]}
 
 
 async def test_a_new_invitation_has_a_delivery_status(database: Database) -> None:

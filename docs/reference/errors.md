@@ -319,10 +319,10 @@ With that, a validation error is `BAD_USER_INPUT` and an expired access token is
 door:
 
 ```json
-{"error":{"code":"BAD_USER_INPUT","message":"Invalid input","details":{"name":["Field required"]}}}
+{"error":{"code":"BAD_USER_INPUT","message":"Invalid input","details":{"name":[{"code":"missing","message":"Field required"}]}}}
 ```
 
-- **Keys** are Bast's own codes. These are all of them: `unauthenticated`, `session_expired`, `forbidden`,
+- **Keys** are Bast's own error codes; the [detail codes](#detail-codes) in `details` are never renamed. These are all of them: `unauthenticated`, `session_expired`, `forbidden`,
   `not_found`, `organization_not_found`, `validation_error`, `too_large`, `unsupported_media_type`, `busy`,
   `rate_limited`, `login_locked`, `invitation_mail_limit`, `ai_limit_reached`, `ai_unavailable`, `ai_refused`, `ai_invalid_answer`, `internal_error`,
   `bad_request`, `method_not_allowed`, `unavailable`, `too_many_connections`, `conflict` and
@@ -364,7 +364,7 @@ Every error response has the same JSON shape:
   "error": {
     "code": "validation_error",
     "message": "Invalid input",
-    "details": {"stars": ["Input should be less than or equal to 5"]}
+    "details": {"stars": [{"code": "less_than_equal", "message": "Input should be less than or equal to 5"}]}
   }
 }
 ```
@@ -381,39 +381,71 @@ Every error response has the same JSON shape:
 A `validation_error` has one shape of `details` on every door (REST, GraphQL's `extensions.details`, an MCP
 tool's error, the WebSocket and `bast.testing`), whatever refused the input: Bast's input check, one of Bast's
 own rules (an email already registered, the password policy) or your action's `InvalidInput`. It is an object
-from field path to a list of messages:
+from field path to a list of entries, each a stable `code` and a readable `message`:
 
 ```json
-{"name": ["String should have at least 1 character"], "items.1.label": ["Field required"]}
+{
+  "name": [{"code": "string_too_short", "message": "String should have at least 1 character"}],
+  "items.1.label": [{"code": "missing", "message": "Field required"}]
+}
 ```
 
 - **The path** is the field as the client sent it: snake_case input names (or a field's alias), and list
   indexes and dict keys joined with `.` (`items.1.label`). A field that may hold more than one type is named
-  once, with each type's message. A dict key or input name with a `.` in it reads like a deeper path.
+  once, with each type's entry. A dict key or input name with a `.` in it reads like a deeper path.
   `__root__` (`bast.errors.ROOT_FIELD`) is a problem with the input as a
   whole rather than one field.
-- **The messages** are for people, in the order found; a field can have several (each password policy rule
-  that fails, say). They are pydantic's (without its `Value error, ` prefix) or your own. Bast never adds the
-  submitted value to them, but a few pydantic messages quote a short part of it: the character a UUID stops at,
-  or a type tag that matches no option. A validator's `ValueError` text is passed on as written, so keep
-  secrets out of it.
-- **At most 100 problems** (`bast.errors.MAX_DETAILED_ERRORS`) are named; past that, `__root__` adds
-  `"…and N more problems"` for the rest.
+- **The code** is for programs: branch on it, or look up your own translation of the message by it. It is
+  snake_case and stable. For a type check it is Pydantic's error type (`missing`, `string_too_short`,
+  `extra_forbidden`, `int_parsing`, ...; see Pydantic's list of validation errors). For one of Bast's own
+  refusals it is one of the [detail codes](#detail-codes) below. A `ValueError` raised in your validator is
+  `value_error` (an `AssertionError`, `assertion_error`); to give it a code of your own, raise Pydantic's
+  `PydanticCustomError("out_of_stock", "Not enough stock")` instead, and its type is the code.
+- **The message** is for people, in the order found; a field can have several entries (each password policy
+  rule that fails, say). It is Pydantic's (without its `Value error, ` prefix) or your own, and can change
+  between releases. Bast never adds the submitted value to it, but a few Pydantic messages quote a short part
+  of it: the character a UUID stops at, or a type tag that matches no option. A validator's `ValueError` text
+  is passed on as written, so keep secrets out of it.
+- **At most 100 problems** (`bast.errors.MAX_DETAILED_ERRORS`) are named; past that, `__root__` adds one entry,
+  code `too_many_errors`, message `"…and N more problems"`, for the rest.
 - **`details` is `null`** when the request as a whole is refused rather than a field: a JSON body that is not
   valid JSON, not an object, or nested too deeply. (A multipart form field nested too deeply names that field.)
 - **GraphQL** refuses a value its schema types cannot hold (a wrong scalar, a missing non-null argument,
   an unknown field) before the action runs, as `bad_request` with no `details`; see below.
 
-Raise `InvalidInput(message, details={"field": "message"})` or `details={"field": ["message", ...]}`. A single
-message becomes a list of one. Any other shape (a list, a nested object, a value that is not a message) is a
-`TypeError` where the error is built, which the doors answer as `500 internal_error`.
+Raise `InvalidInput(message, details=...)` with, for each field, a message, an entry or a list of them:
+
+```python
+from bast.errors import FieldError, InvalidInput
+
+
+def name_taken() -> InvalidInput:
+    return InvalidInput("That name is taken", details={"name": FieldError(code="name_taken", message="Already taken")})
+
+
+def name_taken_without_a_code() -> InvalidInput:
+    return InvalidInput("That name is taken", details={"name": "Already taken"})  # code "invalid"
+
+
+assert name_taken().details == {"name": [{"code": "name_taken", "message": "Already taken"}]}
+assert name_taken_without_a_code().details == {"name": [{"code": "invalid", "message": "Already taken"}]}
+```
+
+`raise name_taken()` in an action answers it. A plain dict (`{"code": ..., "message": ...}`) works as well as
+`FieldError(...)`.
+
+A bare message gets the code `invalid` (`bast.errors.DEFAULT_CODE`). An entry is a `bast.errors.FieldError`:
+exactly the keys `code` and `message`, both non-empty strings. Any other shape (a list, a nested object, a
+value that is not a message, an empty message, an entry with another key) is a `TypeError` where the error is built, which the
+doors answer as `500 internal_error`. `exc.details` in your own code (a hook, a test, a job) has the same
+shape the client sees.
 
 Examples, from a running app:
 
 === "Validation error (422)"
 
     ```json
-    {"error":{"code":"validation_error","message":"Invalid input","details":{"name":["Field required"]}}}
+    {"error":{"code":"validation_error","message":"Invalid input","details":{"name":[{"code":"missing","message":"Field required"}]}}}
     ```
 
 === "Bad JSON body (422)"
@@ -464,6 +496,104 @@ An empty request body for `POST` or `PATCH` is `{}`. A body that is not valid JS
 object, is a `422`. So is a body nested more than `REQUEST_MAX_JSON_DEPTH` (64) arrays and objects deep,
 refused before it is decoded: "The JSON is nested more deeply than allowed (64 levels)".
 
+### Detail codes
+
+The codes Bast's own refusals put in `details`, besides Pydantic's error types. They are part of Bast's
+contract with clients: a code is not renamed or reused for another meaning, and
+[`ERROR_CODES`](#renaming-basts-codes-error_codes) never touches one (it renames error codes only, so a detail
+code such as `not_found` stays as it is when the `not_found` error code is renamed). Every refusal from your own
+code is yours to name; `DeliveryRefused(reason)` carries your hook's `reason` as its code. Bast does not check the
+codes you give (only that each is a non-empty string): keep them stable and snake_case, as Bast's are, since
+clients branch on them.
+
+| Code | Meaning |
+| --- | --- |
+| `invalid` | A refusal given as a bare message, with no code of its own. |
+| `too_many_errors` | Under `__root__`: how many problems past the first 100 were not named. |
+| `missing` | A required value was not sent (also Pydantic's type), such as the password and name that create an account from an invitation. |
+| `decimal_too_long` | A `Decimal` longer, written out, than Bast takes. |
+| `bigint_type` | Not a `BigInt`: a boolean, a float, or a string that is not base-10 digits. |
+| `bigint_range` | A `BigInt` outside 64 bits, as a signed integer. |
+| `int32_range` | An `Int32` outside 32 bits, as a signed integer. |
+| `sent_more_than_once` | A query parameter or multipart part was sent more than once. |
+| `given_by_url` | The record's id is in the URL, so the body must not send it. |
+| `duplicate_header` | A header that is read once was sent more than once. |
+| `organizations_disabled` | The organization header was sent to an app without organizations. |
+| `not_an_organization_id` | The organization header or argument is not an organization id. |
+| `organization_mismatch` | The organization argument is not the organization the header names. |
+| `uuid_parsing` | A public id that should be a UUID is not one (also Pydantic's type). |
+| `public_id` | Not a valid public id of the model, or a primary key where a public id is shown. |
+| `not_found` | No record of the model with this id. |
+| `not_an_email` | Not an email address. |
+| `not_printable` | A name holding a control character or a line break. |
+| `not_a_role_name` | Not a role name: a letter, then letters, digits, `_` or `-`, at most 64. |
+| `already_registered` | An account with this email address exists. |
+| `invalid_or_expired` | The token (a reset, verification or invitation token) is not valid or has expired. |
+| `wrong_password` | The password given is not the account's. |
+| `unchanged` | The new email address is the account's current one. |
+| `password_too_short` | The password is shorter than the policy's minimum. |
+| `password_too_long` | The password is longer than the policy's maximum. |
+| `password_too_similar` | The password is too similar to the account's email or name. |
+| `password_too_common` | The password is on the list of common passwords. |
+| `password_entirely_numeric` | The password is only digits. |
+| `name_taken` | You already have an MCP token with this name. |
+| `already_member` | The address or user is already a member of the organization. |
+| `invitation_open` | An invitation to this address is already open. |
+| `proof_required` | The invitation is for an existing account: sign in as it, or send its password. |
+| `account_disabled` | The invited account is disabled. |
+| `already_accepted` | The invitation has been accepted. |
+| `cancelled` | The invitation has been cancelled. |
+| `not_open` | The invitation has been accepted or cancelled. |
+| `limit` | An invitation's mail was refused by the invitation mail cap (`invitation_mail_limit`). |
+| `held` | The invitation is held until the app releases it. |
+| `last_owner` | The organization's last owner cannot be removed. |
+| `cannot_remove_self` | You cannot remove yourself. |
+| `owner_not_suspendable` | An owner cannot be suspended. |
+| `cannot_suspend_self` | You cannot suspend yourself. |
+| `not_orderable` | The field cannot be ordered by. |
+| `unknown_field` | The model has no field of this name. |
+| `unknown_relation` | The model has no relation of this name. |
+| `invalid_value` | The value cannot be used for this filter or field. |
+| `cannot_be_updated` | The field cannot be set by a bulk update. |
+| `relation_mismatch` | The id disagrees with the related record given. |
+| `mixed_models` | The records are not all of one model. |
+| `must_be_non_negative` | Must be zero or more. |
+| `must_be_positive` | Must be one or more. |
+| `above_maximum` | Larger than the most allowed. |
+| `too_many_decimal_places` | More decimal places than allowed. |
+| `not_an_aggregate_output` | Not an output of this aggregate. |
+| `not_a_date_field` | Not a date or datetime field. |
+| `invalid_cursor` | Not a cursor for this list or search. |
+| `cursor` | Not a valid cursor for this connection. |
+| `cursor_mismatch` | The cursor belongs to a different search. |
+| `cursor_too_deep` | The cursor goes past the hits a search shows. |
+| `prices_missing` | Every AI model needs a price before a cost limit can be set. |
+| `cache_prices_missing` | Every AI model whose driver reports cache tokens needs cache prices first. |
+| `concurrent_change` | Changed at the same time by another call: try again. |
+| `empty_query` | The search text is empty. |
+| `query_too_long` | The search text is longer than allowed. |
+| `no_words` | The search text has no letter or digit. |
+| `too_many_terms` | The search text has more words and phrases than allowed. |
+| `unknown_filter` | Not a search filter of the model. |
+| `unknown_facet` | Not a facet of the model. |
+| `no_models` | A search across models names none. |
+| `not_supported` | Not available yet. |
+| `invalid_choice` | Not one of the values this input takes. |
+| `upload` | An upload input is not an upload reference. |
+| `upload_reference` | Not a valid upload reference. |
+| `invalid_reference` | The upload reference is not valid. |
+| `not_arrived` | The upload has not arrived. |
+| `not_available` | The stored upload is not available to this job. |
+| `not_accepted` | The upload's content type is not accepted. |
+| `too_large` | The upload or form field is larger than allowed. |
+| `not_an_upload_field` | A file was sent for a field that is not an upload. |
+| `invalid_content_type` | The file part's content type is not valid. |
+| `filename_required` | The file part sends only `filename*`, not `filename`. |
+| `filename_too_long` | The file name is longer than allowed. |
+| `nested_too_deeply` | The form field's JSON is nested more deeply than allowed. |
+| `too_many_values` | The form field's JSON holds more values than allowed. |
+| `not_a_json_object` | The form's base part is not a JSON object. |
+
 ## A database refusal
 
 A unique, foreign-key, not-null or check violation, or a value the database rejects, is `InvalidInput`.
@@ -501,7 +631,7 @@ array of the body, next to `data`:
       "path": ["rate"],
       "extensions": {
         "code": "validation_error",
-        "details": {"stars": ["Input should be less than or equal to 5"]}
+        "details": {"stars": [{"code": "less_than_equal", "message": "Input should be less than or equal to 5"}]}
       }
     }
   ]

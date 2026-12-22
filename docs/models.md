@@ -113,8 +113,8 @@ Every model also gets three columns you do not declare:
 | `Annotated[int, Int32]` | 64-bit integer | number, refused outside 32 bits when sent; GraphQL `Int`, with no start-up warning |
 | `bool` | boolean | `true` / `false` |
 | `float` | floating point | number |
-| `Decimal` | `NUMERIC(18, 2)` | string, such as `"13.50"`, never with an exponent, so no precision is lost; GraphQL `Decimal` |
-| `Annotated[Decimal, AsString]` | `NUMERIC(18, 2)` | string, as for `Decimal`; GraphQL `String` |
+| `Decimal` | `NUMERIC(18, 2)`, or the [digits and places](#decimal-digits-and-places) it declares | string at the field's places, such as `"13.50"`, never with an exponent, so no precision is lost; GraphQL `Decimal` |
+| `Annotated[Decimal, AsString]` | as for `Decimal` | string, as for `Decimal`; GraphQL `String` |
 | `datetime` | timestamp, stored in UTC | ISO 8601 ending in `Z`. Input must include a time zone |
 | `date` | date | `"2026-12-04"` |
 | `UUID` | `uuid` on PostgreSQL, a 36-character string elsewhere | string, such as `"0b7e…-…"` (36 characters) |
@@ -195,6 +195,52 @@ warning naming the field. REST, MCP and the WebSocket send a plain `int` of any 
 
 How each door reads and writes a `Decimal` is in [Numbers on each door](architecture/doors.md#numbers-on-each-door).
 
+### Decimal digits and places
+
+A `Decimal` field is `NUMERIC(18, 2)` unless it says otherwise: 18 digits in all, 2 of them after the decimal
+point. Declare its own with `field(max_digits=..., decimal_places=...)`, the same names Pydantic's `Field` uses:
+
+```python title="models/stock.py"
+from decimal import Decimal
+
+from bast import Model, field
+
+
+class StockLevel(Model):
+    qty: Decimal = field(max_digits=18, decimal_places=4)  # NUMERIC(18, 4): 1.2345
+    tax_rate: Decimal = field(max_digits=6, decimal_places=3, default=Decimal("0"))  # NUMERIC(6, 3): 7.125
+    price: Decimal  # NUMERIC(18, 2), as before
+```
+
+- **An omitted option keeps its default**: `field(decimal_places=4)` is `NUMERIC(18, 4)`, `field(max_digits=10)`
+  is `NUMERIC(10, 2)`. A field that declares neither is exactly the `NUMERIC(18, 2)` column it was, so adding
+  the options to Bast changes no existing table and writes no migration.
+- **The limits are what every supported database holds**: `max_digits` from 1 to 38 (SQL Server's most),
+  `decimal_places` from 0 to 30 (MySQL and MariaDB's most) and never more than `max_digits`. Outside them, or on a
+  field that is not a `Decimal`, the model is refused when it is defined (`ConfigurationError`, naming the field).
+  So is a `default` that does not fit.
+- **A value that does not fit is refused, never rounded**, on REST, GraphQL, MCP and the WebSocket alike, as a
+  `validation_error` whose detail under the field has one of Pydantic's codes:
+  `decimal_max_places` (`"1.23456"` for `qty`: "Decimal input should have no more than 4 decimal places"),
+  `decimal_whole_digits` (`"1000"` for `tax_rate`, which holds 3 whole digits) or `decimal_max_digits`. Trailing
+  zeros do not count: `"1.23450"` fits 4 places. A bulk [`update()`](#updating-many-rows-at-once-update) refuses such a
+  value too (`invalid_value`). A list filter takes any decimal, since comparing with more places (`>= 9.995`)
+  is meaningful.
+- **Every door sends the value at its field's places**: `1.2` saved to `qty` comes back as `"1.2000"`.
+
+**Changing the digits or places** of an existing field is a column change: `panther migration:create` writes an
+`alter_column` (on SQLite, a batch rebuild of the table), and `migration:rollback` changes it back. Widening keeps
+every value. Narrowing (fewer places or fewer digits) is the database's own conversion of the rows already
+there: PostgreSQL, MySQL, MariaDB and SQL Server round a value to the new places, or fail on one that no longer
+fits, each in its own way. SQLite keeps the old values as they are, so a filter or a sum still sees `1.2345` while
+every door sends `"1.23"`. Check the data before you narrow.
+
+!!! warning "SQLite stores a decimal as a float"
+    SQLite has no exact decimal column: it keeps a `NUMERIC` value as a floating-point number, so a value is exact
+    there only up to about 15 significant digits (`12345678901234.1234` reads back as `12345678901234.1230`).
+    PostgreSQL, MySQL, MariaDB and SQL Server store every declared digit. This is tracked in ticket 17tnw2bvrbh;
+    until it is fixed, use one of those databases for values longer than 15 digits.
+
 ### Field options
 
 Use `field(...)` when a plain default is not enough:
@@ -215,6 +261,7 @@ class Tag(Model):
 |---|---|
 | `default=` | The value when none is given. A mutable default (a dict) is copied for each row; a callable, such as `uuid4`, is called for each row |
 | `max_length=` | The longest text a `str` may hold, enforced on input and in the column |
+| `max_digits=`, `decimal_places=` | A `Decimal`'s digits in all and after the point, enforced on input and in the column (default 18 and 2). See [Decimal digits and places](#decimal-digits-and-places) |
 | `unique=True` | No two rows share the value. With `organizations` on, the rule is per organization, except for a [public id](#public-ids), which is unique across the whole table |
 | `index=True` | Adds a database index, for fields you filter or sort on |
 | `read_only=True` | Returned in output, but never accepted as client input (sending it is a `422`). A hidden field is read-only unless you set `read_only=False` |
@@ -1221,7 +1268,7 @@ enforce `read_only`.
 | No values, or a name the model has no field for | Nothing, or nothing known, to set |
 | `id`, `created_at`, `updated_at`, `organization_id`, and the organization column of a global model whose rows belong to one | Bast sets these. A row never moves to another organization |
 | `is_deleted` | Use `soft_delete()` and `restore()`, which run the model's hooks |
-| A value not of the field's type: `"5"` for an `int`, a string not in a `Literal`, text over `max_length`, `None` for a required field | Values are written as given, never converted (an `int` is a number for a `float` or `Decimal` field, as for a save) |
+| A value not of the field's type: `"5"` for an `int`, a string not in a `Literal`, text over `max_length`, a `Decimal` with more places or whole digits than its field holds, `None` for a required field | Values are written as given, never converted (an `int` is a number for a `float` or `Decimal` field, as for a save) |
 
 These are refused outright with `ConfigurationError`, because one statement can't say which rows it wrote:
 

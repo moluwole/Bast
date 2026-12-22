@@ -480,7 +480,7 @@ class Query[M: "Model"]:
             raise invalid() from None
         if isinstance(result, Decimal) and isinstance(column.type, Numeric):
             precision, scale = column.type.precision, column.type.scale
-            if precision is not None and abs(result) >= Decimal(10) ** (precision - (scale or 0)):
+            if precision is not None and result.copy_abs() >= Decimal(10) ** (precision - (scale or 0)):  # copy_abs: no rounding
                 raise invalid()
         return result
 

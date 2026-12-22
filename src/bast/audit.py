@@ -17,6 +17,7 @@ from uuid import UUID
 
 from bast.errors import AUDITED_NAME_LENGTH
 from bast._context import Actor, current_context
+from bast._redaction import REDACTED as REDACTED  # the one marker, defined in `bast._redaction`
 from bast._redaction import SENSITIVE_NAME
 from bast.database.session import write_session
 from bast.hooks import AuditRecord
@@ -27,7 +28,6 @@ from bast.models.query import Query
 if TYPE_CHECKING:
     from bast.organizations.models import Organization  # only with the `organizations` feature
 
-REDACTED: Final = "[redacted]"
 _ERROR_CLASS: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
 _OUTCOMES: Final = ("succeeded", "denied", "failed")
 ERROR_LENGTH: Final = 200

@@ -670,10 +670,10 @@ async def _put_back_busy_timeout(connection: Any, waited: int, *, failing: bool)
         return
     try:
         await connection.exec_driver_sql(f"PRAGMA busy_timeout = {waited}")
-    except BaseException:
+    except BaseException as exc:
         await connection.invalidate()
-        if not failing:
-            raise
+        if not failing or not isinstance(exc, Exception):
+            raise  # a cancellation of the restore itself is never swallowed
 
 
 class _InvalidFilter:

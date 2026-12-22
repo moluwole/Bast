@@ -27,6 +27,12 @@ Three rules for production:
    you find out when you deploy, not at the first request. See
    [troubleshooting](../cli/troubleshooting.md#features-and-settings).
 
+A blank variable (empty, or only spaces) counts as unset, so a platform that passes a declared but unset
+variable as an empty string, as Coolify and docker-compose do, gets the default rather than a refusal. To mean an
+empty list, write `[]`. And a setting Bast refuses never shows its value: the start-up error names the variable
+and the rule it broke, so a password in `DATABASE_URL` or `REDIS_URL` does not reach your logs. See
+[how settings are loaded](../reference/settings.md#how-settings-are-loaded).
+
 `APP_MODULE` is the exception to the `.env` rule. The `panther` command reads it from the real
 environment only, because it needs it before the app (and its settings) is loaded. Set it as an
 environment variable or pass `--app`. See [The Panther CLI](../cli/index.md#how-panther-finds-your-app).

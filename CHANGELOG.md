@@ -14,6 +14,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **A blank setting counts as unset** (17tnw2bu8h7). A variable that is empty or only whitespace, in the
+  environment or `.env`, reads as unset: a blank real variable falls through to `.env`, then to the default, for
+  every setting, scalar or JSON. A platform that passes a declared but unset variable as `""` (Coolify,
+  docker-compose) no longer stops the app (`DEBUG=`, `GRAPHQL_MAX_TOKENS=`, `ERROR_CODES=`). `bast.settings.env()`
+  follows the same rule. An empty list is written `[]`. See
+  [Upgrading](https://bast.readthedocs.io/en/latest/project/upgrading/).
+
 - **An app's own address rules** (`Bast(email_policy=[...])`, 17tnw2bvm2w). A new address (Register, InviteMember,
   ChangeEmail) must pass the app's list of rules, each `rule(address) -> message | None`, sync or async. The default
   is `[DefaultAddress()]`, Bast's default rule, unchanged. `[]` keeps only the mail check, so `a@intranet` and
@@ -658,6 +665,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `internal_error`.
 
 ### Security
+
+- **A refused setting never shows its value** (17tnw2bu8h7). `Settings(...)` raises a `ConfigurationError` that
+  names each refused variable and the rule it broke, with no exception chained to it, instead of pydantic's
+  `ValidationError`, whose text quoted the input (a password in a URL reached stderr and the logs). Bast's own
+  messages no longer quote values either. `REDIS_URL` is read as redis-py reads it when the settings are created,
+  so a URL it cannot read is refused by name; before, redis-py's error could quote the start of the password
+  (`redis://u:pw#x@h` read as port `pw`).
 
 - **A rate limit keyed on a `Decimal` input groups equal values** (17tnw2bujnp): `RateLimit(by="input:<name>")`
   on a field that takes a `Decimal` counts by value, so `12.5`, `12.50` and `1.25E+1`, as numbers or strings,

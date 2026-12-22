@@ -57,6 +57,42 @@ never set them no longer starts.
   `.env` (a fresh clone, CI) imports `app.py` as `production` and its `auth` app is refused.
 - See [In production: the sign-in protections](../features/auth.md#in-production-the-sign-in-protections).
 
+### A blank setting reads as unset, and a refused setting is a `ConfigurationError` that withholds its value
+
+**Likelihood of impact: medium** for an app or test that catches the error `Settings(...)` raises, or that sets a
+variable to an empty value on purpose.
+
+- **A blank value counts as unset.** A variable that is empty or only whitespace, in the environment or in `.env`,
+  now reads as if it were not there: a blank real variable falls through to `.env`, then to the setting's default.
+  Coolify and docker-compose hand a declared but unset variable to the app as an empty string; `DEBUG=`,
+  `GRAPHQL_MAX_TOKENS=` and `ERROR_CODES=` used to stop the app at start-up, and now give the default. Values given
+  in code (`Settings(app_name="")`) are kept as they are, and `bast.settings.env(name)` follows the same rule.
+- **An empty value that meant something now means the default.** Write it another way:
+    - `CORS_ALLOWED_METHODS`, `CORS_ALLOWED_HEADERS` and `CORS_EXPOSED_HEADERS`: empty was an empty list. Write `[]`
+      for one now (a JSON list is already accepted).
+    - Every other text setting with a default (`APP_NAME`, `APP_URL`, `ORGANIZATION_HEADER`, `MAIL_MAILER`,
+      `MAILGUN_ENDPOINT`, `STORAGE_DISK`, `STORAGE_ROOT`, `VIEWS_TEMPLATES_DIR`, `VIEWS_STATIC_DIR`, `STATIC_URL`,
+      `VIEWS_CSP`, `SIGN_IN_PATH`, `REALTIME_REDIS_CHANNEL`, `CACHE_STORE`, `SEARCH_BACKEND`, `CACHE_PREFIX`): empty
+      was the empty text, which start-up refused for most of them; it is now the default. An empty text cannot be
+      set from the environment any more.
+    - Every setting with no default (`APP_KEY`, `APP_KEY_NEXT`, `APP_KEY_PREVIOUS`, `DATABASE_URL`, `REDIS_URL`,
+      `MAIL_HOST`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAIL_FROM_ADDRESS`, `MAILGUN_DOMAIN`, `MAILGUN_SECRET`,
+      `RESEND_KEY`, `SES_KEY`, `SES_SECRET`, `SES_REGION`, `SES_PROFILE`, `SPACES_KEY`, `SPACES_SECRET`,
+      `SPACES_REGION`, `SPACES_BUCKET`, `SPACES_ENDPOINT`): empty was the empty text, now it is unset. Notably an
+      empty `MAIL_USERNAME` used to make the SMTP mailer sign in with an empty name; now it does not sign in.
+    - `TRUSTED_PROXIES` of only spaces is now empty, its default.
+- **`Settings(...)` raises `ConfigurationError`, not pydantic's `ValidationError`** (or pydantic-settings'
+  `SettingsError` for a JSON setting that is not JSON). The message names each refused variable and the rule it
+  broke, never its value: `Invalid settings (values withheld): DATABASE_POOL_SIZE: Input should be greater than or
+  equal to 1`. Nothing is chained to it, so a traceback or an error tracker shows no value either. Bast's own
+  messages no longer quote the value (an unknown `ERROR_CODES` key or `AUTH_PROTECTIONS_OFF` name, a
+  `TRUSTED_PROXIES` entry, the numbers behind a `GRAPHQL_MAX_CONNECTIONS` refusal). Catch `ConfigurationError`
+  (`bast.errors`) where you caught `ValidationError`, and match on the variable's name in capitals.
+- **`REDIS_URL` is checked when the settings are read**, as redis-py reads it (when redis is installed). A URL it
+  cannot read (another scheme, a port that is not a number, a bad option) is refused at start-up by name, instead of
+  failing when a feature connects with a message that could quote part of the password.
+- See [How settings are loaded](../reference/settings.md#how-settings-are-loaded).
+
 ### `validation_error` details have one shape: field to entries, each a code and a message
 
 **Likelihood of impact: high** for a client that reads `details` of a `422 validation_error`, and for an app that

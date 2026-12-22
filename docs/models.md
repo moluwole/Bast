@@ -1318,7 +1318,7 @@ the lock can miss the notebook the other action just added. `limit(NOTEBOOK_LIMI
 
 On MySQL and MariaDB, that locked read also locks the gap where new notebooks would go. Two organizations that
 check and add at the same moment, typically when neither has a notebook yet, can then deadlock: the database fails
-one of them (error 1213), which today answers `500`, with nothing written. The client retries, and the retry
+one of them (error 1213), which today answers `500`, with nothing written. A client that retries normally
 succeeds. Ticket 17tnw2bw0h8 makes a deadlock a retryable `Busy` (`503`), and 17tnw2bw0fy considers running these
 databases at `READ COMMITTED`, which takes no such gap locks.
 

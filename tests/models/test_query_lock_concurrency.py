@@ -8,6 +8,7 @@ write lock: the second locker waits for it just the same, and `skip_locked` read
 import asyncio
 from decimal import Decimal
 
+import pytest
 from sqlalchemy.exc import DBAPIError
 
 from bast._context import context, system
@@ -152,18 +153,24 @@ async def test_key_share_lets_another_transaction_add_a_child_row_only_where_doc
     assert order == (["inserted", "released"] if goes_ahead else ["released", "inserted"])
 
 
-async def test_locking_the_organization_then_its_rows_serialises_a_limit_check(database: Database) -> None:
+@pytest.mark.parametrize("read_first", [False, True], ids=["lock-first", "read-before-the-lock"])
+async def test_locking_the_organization_then_its_rows_serialises_a_limit_check(
+    database: Database, read_first: bool
+) -> None:
     """The documented pattern: lock the organization row, then check and add its tenant rows. Two concurrent
-    "add an order unless there is one" actions add exactly one."""
+    "add an order unless there is one" actions add exactly one, also when the action read something before the
+    lock (a REST request's caller lookup does): on MySQL and MariaDB that read fixes the transaction's snapshot."""
     org = await make_org("one")
     customer_id = await make_customer(org)
     both_started = asyncio.Barrier(2)
 
     async def add_unless_one() -> bool:
-        await both_started.wait()
         async with context(actor=SYSTEM, org=org) as ctx:
+            if read_first:
+                await Customer.find_or_fail(customer_id)
+            await both_started.wait()
             await Organization.where(id=ctx.organization_id).for_update(key_share=True).first_or_fail()
-            if await Order.query().count():
+            if await Order.query().order_by("id").limit(1).for_update().get():  # a locked read: always current
                 return False
             await asyncio.sleep(0.1)  # widen the window an unlocked check would lose
             await Order(customer_id=customer_id, total=Decimal("5")).save()

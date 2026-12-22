@@ -1191,8 +1191,8 @@ await note.save()   # no other action changed the body in between: it waited for
 
 The locked read is scoped like any query: the organization filter, the actor's [scopes](policies.md#scopes) and
 the soft-delete filter apply, so a lock never reaches a row the query could not read. A row of another
-organization is not found, and not locked. Records the context already holds are refreshed from the locked read,
-so you never decide on a value read before the lock.
+organization is not found, and not locked. Records the context already holds are refreshed from the locked read:
+the rows it returns are current. Other reads in the same transaction may not be, on MySQL and MariaDB (below).
 
 `for_update()` takes three options:
 
@@ -1221,6 +1221,11 @@ so you never decide on a value read before the lock.
   every index record it reads to find the rows, and the gaps between them. Without an index that narrows the
   read to the organization and the filtered columns, a lock can block rows of another organization. It never
   returns them. Give the columns you lock by an index.
+- **On MySQL and MariaDB, read what you decide on with a lock.** They run at `REPEATABLE READ`: every plain read
+  of a transaction sees the database as it was at the transaction's first read, which in an action may come before
+  the lock (a REST request reads its caller first). A locked read always sees the latest committed rows; a plain
+  read or `count()` after the lock may miss rows another action committed while this one waited. Ticket
+  17tnw2bw0fy considers running them at `READ COMMITTED`, as PostgreSQL and SQL Server do.
 - A lock wait is bounded by `DATABASE_LOCK_TIMEOUT` everywhere, and answered as `Busy` past it. Unset, PostgreSQL
   and SQL Server wait forever; see [lock waits](features/database.md).
 
@@ -1230,8 +1235,8 @@ Two actions that lock the same rows in different orders can each hold one and wa
 which the database ends by failing one of them. Lock in one order everywhere: the parent row first, then its
 children, and several rows of one table in id order (`order_by("id")`).
 
-A common case is a limit per organization: lock the organization's row first, then count and add its rows. Two
-actions that each add a row then take turns, and the second sees the first's row:
+A common case is a limit per organization: lock the organization's row first, then read its rows with a lock and
+add one. Two actions that each add a row then take turns, and the second sees the first's row on every database:
 
 <!-- skip: next "inside an action: needs a built app and the notes database" -->
 ```python
@@ -1248,7 +1253,8 @@ class CreateNotebook(Action):
 
     async def handle(self, ctx: Context, name: str) -> Notebook:
         await Organization.where(id=ctx.organization_id).for_update(key_share=True).first_or_fail()
-        if await Notebook.query().count() >= NOTEBOOK_LIMIT:
+        notebooks = await Notebook.query().order_by("id").limit(NOTEBOOK_LIMIT).for_update().get()
+        if len(notebooks) >= NOTEBOOK_LIMIT:
             raise InvalidInput("This organization has reached its notebook limit")
         notebook = Notebook(name=name)
         await notebook.save()
@@ -1259,6 +1265,9 @@ class CreateNotebook(Action):
 `organization_id`, never by an id from the request. On PostgreSQL and SQL Server, `key_share=True` lets other
 transactions that only add rows referencing the organization (and do not lock it) go ahead meanwhile; on MySQL,
 MariaDB and SQLite they wait for the lock as well.
+
+The notebooks are read with a lock rather than counted with `count()`: on MySQL and MariaDB a plain count after
+the lock can miss the notebook the other action just added. `limit(NOTEBOOK_LIMIT)` bounds what the check reads.
 
 #### What a lock refuses
 

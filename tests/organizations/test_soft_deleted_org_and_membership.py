@@ -414,6 +414,99 @@ async def test_re_adding_a_member_restores_the_row_with_fresh_role_and_status(au
         assert back.created_at > first.created_at
 
 
+async def test_add_member_re_adds_a_removed_member_on_the_same_row(client: TestClient) -> None:
+    """The public `add_member` (17tnw2bv7e9): a removed member comes back on the same row (same id and public id)
+    with the new role, `active` and joined now; a live member is left unchanged; a new one gets a new row."""
+    from bast.organizations import add_member
+
+    acme, ada, bo, cy = await people(client)
+    (await client.as_user(ada, org=acme).call("suspend_member", {"user_id": bo.id})).ok()
+    first = await membership_of(bo.id, acme.id)
+    await soft_delete_membership(bo.id, acme.id)
+    async with context(actor=SEED, org=None):
+        back, added = await add_member(bo.id, acme.id, "viewer")
+    assert added is True
+    again = await membership_of(bo.id, acme.id)
+    assert (back.id, again.id) == (first.id, first.id)  # the same row, so its public id too
+    assert (again.role, again.status, again.is_deleted) == ("viewer", "active", False)
+    assert again.created_at > first.created_at
+    assert (await client.as_user(bo, org=acme).call("who_am_i")).ok()["roles"] == ["viewer"]
+
+    async with context(actor=SEED, org=None):
+        live, added = await add_member(ada.id, acme.id, "viewer")
+    assert (added, live.role) == (False, "owner")
+    async with context(actor=SEED, org=None):
+        new, added = await add_member(cy.id, acme.id, "member")
+    assert (added, new.role, new.status) == (True, "member", "active")
+
+
+REFUSED_SAVE: Final = "This user already has a membership row in this organization: add members with add_member"
+
+
+async def test_a_plain_save_over_an_existing_membership_is_refused_naming_add_member(client: TestClient) -> None:
+    """A new `Membership` saved for a user who has a row in the organization, removed or live, is refused before
+    anything is written, with one message naming `add_member` either way (a client cannot tell a removed member
+    from a live one by it), also for a new row flagged deleted; the context stays usable (17tnw2bv7e9)."""
+    from bast.organizations import add_member
+
+    acme, ada, bo, _ = await people(client)
+    await soft_delete_membership(bo.id, acme.id)
+    async with context(actor=SEED, org=None):
+        for user_id, deleted in ((bo.id, False), (bo.id, True), (ada.id, False)):
+            with pytest.raises(InvalidInput) as refused:
+                await Membership(user_id=user_id, organization_id=acme.id, role="viewer", is_deleted=deleted).save()
+            assert "bast.organizations.add_member" in refused.value.message, (user_id, deleted)
+            assert refused.value.details == {"user_id": REFUSED_SAVE}, (user_id, deleted)
+        await add_member(bo.id, acme.id, "viewer")
+    assert (await client.as_user(bo, org=acme).call("who_am_i")).ok()["roles"] == ["viewer"]
+    assert (await client.as_user(ada, org=acme).call("who_am_i")).ok()["roles"] == ["owner"]
+
+
+async def test_add_member_leaves_a_live_suspended_member_unchanged(client: TestClient) -> None:
+    """A live member, suspended, passed to `add_member` keeps their row as it was: `added` is False, nothing written."""
+    from bast.organizations import add_member
+
+    acme, ada, bo, _ = await people(client)
+    (await client.as_user(ada, org=acme).call("suspend_member", {"user_id": bo.id})).ok()
+    before = await membership_of(bo.id, acme.id)
+    async with context(actor=SEED, org=None):
+        _, added = await add_member(bo.id, acme.id, "viewer")
+    after = await membership_of(bo.id, acme.id)
+    assert added is False
+    assert (after.role, after.status, after.created_at) == (before.role, before.status, before.created_at)
+
+
+async def test_add_member_over_a_raw_flipped_membership_cuts_off_the_old_mcp_token(client: TestClient) -> None:
+    """A row flagged deleted by raw SQL (no hook ran, the MCP token row is still there): `add_member` restores the
+    same row, and the restore deletes the old token, which stays refused."""
+    from bast.organizations import add_member
+
+    acme, _, bo, _ = await people(client)
+    first = await membership_of(bo.id, acme.id)
+    old_mcp = await make_token(bo.id, acme.id)
+    await raw_flip_membership(bo.id, acme.id)
+    async with context(actor=SEED, org=None):
+        back, added = await add_member(bo.id, acme.id, "member")
+    assert (back.id, added) == (first.id, True)
+    assert await mcp_tokens_of(bo.id) == []
+    assert (await client.with_headers(bearer(old_mcp, None)).call("who_am_i", via="tool")).error == "unauthenticated"
+    assert (await client.as_user(bo, org=acme).call("who_am_i")).ok()["roles"] == ["member"]
+
+
+async def test_add_member_checks_nothing_about_the_organization(client: TestClient) -> None:
+    """`add_member` re-adds a member of a soft-deleted organization (it checks no actor, role or liveness), and
+    the membership gives no access while the organization stays deleted."""
+    from bast.organizations import add_member
+
+    acme, _, bo, _ = await people(client)
+    await soft_delete_membership(bo.id, acme.id)
+    await soft_delete_org(acme.id)
+    async with context(actor=SEED, org=None):
+        _, added = await add_member(bo.id, acme.id, "member")
+    assert added is True
+    assert (await client.as_user(bo, org=acme).call("who_am_i")).error == "forbidden"
+
+
 async def test_mcp_tokens_from_before_removal_stay_dead_after_restore(client: TestClient) -> None:
     """Soft-deleted then restored, the membership acts again, but the token minted before is gone. A membership
     flipped by raw SQL keeps its token row until re-adding the member restores it, which deletes it."""

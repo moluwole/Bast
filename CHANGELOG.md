@@ -22,6 +22,15 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   organization, removed or live, is now refused before anything is written, with one 422 naming `add_member`,
   instead of the unique-key refusal that ended the context. See [Adding a member from your
   code](https://bast.readthedocs.io/en/latest/features/organizations/#adding-a-member-from-your-code).
+- **One rate-limit counter shared by several actions** (`RateLimit(..., scope="onboarding")`, 17tnw2bv7wf). Limits
+  with the same `scope` count together, whichever action they are on: two actions with
+  `RateLimit("60/10minutes", by="ip", scope="onboarding")` allow 60 calls per address in all, not 60 each. It works
+  on every door and store, from an action's own `rate_limits` or a `limits` entry (Bast's built-ins included), and
+  each action keeps its own `doors`, `fail` and `refuse`. A refusal on a shared counter is audited once per action
+  per period. Start-up refuses a scope whose limits differ in rate, burst or `by`, naming both actions; a scope in
+  `default`; and a limit that `sign_in` and Bast's `login` share but that sits in a scope on only one of them (or in
+  two different scopes), which would split their one budget. Limits without a scope count exactly as before. See
+  [One budget for several actions](https://bast.readthedocs.io/en/latest/features/rate-limiting/#one-budget-for-several-actions).
 - **A rate limit the action answers itself** (`RateLimit(..., refuse="pass")`, `ctx.rate_limited`,
   `bast.RateLimitResult`, 17tnw2btzf4). A call over such a limit still runs, with `ctx.rate_limited` holding the
   `retry_after` and the limit, so the action can return the problem in its payload (a `RATE_LIMITED` `UserError`)

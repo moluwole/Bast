@@ -44,9 +44,9 @@ never set them no longer starts.
   `LOGIN_LOCKOUT_ATTEMPTS` and `SESSION_MAX_AGE`. **Or opt out by name:** list each protection the app leaves off
   on purpose in `AUTH_PROTECTIONS_OFF` (`EMAIL_VERIFICATION`, `LOGIN_LOCKOUT_ATTEMPTS`, `SESSION_MAX_AGE`); start-up
   logs a warning for each. Each is required only while the app serves a Bast action it guards: an app that switches
-  off `register`, every action that checks a password or `refresh` needs fewer or none. Every `panther`
-  command that builds the app is refused the same way, so a deploy
-  step that runs `panther migration:run` or `panther key:rotate` needs the settings too.
+  off `register`, every action that checks a password or `refresh` needs fewer or none. Every `panther` command
+  that builds the app is refused the same way, so a deploy step that runs `panther migration:run` or
+  `panther key:rotate` needs the settings too.
 - On a developer's machine, set `APP_ENV=local` in `.env`. A project from `panther new` has it already in new
   projects; add it to an older project's `.env` (never to what you deploy).
 - Test suites on the `bast_settings` fixture need nothing for the apps it builds: it sets `APP_ENV=test`. A suite

@@ -651,12 +651,29 @@ async def _sqlite_lock(session: AsyncSession, table: Any, *, nowait: bool) -> No
     if not nowait:
         await connection.execute(_sqlite_write_lock(table))
         return
-    waited = (await connection.exec_driver_sql("PRAGMA busy_timeout")).scalar_one()
-    await connection.exec_driver_sql("PRAGMA busy_timeout = 0")
+    waited = int((await connection.exec_driver_sql("PRAGMA busy_timeout")).scalar_one())
     try:
+        await connection.exec_driver_sql("PRAGMA busy_timeout = 0")
         await connection.execute(_sqlite_write_lock(table))
-    finally:
-        await connection.exec_driver_sql(f"PRAGMA busy_timeout = {int(waited)}")
+    except BaseException:
+        await _put_back_busy_timeout(connection, waited, failing=True)
+        raise
+    await _put_back_busy_timeout(connection, waited, failing=False)
+
+
+async def _put_back_busy_timeout(connection: Any, waited: int, *, failing: bool) -> None:
+    """Restore the connection's busy timeout after a `nowait` lock, so the pool never hands out a connection that
+    never waits. A connection already invalidated (cancelled mid-statement) is thrown away with its setting; one
+    whose timeout cannot be put back is invalidated. When the lock itself failed (`failing`), its error is the one
+    raised, never the restore's: a cancellation stays a `CancelledError`."""
+    if connection.invalidated:
+        return
+    try:
+        await connection.exec_driver_sql(f"PRAGMA busy_timeout = {waited}")
+    except BaseException:
+        await connection.invalidate()
+        if not failing:
+            raise
 
 
 class _InvalidFilter:

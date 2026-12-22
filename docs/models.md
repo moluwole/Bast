@@ -1198,7 +1198,7 @@ so you never decide on a value read before the lock.
 
 | Option | Means |
 |---|---|
-| `key_share=True` | A lock that still lets other transactions insert rows that reference the locked one (on PostgreSQL, `FOR NO KEY UPDATE`). Use it to lock a parent row, such as an organization, while its child rows are added |
+| `key_share=True` | A lock that, on PostgreSQL and SQL Server, still lets other transactions insert rows that reference the locked one (PostgreSQL's `FOR NO KEY UPDATE`). On MySQL, MariaDB and SQLite it is the full lock: another transaction's insert of a child row waits for it. Your own transaction's inserts never wait for its own lock |
 | `nowait=True` | Don't wait: a row another transaction has locked makes the read fail at once with `Busy` (`503`, `Retry-After`) |
 | `skip_locked=True` | Leave out the rows other transactions have locked, and lock the rest: for work queues, where any free row will do |
 
@@ -1208,10 +1208,10 @@ so you never decide on a value read before the lock.
 
 | | Lock | `key_share` | `nowait` | `skip_locked` |
 |---|---|---|---|---|
-| PostgreSQL | `FOR UPDATE` | `FOR NO KEY UPDATE` | `NOWAIT` | `SKIP LOCKED` |
-| MySQL, MariaDB | `FOR UPDATE` | the same lock as `FOR UPDATE` | `NOWAIT` | `SKIP LOCKED` |
-| SQL Server | `WITH (UPDLOCK, ROWLOCK)` | the same lock | `NOWAIT` hint | `READPAST` hint |
-| SQLite | the database's write lock, taken first | the same lock | no wait for the write lock | waits for the write lock, then reads every row |
+| PostgreSQL | `FOR UPDATE` | `FOR NO KEY UPDATE`: others may add child rows | `NOWAIT` | `SKIP LOCKED` |
+| MySQL, MariaDB | `FOR UPDATE` | the same lock as `FOR UPDATE`: others' child rows wait | `NOWAIT` | `SKIP LOCKED` |
+| SQL Server | `WITH (UPDLOCK, ROWLOCK)` | the same lock: others may add child rows | `NOWAIT` hint | `READPAST` hint |
+| SQLite | the database's write lock, taken first | the same lock: every other write waits | no wait for the write lock | waits for the write lock, then reads every row |
 
 - **SQLite has no row locks.** It has one write lock for the whole database. A locked read first takes it, so
   every other locked read, and every write, waits for this transaction to end: lockers take turns as they do
@@ -1221,8 +1221,8 @@ so you never decide on a value read before the lock.
   every index record it reads to find the rows, and the gaps between them. Without an index that narrows the
   read to the organization and the filtered columns, a lock can block rows of another organization. It never
   returns them. Give the columns you lock by an index.
-- A lock wait is bounded by `DATABASE_LOCK_TIMEOUT` everywhere, and answered as `Busy` past it. Unset, SQL Server
-  waits forever; see [lock waits](features/database.md).
+- A lock wait is bounded by `DATABASE_LOCK_TIMEOUT` everywhere, and answered as `Busy` past it. Unset, PostgreSQL
+  and SQL Server wait forever; see [lock waits](features/database.md).
 
 #### Lock in a fixed order
 
@@ -1256,8 +1256,9 @@ class CreateNotebook(Action):
 ```
 
 `Organization` is a global model, so its query has no organization filter: lock it by the context's
-`organization_id`, never by an id from the request. `key_share=True` lets the notebook's insert, which references
-the organization, go ahead while the organization row is locked.
+`organization_id`, never by an id from the request. On PostgreSQL and SQL Server, `key_share=True` lets other
+transactions that only add rows referencing the organization (and do not lock it) go ahead meanwhile; on MySQL,
+MariaDB and SQLite they wait for the lock as well.
 
 #### What a lock refuses
 

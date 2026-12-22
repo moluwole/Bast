@@ -104,3 +104,62 @@ async def test_a_task_cancelled_while_it_waits_for_the_lock_does_not_take_it_lat
     await asyncio.sleep(0.5)  # time for a cancelled statement still running to take the lock, if it can
     await asyncio.wait_for(rename(org, customer_id, "Ada Lovelace"), timeout=10)
     assert await name_of(org, customer_id) == "Ada Lovelace"
+
+
+async def busy_timeouts(database: Database) -> set[int]:
+    """The busy timeout of the connection the pool hands out next."""
+    async with database.engine.connect() as connection:
+        return {(await connection.exec_driver_sql("PRAGMA busy_timeout")).scalar_one()}
+
+
+async def test_nowait_puts_the_busy_timeout_back_after_it_takes_the_lock(database: Database) -> None:
+    org = await make_org("one")
+    customer_id = await make_customer(org, "Ada")
+    before = await busy_timeouts(database)
+    async with context(actor=SYSTEM, org=org):
+        await Customer.where(id=customer_id).for_update(nowait=True).first_or_fail()
+    assert await busy_timeouts(database) == before != {0}
+
+
+@pytest.mark.parametrize("at", ["PRAGMA busy_timeout = 0", "UPDATE customers", "PRAGMA busy_timeout = "])
+@pytest.mark.parametrize("loop_turns", [0, 1, 2, 3])
+async def test_a_nowait_cancelled_at_any_statement_leaves_no_connection_without_its_busy_timeout(
+    database: Database, at: str, loop_turns: int
+) -> None:
+    org = await make_org("one")
+    customer_id = await make_customer(org, "Ada")
+    before = await busy_timeouts(database)
+    fired: list[str] = []
+
+    def cancel_there(conn: Any, cursor: Any, statement: str, *rest: Any) -> None:
+        task = asyncio.current_task()
+        if task is None or task.get_name() != "locker" or fired or not statement.startswith(at):
+            return
+        if at == "PRAGMA busy_timeout = " and statement.endswith("= 0"):
+            return  # the restore, not the set
+        fired.append(statement)
+        loop = asyncio.get_running_loop()
+
+        def later(turns: int) -> None:
+            if turns:
+                loop.call_soon(later, turns - 1)
+            else:
+                task.cancel()
+
+        later(loop_turns)
+
+    async def locker() -> None:
+        async with context(actor=SYSTEM, org=org):
+            await Customer.where(id=customer_id).for_update(nowait=True).first()
+
+    engine = database.engine.sync_engine
+    event.listen(engine, "after_cursor_execute", cancel_there)
+    try:
+        with pytest.raises(asyncio.CancelledError):  # a cancellation, never a database error in its place
+            await asyncio.create_task(locker(), name="locker")
+    finally:
+        event.remove(engine, "after_cursor_execute", cancel_there)
+    assert fired, f"{at!r} was never sent"
+    await asyncio.sleep(0.05)
+    assert await busy_timeouts(database) == before
+    await asyncio.wait_for(rename(org, customer_id, "Ada Lovelace"), timeout=10)

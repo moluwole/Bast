@@ -25,9 +25,10 @@ from uuid import UUID
 
 from bast._context import USER_AGENT_LENGTH as _USER_AGENT_LENGTH
 from bast._context import Context, current_context
-from bast._redaction import REDACTED, hidden_names_of_class, is_sensitive_name
+from bast._redaction import REDACTED, hidden_names_of_class, is_sensitive_name, redact_personal, stored_address, stored_user_agent
 from bast.audit import _clean  # pyright: ignore[reportPrivateUsage]  # the audit log's JSON cleaning, shared
 from bast.errors import InvalidInput, PolicyDenied
+from bast.hooks import get_hooks
 from bast.models.base import Model
 from bast.models.changes import (
     AppendOnly,
@@ -247,7 +248,11 @@ def _finite(value: Any) -> Any:
 
 
 def _masked(values: dict[str, Any], hidden: frozenset[str]) -> dict[str, Any]:
-    return {key: REDACTED if key in hidden else _capped(_mask_names(key, value)) for key, value in values.items()}
+    """`values` with hidden fields and secret-named keys masked, then the app's personal-data keys
+    (`Hooks.audit_privacy`), then each value capped."""
+    masked = {key: REDACTED if key in hidden else _mask_names(key, value) for key, value in values.items()}
+    personal: dict[str, Any] = redact_personal(masked, get_hooks().audit_privacy)
+    return {key: _capped(value) for key, value in personal.items()}
 
 
 def _capped(value: Any) -> Any:
@@ -368,7 +373,11 @@ def _row(
     changes: dict[str, Any],
     metadata: dict[str, Any],
 ) -> dict[str, Any]:
-    """An entry's columns, the actor, door and caller being `ctx`'s."""
+    """An entry's columns, the actor, door and caller being `ctx`'s, the caller's address and User-Agent as the app's
+    policy keeps them (`AUDIT_CLIENT_ADDRESS`, `AUDIT_USER_AGENT`)."""
+    privacy = get_hooks().audit_privacy
+    address = stored_address(ctx.client_address, privacy.client_address)
+    agent = stored_user_agent(ctx.user_agent, privacy.user_agent)
     return {
         "action": action,
         "target_type": target_type,
@@ -379,8 +388,8 @@ def _row(
         "via": ctx.via,
         "changes": changes,
         "metadata": metadata,
-        "client_address": None if ctx.client_address is None else ctx.client_address[:CLIENT_ADDRESS_LENGTH],
-        "user_agent": None if ctx.user_agent is None else ctx.user_agent[:USER_AGENT_LENGTH],
+        "client_address": None if address is None else address[:CLIENT_ADDRESS_LENGTH],
+        "user_agent": None if agent is None else agent[:USER_AGENT_LENGTH],
     }
 
 

@@ -110,4 +110,4 @@ async def test_a_refused_post_records_the_client_address(tmp_path: Path) -> None
         assert response.status_code == 404
         async with context(actor=SYSTEM, org=None):
             [entry] = await AuditEntry.where(action="touch_organization").get()
-        assert (entry.outcome, entry.client_address) == ("denied", "198.51.100.7")
+        assert (entry.outcome, entry.client_address) == ("denied", "198.51.100.0")  # AUDIT_CLIENT_ADDRESS=truncate

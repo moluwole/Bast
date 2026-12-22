@@ -162,6 +162,18 @@ class Settings(BaseSettings):
     `SESSION_MAX_AGE`. With the `auth` feature, start-up refuses an app whose email verification is `off`, whose
     lockout is 0 or whose sign-in cap is unset, while it serves an action that protection guards
     (`bast.auth.protections`), unless this names the setting; each one left off that guards one is logged."""
+    audit_client_address: Literal["keep", "truncate", "drop"] = "truncate"
+    """What the audit log and the change log keep of the caller's address (`AUDIT_CLIENT_ADDRESS`): `truncate` (the
+    default) its network, IPv4 /24 and IPv6 /48; `keep` all of it; `drop` none. Only what is stored: the doors, the rate
+    limiter and `ctx.client_address` still see the whole address."""
+    audit_user_agent: Literal["keep", "drop"] = "keep"
+    """Whether the change log keeps the caller's `User-Agent` (`AUDIT_USER_AGENT`)."""
+    audit_retention_days: int = Field(default=365, ge=0)
+    """Days an audit log entry is kept (`AUDIT_RETENTION_DAYS`), 0 for ever: the cut-off `panther audit:prune` uses.
+    Nothing is deleted until that command runs."""
+    change_log_retention_days: int = Field(default=365, ge=0)
+    """Days a change log entry is kept (`CHANGE_LOG_RETENTION_DAYS`), 0 for ever: the cut-off
+    `panther audit:prune --change-log` uses. Nothing is deleted until that command runs."""
     debug: bool = False
     log_exception_messages: bool = False
     """Whether a log line Bast's formatters write for an exception holds the exception's message

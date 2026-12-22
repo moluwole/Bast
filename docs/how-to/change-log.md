@@ -96,7 +96,8 @@ questions:
       change. Upper-case names such as `INVITE_SENT` are fine.
     - `target` is a saved record, or `None` for an event about no row.
     - `before` and `after` are diffed and masked as for an automatic entry. `metadata` is kept whole, with its
-      secret-named keys masked.
+      secret-named keys masked, then the app's personal-data keys ([`audit_redaction`](../features/audit.md#personal-data)):
+      `metadata={"email": email}` is stored as `a***@example.com` by default.
     - Their values are JSON: strings, numbers, booleans, `None`, lists and dicts with string keys. Dates, times,
       decimals, UUIDs and enums are kept as text, and a NaN or an infinity as its name (`"nan"`, `"inf"`). Anything
       else (bytes, a set, an object) is `InvalidInput`.
@@ -197,14 +198,20 @@ database's grants.
 ## Retention and erasure
 
 The change log keeps personal data. A `created` or `deleted` entry holds every column of the row that is not hidden
-(names, emails, addresses), and every entry holds the caller's address and `User-Agent`. The app's role cannot
-delete any of it, so plan for it before you turn the log on:
+(names, emails, addresses), and every entry holds the caller's address and `User-Agent`. By default Bast masks the
+`email` and `new_email` keys (`a***@example.com`), keeps only the address's network and keeps the `User-Agent`; the
+app's role cannot delete any of it, so plan for it before you turn the log on:
 
-- **Keep out what you must not keep.** Mark a personal column `hidden=True` if the log should not hold its value.
-  The entry still records that it changed.
-- **Archive or trim as the owner role.** Only the role that owns `bast_changes` can remove entries. To trim old
-  entries, copy them out first if you keep an archive, then, in one transaction, drop the triggers, delete, and
-  create the triggers again:
+- **Keep out what you must not keep.** List the keys of your personal columns in `Bast(audit_redaction={...})`, to
+  remove, mask or hash them ([personal data](../features/audit.md#personal-data)): the entry still records that
+  the value changed. `AUDIT_CLIENT_ADDRESS` and `AUDIT_USER_AGENT` decide the caller's address and agent. Mark a
+  column `hidden=True` if no client should read it either.
+- **Prune old entries with `panther audit:prune --change-log`**, scheduled as the role that owns `bast_changes`
+  (the role migrations run as). It deletes the entries older than `CHANGE_LOG_RETENTION_DAYS` (365 by default; `0`
+  keeps them for ever), dropping and recreating the append-only triggers in each batch's transaction with Bast's own
+  statements. Nothing is pruned until it runs. See
+  [retention and pruning](../features/audit.md#retention-and-pruning). To trim by hand instead (to copy entries out
+  first, for an archive), do the same as the owner role, in one transaction:
 
     ```sql
     BEGIN;
@@ -224,8 +231,8 @@ delete any of it, so plan for it before you turn the log on:
 - **On MySQL and MariaDB**, `DROP TRIGGER` and `CREATE TRIGGER` commit as they run, so the steps are not one
   transaction there: stop the app's writes first, or accept that the table is unguarded between them.
 
-A database administrator can do all of this; the triggers stop the app, not them. Record who trims the log, and
-when, outside the log.
+A database administrator can do all of this; the triggers stop the app, not them. `panther audit:prune` records each
+prune in the audit log (`audit.prune`); record a trim by hand, and who did it, outside the log.
 
 ## See also
 

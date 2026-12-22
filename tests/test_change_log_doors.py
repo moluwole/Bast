@@ -108,7 +108,7 @@ async def test_user_agent_and_address_recorded_rest(client: TestClient) -> None:
     response = await client.rest.post("/api/notes", json={"name": "x"}, headers={"User-Agent": AGENT})
     assert response.status_code == 201, response.text
     [entry] = await _entries()
-    assert (entry.action, entry.via, entry.user_agent, entry.client_address) == ("created", "rest", AGENT, "127.0.0.1")
+    assert (entry.action, entry.via, entry.user_agent, entry.client_address) == ("created", "rest", AGENT, "127.0.0.0")  # AUDIT_CLIENT_ADDRESS=truncate
 
 
 async def test_user_agent_and_address_recorded_websocket(client: TestClient) -> None:
@@ -117,7 +117,7 @@ async def test_user_agent_and_address_recorded_websocket(client: TestClient) -> 
     assert answer["type"] == "result", answer
     [entry] = await _entries()
     assert (entry.action, entry.via, entry.user_agent, entry.client_address) == (
-        "created", "websocket", AGENT, "203.0.113.9"
+        "created", "websocket", AGENT, "203.0.113.0"  # the network: AUDIT_CLIENT_ADDRESS=truncate
     )
 
 

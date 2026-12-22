@@ -110,4 +110,5 @@ async def test_an_amount_sent_as_a_number_is_a_graphql_error(
     body = await client.graphql(document, variables)
     assert body["data"] is None
     assert [e["extensions"]["code"] for e in body["errors"]] == ["bad_request"]
-    assert "String cannot represent a non string value" in body["errors"][0]["message"]
+    assert body["errors"][0]["message"] in ("Variable '$v': a String is a string", "Argument 'amount': a String is a string")
+    assert "99999999999999.99" not in str(body)

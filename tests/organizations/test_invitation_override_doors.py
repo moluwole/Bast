@@ -134,7 +134,7 @@ async def test_a_secret_typed_extra_field_is_redacted_in_the_audit_row(client: h
 
     async with context(actor=SYSTEM, org=None):
         [entry] = await AuditEntry.where(action="invite_member").get()
-    assert entry.inputs["email"] == "new@example.com"
+    assert entry.inputs["email"] == "n***@example.com"  # masked by the default audit_redaction
     assert DOOR_CODE not in str(entry.inputs)
 
 

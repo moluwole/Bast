@@ -272,16 +272,16 @@ async def test_int_refusals_name_argument(
 
 async def test_refusal_in_input_object_names_argument(client: httpx.AsyncClient) -> None:
     sent = await gql(client, 'mutation { entry(item: {minor: "98765432109876543210", amount: "1"}) { minor } }')
-    assert _only_error(sent)["message"] == f"Argument 'item': {_BIGINT_RULE}"
+    assert _only_error(sent)["message"] == f"Argument 'item' at minor: {_BIGINT_RULE}"
     assert "98765432109876543210" not in str(sent)
     sent = await gql(client, 'mutation { echoBigints(values: ["1", "98765432109876543210"]) }')
-    assert _only_error(sent)["message"] == f"Argument 'values': {_BIGINT_RULE}"
+    assert _only_error(sent)["message"] == f"Argument 'values' at 1: {_BIGINT_RULE}"
     sent = await gql(
         client,
         "mutation($i: LedgerLineInput!) { entry(item: $i) { minor } }",
         i={"minor": "98765432109876543210", "amount": "1"},
     )
-    assert _only_error(sent)["message"] == f"Variable '$i': {_BIGINT_RULE}"
+    assert _only_error(sent)["message"] == f"Variable '$i' at minor: {_BIGINT_RULE}"
     assert "98765432109876543210" not in str(sent)
     sent = await gql(client, 'mutation { createLedger(amount: "1", minor: "98765432109876543210") { id } }')
     assert _only_error(sent)["message"] == f"Argument 'minor': {_BIGINT_RULE}"
@@ -296,11 +296,11 @@ async def test_int_refusal_beside_other_arguments(client: httpx.AsyncClient) -> 
     assert "3000000000" not in str(sent)
 
 
-async def test_int_refusal_of_a_list_names_no_argument(client: httpx.AsyncClient) -> None:
-    """graphql-core coerces a list or object literal for a scalar from a copy that has no location: the message is
-    the rule alone, still without the value."""
+async def test_int_refusal_of_a_list_names_its_argument(client: httpx.AsyncClient) -> None:
+    """graphql-core coerces a list or object literal for a scalar from a copy that has no location; Bast's literal
+    rule still knows the argument it is in (17tnw2bu3tv), and the message has no value."""
     sent = await gql(client, "mutation { echoInt(value: [3000000000]) }")
-    assert _only_error(sent)["message"] == _INT_RULE[:1].upper() + _INT_RULE[1:]
+    assert _only_error(sent)["message"] == f"Argument 'value': {_INT_RULE}"
     assert "3000000000" not in str(sent)
 
 

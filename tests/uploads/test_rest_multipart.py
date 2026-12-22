@@ -469,3 +469,35 @@ async def test_text_part_alone_fills_a_list(client: httpx.AsyncClient) -> None:
     response = await client.post("/api/store-many", content=body, headers={"Content-Type": "multipart/form-data; boundary=xx"})
     assert response.status_code == 200, response.text
     assert response.json() == []
+
+
+async def test_a_part_name_the_caller_chose_is_named_only_when_it_is_a_name(client: httpx.AsyncClient) -> None:
+    """17tnw2bu3tv: a part's name is the caller's text; one that is not a name (an email, say) is never repeated."""
+    name = b"owner@tenant.example"
+    text = b'--xx\r\nContent-Disposition: form-data; name="' + name + b'"\r\n\r\n"a"\r\n'
+    response = await client.post(
+        "/api/store-many", content=text + text + b"--xx--\r\n", headers={"Content-Type": "multipart/form-data; boundary=xx"}
+    )
+    assert response.status_code == 422, response.text
+    assert "owner@tenant.example" not in response.text
+    assert response.json()["error"]["message"] == "A field was sent more than once"
+    assert list(response.json()["error"]["details"]) == ["__root__"]
+    file = b'--xx\r\nContent-Disposition: form-data; name="' + name + b'"; filename="a.txt"\r\nContent-Type: text/plain\r\n\r\na\r\n'
+    response = await client.post(
+        "/api/store-many", content=file + b"--xx--\r\n", headers={"Content-Type": "multipart/form-data; boundary=xx"}
+    )
+    assert response.status_code == 422, response.text
+    assert "owner@tenant.example" not in response.text
+    assert list(response.json()["error"]["details"]) == ["__root__"]
+
+
+@pytest.mark.parametrize("value", [b'"' + b"a" * (1024 * 1024 + 10) + b'"', b"[" * 200 + b"]" * 200], ids=["large", "deep"])
+async def test_a_refused_part_whose_name_is_not_a_name_is_not_named(client: httpx.AsyncClient, value: bytes) -> None:
+    """17tnw2bu3tv, review round 2: a text part too large or nested too deeply is refused before its name is checked
+    against the fields, so the name the caller chose is named only when it is a name."""
+    text = b'--xx\r\nContent-Disposition: form-data; name="owner@tenant.example"\r\n\r\n' + value + b"\r\n"
+    response = await client.post(
+        "/api/store-many", content=text + b"--xx--\r\n", headers={"Content-Type": "multipart/form-data; boundary=xx"}
+    )
+    assert response.status_code in (413, 422), response.text
+    assert "owner@tenant.example" not in response.text

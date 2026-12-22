@@ -95,6 +95,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from bast import actions, policies
 from bast._client import ClientAddresses
+from bast._redaction import DEFAULT_AUDIT_REDACTION, AuditPrivacy, RedactionMode
 from bast.actions import ActionSpec, ensure_input_complete, runs_with
 from bast._after_actions import AfterAction
 from bast._after_actions import after_actions as _after_actions
@@ -236,6 +237,41 @@ def _checked_password_policy(
     )
 
 
+AUDIT_HASH_LABEL: Final = b"bast.audit.redaction"
+"""The label `audit_redaction`'s `hash` key is derived from APP_KEY with (never APP_KEY itself)."""
+
+
+def _checked_audit_privacy(
+    redaction: "Mapping[str, RedactionMode] | None", features: frozenset[str], settings: Settings
+) -> AuditPrivacy:
+    """What the audit logs keep of personal data: `redaction` (None: `DEFAULT_AUDIT_REDACTION`) and the
+    `AUDIT_CLIENT_ADDRESS` and `AUDIT_USER_AGENT` settings. `ConfigurationError` for a mapping without the `audit`
+    feature, a bad key or mode, and a `hash` without a usable APP_KEY."""
+    if redaction is not None and "audit" not in features:
+        raise ConfigurationError("audit_redaction needs the 'audit' feature: it says what the audit logs keep")
+    keys = DEFAULT_AUDIT_REDACTION if redaction is None else redaction
+    hash_key: bytes | None = None
+    if "hash" in keys.values():
+        from bast.keys import key_from
+
+        secret = None if settings.app_key is None else settings.app_key.get_secret_value()
+        try:
+            hash_key = None if secret is None else key_from(secret, AUDIT_HASH_LABEL)
+        except ValueError:
+            hash_key = None
+        if hash_key is None:
+            raise ConfigurationError("audit_redaction's 'hash' needs APP_KEY (at least 32 bytes): the digests are keyed by it")
+    try:
+        return AuditPrivacy(
+            keys=keys,
+            client_address=settings.audit_client_address,
+            user_agent=settings.audit_user_agent,
+            hash_key=hash_key,
+        )
+    except ValueError as exc:
+        raise ConfigurationError(str(exc)) from None
+
+
 def _checked_email_policy(
     policy: "Iterable[EmailRule] | None", features: frozenset[str]
 ) -> "tuple[EmailRule, ...] | None":
@@ -275,6 +311,9 @@ class Bast:
     email_policy: "tuple[EmailRule, ...] | None"
     """The app's address rules (`Bast(email_policy=...)`, see `bast.auth.email_policy`); None: the default,
     `[DefaultAddress()]`."""
+    audit_privacy: AuditPrivacy
+    """What the audit logs keep of personal data (`Bast(audit_redaction=...)`, `AUDIT_CLIENT_ADDRESS`,
+    `AUDIT_USER_AGENT`), as checked; installed as `Hooks.audit_privacy`."""
     credential_steps: "tuple[CredentialStep | BuiltinCredentials, ...] | None"
     """The app's own credential steps (`bast.auth.CredentialStep`, and `BUILTIN_CREDENTIALS` where Bast's own
     step runs), as given and checked; None: Bast's own step alone."""
@@ -328,6 +367,7 @@ class Bast:
         organization_actions: bool | Mapping[str, bool] | None = None,
         password_policy: "Iterable[PasswordValidator] | None" = None,
         email_policy: "Iterable[EmailRule] | None" = None,
+        audit_redaction: "Mapping[str, RedactionMode] | None" = None,
     ) -> None:
         self.settings = settings if settings is not None else get_settings()
         self.modules = tuple(modules)
@@ -353,6 +393,7 @@ class Bast:
         self.membership_check = _checked_membership_check(membership_check, self.features)
         self.password_policy = _checked_password_policy(password_policy, self.features)
         self.email_policy = _checked_email_policy(email_policy, self.features)
+        self.audit_privacy = _checked_audit_privacy(audit_redaction, self.features, self.settings)
         if (middleware is None or action_middleware is None) and self.config_package is not None:
             configured, configured_action = find_middleware(self.config_package)
             middleware = configured if middleware is None else middleware
@@ -484,6 +525,7 @@ class Bast:
         self._hooks.register_user_only = self.register_user_only
         self._hooks.password_policy = self.password_policy
         self._hooks.email_policy = self.email_policy
+        self._hooks.audit_privacy = self.audit_privacy
         self._hooks.client_addresses = ClientAddresses.from_settings(self.settings)
         if csrf is not None:
             # The cross-site guard covers the doors a browser page could spend ambient trust on (REST, GraphQL,

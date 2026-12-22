@@ -65,7 +65,6 @@ from sqlalchemy.sql.elements import ReleaseSavepointClause, RollbackToSavepointC
 
 from bast._context import SESSION_CONTEXT_KEY, Context, RequestJoin
 from bast._dialects import MYSQL_FAMILY
-from bast._redaction import audit_inputs
 from bast.database._writes import is_write_sql
 from bast.database.cancel_safe import cancel_safely
 from bast.database.dialect import (
@@ -77,7 +76,7 @@ from bast.database.dialect import (
 from bast.database.engine import BastSession, get_database
 from bast.database.refusal import is_refused_value, refusal_of, refused_input
 from bast.errors import BastError, Busy
-from bast.hooks import AuditRecord, get_hooks
+from bast.hooks import audit_record, get_hooks
 
 logger = logging.getLogger("bast.database")
 
@@ -399,13 +398,11 @@ async def _audit_exit(ctx: Context, error: str | None) -> None:
     sink = get_hooks().audit
     if sink is None:
         return
-    entry = AuditRecord(
+    entry = audit_record(
         actor=ctx.actor,
         organization_id=ctx.organization_id,
         action=ctx.label,
         via=ctx.via,
-        record_id=None,
-        inputs=audit_inputs({}),
         outcome="succeeded" if error is None else "failed",
         error=error,
     )

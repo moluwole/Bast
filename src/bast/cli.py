@@ -543,6 +543,60 @@ def organizations_backfill(ctx: click.Context, name: str, slug: str | None) -> N
     click.echo("Review it, then run `panther migration:run`.")
 
 
+_OWNER_ROLE: Final = (
+    "run it as the role that owns the tables (DATABASE_URL), not the app's own INSERT and SELECT role: "
+    "docs/deployment/configuration.md#database-roles-for-the-change-log"
+)
+
+
+@main.command("audit:prune")
+@click.option("--older-than", "older_than", type=click.IntRange(min=1), default=None, metavar="DAYS",
+              help="Delete entries older than DAYS (default: AUDIT_RETENTION_DAYS, or CHANGE_LOG_RETENTION_DAYS).")
+@click.option("--change-log", "change_log", is_flag=True, help="Prune the change log (bast_changes), not the audit log.")
+@click.option("--dry-run", "dry_run", is_flag=True, help="Count the entries that would go; delete nothing.")
+@click.option("--yes", "yes", is_flag=True, help="MySQL and MariaDB: accept that the change log is unguarded while each batch runs.")
+@click.pass_context
+def audit_prune(ctx: click.Context, older_than: int | None, change_log: bool, dry_run: bool, yes: bool) -> None:
+    """Delete audit log (or, with --change-log, change log) entries older than the retention.
+
+    Pruning happens only when this command runs: schedule it (cron) as the role that owns the tables.
+    """
+    spec, app = _database_app(ctx)
+    _require_feature(app, "audit")
+    setting, days = (
+        ("CHANGE_LOG_RETENTION_DAYS", app.settings.change_log_retention_days)
+        if change_log
+        else ("AUDIT_RETENTION_DAYS", app.settings.audit_retention_days)
+    )
+    if older_than is not None:
+        days = older_than
+    elif days == 0:
+        raise click.UsageError(f"Entries are kept for ever ({setting}=0): pass --older-than DAYS to prune.")
+    import sqlalchemy as sa
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from bast.audit import AuditEntry
+    from bast.change_log import APPEND_ONLY, ChangeEntry
+    from bast.database import retention
+
+    if change_log:
+        table: sa.Table = ChangeEntry.__table__  # pyright: ignore[reportAttributeAccessIssue]
+        work = retention.prune(table, older_than_days=days, triggers=APPEND_ONLY, dry_run=dry_run, confirm_unguarded=yes)
+    else:
+        table = AuditEntry.__table__  # pyright: ignore[reportAttributeAccessIssue]
+        work = retention.prune(table, older_than_days=days, dry_run=dry_run)
+    try:
+        pruned = asyncio.run(_closing(app, work))
+    except retention.PruneRefused as exc:
+        raise click.UsageError(str(exc)) from None
+    except SQLAlchemyError as exc:
+        raise _failed(exc, spec, f"The prune failed ({_OWNER_ROLE})") from None
+    what = "change log" if change_log else "audit log"
+    noun = "entry" if pruned.deleted == 1 else "entries"
+    verb = "Would delete" if dry_run else "Deleted"
+    click.echo(f"{verb} {pruned.deleted} {what} {noun} older than {pruned.cutoff.isoformat()}.")
+
+
 @main.command("search:migration")
 @click.option("--language", default=None, help="The text-search language (default: the one in config/search.py).")
 @click.pass_context

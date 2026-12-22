@@ -45,13 +45,12 @@ from bast import policies
 from bast._action_chain import take_passed
 from bast._json import JsonNumber
 from bast._lazy import is_model_instance
-from bast._redaction import audit_inputs
 from bast.actions import ActionSpec, ExtraInput, give_extra, runs_with
 from bast._context import ANONYMOUS, NOTHING, Actor, Context, Via, current_context_or_none, open_context, owned_by_job
 from bast.errors import BastError, ConfigurationError, FieldError, FollowUp, InvalidInput, NotFound, PolicyDenied, Unauthenticated, field_path, validation_details
 from bast.events import dispatch
 from bast.serialization import CHECKING_RENDERERS, DECIMAL_TEXT_MOST, declared_check
-from bast.hooks import AuditRecord, OrganizationNotFound, get_hooks
+from bast.hooks import OrganizationNotFound, audit_record, get_hooks
 from bast.uploads.resolve import audit_forms, resolve_uploads, stored_audit_forms
 from bast.uploads.upload import JOB_CONTEXT
 
@@ -609,13 +608,11 @@ async def _audit_follow_up(follow_up: FollowUp, via: Via, error: str | None, cli
     sink = get_hooks().audit
     if sink is None:
         return
-    entry = AuditRecord(
+    entry = audit_record(
         actor=follow_up.actor,
         organization_id=follow_up.org,
         action=follow_up.label,
         via=via,
-        record_id=None,
-        inputs=audit_inputs({}),
         outcome="succeeded" if error is None else "failed",
         error=error,
         client_address=client_address,
@@ -697,13 +694,14 @@ async def _write_audit(
     if sink is None:
         return
     await sink.record(
-        AuditRecord(
+        audit_record(
             actor=actor,
             organization_id=organization_id,
             action=spec.name,
             via=via,
             record_id=record_id,
-            inputs=audit_inputs(inputs, spec),
+            inputs=inputs,
+            spec=spec,
             outcome=outcome,
             error=error,
             credential=credential,

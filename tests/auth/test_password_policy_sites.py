@@ -12,6 +12,7 @@ from bast.audit import AuditEntry
 from bast.auth import (
     ChangePassword,
     CommonPassword,
+    Login,
     MaximumLength,
     MinimumLength,
     NumericPassword,
@@ -22,12 +23,13 @@ from bast.auth import (
     User,
     UserAttributeSimilarity,
     decode_access_token,
+    hash_password,
     hash_token,
     verify_password,
 )
 from bast._context import ANONYMOUS, Actor, context, system
 from bast.database import Database
-from bast.errors import InvalidInput
+from bast.errors import InvalidInput, Unauthenticated
 from bast.hooks import get_hooks
 from bast.mcp.tools import ToolJsonSchema
 from bast.organizations import AcceptInvitation, InviteMember
@@ -199,3 +201,85 @@ async def test_a_refused_password_is_not_in_the_audit_log(database: Database) ->
         entries = await AuditEntry.where().get()
     refused = [entry for entry in entries if entry.action == "register" and entry.outcome == "failed"]
     assert refused and all(secret not in repr((entry.inputs, entry.error)) for entry in entries)
+
+
+# --- control characters and lone surrogates (17tnw2bv697): refused at every site, nothing written ----------------
+
+INVALID_CHARACTER = {"code": "password_invalid_character", "message": "Must not contain control characters"}
+NUL_PASSWORD = "correct horse\x00battery staple"
+
+
+@pytest.mark.parametrize("password", [NUL_PASSWORD, "correct horse\tbattery staple", "correct horse\x7fbattery staple"])
+async def test_register_refuses_a_control_character_and_writes_nothing(database: Database, password: str) -> None:
+    with pytest.raises(InvalidInput) as refused:
+        await register(password=password)
+    assert (refused.value.message, refused.value.details) == (POLICY, {"password": [INVALID_CHARACTER]})
+    assert await users() == []
+
+
+async def test_a_lone_surrogate_is_refused_by_input_validation_before_the_action(database: Database) -> None:
+    """Pydantic cannot read a lone surrogate as text (`string_unicode`), so it never reaches `check_new_password`
+    through an action's input: a 422 on the field all the same, and nothing written (it was a 500 from the hasher
+    only for code calling `hash_password` itself)."""
+    with pytest.raises(InvalidInput) as refused:
+        await register(password="correct horse\ud800battery staple")
+    assert [entry["code"] for entry in (refused.value.details or {})["password"]] == ["string_unicode"]
+    assert await users() == []
+
+
+async def test_reset_refuses_a_control_character_and_leaves_the_token_unspent(database: Database) -> None:
+    token = await _reset_token()
+    before = await password_hash("owner@example.com")
+    with pytest.raises(InvalidInput) as refused:
+        await run(ResetPassword, {"token": token, "password": NUL_PASSWORD})
+    assert refused.value.details == {"password": [INVALID_CHARACTER]}
+    async with context(actor=SYSTEM, org=None):
+        assert (await PasswordReset.where(token_hash=hash_token(token)).first_or_fail()).used_at is None
+    assert await password_hash("owner@example.com") == before
+    assert await run(ResetPassword, {"token": token, "password": "an entirely new passphrase"}) == {"ok": True}
+
+
+async def test_change_password_refuses_a_control_character_before_the_current_password(database: Database) -> None:
+    user_id = decode_access_token((await register())["access_token"])
+    before = await password_hash("owner@example.com")
+    with pytest.raises(InvalidInput) as refused:
+        await run(ChangePassword, {"current_password": "wrong password", "new_password": NUL_PASSWORD}, actor=owner(user_id))
+    assert refused.value.details == {"new_password": [INVALID_CHARACTER]}
+    assert await password_hash("owner@example.com") == before
+
+
+async def test_accepting_an_invitation_refuses_a_control_character_for_the_new_account(database: Database) -> None:
+    result = await register()
+    owner_id, org_id = decode_access_token(result["access_token"]), result["organization_id"]
+    await run(InviteMember, {"email": "new@example.com", "role": "member"}, actor=owner(owner_id), org=org_id)
+    token = token_in(outbox()[-1].text or "")
+    with pytest.raises(InvalidInput) as refused:
+        await run(AcceptInvitation, {"token": token, "password": NUL_PASSWORD, "name": "New"})
+    assert refused.value.details == {"password": [INVALID_CHARACTER]}
+    assert await users() == ["owner@example.com"]
+    await run(AcceptInvitation, {"token": token, "password": PASSWORD, "name": "New"})
+
+
+async def _account_with_an_old_nul_password() -> int:
+    """An account whose password, set before the refusal, holds NUL (its hash saved directly)."""
+    user_id = decode_access_token((await register())["access_token"])
+    async with context(actor=SYSTEM, org=None):
+        user = await User.where(email="owner@example.com").first_or_fail()
+        user.password_hash = hash_password(NUL_PASSWORD)
+        await user.save()
+    return user_id
+
+
+async def test_an_existing_password_with_a_control_character_still_signs_in(database: Database) -> None:
+    await _account_with_an_old_nul_password()
+    answer = await run(Login, {"email": "owner@example.com", "password": NUL_PASSWORD})
+    assert answer["access_token"]
+    with pytest.raises(Unauthenticated):
+        await run(Login, {"email": "owner@example.com", "password": "correct horse"})  # not cut at the NUL
+
+
+async def test_an_existing_password_with_a_control_character_can_be_changed_away(database: Database) -> None:
+    user_id = await _account_with_an_old_nul_password()
+    answer = await run(ChangePassword, {"current_password": NUL_PASSWORD, "new_password": "a clean new passphrase"}, actor=owner(user_id))
+    assert answer["ok"] is True
+    assert verify_password("a clean new passphrase", await password_hash("owner@example.com"))

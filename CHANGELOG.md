@@ -671,6 +671,11 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   does not take, or a key of a mapping it takes, is named (in a GraphQL message or a `details` path) only when it is
   a GraphQL-style name of at most 64 characters, and so is a repeated query parameter or multipart part. Codes, statuses and the `details` shape are unchanged. See the
   [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
+- **A new password holding a control character or a lone surrogate is refused** (17tnw2bv697). Register, reset
+  password, change password, accepting an invitation as a new account and `check_new_password` accepted NUL and the
+  other control characters, and a lone surrogate passed to `check_new_password` ended in a `500` from the hasher.
+  Now each answers `422 validation_error` with the one entry `password_invalid_character`, before and whatever the
+  password policy. A password set before keeps signing in.
 - **A rate limit keyed on a `Decimal` input groups equal values** (17tnw2bujnp): `RateLimit(by="input:<name>")`
   on a field that takes a `Decimal` counts by value, so `12.5`, `12.50` and `1.25E+1`, as numbers or strings,
   share one counter, as do `0`, `-0` and `0E+5`. Before, rewriting the number gave it a fresh counter.

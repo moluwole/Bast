@@ -393,14 +393,14 @@ class AccountFields(Model, abstract=True):
 
 class OrganizationFields(Model, abstract=True):
     created_by: User | None = field(on_delete="set_null")
-    onboarding_step: int = 0
+    seats: int = 5
 
     class Meta:
-        checks = [Check("onboarding_step >= 0", name="onboarding_step_positive")]
+        checks = [Check("seats >= 1", name="seats_positive")]
 
 
 class MembershipFields(Model, abstract=True):
-    all_locations: bool = True
+    all_projects: bool = True
     last_active_at: datetime | None = None
 ```
 
@@ -419,7 +419,7 @@ app = Bast(
 ```
 
 The `users` table now has `is_test` and `phone_number`, `organizations` has `created_by_id` and
-`onboarding_step`, and `memberships` has `all_locations` and `last_active_at`. Run `panther migration:create`
+`seats`, and `memberships` has `all_projects` and `last_active_at`. Run `panther migration:create`
 to add them.
 
 `Invitation` takes an extension the same way, for what your app records about an invitation before it is
@@ -430,13 +430,13 @@ from bast import Model, field
 
 
 class InvitationFields(Model, abstract=True):
-    all_locations: bool = True
+    all_projects: bool = True
     note: str | None = field(default=None, hidden=True, max_length=200)
 ```
 
 Attach it with `model_extensions={..., Invitation: InvitationFields}`, `Invitation` imported from
 `bast.organizations.models`. `invite_member` saves each new invitation with these defaults; set the fields in your
-own action afterwards. To link an invitation to many records (the warehouses the new member will work in), see
+own action afterwards. To link an invitation to many records (the projects the new member will work on), see
 [Linking to an organization's records](#linking-to-an-organizations-records).
 
 A value of `model_extensions` can also be a tuple or list of abstract models: their fields come after the
@@ -464,7 +464,7 @@ argument to `Bast()`; `panther run` and the migrations load that app, so both se
   `User.phone (from AccountFields): an extension field must be nullable or have a default, because Bast creates
   User rows itself`.
 - **`Meta` holds only `indexes` and `checks`.** They are added after the model's own, and their names are made
-  from its table (`ck_organizations_onboarding_step_positive`). Any other option belongs to the model:
+  from its table (`ck_organizations_seats_positive`). Any other option belongs to the model:
   `AccountFields.Meta.expose: an extension can set only indexes and checks; User owns expose`.
 - **A check names only your fields.** A check on one of the model's own columns would refuse rows Bast's own
   actions write, so it is refused: `OnlyActive.Meta.checks: the check only_active names status, a column of
@@ -547,7 +547,7 @@ The fields are fields of the model, in code and on every door:
 
 - **As attributes.** `user.is_test` works on any loaded `User`. Your type checker does not know about it, so
   write `cast(AccountFields, user).is_test` for pyright.
-- **In queries.** `User.query().where(is_test=True)`, `order_by("onboarding_step")` and the rest take them
+- **In queries.** `User.query().where(is_test=True)`, `order_by("seats")` and the rest take them
   like any field. `User`, `Organization`, `Membership` and `Invitation` are global models, so their queries
   are not scoped to the caller's organization: an action must filter by `ctx.organization_id` itself, as below.
 - **In your actions' outputs.** An action that returns a `User`, a `Membership`, an `Invitation` or a list of them shows the
@@ -589,32 +589,33 @@ action: `await User.find_or_fail(int(ctx.actor.id))`.
 
 ### Linking to an organization's records
 
-Bast has no many-to-many relation. To link a membership to many records of its organization (the warehouses a
-member may work in, say), declare a tenant model with two belongs-tos and a unique pair. Put the "all of them"
-switch on the `Membership` extension: `all_locations` above.
+Bast has no many-to-many relation. To link a membership to many records of its organization (the projects a
+member may work on, say), declare a tenant model with two belongs-tos and a unique pair. Put the "all of them"
+switch on the `Membership` extension: `all_projects` above.
 
 ```python
 from bast import Index, Model, field
 from bast.organizations.models import Membership
 
 
-class Warehouse(Model):
+class Project(Model):
     name: str = field(max_length=100)
 
 
-class MembershipLocation(Model):
+class MemberProject(Model):
     membership: Membership | None = field(on_delete="set_null")
-    warehouse: Warehouse
+    project: Project
 
     class Meta:
-        indexes = [Index("membership_id", "warehouse_id", unique=True, name="uq_membership_locations_pair")]
+        indexes = [Index("membership_id", "project_id", unique=True, name="uq_member_projects_pair")]
 ```
 
-`MembershipLocation` is a tenant model, so Bast scopes it to the caller's organization like any other, and
-puts `organization_id` first in the index (the generated name would pass the 63-character limit, hence
-`name=`). A tenant model may point at `Membership`, which is global. Make that link `| None` with
-`on_delete="set_null"`: `remove_member` deletes the membership, and a link that must point at a row (the default,
-which refuses the delete) would make the removal fail on the databases that enforce foreign keys. With
+`MemberProject` is a tenant model, so Bast scopes it to the caller's organization like any other, and
+puts `organization_id` first in the index. `name=` is optional: a generated name is `uq_<table>_<columns>`, and
+one over 63 characters is refused, so a long one needs a name. A tenant model may point at `Membership`, which
+is global. Make that link `| None` with `on_delete="set_null"`: `remove_member` deletes the membership, and a
+link that must point at a row (the default, which refuses the delete) would make the removal fail on the
+databases that enforce foreign keys. With
 `set_null` the link is emptied instead, on every database (Bast runs the action where the database does not).
 A tenant model cannot `cascade` to a global model. An action reads it like this:
 
@@ -625,28 +626,28 @@ from bast import Action, Actor, Context, policy
 from bast.errors import PolicyDenied
 
 
-@policy("warehouses.open")
-def open_warehouse(actor: Actor, record: object | None = None) -> bool:
+@policy("projects.open")
+def open_project(actor: Actor, record: object | None = None) -> bool:
     return actor.type == "user"
 
 
-class OpenWarehouse(Action):
-    """Open a warehouse the caller may work in."""
+class OpenProject(Action):
+    """Open a project the caller may work on."""
 
-    policy = "warehouses.open"
+    policy = "projects.open"
     mutates = False
 
-    async def handle(self, ctx: Context, warehouse: Warehouse) -> Warehouse:
+    async def handle(self, ctx: Context, project: Project) -> Project:
         assert ctx.actor.id is not None
         member = await Membership.where(user_id=int(ctx.actor.id), organization_id=ctx.organization_id).first_or_fail()
-        if cast(MembershipFields, member).all_locations:
-            return warehouse
-        if await MembershipLocation.where(membership_id=member.id, warehouse_id=warehouse.id).count() == 0:
-            raise PolicyDenied("You do not work in this warehouse")
-        return warehouse
+        if cast(MembershipFields, member).all_projects:
+            return project
+        if await MemberProject.where(membership_id=member.id, project_id=project.id).count() == 0:
+            raise PolicyDenied("You do not work on this project")
+        return project
 ```
 
-An invitation links the same way, so the warehouses are chosen when the member is invited. Removing a member
+An invitation links the same way, so the projects are chosen when the member is invited. Removing a member
 cancels the unaccepted invitations sent to them or by them, and suspending one cancels those they sent: the rows
 stay, with `cancelled_at` set, and so do their links. `set_null` is for when an invitation row is deleted, by
 code of yours or with its organization.
@@ -656,23 +657,23 @@ from bast import Index, Model, field
 from bast.organizations.models import Invitation
 
 
-class InvitationWarehouse(Model):
+class InvitationProject(Model):
     invitation: Invitation | None = field(on_delete="set_null")
-    warehouse: Warehouse
+    project: Project
 
     class Meta:
-        indexes = [Index("invitation_id", "warehouse_id", unique=True, name="uq_invitation_warehouses_pair")]
+        indexes = [Index("invitation_id", "project_id", unique=True, name="uq_invitation_projects_pair")]
 ```
 
 **A link stays inside its organization.** `Membership` and `Invitation` are global models, but each row belongs
-to one organization (its `organization_id`). When a tenant row such as a `MembershipLocation` or an
-`InvitationWarehouse` is saved, Bast checks that the membership or invitation it points at is of the row's own
+to one organization (its `organization_id`). When a tenant row such as a `MemberProject` or an
+`InvitationProject` is saved, Bast checks that the membership or invitation it points at is of the row's own
 organization, the caller's. A link to another organization's membership or invitation is refused as if that
 row did not exist: `InvalidInput`, `invitation_id: no Invitation with id 7`, and nothing is written.
 
 - **When it runs:** when the row is created and whenever the link changes, on `save()` and on any other flush of
   the session, whether you set the id or assign the record. A record you build in the same save
-  (`InvitationWarehouse(invitation=Invitation(...))`) must be of the caller's organization too. It costs one
+  (`InvitationProject(invitation=Invitation(...))`) must be of the caller's organization too. It costs one
   indexed read per link written.
 - **What it covers:** any global model of yours that declares an `organization_id` or a belongs-to
   `Organization` (whatever its name: `home: Organization` is checked by `home_id`), not only Bast's. A row whose
@@ -684,14 +685,14 @@ row did not exist: `InvalidInput`, `invitation_id: no Invitation with id 7`, and
   API: raw SQL and statements you build on the session write what you give them (see
   [Limitations](limitations.md)).
 
-The other direction, a `warehouse: Warehouse | None` on the `Membership` extension, is refused when the app
+The other direction, a `project: Project | None` on the `Membership` extension, is refused when the app
 starts. `Membership` is shared by every organization, so nothing would keep the link inside one: a membership of
-Acme could point at another organization's warehouse. Bast says so, and points here:
+Acme could point at another organization's project. Bast says so, and points here:
 
 ```text
-ConfigurationError: Membership.warehouse (from MembershipFields): Warehouse belongs to one organization, and
+ConfigurationError: Membership.project (from MembershipFields): Project belongs to one organization, and
 Membership is shared by all of them, so nothing would keep this link inside one organization. Link them the
-other way: a tenant model with membership: Membership and warehouse: Warehouse (see "Linking to an
+other way: a tenant model with membership: Membership and project: Project (see "Linking to an
 organization's records" in docs/models.md)
 ```
 

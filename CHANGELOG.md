@@ -57,8 +57,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   id and public id) with the new role, `active` and a new join date, as an accepted invitation and
   `panther users:grant --organization` already did; a live member is left unchanged. It checks no actor, role or
   liveness: the calling action does. A plain new `Membership(...).save()` for a user who has a row in the
-  organization, removed or live, is now refused before anything is written, with one 422 naming `add_member`,
-  instead of the unique-key refusal that ended the context. See [Adding a member from your
+  organization, removed or live, is now refused before anything is written, with one 422, the same for both
+  (`This user already has a membership in this organization.`), instead of the unique-key refusal that ended the
+  context. See [Adding a member from your
   code](https://bast.readthedocs.io/en/latest/features/organizations/#adding-a-member-from-your-code).
 - **`APP_ENV` and the sign-in protections start-up check** (`AUTH_PROTECTIONS_OFF`, 17tnw2bv6un). `APP_ENV` says
   where the app runs (`local`, `test`, or anything else; unset, `production`). Outside `local` and `test`, start-up

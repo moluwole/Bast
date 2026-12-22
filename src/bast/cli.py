@@ -572,17 +572,22 @@ def audit_prune(ctx: click.Context, older_than: int | None, change_log: bool, dr
         days = older_than
     elif days == 0:
         raise click.UsageError(f"Entries are kept for ever ({setting}=0): pass --older-than DAYS to prune.")
+    import sqlalchemy as sa
     from sqlalchemy.exc import SQLAlchemyError
 
-    from bast import audit_retention
+    from bast.audit import AuditEntry
+    from bast.change_log import APPEND_ONLY, ChangeEntry
+    from bast.database import retention
 
     if change_log:
-        work = audit_retention.prune_change_log(older_than_days=days, dry_run=dry_run, confirm_unguarded=yes)
+        table: sa.Table = ChangeEntry.__table__  # pyright: ignore[reportAttributeAccessIssue]
+        work = retention.prune(table, older_than_days=days, triggers=APPEND_ONLY, dry_run=dry_run, confirm_unguarded=yes)
     else:
-        work = audit_retention.prune_audit_log(older_than_days=days, dry_run=dry_run)
+        table = AuditEntry.__table__  # pyright: ignore[reportAttributeAccessIssue]
+        work = retention.prune(table, older_than_days=days, dry_run=dry_run)
     try:
         pruned = asyncio.run(_closing(app, work))
-    except audit_retention.PruneRefused as exc:
+    except retention.PruneRefused as exc:
         raise click.UsageError(str(exc)) from None
     except SQLAlchemyError as exc:
         raise _failed(exc, spec, f"The prune failed ({_OWNER_ROLE})") from None

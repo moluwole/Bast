@@ -209,12 +209,12 @@ def test_needs_the_audit_feature(project: Path) -> None:
 
 
 def test_a_refused_delete_names_the_owner_role(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import bast.audit_retention as retention
+    import bast.database.retention as retention
 
-    async def refused(**_: Any) -> Any:
+    async def refused(*_: Any, **__: Any) -> Any:
         raise ProgrammingError("DELETE FROM bast_audit_entries", {}, Exception("permission denied for table bast_audit_entries"))
 
-    monkeypatch.setattr(retention, "prune_audit_log", refused)
+    monkeypatch.setattr(retention, "prune", refused)
     result = invoke("audit:prune", "--older-than", "30")
     assert result.exit_code == 1
     assert "permission denied for table bast_audit_entries" in result.output
@@ -223,7 +223,7 @@ def test_a_refused_delete_names_the_owner_role(project: Path, monkeypatch: pytes
 
 
 def test_mysql_without_yes_is_refused(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import bast.audit_retention as retention
+    import bast.database.retention as retention
 
     monkeypatch.setattr(retention, "_dialect", lambda: "mysql")
     result = invoke("audit:prune", "--change-log", "--older-than", "30")

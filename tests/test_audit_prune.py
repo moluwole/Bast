@@ -1,5 +1,5 @@
-"""Pruning both audit logs (17tnw2bvnj4): `bast.audit_retention.prune_audit_log` and `prune_change_log`, and
-`panther audit:prune`. Nothing is deleted except by these, run as the role that owns the tables; the change log's
+"""Pruning both audit logs (17tnw2bvnj4): `bast.database.retention.prune`, on the audit log and on the change log with
+its triggers, as `panther audit:prune` runs it. Nothing is deleted except by these, run as the role that owns the tables; the change log's
 append-only triggers are dropped and recreated in each batch's own transaction, so they are back after every batch
 and after a failure."""
 
@@ -12,12 +12,22 @@ from sqlalchemy.exc import DBAPIError
 
 from bast._context import context, system
 from bast.audit import AuditEntry
-from bast.audit_retention import Pruned, PruneRefused, prune_audit_log, prune_change_log
-from bast.change_log import ChangeEntry
+from bast.change_log import APPEND_ONLY, ChangeEntry
 from bast.database import Database
+from bast.database.retention import Pruned, PruneRefused, prune
 
 NOW = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
 SYSTEM = system("test")
+
+
+async def prune_audit_log(**options: Any) -> Pruned:
+    """As `panther audit:prune` runs it."""
+    return await prune(AuditEntry.__table__, **options)  # pyright: ignore[reportAttributeAccessIssue]
+
+
+async def prune_change_log(**options: Any) -> Pruned:
+    """As `panther audit:prune --change-log` runs it."""
+    return await prune(ChangeEntry.__table__, triggers=APPEND_ONLY, **options)  # pyright: ignore[reportAttributeAccessIssue]
 
 
 def _audit_row(created: datetime, **values: Any) -> dict[str, Any]:
@@ -115,7 +125,7 @@ async def test_a_change_log_dry_run_leaves_the_rows(database: Database) -> None:
 
 
 async def test_a_failed_batch_keeps_the_triggers(database: Database, monkeypatch: pytest.MonkeyPatch) -> None:
-    import bast.audit_retention as retention
+    import bast.database.retention as retention
 
     await _seed(database, ChangeEntry.__table__, [_change_row(NOW - timedelta(days=d)) for d in (900, 800, 10)])
     calls = 0
@@ -140,7 +150,7 @@ async def test_a_failed_batch_keeps_the_triggers(database: Database, monkeypatch
 
 
 async def test_mysql_and_mariadb_need_the_unguarded_window_accepted(database: Database, monkeypatch: pytest.MonkeyPatch) -> None:
-    import bast.audit_retention as retention
+    import bast.database.retention as retention
 
     await _seed(database, ChangeEntry.__table__, [_change_row(NOW - timedelta(days=900))])
     for name in ("mysql", "mariadb"):

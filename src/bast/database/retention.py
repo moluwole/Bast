@@ -1,38 +1,53 @@
-"""Pruning the audit log (`bast_audit_entries`) and the change log (`bast_changes`) of entries older than a cut-off,
-for `panther audit:prune` (17tnw2bvnj4).
+"""Pruning an append-only log table of entries older than a cut-off, for `panther audit:prune` (17tnw2bvnj4): the
+audit log (`bast_audit_entries`) and the change log (`bast_changes`, with its append-only triggers).
 
-Nothing calls these on its own: the retention settings (`AUDIT_RETENTION_DAYS`, `CHANGE_LOG_RETENTION_DAYS`) are only
+Nothing calls this on its own: the retention settings (`AUDIT_RETENTION_DAYS`, `CHANGE_LOG_RETENTION_DAYS`) are only
 the command's default cut-off, and an entry is deleted only when the command runs. It runs on `DATABASE_URL`, which
 should name the role that owns the tables: the app's own role keeps `INSERT` and `SELECT` only.
 
-Both tables are pruned by primary key. The largest id older than the cut-off is found once (ids rise with inserts),
-then ranges of `batch` ids up to it are deleted, each range in its own transaction, so no statement scans the table
-by `created_at` more than once and no transaction runs long. For the change log each range's transaction drops the
-append-only triggers (`bast.change_log.APPEND_ONLY`), deletes, and recreates them with Bast's own statements: an
-app's write waits for one batch at most, and the triggers are back after every commit. PostgreSQL, SQLite and SQL
-Server roll the drop back with a failed batch (on SQLite the batch opens its transaction with `BEGIN` before the drop,
-since Python's driver would otherwise run the drop on its own). MySQL and MariaDB commit DDL as it runs, so there the table is unguarded
-while each batch runs: the caller must accept that (`confirm_unguarded`), and a failed batch recreates the triggers.
+A table is pruned by primary key. The largest id older than the cut-off is found once (ids rise with inserts), then
+ranges of `batch` ids up to it are deleted, each range in its own transaction, so no statement scans the table by
+`created_at` more than once and no transaction runs long. For a table with `triggers` (the change log's
+`bast.change_log.APPEND_ONLY`) each range's transaction drops them, deletes, and recreates them with Bast's own
+statements: an app's write waits for one batch at most, and the triggers are back after every commit. PostgreSQL,
+SQLite and SQL Server roll the drop back with a failed batch (on SQLite the batch opens its transaction with `BEGIN`
+before the drop, since Python's driver would otherwise run the drop on its own). MySQL and MariaDB commit DDL as it
+runs, so there the table is unguarded while each batch runs: the caller must accept that (`confirm_unguarded`), and a
+failed batch recreates the triggers.
 
 A prune that deleted leaves one audit entry of its own (`audit.prune`, the system actor `audit-prune`).
+
+This module is part of the database layer: it imports only the kernel, and is handed the table and its triggers.
 """
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Final
+from typing import Final, Protocol
 
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from bast._context import system
 from bast._dialects import MYSQL_FAMILY
-from bast.audit import AuditEntry
-from bast.change_log import APPEND_ONLY, ChangeEntry
 from bast.database.engine import get_database
 from bast.hooks import audit_record, get_hooks
-from bast.models.table_schema import Statements
+
+type Statements = str | Sequence[str] | Mapping[str, str | Sequence[str]]
+"""As `bast.models.table_schema.Statements`: one statement or a list, or a dict of either by database."""
+
+
+class Guard(Protocol):
+    """A trigger that keeps the table append-only (`bast.models.table_schema.Trigger`)."""
+
+    @property
+    def name(self) -> str: ...
+    @property
+    def create(self) -> Statements: ...
+    @property
+    def drop(self) -> Statements: ...
+
 
 BATCH: Final = 10_000
 """Ids per batch (each its own transaction)."""
@@ -85,7 +100,7 @@ async def _delete_range(conn: AsyncConnection, table: sa.Table, start: int, stop
 
 
 def _statements(statements: Statements, dialect: str) -> list[str]:
-    chosen: Any = statements[dialect] if isinstance(statements, dict) else statements
+    chosen = statements[dialect] if isinstance(statements, Mapping) else statements
     return [chosen] if isinstance(chosen, str) else list(chosen)
 
 
@@ -105,42 +120,23 @@ async def _record(table: str, cutoff: datetime, deleted: int) -> None:
     await asyncio.shield(sink.record(entry))
 
 
-async def prune_audit_log(
-    *, older_than_days: int, dry_run: bool = False, batch: int = BATCH, now: datetime | None = None
-) -> Pruned:
-    """Delete the audit log entries created more than `older_than_days` days before `now` (UTC), `batch` ids a
-    transaction; with `dry_run`, only count them."""
-    table: sa.Table = AuditEntry.__table__  # pyright: ignore[reportAttributeAccessIssue]
-    cutoff = _cutoff(older_than_days, now)
-    first, last = await _bounds(table, cutoff)
-    if first is None or last is None:
-        return Pruned(table.name, cutoff, 0)
-    if dry_run:
-        return Pruned(table.name, cutoff, await _count(table, last))
-    deleted = 0
-    for start in range(first, last + 1, batch):
-        async with get_database().engine.begin() as conn:
-            deleted += await _delete_range(conn, table, start, start + batch, last)
-    await _record(table.name, cutoff, deleted)
-    return Pruned(table.name, cutoff, deleted)
-
-
-async def prune_change_log(
+async def prune(
+    table: sa.Table,
     *,
     older_than_days: int,
+    triggers: Sequence[Guard] = (),
     dry_run: bool = False,
     batch: int = BATCH,
     now: datetime | None = None,
     confirm_unguarded: bool = False,
 ) -> Pruned:
-    """Delete the change log entries created more than `older_than_days` days before `now` (UTC), `batch` ids a
-    transaction, the append-only triggers dropped and recreated in each one; with `dry_run`, only count them.
-    `PruneRefused` on MySQL and MariaDB without `confirm_unguarded` (their DDL commits as it runs)."""
-    table: sa.Table = ChangeEntry.__table__  # pyright: ignore[reportAttributeAccessIssue]
+    """Delete the rows of `table` created more than `older_than_days` days before `now` (UTC), `batch` ids a
+    transaction, `triggers` dropped and recreated in each one; with `dry_run`, only count them. `PruneRefused` with
+    `triggers` on MySQL and MariaDB without `confirm_unguarded` (their DDL commits as it runs)."""
     dialect = _dialect()
-    if dialect in MYSQL_FAMILY and not dry_run and not confirm_unguarded:
+    if triggers and dialect in MYSQL_FAMILY and not dry_run and not confirm_unguarded:
         raise PruneRefused(
-            "On MySQL and MariaDB the change log is unguarded while each batch runs (their DDL commits as it runs): "
+            f"On MySQL and MariaDB {table.name} is unguarded while each batch runs (their DDL commits as it runs): "
             "stop the app's writes or accept that, and pass --yes"
         )
     cutoff = _cutoff(older_than_days, now)
@@ -149,13 +145,13 @@ async def prune_change_log(
         return Pruned(table.name, cutoff, 0)
     if dry_run:
         return Pruned(table.name, cutoff, await _count(table, last))
-    drop = [s for trigger in APPEND_ONLY for s in _statements(trigger.drop, dialect)]
-    create = [s for trigger in APPEND_ONLY for s in _statements(trigger.create, dialect)]
+    drop = [s for trigger in triggers for s in _statements(trigger.drop, dialect)]
+    create = [s for trigger in triggers for s in _statements(trigger.create, dialect)]
     deleted = 0
     for start in range(first, last + 1, batch):
         try:
             async with get_database().engine.begin() as conn:
-                if dialect == "sqlite":
+                if triggers and dialect == "sqlite":
                     # Python's sqlite3 opens a transaction only before a DML statement: begin it here, so the
                     # trigger drop is part of it and rolls back with a failed batch.
                     await conn.execute(sa.text("BEGIN"))
@@ -163,14 +159,14 @@ async def prune_change_log(
                 deleted += await _delete_range(conn, table, start, start + batch, last)
                 await _run(conn, create)
         except BaseException:
-            if dialect in MYSQL_FAMILY:
-                await _restore_triggers(table)
+            if triggers and dialect in MYSQL_FAMILY:
+                await _restore_triggers(table, triggers)
             raise
     await _record(table.name, cutoff, deleted)
     return Pruned(table.name, cutoff, deleted)
 
 
-async def _restore_triggers(table: sa.Table) -> None:
+async def _restore_triggers(table: sa.Table, triggers: Sequence[Guard]) -> None:
     """After a failed batch on MySQL or MariaDB, where the drop has already committed: create whichever append-only
     trigger is missing."""
     async with get_database().engine.begin() as conn:
@@ -182,6 +178,6 @@ async def _restore_triggers(table: sa.Table) -> None:
             {"table": table.name},
         )
         present = {row[0] for row in found}
-        for trigger in APPEND_ONLY:
+        for trigger in triggers:
             if trigger.name not in present:
                 await _run(conn, _statements(trigger.create, conn.dialect.name))

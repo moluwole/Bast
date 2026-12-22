@@ -13,6 +13,9 @@ from bast.settings import Settings
 
 FEATURES = ("database", "audit")
 
+# Each test builds an app: without a fresh registry it would see the actions other test modules registered.
+pytestmark = pytest.mark.usefixtures("fresh_process")
+
 
 def test_the_defaults_are_the_safer_ones(settings: Settings) -> None:
     app = Bast(features=FEATURES, settings=settings)

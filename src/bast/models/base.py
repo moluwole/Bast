@@ -719,7 +719,7 @@ def _parse_meta(cls: type, options: dict[str, Any]) -> _Meta:
         table, plural, global_model, expose, requires, excluded_by, tools, cached, subscriptions,
         options.get("search"), public_id,
         {key: options[key] for key in ("indexes", "checks", "triggers", "external") if key in options},
-        cast("Pagination", pagination),
+        pagination,
     )
 
 

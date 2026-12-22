@@ -196,8 +196,8 @@ A stamp records which user wrote a row. `CreatedBy` adds `created_by`, for rows 
 such as stock movements. `UserStamps` adds `created_by` and `updated_by`. Each is a nullable belongs-to to
 Bast's built-in `User`, with `on_delete="set_null"`.
 
-15. **Compose the stamps with the other mixins on an abstract base.** This is the base every Mayventory model
-    shares, with a global child and a tenant child:
+15. **Compose the stamps with the other mixins on an abstract base.** Here one base is shared by every
+    business model, with a global child and a tenant child:
 
     ```python
     from bast import SoftDelete, UserStamps, field

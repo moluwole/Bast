@@ -92,7 +92,7 @@ import bast
 
 class ErrorCode(bast.ErrorCodes):
     SKU_TAKEN = "SKU_TAKEN"
-    WAREHOUSE_FULL = "WAREHOUSE_FULL"
+    OUT_OF_STOCK = "OUT_OF_STOCK"
 
 
 assert ErrorCode.SKU_TAKEN == "SKU_TAKEN"
@@ -100,7 +100,7 @@ assert ErrorCode.RATE_LIMITED == "RATE_LIMITED"  # one of Bast's shared codes
 assert "SKU_TAKEN" in ErrorCode
 assert "SKU_TAKEN" not in bast.ErrorCodes
 assert len(ErrorCode) == len(bast.ErrorCodes) + 2
-assert list(ErrorCode)[-2:] == ["SKU_TAKEN", "WAREHOUSE_FULL"]
+assert list(ErrorCode)[-2:] == ["SKU_TAKEN", "OUT_OF_STOCK"]
 ```
 
 - **A code is a plain string.** `ErrorCode.SKU_TAKEN` is the `str` `"SKU_TAKEN"`, so it compares equal to the

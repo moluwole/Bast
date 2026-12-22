@@ -344,10 +344,10 @@ at most `MAX_PHONE_LENGTH` (16) characters. Like `clean_text`, it takes the fiel
 your API spells it:
 
 ```python
-number, problems = clean_phone_number("+234 (801) 234-5678", field="phone")
-assert (number, problems) == ("+2348012345678", [])
+number, problems = clean_phone_number("+44 (20) 7946-0958", field="phone")
+assert (number, problems) == ("+442079460958", [])
 
-number, problems = clean_phone_number("00234 801 234 5678", field="phone")
+number, problems = clean_phone_number("0044 20 7946 0958", field="phone")
 assert problems[0].code == "INVALID_PHONE_NUMBER" and problems[0].field == "phone"
 ```
 

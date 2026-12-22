@@ -114,7 +114,7 @@ def clean_text(raw: str, *, field: str, label: str, max_length: int) -> tuple[st
 
 
 def clean_phone_number(raw: str, *, field: str) -> tuple[str, list[Problem]]:
-    """Return `(number, problems)`; the number is in E.164 form (`+2348012345678`), and an `INVALID_PHONE_NUMBER`
+    """Return `(number, problems)`; the number is in E.164 form (`+442079460958`), and an `INVALID_PHONE_NUMBER`
     problem is on `field`, the input's name as the app's API spells it (`clean_phone_number(raw, field="phone")`).
 
     The client sends the international form (a `+` and the country code). Only whitespace (anywhere), `-`, `.`

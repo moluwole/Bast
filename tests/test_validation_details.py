@@ -267,7 +267,7 @@ def test_past_the_cap_the_rest_are_counted_under_root() -> None:
     assert list(details)[:100] == [f"xs.{i}" for i in range(100)]
     assert TOO_MANY_ERRORS == "too_many_errors"
     assert details[ROOT_FIELD] == [_e("too_many_errors", "…and 249900 more problems")]
-    assert _many(101)[ROOT_FIELD] == [_e("too_many_errors", "…and 1 more problem")]
+    assert _many(101)[ROOT_FIELD] == [{"code": "too_many_errors", "message": "…and 1 more problem"}]
 
 
 def test_past_the_cap_a_problem_with_the_whole_input_comes_before_the_count() -> None:

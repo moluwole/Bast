@@ -237,6 +237,12 @@ async def test_set_ai_limit_needs_policy(app: Bast) -> None:
     for refused in ("0.0000001", "-1", "1e30", "9000000000000.000001", "Infinity", "NaN"):
         with pytest.raises(InvalidInput):
             await _set_limit(org, refused)
+    with pytest.raises(InvalidInput) as too_big:
+        await _set_limit(org, "1e30")
+    assert too_big.value.details == {"limit": [{"code": "above_maximum", "message": "At most 9000000000000"}]}
+    with pytest.raises(InvalidInput) as too_fine:
+        await _set_limit(org, "0.0000001")
+    assert too_fine.value.details == {"limit": [{"code": "too_many_decimal_places", "message": "At most 6 decimal places"}]}
     await _set_limit(org, "9000000000000")  # the most: 9e18 millionths still fits a BIGINT
 
 
@@ -296,6 +302,11 @@ async def test_first_limits_that_all_read_no_row_still_make_one(app: Bast, monke
     refused = [result for result in results if isinstance(result, BaseException)]
     assert len(refused) == callers - 1, results
     assert all(isinstance(error, InvalidInput) and "try again" in str(error) for error in refused), refused
+    assert all(
+        isinstance(error, InvalidInput)
+        and error.details == {"limit": [{"code": "concurrent_change", "message": "Set at the same time as another: try again"}]}
+        for error in refused
+    ), refused
     monkeypatch.undo()
     async with in_org(None, "test.read"):
         [row] = await AiLimit.query().get()
@@ -594,8 +605,9 @@ async def test_set_ai_limit_refuses_a_limit_while_a_model_is_unpriced(app: Bast)
     nothing for an unpriced model: a positive limit is refused; none or 0 is still accepted."""
     _allow_setting_limits()
     org = await new_organization("Acme")
-    with pytest.raises(InvalidInput, match="AI limits need a price on every model"):
+    with pytest.raises(InvalidInput, match="AI limits need a price on every model") as unpriced:
         await _set_limit(org, "5")
+    assert unpriced.value.details == {"limit": [{"code": "prices_missing", "message": "Every model needs a price first"}]}
     await _set_limit(org, "0")
     await _set_limit(org, None)
 
@@ -636,8 +648,11 @@ async def test_set_ai_limit_refuses_a_limit_while_a_caching_model_has_no_cache_p
     caching = Capabilities(True, True, True, True, cache_tokens=True)
     get_hooks().ai = replace(runtime, model_capabilities={"default": caching})
     try:
-        with pytest.raises(InvalidInput, match="cache"):
+        with pytest.raises(InvalidInput, match="cache") as uncached:
             await _set_limit(org, "5")
+        assert uncached.value.details == {
+            "limit": [{"code": "cache_prices_missing", "message": "Every model whose driver reports cache tokens needs cache prices first"}]
+        }
         await _set_limit(org, "0")
     finally:
         get_hooks().ai = runtime

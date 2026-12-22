@@ -93,15 +93,26 @@ async def test_unsearchable_model_refused(searchshop: Bast) -> None:
         await across(CLERK, org, "late fee", in_=[shop().Contract, shop().Customer])
 
 
+POSITIVE = {"limit": [{"code": "must_be_positive", "message": "Must be a positive integer"}]}
+
+
 @pytest.mark.parametrize(
-    "options",
-    [{"in_": []}, {"limit": 0}, {"limit": -1}, {"limit": 10_000}, {"per": "passage"}, {"per": "nonsense"}],
+    ("options", "details"),
+    [
+        ({"in_": []}, {"in_": [{"code": "no_models", "message": "Name at least one model"}]}),
+        ({"limit": 0}, POSITIVE),
+        ({"limit": -1}, POSITIVE),
+        ({"limit": 10_000}, {"limit": [{"code": "above_maximum", "message": "At most 100"}]}),
+        ({"per": "passage"}, {"per": [{"code": "not_supported", "message": "Not yet available"}]}),
+        ({"per": "nonsense"}, {"per": [{"code": "invalid_choice", "message": 'Must be "record"'}]}),
+    ],
 )
-async def test_bad_arguments_refused_before_any_query(searchshop: Bast, options: dict[str, Any]) -> None:
+async def test_bad_arguments_refused_before_any_query(searchshop: Bast, options: dict[str, Any], details: dict[str, Any]) -> None:
     org = await make_org("acme")
     arguments: dict[str, Any] = {"in_": [shop().Contract], **options}
-    with pytest.raises(InvalidInput):
+    with pytest.raises(InvalidInput) as refused:
         await across(CLERK, org, "late fee", **arguments)
+    assert refused.value.details == details
 
 
 async def test_passage_mode_arrives_with_documents(searchshop: Bast) -> None:

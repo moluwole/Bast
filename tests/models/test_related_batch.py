@@ -455,8 +455,9 @@ async def test_unknown_relation_refused(database: Database) -> None:
     order_ids = await make_orders(org, [c1])
     async with context(actor=SYSTEM, org=org):
         orders = await load_orders(order_ids)
-        with pytest.raises(InvalidInput, match="Order has no relation 'nope'"):
+        with pytest.raises(InvalidInput, match="Order has no relation 'nope'") as refused:
             await load_related(orders, "nope")
+    assert refused.value.details == {"nope": [{"code": "unknown_relation", "message": "Unknown relation"}]}
 
 
 async def test_mixed_models_refused(database: Database) -> None:

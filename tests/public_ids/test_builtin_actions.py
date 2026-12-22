@@ -99,6 +99,7 @@ async def test_notifications_are_named_by_public_id_and_paged_by_a_sealed_cursor
     assert [n["title"] for n in rest["items"]] == ["one"]
     guessed_cursor = await _post(client, "/notifications", owner, before=2)
     assert guessed_cursor.status_code == 422
+    assert guessed_cursor.json()["error"]["details"] == {"before": [{"code": "cursor", "message": "Invalid cursor"}]}
     count = (await _post(client, "/notifications/unread-count", owner)).json()
     assert count == {"count": 3, "latest_id": first["items"][0]["id"]}
     marked = (await _post(client, "/notifications/read", owner, notification_id=first["items"][0]["id"])).json()

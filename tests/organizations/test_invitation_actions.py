@@ -80,12 +80,19 @@ async def test_an_expired_invitation_is_resent_with_a_new_expiry(database: Datab
     await _accept(token_in(outbox()[-1].text or ""))
 
 
-@pytest.mark.parametrize("column", ["accepted_at", "cancelled_at"])
-async def test_a_closed_invitation_is_not_resent(database: Database, column: str) -> None:
+@pytest.mark.parametrize(
+    ("column", "entry"),
+    [
+        ("accepted_at", {"code": "already_accepted", "message": "Already accepted"}),
+        ("cancelled_at", {"code": "cancelled", "message": "Cancelled"}),
+    ],
+)
+async def test_a_closed_invitation_is_not_resent(database: Database, column: str, entry: dict[str, str]) -> None:
     owner, org_id, invitation_id = await _setup()
     await _set(**{column: utcnow()}, last_delivered_at=utcnow() - timedelta(days=1))
-    with pytest.raises(InvalidInput):
+    with pytest.raises(InvalidInput) as refused:
         await run(ResendInvitation, {"invitation_id": invitation_id}, actor=owner, org=org_id)
+    assert refused.value.details == {"invitation_id": [entry]}
     assert len(outbox()) == 1
 
 

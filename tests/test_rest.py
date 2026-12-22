@@ -141,6 +141,9 @@ async def test_crud_routes(client: httpx.AsyncClient) -> None:
     patched = await client.patch(f"/api/customers/{customer_id}", json={"nickname": "Countess"}, headers=auth)
     assert patched.status_code == 200, patched.text
     assert patched.json()["nickname"] == "Countess" and patched.json()["name"] == "Ada"
+    again = await client.patch(f"/api/customers/{customer_id}", json={"customer_id": customer_id, "nickname": "X"}, headers=auth)
+    assert again.status_code == 422
+    assert again.json()["error"]["details"] == {"customer_id": [{"code": "given_by_url", "message": "Given by the URL"}]}
 
     deleted = await client.delete(f"/api/customers/{customer_id}", headers=auth)
     assert deleted.status_code == 204

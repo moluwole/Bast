@@ -77,6 +77,7 @@ async def test_file_named_only_by_filename_star_refused_on_both_doors(client: ht
     rest = await _rest(client, _part(disposition.format("file")))
     assert rest.status_code == 422, rest.text
     assert rest.json()["error"]["message"] == "'file' names its file only with filename*: send filename"
+    assert rest.json()["error"]["details"] == {"file": [{"code": "filename_required", "message": "Send filename, not only filename*"}]}
     graphql = await _graphql(client, _part(disposition.format("0")))
     assert graphql.status_code == 400, graphql.text
     assert graphql.json()["error"]["message"] == "The multipart request's map names a part that is not a file"

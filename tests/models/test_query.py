@@ -707,8 +707,31 @@ async def test_conflicting_fk_column_and_relation_are_rejected(database: Databas
     first, second = await make_customer(org1, "Ada"), await make_customer(org1, "Grace")
     async with context(actor=SYSTEM, org=org1):
         customer = await Customer.find_or_fail(first)
-        with pytest.raises(InvalidInput, match="disagree"):
+        with pytest.raises(InvalidInput, match="disagree") as refused:
             await Order(customer=customer, customer_id=second, total=Decimal("1")).save()
+    assert refused.value.details == {"customer_id": [{"code": "relation_mismatch", "message": "Disagrees with customer"}]}
+
+
+def test_a_json_object_field_is_not_orderable() -> None:
+    from typing import Any
+
+    from bast import Model
+    from bast.models import registry
+    from tests.conftest import ALL_FEATURES
+
+    with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+
+        class Setting(Model):
+            data: dict[str, Any]
+
+            class Meta:
+                global_model = True
+
+        registry.configure(features=frozenset(ALL_FEATURES))
+        with pytest.raises(InvalidInput) as refused:
+            Setting.query().order_by("-data")
+    registry.configure(features=frozenset(ALL_FEATURES))
+    assert refused.value.details == {"data": [{"code": "not_orderable", "message": "Not orderable"}]}
 
 
 async def test_a_bad_limit_or_page_size_names_the_problem_not_the_number(database: Database) -> None:

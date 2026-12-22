@@ -11,6 +11,8 @@ from bast.actions import Action, spec_for
 from bast.audit import AuditEntry
 from bast.auth import (
     ChangePassword,
+    CommonPassword,
+    MaximumLength,
     MinimumLength,
     NumericPassword,
     PasswordReset,
@@ -81,6 +83,14 @@ async def test_register_applies_the_apps_rules(database: Database, policy: Any) 
         await register(password="1234")
     assert refused.value.details == {"password": [{"code": "password_entirely_numeric", "message": "Must not be entirely numeric"}, {"code": "password_too_short", "message": "Must be at least 8 characters"}]}
     await register(password="abcd1234")
+
+
+async def test_register_refuses_a_common_or_too_long_password_under_the_apps_rules(database: Database, policy: Any) -> None:
+    policy(CommonPassword(), MaximumLength(10))
+    with pytest.raises(InvalidInput) as refused:
+        await register(password="password123")
+    assert refused.value.details == {"password": [{"code": "password_too_common", "message": "Too common"}, {"code": "password_too_long", "message": "Must be at most 10 characters"}]}
+    assert await users() == []
 
 
 async def test_register_checks_similarity_against_the_inputs(database: Database, policy: Any) -> None:

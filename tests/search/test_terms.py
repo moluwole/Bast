@@ -59,16 +59,21 @@ def test_a_run_with_no_letter_or_digit_is_no_word() -> None:
         refused(q)
 
 
+def test_the_refusals_name_their_codes() -> None:
+    assert refused("   ").details == {"q": [{"code": "empty_query", "message": "Enter something to search for"}]}
+    assert refused("!!!").details == {"q": [{"code": "no_words", "message": "Use at least one letter or digit"}]}
+
+
 def test_too_long_refused() -> None:
     error = refused("a" * 201)
-    assert "200" in str(error.details["q"])
+    assert error.details == {"q": [{"code": "query_too_long", "message": "Use at most 200 characters"}]}
     assert parse_terms(" " * 10 + "a" * 200 + " " * 10) == Terms(words=("a" * 200,), phrases=())
 
 
 def test_too_many_terms_refused() -> None:
     words = [f"w{n}" for n in range(33)]
     error = refused(" ".join(words))
-    assert "32" in str(error.details["q"])
+    assert error.details == {"q": [{"code": "too_many_terms", "message": "Use at most 32 words and quoted phrases"}]}
     assert len(parse_terms(" ".join(words[:32])).words) == 32
     assert len(parse_terms(" ".join(words[:31]) + ' "late fee"').phrases) == 1
     refused(" ".join(words[:31]) + ' "late fee" "fee late"')

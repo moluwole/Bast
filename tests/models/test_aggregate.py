@@ -179,8 +179,15 @@ async def test_unknown_field_is_invalid_input(database: Database) -> None:
 
 
 async def test_unknown_order_name_is_invalid_input(database: Database) -> None:
-    with pytest.raises(InvalidInput):
-        Order.query().aggregate(n=Count()).order_by("total")
+    with pytest.raises(InvalidInput) as refused:
+        Order.query().aggregate(n=Count()).order_by("-total")
+    assert refused.value.details == {"total": [{"code": "not_an_aggregate_output", "message": "Not an output of this aggregate"}]}
+
+
+async def test_only_a_date_field_is_bucketed(database: Database) -> None:
+    with pytest.raises(InvalidInput) as refused:
+        Order.query().aggregate(x=Month("status"), n=Count())
+    assert refused.value.details == {"status": [{"code": "not_a_date_field", "message": "Not a date or datetime field"}]}
 
 
 async def test_hidden_field_is_refused() -> None:

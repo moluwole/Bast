@@ -126,6 +126,28 @@ async def test_bast_checks_run_before_the_check_hook(database: Database) -> None
     assert calls == []
 
 
+async def test_an_invitation_a_created_hook_closes_is_not_delivered(database: Database) -> None:
+    """`deliver` refuses an invitation closed before its delivery (here by the override's own `created`)."""
+    from bast.auth.actions import utcnow
+
+    class ClosingInvite(InviteMember, override=True):
+        """Invite, then cancel at once."""
+
+        async def created(self, ctx: Context, invitation: Invitation, extra: ExtraInput) -> None:
+            invitation.cancelled_at = utcnow()
+            await invitation.save()
+
+    owner_id, org_id = await _owner_org()
+    with pytest.raises(InvalidInput) as refused:
+        await run_action(
+            spec_for(ClosingInvite), {"email": "new@example.com", "role": "member"}, actor=user_actor(owner_id, "owner"),
+            organization_id=org_id, via="internal",
+        )  # fmt: skip
+    assert refused.value.details == {"invitation_id": [{"code": "not_open", "message": "Accepted or cancelled"}]}
+    assert await _invitations() == []
+    assert outbox() == []
+
+
 @pytest.mark.parametrize("error", [NotFound("No such warehouse"), Busy("Seats are being counted")])
 async def test_every_refusal_the_docs_list_rolls_the_invite_back(database: Database, error: Exception) -> None:
     class RefusingInvite(InviteMember, override=True):

@@ -611,8 +611,11 @@ async def test_console_mailer_never_logs_bodies(database: Database, caplog: pyte
 
 
 async def test_names_reject_control_characters(database: Database) -> None:
-    with pytest.raises(InvalidInput):
+    with pytest.raises(InvalidInput) as refused:
         await run(Register, {"email": "x@example.com", "password": PASSWORD, "name": "X", "organization_name": "Evil\nBcc: a@b.c"})
+    assert refused.value.details == {
+        "organization_name": [{"code": "not_printable", "message": "Must not contain control characters or line breaks"}]
+    }
     with pytest.raises(InvalidInput):
         await run(Register, {"email": "x@example.com", "password": PASSWORD, "name": "X\x00", "organization_name": "Fine"})
 

@@ -2,7 +2,8 @@
 GraphQL code `busy`, audited as failed "Busy", and no traceback logged at error level.
 
 The timeouts: MySQL/MariaDB 1205, PostgreSQL SQLSTATE 55P03 (lock_not_available), SQL Server 1222,
-SQLite "database is locked"."""
+SQLite "database is locked". A `for_update(nowait=True)` that finds the row locked is answered the same way: MySQL
+3572 (ER_LOCK_NOWAIT); the others give their timeout's own error."""
 
 import logging
 import os
@@ -45,11 +46,12 @@ class _Orig(Exception):
     "orig",
     [
         _Orig(1205, "Lock wait timeout exceeded; try restarting transaction"),
+        _Orig(3572, "Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set."),
         _Orig("lock timeout", pgcode="55P03"),
         _Orig("HYT00", "[Microsoft][ODBC Driver 18 for SQL Server][SQL Server]Lock request time out period exceeded. (1222)"),
         _Orig("database is locked"),
     ],
-    ids=["mysql", "postgresql", "mssql", "sqlite"],
+    ids=["mysql", "mysql-nowait", "postgresql", "mssql", "sqlite"],
 )
 def test_a_lock_timeout_translates_to_busy(orig: Exception) -> None:
     assert isinstance(DatabaseSessions().translate_error(OperationalError("UPDATE t", {}, orig)), Busy)

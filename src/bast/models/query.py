@@ -8,6 +8,9 @@ base query can be narrowed freely. When it runs, a tenant model (with the
 `organizations` feature) is always filtered to the context's organization (nothing at all without one) and then
 narrowed by the actor's policy scopes; neither can be bypassed through this API. A `bast.SoftDelete` model's
 deleted rows are left out too, for every actor, unless the query asks for them (`with_deleted()`, `only_deleted()`).
+
+`for_update()` reads the same rows with a row lock held until the transaction ends (on SQLite, which has no row
+locks, the database's write lock): the scope above applies to the lock as to the read.
 """
 
 import base64
@@ -40,7 +43,8 @@ from sqlalchemy.exc import DataError, DBAPIError, StatementError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bast._context import Context, current_context
-from bast.database.dialect import _LIKE_ESCAPE, _ContainsPattern, _locked, dialect_name, nulls_last  # pyright: ignore[reportPrivateUsage]
+from bast.database.dialect import _LIKE_ESCAPE, _ContainsPattern, dialect_name, nulls_last  # pyright: ignore[reportPrivateUsage]
+from bast.database.dialect import _locked, _sqlite_write_lock  # pyright: ignore[reportPrivateUsage]
 from bast.database.refusal import refused_input, refusal_of
 from bast.errors import ConfigurationError, FieldError, InvalidInput, NotFound
 from bast.json_depth import too_deep
@@ -268,7 +272,7 @@ class Query[M: "Model"]:
         statement = self._select(ctx).order_by(*ordering)
         if self._limit is not None:
             statement = statement.limit(self._limit)
-        result = await _execute(ctx.session, statement)
+        result = await self._run(ctx, statement)
         return cast(list[M], list(result.scalars().all()))
 
     async def first(self) -> M | None:
@@ -280,7 +284,7 @@ class Query[M: "Model"]:
         """The one record the query can match (an id lookup): scoped like any query, but with no
         ordering to add, since at most one row matches."""
         ctx = current_context()
-        result = await _execute(ctx.session, self._select(ctx).limit(1))
+        result = await self._run(ctx, self._select(ctx).limit(1))
         return cast(M | None, result.scalars().first())
 
     async def first_or_fail(self) -> M:
@@ -316,7 +320,7 @@ class Query[M: "Model"]:
         if after is not None:
             statement = statement.where(self._after(ordering, self._decode_cursor(after)))
         statement = statement.order_by(*self._order_clauses(ordering, dialect_name(ctx.session))).limit(size + 1)
-        rows = cast(list[M], list((await _execute(ctx.session, statement)).scalars().all()))
+        rows = cast(list[M], list((await self._run(ctx, statement)).scalars().all()))
         items = rows[:size]
         next_cursor = self._encode_cursor(items[-1]) if len(rows) > size else None
         return Page(items=items, next_cursor=next_cursor)
@@ -373,6 +377,15 @@ class Query[M: "Model"]:
             statement, self._model.__table__, key_share=lock.key_share, nowait=lock.nowait, skip_locked=lock.skip_locked
         )
         return locked.execution_options(populate_existing=True)
+
+    async def _run(self, ctx: Context, statement: Select[Any]) -> Result[Any]:
+        """Run `statement` (built by `_select`). A locked query on SQLite, which has no row locks, first takes the
+        database's write lock (`_sqlite_write_lock`); with `nowait`, with no busy wait, so it is `Busy` at once
+        when another transaction holds it."""
+        lock = self._lock
+        if lock is not None and dialect_name(ctx.session) == "sqlite":
+            await _sqlite_lock(ctx.session, self._model.__table__, nowait=lock.nowait)
+        return await _execute(ctx.session, statement)
 
     def scoped_select(self, ctx: Context) -> Select[Any]:
         """For framework use (search): the `SELECT` of this query's records in `ctx`, scoped as `get()` is
@@ -623,6 +636,22 @@ async def _execute(session: AsyncSession, statement: Executable, params: Mapping
         refused = refusal_of(exc)
     # Raised outside the `except`: no __cause__ or __context__ (the error holds the values the query compared).
     raise refused_input("Invalid query value", refused)
+
+
+async def _sqlite_lock(session: AsyncSession, table: Any, *, nowait: bool) -> None:
+    """Take SQLite's write lock for the session's transaction: on its connection, so the ORM's bulk-write hooks
+    (cache invalidation, the search warning) never see it. With `nowait`, the connection's busy timeout is 0
+    for that one statement and then put back."""
+    connection = await session.connection()
+    if not nowait:
+        await connection.execute(_sqlite_write_lock(table))
+        return
+    waited = (await connection.exec_driver_sql("PRAGMA busy_timeout")).scalar_one()
+    await connection.exec_driver_sql("PRAGMA busy_timeout = 0")
+    try:
+        await connection.execute(_sqlite_write_lock(table))
+    finally:
+        await connection.exec_driver_sql(f"PRAGMA busy_timeout = {int(waited)}")
 
 
 class _InvalidFilter:

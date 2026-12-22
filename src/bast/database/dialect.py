@@ -18,7 +18,8 @@ Everything else here (underscored) is framework-internal and may change without 
   database that has row locks. A model's rows are locked through its query instead
   (`Model.where(...).for_update()`), which keeps the organization filter and the actor's scopes.
 
-Internal: `_locked` (the row lock with `nowait` or `skip_locked`, for `Query.for_update`), `_ddl_warning`
+Internal: `_locked` (the row lock with `nowait` or `skip_locked`, for `Query.for_update`), `_sqlite_write_lock`
+(SQLite's lock in its place), `_ddl_warning`
 (before a migration on a database whose DDL cannot be rolled back), `_ContainsPattern` (binds a value as
 `like_contains` for the database the statement
 runs on), `_require_server_settings` (SQL Server without read committed snapshot isolation is refused,
@@ -32,7 +33,7 @@ import math
 import re
 from typing import Any, Final, cast
 
-from sqlalchemy import ColumnElement, Integer, Select, String, Table, UnaryExpression, case, literal_column
+from sqlalchemy import ColumnElement, Integer, Select, String, Table, UnaryExpression, Update, case, false, literal_column, update
 from sqlalchemy.engine import Dialect
 from sqlalchemy.types import TypeDecorator
 from sqlalchemy.engine import Connection, Engine
@@ -119,6 +120,14 @@ def _locked(  # (bast.models.query)
         hint = f"{hint[:-1]}, READPAST)"
     locked = statement.with_for_update(key_share=key_share, nowait=nowait, skip_locked=skip_locked)
     return locked.with_hint(table, hint, dialect_name="mssql")
+
+
+def _sqlite_write_lock(table: Table) -> Update:  # pyright: ignore[reportUnusedFunction]  (bast.models.query)
+    """SQLite's stand-in for a row lock, sent before the locked read: an UPDATE of `table` that matches no row.
+    It writes nothing, but takes the database's write lock for the transaction, so a second locker (or any
+    writer) waits for it, in SQLite's busy wait, until this transaction ends: what a row lock does elsewhere,
+    for the whole database."""
+    return update(table).where(false()).values({table.c.id: table.c.id})
 
 
 def like_contains(text: str, dialect: str) -> str:

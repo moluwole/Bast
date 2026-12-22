@@ -283,6 +283,8 @@ class DatabaseSessions:
 
 
 MYSQL_LOCK_WAIT_TIMEOUT: Final = 1205
+MYSQL_LOCK_NOWAIT: Final = 3572
+"""MySQL's ER_LOCK_NOWAIT: a `NOWAIT` lock (`Query.for_update(nowait=True)`) found the row locked. MariaDB gives 1205."""
 POSTGRES_LOCK_NOT_AVAILABLE: Final = "55P03"
 SQLSERVER_LOCK_TIMEOUT: Final = "(1222)"
 
@@ -307,11 +309,12 @@ def is_statement_timeout(orig: BaseException | None) -> bool:
 
 def is_lock_timeout(orig: BaseException | None) -> bool:
     """Whether the driver error `orig` is a lock wait that timed out: MySQL/MariaDB 1205, PostgreSQL SQLSTATE
-    55P03 (lock_not_available), SQL Server 1222, SQLite "database is locked" (its busy timeout)."""
+    55P03 (lock_not_available), SQL Server 1222, SQLite "database is locked" (its busy timeout). A `NOWAIT` lock
+    that finds the row locked is one too: the same errors, and MySQL 3572."""
     if orig is None:
         return False
     args = getattr(orig, "args", ())
-    if args and args[0] == MYSQL_LOCK_WAIT_TIMEOUT:
+    if args and args[0] in (MYSQL_LOCK_WAIT_TIMEOUT, MYSQL_LOCK_NOWAIT):
         return True
     if POSTGRES_LOCK_NOT_AVAILABLE in (getattr(orig, "pgcode", None), getattr(orig, "sqlstate", None)):
         return True

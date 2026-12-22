@@ -7,7 +7,7 @@ database's write lock taken first. These tests read the statements sent; the con
 `test_query_lock_concurrency.py`.
 """
 
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Generator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from decimal import Decimal
 from typing import Any
@@ -15,14 +15,19 @@ from typing import Any
 import pytest
 from sqlalchemy import event
 
+from bast import Model, Q
 from bast._context import Actor, context, open_context, system
 from bast.database import Database
 from bast.errors import ConfigurationError, NotFound
+from bast.models import registry
 from bast.models.aggregate import Count
 from bast.models.query import Query
 from bast.organizations import Organization
 from bast.policies import scope
+from tests.conftest import ALL_FEATURES
 from tests.support.shop_models import Customer, Order
+
+pytestmark = pytest.mark.filterwarnings("ignore:This declarative base already contains a class")
 
 SYSTEM = system("test")
 USER = Actor(type="user", id="5", roles=frozenset())
@@ -291,3 +296,58 @@ async def test_a_locked_read_refreshes_a_record_the_context_already_holds(databa
         locked = await Customer.where(id=customer_id).for_update().first_or_fail()
         assert locked is held
         assert held.name == "Ada Lovelace"
+
+
+# --- a global model whose rows belong to an organization: the lock must name it -----------------------------------
+
+
+@pytest.fixture
+def seat() -> Iterator[type[Model]]:
+    with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+
+        class LockSeat(Model):  # a global model whose rows belong to an organization, as Membership's do
+            organization: Organization
+            role: str = "member"
+
+            class Meta:
+                global_model = True
+
+        registry.configure(features=frozenset(ALL_FEATURES))
+        yield LockSeat
+
+
+async def seats(model: type[Model], *orgs: int) -> list[int]:
+    async with context(actor=SYSTEM, org=None):
+        made = [model(organization_id=org) for org in orgs]
+        for record in made:
+            await record.save()
+        return [record.id for record in made]
+
+
+@pytest.mark.parametrize("org_in_context", [True, False])
+async def test_a_lock_of_an_organizations_rows_must_filter_its_organization(
+    seat: type[Model], database: Database, org_in_context: bool
+) -> None:
+    one, two = await make_org("one"), await make_org("two")
+    await seats(seat, one, two)
+    async with context(actor=SYSTEM, org=one if org_in_context else None):
+        with pytest.raises(
+            ConfigurationError,
+            match=r"LockSeat rows belong to an organization through organization_id, and a global model gets no "
+            r"organization filter: for_update\(\) needs the query to filter organization_id",
+        ):
+            await seat.query().for_update().first()
+        with pytest.raises(ConfigurationError, match="organization_id"):
+            await seat.where(Q(organization_id=one) | Q(id=1)).for_update().get()  # an OR does not hold it to one
+        assert len(await seat.query().get()) == 2  # reads are unchanged
+
+
+@pytest.mark.parametrize("filters", ["equals", "in"])
+async def test_a_lock_filtered_to_one_organization_runs_and_locks_only_its_rows(
+    seat: type[Model], database: Database, filters: str
+) -> None:
+    one, two = await make_org("one"), await make_org("two")
+    mine, _theirs = await seats(seat, one, two)
+    query = seat.where(organization_id=one) if filters == "equals" else seat.where(organization_id__in=[one])
+    async with context(actor=SYSTEM, org=one):
+        assert [s.id for s in await query.for_update().get()] == [mine]

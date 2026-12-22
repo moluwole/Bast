@@ -21,7 +21,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   MariaDB (`key_share`: PostgreSQL's `FOR NO KEY UPDATE`), `WITH (UPDLOCK, ROWLOCK)` on SQL Server, and on SQLite
   the database's write lock, taken first. `nowait` answers `Busy` at once (MySQL's error 3572 is now `Busy` too);
   `skip_locked` leaves locked rows out. Refused in a read-only context, with `count()`, `aggregate()` and
-  `update()`, and for `nowait` with `skip_locked`. See
+  `update()`, for `nowait` with `skip_locked`, and, as for `update()`, for a global model whose rows belong to an
+  organization unless the query filters that column. See
   [Locking rows](https://bast.readthedocs.io/en/latest/models/#locking-rows-for_update).
 - **An app's own address rules** (`Bast(email_policy=[...])`, 17tnw2bvm2w). A new address (Register, InviteMember,
   ChangeEmail) must pass the app's list of rules, each `rule(address) -> message | None`, sync or async. The default

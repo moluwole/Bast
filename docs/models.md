@@ -1268,6 +1268,7 @@ These are refused with `ConfigurationError`:
 | A locked query in a read-only context (an action with `mutates = False`) | A lock is a write, on every database |
 | `count()`, `aggregate()` or `update()` of a locked query | They lock nothing you could hold: lock with `get()` or `first()` |
 | `nowait=True` with `skip_locked=True` | Choose one |
+| A global model whose rows belong to an organization (`Membership`, `Invitation`, a model of yours with a belongs-to `Organization`), when the query doesn't filter that column with `=` or `__in` | Such a model gets no organization filter, so the lock would reach every organization's rows. Filter the column, which the error names, as for [`update()`](#updating-many-rows-at-once-update): `Membership.where(organization_id=ctx.organization_id, user_id=uid).for_update()` |
 
 ### The context rule
 

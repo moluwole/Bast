@@ -228,7 +228,9 @@ class Query[M: "Model"]:
         waited for. `skip_locked`: rows another transaction has locked are left out. Not both. SQLite has no row
         locks: the lock takes its database write lock first, so lockers (and writers) take turns. A lock is a
         write: refused in a read-only context. `count()`, `aggregate()` and `update()` of a locked query are
-        refused. A later `for_update` replaces this one. See "Locking rows" in the models guide."""
+        refused. So is a lock of a global model whose rows belong to an organization through a column, unless the
+        query filters that column (`=` or `__in`), as `update()` is. A later `for_update` replaces this one. See
+        "Locking rows" in the models guide."""
         if nowait and skip_locked:
             raise ConfigurationError("for_update: nowait and skip_locked cannot be combined; choose one")
         lock = _Lock(key_share=key_share, nowait=nowait, skip_locked=skip_locked)
@@ -373,6 +375,9 @@ class Query[M: "Model"]:
             return statement
         if ctx.read_only:  # before any SQL: SQL Server's lock hint is not read as a write
             raise ctx.refuse_write()
+        from bast.models.bulk import refuse_unheld_organization
+
+        refuse_unheld_organization(self, "for_update")  # a lock never reaches another organization's rows
         locked = _locked(
             statement, self._model.__table__, key_share=lock.key_share, nowait=lock.nowait, skip_locked=lock.skip_locked
         )

@@ -207,7 +207,7 @@ def _refusal(exc: ValidationError) -> str:
     above never quote one. A check of several settings (no location) names them in its rule."""
     lines: list[str] = []
     for error in exc.errors(include_url=False, include_input=False):
-        rule = _rule(error["type"], error["msg"], error.get("ctx", {}).get("error"))
+        rule = _rule(error["type"], error["msg"], error.get("ctx", {}))
         line = f"{str(error['loc'][0]).upper()}: {rule}" if error["loc"] else rule
         if line not in lines:
             lines.append(line)
@@ -215,17 +215,25 @@ def _refusal(exc: ValidationError) -> str:
 
 
 _BUILT_IN_ERRORS: Final = frozenset(get_args(ErrorType))
-"""pydantic's own error types, whose messages hold no input (`Input should be a valid integer`)."""
+"""pydantic's own error types. Most of their messages state the rule alone (`Input should be a valid integer`)."""
+
+_FROM_THE_INPUT: Final = frozenset({"error", "tag", "attribute"})
+"""The context a pydantic message takes from the input itself: a parser's error text (`invalid character: found `Z`
+at 0`), a union's tag, an attribute name. A message built with any of them may quote the value."""
 
 _WITHHELD_RULE: Final = "is not a valid value"
 
 
-def _rule(kind: str, message: str, raised: object) -> str:
-    """The rule an error states: a refusal Bast wrote, or pydantic's own message; any other text (a library's or an
-    app subclass's `ValueError`, an assertion, a custom pydantic error) may quote the value and is withheld."""
+def _rule(kind: str, message: str, context: dict[str, Any]) -> str:
+    """The rule an error states: a refusal Bast wrote, or a pydantic message that takes nothing from the input. Any
+    other text (a library's or an app subclass's `ValueError`, an assertion, a custom pydantic error, a pydantic
+    message quoting part of the input) may quote the value and is withheld."""
     if kind in ("value_error", "assertion_error"):
-        return message.removeprefix("Value error, ") if isinstance(raised, _Refused) else _WITHHELD_RULE
-    return message if kind in _BUILT_IN_ERRORS else _WITHHELD_RULE
+        refused = isinstance(context.get("error"), _Refused)
+        return message.removeprefix("Value error, ") if refused else _WITHHELD_RULE
+    if kind in _BUILT_IN_ERRORS and not _FROM_THE_INPUT & context.keys():
+        return message
+    return _WITHHELD_RULE
 
 
 _UNREADABLE_DOTENV: Final = ".env is not valid UTF-8"

@@ -4,7 +4,9 @@ and an error's text reaches stderr, the logs and error trackers. Every refusal w
 
 import json
 import logging
+import uuid
 from pathlib import Path
+from typing import Annotated, Literal
 
 import pytest
 
@@ -147,6 +149,7 @@ def test_validating_a_mapping_is_refused_the_same() -> None:
         ("redis://user:hunter2pass@cache:6379/0?socket_timeout=Zq9x", ("hunter2pass", "Zq9x")),
         ("redis://user:1234#r3st@cache:6379", ("1234", "r3st")),  # read as host "user", port 1234: refused anyway
         ("redis://user:12/r3st@cache:6379", ("r3st",)),
+        ("redis://u:s3cretPw\uff0fpw@cache:6379", ("s3cretPw",)),
         ("redis://user:hunter2pass\uff03x@cache:6379", ("hunter2pass",)),  # NFKC makes it a `#`: urllib quotes the netloc
         ("redis://user:S3cretPart\u2100x@cache:6379", ("S3cretPart",)),
         ("redis://[S3cretPart]:6379", ("S3cretPart",)),
@@ -173,6 +176,7 @@ def test_a_readable_redis_url_is_accepted(monkeypatch: pytest.MonkeyPatch, url: 
     assert value is not None and value.get_secret_value() == url
 
 
+@pytest.mark.usefixtures("fresh_process")  # no other test's models: they would need the database feature
 def test_building_the_app_refuses_without_the_value(monkeypatch: pytest.MonkeyPatch) -> None:
     from bast import Bast
     from bast import settings as bast_settings
@@ -278,4 +282,28 @@ def test_a_validator_message_bast_did_not_write_is_withheld(monkeypatch: pytest.
     with pytest.raises(ConfigurationError) as info:
         AppSettings()
     assert "API_REGION: is not a valid value" in str(info.value)
+    _assert_withheld(info.value)
+
+
+def test_a_pydantic_message_that_quotes_the_input_is_withheld(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Most of pydantic's own messages state the rule alone (`Input should be a valid integer`), but a few repeat
+    part of the input: a discriminated union's tag, a UUID's bad character. Those read as a fixed rule."""
+    from pydantic import BaseModel, Field
+
+    class A(BaseModel):
+        kind: Literal["a"]
+
+    class B(BaseModel):
+        kind: Literal["b"]
+
+    class AppSettings(Settings):
+        backend: Annotated[A | B, Field(discriminator="kind")] = A(kind="a")
+        tenant: uuid.UUID | None = None
+
+    monkeypatch.setenv("BACKEND", '{"kind": "%s"}' % SECRET)
+    monkeypatch.setenv("TENANT", SECRET + "-0000")
+    with pytest.raises(ConfigurationError) as info:
+        AppSettings()
+    assert "BACKEND: is not a valid value" in str(info.value)
+    assert "TENANT: is not a valid value" in str(info.value)
     _assert_withheld(info.value)

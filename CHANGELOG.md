@@ -671,7 +671,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `ValidationError`, whose text quoted the input (a password in a URL reached stderr and the logs). Bast's own
   messages no longer quote values either, and a `.env` that is not UTF-8 is refused without its content. `REDIS_URL` is read as redis-py reads it when the settings are created,
   so a URL it cannot read is refused by name; before, redis-py's error could quote the start of the password
-  (`redis://u:pw#x@h` read as port `pw`).
+  (`redis://u:pw#x@h` read as port `pw`). A URL with an `@` after the host is refused too: write an `@` in the password, a path or
+  an option as `%40`. A message Bast did not write (a `Settings` subclass's validator, a library's error, a pydantic
+  message that repeats part of the input) reads `is not a valid value`.
 
 - **A rate limit keyed on a `Decimal` input groups equal values** (17tnw2bujnp): `RateLimit(by="input:<name>")`
   on a field that takes a `Decimal` counts by value, so `12.5`, `12.50` and `1.25E+1`, as numbers or strings,

@@ -340,7 +340,7 @@ async def test_the_setting_is_read_from_the_environment(monkeypatch: pytest.Monk
     monkeypatch.setenv("ORGANIZATION_REFUSAL", "not_found")
     assert Settings().organization_refusal == "not_found"
     monkeypatch.setenv("ORGANIZATION_REFUSAL", "hidden")
-    with pytest.raises(ValueError):
+    with pytest.raises(ConfigurationError, match="ORGANIZATION_REFUSAL"):
         Settings()
 
 

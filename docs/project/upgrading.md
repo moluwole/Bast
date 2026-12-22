@@ -91,9 +91,10 @@ variable to an empty value on purpose.
   equal to 1`. Nothing is chained to it, so a traceback or an error tracker shows no value from the environment or `.env`
   either (a value your own code passes to `Settings(...)` is still in your code's frames). Bast's own
   messages no longer quote the value (an unknown `ERROR_CODES` key or `AUTH_PROTECTIONS_OFF` name, a
-  `TRUSTED_PROXIES` entry, the numbers behind a `GRAPHQL_MAX_CONNECTIONS` refusal), and a message that Bast did
-  not write (a validator in your own `Settings` subclass, a library's error) reads `is not a valid value`, since it
-  may quote the value. Catch `ConfigurationError` (`bast.errors`) where you caught `ValidationError`, and match on
+  `TRUSTED_PROXIES` entry, the numbers behind a `GRAPHQL_MAX_CONNECTIONS` refusal). pydantic's own type and range
+  messages are still shown (`Input should be a valid integer`), but any other message (a validator in your own
+  `Settings` subclass, a library's error, a pydantic message that repeats part of the input, such as a UUID's bad
+  character or a union's tag) reads `is not a valid value`, since it may quote the value. Catch `ConfigurationError` (`bast.errors`) where you caught `ValidationError`, and match on
   the variable's name in capitals.
 - **A `.env` that is not UTF-8** is refused the same way (`.env is not valid UTF-8`), rather than with a decoding
   error that holds the whole file.

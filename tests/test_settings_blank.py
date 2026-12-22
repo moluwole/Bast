@@ -118,6 +118,7 @@ def test_env_reads_a_blank_dotenv_value_as_unset(tmp_path: Path, monkeypatch: py
     assert env("SOME_PROVIDER_KEY") is None
 
 
+@pytest.mark.usefixtures("fresh_process")  # no other test's models: they would need the database feature
 def test_an_app_builds_with_every_variable_blank(monkeypatch: pytest.MonkeyPatch) -> None:
     """Coolify passes every declared variable, set or not: an app built from them needs no settings wrapper."""
     from bast import Bast

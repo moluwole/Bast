@@ -124,5 +124,5 @@ def test_graphql_max_subscriptions_default_is_20(monkeypatch: pytest.MonkeyPatch
     assert Settings().graphql_max_subscriptions == 20
     monkeypatch.setenv("GRAPHQL_MAX_SUBSCRIPTIONS", "3")
     assert Settings().graphql_max_subscriptions == 3
-    with pytest.raises(ValueError, match="graphql_max_subscriptions"):
+    with pytest.raises(ConfigurationError, match="GRAPHQL_MAX_SUBSCRIPTIONS"):
         Settings(graphql_max_subscriptions=0)

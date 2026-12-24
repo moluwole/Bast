@@ -247,6 +247,8 @@ def build_aggregate[M: "Model"](query: "Query[M]", outputs: Mapping[str, "str | 
         raise ConfigurationError(
             "Say order_by and limit on the aggregate, not on the query: Query.aggregate(...).order_by(...).limit(...)"
         )
+    if query._offset:  # pyright: ignore[reportPrivateUsage]
+        raise ConfigurationError("An aggregate takes no offset: aggregate the whole query")
     if not outputs:
         raise ConfigurationError("aggregate() needs at least one output")
     if not any(isinstance(spec, Measure) for spec in outputs.values()):

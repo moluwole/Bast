@@ -14,6 +14,15 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **Numbered pages with a total** (`Query.page()`, `Query.offset()`, `bast.OffsetPage`, `Meta.pagination`,
+  17tnw2btzez). `page(number, size)` returns `OffsetPage(items, total_count, page, page_size, has_next_page)`: a
+  `COUNT` and a `LIMIT`/`OFFSET` select, both scoped as `get()` is (organization, policy scopes, soft delete).
+  `Meta.pagination = "offset"` makes a model's generated list take `page` and `page_size` in place of `first`
+  and `after`. It answers that body on REST and MCP, and `<Type>OffsetPage { items totalCount page pageSize
+  hasNextPage }` on GraphQL. An action can return an `OffsetPage` too. A page or size below 1 is
+  `validation_error` `must_be_positive`, and a `page_size` over `MAX_PAGE_SIZE` is refused (`above_maximum`), not
+  capped. `offset(n)` skips rows of `get()`, `first()` and `count()`. Cursor paging stays the default and is
+  unchanged. See [Numbered pages](https://bast.readthedocs.io/en/latest/models/#numbered-pages-page-and-metapagination).
 - **The audit logs keep personal data only as the app says, and have a retention** (17tnw2bvnj4).
   `Bast(audit_redaction={"phone": "mask", "name": "remove", "tax_id": "hash"})` names the keys the audit log's
   `inputs` and the change log's `changes` and `metadata` must not keep in clear, at any depth: `remove`

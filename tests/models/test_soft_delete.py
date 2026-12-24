@@ -321,3 +321,14 @@ async def test_a_scope_returning_with_deleted_does_not_widen_the_filter(
         assert _names(await product.query().get()) == ["kept"]
         assert await product.query().count() == 1
         assert await product.find(gone) is None
+
+
+async def test_deleted_rows_are_neither_on_an_offset_page_nor_in_its_total(models: dict[str, Any], database: Database) -> None:
+    product = models["product"]
+    _, gone, _ = await _products(models, "kept", "gone", "also kept")
+    await _mark_deleted(product, gone)
+    async with context(actor=SYSTEM, org=None):
+        page = await product.query().page(number=1, size=10)
+        assert (_names(page.items), page.total_count) == (["also kept", "kept"], 2)
+        assert (await product.query().with_deleted().page()).total_count == 3
+        assert _names(await product.query().offset(1).get()) == ["also kept"]

@@ -822,7 +822,8 @@ What the generated endpoints give you without extra code:
   and not JSON: `GET /api/notebooks?name=Work`.
 - **Pagination.** A list returns `{"items": [...], "next_cursor": ...}`. Pass `?first=10` for the
   page size (default 25, at most 100), and `?after=<next_cursor>` for the next page. `next_cursor`
-  is `null` on the last page.
+  is `null` on the last page. A model with `Meta.pagination = "offset"` pages by number instead:
+  `?page=2&page_size=25` returns the page with its total ([numbered pages](#numbered-pages-page-and-metapagination)).
 - **Partial updates.** `PATCH` changes only the fields you send.
 - **Only the operations you list.** `POST /api/notes` answers `405 method_not_allowed`, because
   `create` is not in `Note`'s `expose`.
@@ -1106,6 +1107,8 @@ pinned = await Note.where(pinned=True).order_by("-updated_at").limit(5).get()   
 first = await Note.where(title__contains="plan").first()                         # a Note or None
 count = await Note.where(notebook_id=1).count()
 page = await Note.query().paginate(first=25, after=None)                         # page.items, page.next_cursor
+numbered = await Note.query().page(number=2, size=25)                            # items, total_count, has_next_page
+skipped = await Note.query().order_by("title").offset(50).limit(25).get()          # rows 51 to 75
 
 note = Note(notebook_id=1, title="Groceries", body="tea, milk")
 await note.save()        # INSERT; note.id, created_at and updated_at are now set
@@ -1152,6 +1155,65 @@ is a `ConfigurationError`.
 The OR stays inside the query's scope. The organization filter and the actor's [scopes](policies.md#scopes)
 still wrap it, so `Q(a) | Q(b)` never returns a row of another organization or one a scope hides. `count()`,
 `paginate()` and `aggregate()` take a `Q` too.
+
+### Numbered pages: `page()` and `Meta.pagination`
+
+Bast has two ways to page a list. **Cursor pages** (`paginate(first, after)`, the default for a generated list)
+continue from the last row a client saw. **Numbered pages** (`page(number, size)`) jump to page *n* and say how many
+rows there are in all, for screens that show "page 3 of 12".
+
+<!-- skip: next "inside an action: needs a built app and the notes database" -->
+```python
+page = await Note.where(pinned=False).order_by("-updated_at").page(number=2, size=25)
+page.items          # rows 26 to 50, in the query's order (id last, so pages are stable)
+page.total_count    # every matching row, not just this page's
+page.page, page.page_size, page.has_next_page
+```
+
+`page()` returns a `bast.OffsetPage`. `number` starts at 1 and `size` defaults to `DEFAULT_PAGE_SIZE` (25, or `MAX_PAGE_SIZE` if that is lower).
+A `number` or `size` below 1 is `InvalidInput` (`must_be_positive`, under `page` or `page_size`), and so is a
+`size` over `MAX_PAGE_SIZE` (100, `above_maximum`). The size is refused rather than capped, because a client works
+out its page numbers from the size it asked for. A page after the last one is not an error: it has no items and
+the real `total_count`. A `limit` or `offset` already on the query is ignored, as `paginate()` ignores `limit`.
+
+The total and the page are both scoped the way `get()` is. The organization filter, the actor's
+[scopes](policies.md#scopes) and the soft-delete filter apply to the count as well as to the rows, so a total never
+counts a row the caller could not read. `offset(n)` on its own skips `n` rows of `get()`, `first()` and
+`count()`; `update()` and `aggregate()` refuse a query with an offset. Unlike `page()`, it does not stop at the
+last row: an offset a client chooses can make the database read up to that many rows, so take the position from
+a client through `page()`, or bound it yourself.
+
+To have a model's generated `list` page by number, set `Meta.pagination`:
+
+<!-- skip: next "declares a model: shown, not run" -->
+```python
+class Note(Model):
+    title: str
+
+    class Meta:
+        expose = ["list", "get"]
+        pagination = "offset"     # "cursor" (the default) or "offset"
+```
+
+The list then takes `page` and `page_size` in place of `first` and `after`, next to its filters, and answers the
+same body on every door:
+
+```json
+{"items": [...], "total_count": 60, "page": 2, "page_size": 25, "has_next_page": true}
+```
+
+REST takes `GET /api/notes?page=2&page_size=25`, an MCP tool `{"page": 2, "page_size": 25}`, and GraphQL
+`notes(page: 2, pageSize: 25) { items { id } totalCount page pageSize hasNextPage }`, typed `NoteOffsetPage`.
+`totalCount` is a GraphQL `Int`, so on GraphQL a numbered list needs fewer than 2,147,483,648 matching rows.
+A model has one mode, never both. A field named `page` or `page_size` on an offset model is a
+`ConfigurationError`, as `first` and `after` are on a cursor model. An action of your own can return an
+`OffsetPage[Note]` too, and every door shows it the same way.
+
+**Which to choose.** A numbered page costs more the deeper it is: the database reads and discards every row before
+the offset, and the count reads every matching row. Rows added or removed while someone pages shift the pages,
+so a row can be shown twice or missed. A cursor page has neither cost nor shift. Use numbered pages for bounded
+lists that people browse by page, such as an admin table or a members list. Use cursors for large or
+fast-changing lists, feeds, infinite scroll and exports. See [performance](architecture/performance.md#paging).
 
 ### Updating many rows at once: `update()`
 

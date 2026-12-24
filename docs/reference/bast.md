@@ -92,9 +92,9 @@ Import these from `bast`. They are always available; models and queries need the
 
 `Job`, `Schedule` and the schedule helpers (`daily`, `weekly`, `hourly`, `monthly`, `every_minutes`) are on the [Jobs](jobs.md) page.
 
-## Numeric API types (`bast.types`)
+## API types (`bast.types`)
 
-`bast.types` names how a number is shown on the API. Its column never changes. [Numbers](../models.md#numbers-bigint-int32-and-asstring)
+`bast.types` names how a number or an identifier is shown on the API. Its column never changes. [Numbers](../models.md#numbers-bigint-int32-and-asstring)
 on the models page shows them in use, and [Numbers on each door](../architecture/doors.md#numbers-on-each-door)
 what each door sends and takes.
 
@@ -104,6 +104,9 @@ what each door sends and takes.
   is refused ("A BigInt fits 64 bits, as a signed integer") on its length, before it is read. Its JSON Schema
   is `{"type": "string", "format": "int64", "pattern": "^-?[0-9]+$"}`, and on GraphQL it is the `BigInt`
   scalar.
+- **`Id`** (also `bast.Id`): `Annotated[str, ...]`, a Python `str` that GraphQL shows as `ID`. Every other door
+  treats it as a `str`, in what it takes, refuses, sends and describes, and it adds no check. See
+  [Identifiers](../models.md#identifiers-id).
 - **`Int32`**: a marker, `Annotated[int, Int32]`. The value stays a GraphQL `Int` and a JSON number; the
   marker records that the field fits 32 bits, so the start-up warning about plain `int` fields leaves it out,
   and Pydantic refuses a value outside 32 bits on the way in (`INT32_RULE`, repeating no value): sent through
@@ -116,7 +119,7 @@ what each door sends and takes.
   or result alike.
 
 The names `Int32` and `AsString` are provisional and may change before 2.0.0. An annotation carries at most one
-of the three: `api_marker` raises `ConfigurationError` for two.
+of the four: `api_marker` raises `ConfigurationError` for two.
 
 ::: bast.types.parse_bigint
 

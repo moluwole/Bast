@@ -14,6 +14,11 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **A string that is GraphQL `ID`: `bast.Id`** (17tnw2bvrcq). An action parameter, a result, a field of an input or
+  result class, or a model field typed `Id` (also `Id | None` and `list[Id]`) is `ID` on GraphQL instead of `String`.
+  It is a `str` in Python, and REST, MCP and the WebSocket treat it as one; a model's column is a `str`'s, so there is
+  no migration. GraphQL's `ID` takes an integer and passes it on as text, where the other doors refuse a number. No
+  existing schema changes. See [Identifiers](https://bast.readthedocs.io/en/latest/models/#identifiers-id).
 - **Numbered pages with a total** (`Query.page()`, `Query.offset()`, `bast.OffsetPage`, `Meta.pagination`,
   17tnw2btzez). `page(number, size)` returns `OffsetPage(items, total_count, page, page_size, has_next_page)`: a
   `COUNT` and a `LIMIT`/`OFFSET` select, both scoped as `get()` is (organization, policy scopes, soft delete).

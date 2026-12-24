@@ -155,9 +155,10 @@ async def test_what_is_no_string_is_refused_as_for_a_str(client: TestClient, via
 
 
 @pytest.mark.parametrize("via", ALL_DOORS)
-async def test_an_integer_is_text_on_graphql_only(client: TestClient, via: Via) -> None:
+@pytest.mark.parametrize("sent", [918273, 918273.0])
+async def test_an_integer_is_text_on_graphql_only(client: TestClient, via: Via, sent: float) -> None:
     """GraphQL's `ID` takes an integer by its specification; no other door turns a number into a string."""
-    result = await client.call("echo_id", {"member_id": 918273}, via=via)
+    result = await client.call("echo_id", {"member_id": sent}, via=via)
     if via == "graphql":
         assert result.ok() == "918273"
         assert (await client.graphql("mutation { echoId(memberId: 5) }"))["data"] == {"echoId": "5"}

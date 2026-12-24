@@ -1283,6 +1283,121 @@ These are refused outright with `ConfigurationError`, because one statement can'
 Records already loaded in the context read the new values after the update. Changes you made to records but
 have not saved yet are written before it. There is no bulk delete: load the rows and delete each one.
 
+### Locking rows: `for_update()`
+
+Two actions that read a row and then write it can race: both read the old value, and the last write wins. To
+make them take turns, lock the rows as you read them. `for_update()` is a query step like `where`: `get()`,
+`first()`, `first_or_fail()` and `paginate()` then read the rows with a row lock, held until the action's
+transaction ends. A second action that locks the same rows waits for the first to commit, and then reads what it
+wrote.
+
+<!-- skip: next "inside an action: needs a built app and the notes database" -->
+```python
+note = await Note.where(id=note_id).for_update().first_or_fail()
+note.body += "\n- tea"
+await note.save()   # no other action changed the body in between: it waited for this one
+```
+
+The locked read is scoped like any query: the organization filter, the actor's [scopes](policies.md#scopes) and
+the soft-delete filter apply, so a lock never reaches a row the query could not read. A row of another
+organization is not found, and not locked. Records the context already holds are refreshed from the locked read:
+the rows it returns are current. Other reads in the same transaction may not be, on MySQL and MariaDB (below).
+
+`for_update()` takes three options:
+
+| Option | Means |
+|---|---|
+| `key_share=True` | A lock that, on PostgreSQL and SQL Server, still lets other transactions insert rows that reference the locked one (PostgreSQL's `FOR NO KEY UPDATE`). On MySQL, MariaDB and SQLite it is the full lock: another transaction's insert of a child row waits for it. Your own transaction's inserts never wait for its own lock |
+| `nowait=True` | Don't wait: a row another transaction has locked makes the read fail at once with `Busy` (`503`, `Retry-After`) |
+| `skip_locked=True` | Leave out the rows other transactions have locked, and lock the rest: for work queues, where any free row will do |
+
+`nowait` and `skip_locked` can't be combined. A later `for_update()` on the same query replaces an earlier one.
+
+#### On each database
+
+| | Lock | `key_share` | `nowait` | `skip_locked` |
+|---|---|---|---|---|
+| PostgreSQL | `FOR UPDATE` | `FOR NO KEY UPDATE`: others may add child rows | `NOWAIT` | `SKIP LOCKED` |
+| MySQL, MariaDB | `FOR UPDATE` | the same lock as `FOR UPDATE`: others' child rows wait | `NOWAIT` | `SKIP LOCKED` |
+| SQL Server | `WITH (UPDLOCK, ROWLOCK)` | the same lock: others may add child rows | `NOWAIT` hint | `READPAST` hint |
+| SQLite | the database's write lock, taken first | the same lock: every other write waits | no wait for the write lock | waits for the write lock, then reads every row |
+
+- **SQLite has no row locks.** It has one write lock for the whole database. A locked read first takes it, so
+  every other locked read, and every write, waits for this transaction to end: lockers take turns as they do
+  elsewhere, one database-wide turn at a time. A wait longer than the busy timeout (`DATABASE_LOCK_TIMEOUT`) is
+  `Busy`.
+- **MySQL and MariaDB lock what they scan.** At their default isolation (`REPEATABLE READ`) a locking read locks
+  every index record it reads to find the rows, and the gaps between them. Without an index that narrows the
+  read to the organization and the filtered columns, a lock can block rows of another organization. It never
+  returns them. Give the columns you lock by an index.
+- **On MySQL and MariaDB, read what you decide on with a lock.** They run at `REPEATABLE READ`: every plain read
+  of a transaction sees the database as it was at the transaction's first read, which in an action may come before
+  the lock (a REST request reads its caller first). A locked read always sees the latest committed rows; a plain
+  read or `count()` after the lock may miss rows another action committed while this one waited. Ticket
+  17tnw2bw0fy considers running them at `READ COMMITTED`, as PostgreSQL and SQL Server do.
+- A lock wait is bounded by `DATABASE_LOCK_TIMEOUT` everywhere, and answered as `Busy` past it. Unset, PostgreSQL
+  and SQL Server wait forever; see [lock waits](features/database.md).
+
+#### Lock in a fixed order
+
+Two actions that lock the same rows in different orders can each hold one and wait for the other: a deadlock,
+which the database ends by failing one of them. Lock in one order everywhere: the parent row first, then its
+children, and several rows of one table in id order (`order_by("id")`).
+
+A common case is a limit per organization: lock the organization's row first, then read its rows with a lock and
+add one. Two actions that each add a row then take turns, and the second sees the first's row on every database:
+
+<!-- skip: next "inside an action: needs a built app and the notes database" -->
+```python
+from bast import Action, Context, InvalidInput
+from bast.organizations import Organization
+
+NOTEBOOK_LIMIT = 50
+
+
+class CreateNotebook(Action):
+    """Add a notebook, up to the organization's limit."""
+
+    policy = "notebooks.create"
+
+    async def handle(self, ctx: Context, name: str) -> Notebook:
+        await Organization.where(id=ctx.organization_id).for_update(key_share=True).first_or_fail()
+        notebooks = await Notebook.query().order_by("id").limit(NOTEBOOK_LIMIT).for_update().get()
+        if len(notebooks) >= NOTEBOOK_LIMIT:
+            raise InvalidInput("This organization has reached its notebook limit")
+        notebook = Notebook(name=name)
+        await notebook.save()
+        return notebook
+```
+
+`Organization` is a global model, so its query has no organization filter: lock it by the context's
+`organization_id`, never by an id from the request. On PostgreSQL and SQL Server, `key_share=True` lets other
+transactions that only add rows referencing the organization (and do not lock it) go ahead meanwhile; on MySQL,
+MariaDB and SQLite they wait for the lock as well.
+
+The notebooks are read with a lock rather than counted with `count()`: on MySQL and MariaDB a plain count after
+the lock can miss the notebook the other action just added. `limit(NOTEBOOK_LIMIT)` bounds what the check reads.
+
+On MySQL and MariaDB, that locked read also locks the gap where new notebooks would go. Two organizations that
+check and add at the same moment, typically when neither has a notebook yet, can then deadlock: the database fails
+one of them (error 1213), which today answers `500`, with nothing written. A client that retries normally
+succeeds. Ticket 17tnw2bw0h8 makes a deadlock a retryable `Busy` (`503`), and 17tnw2bw0fy considers running these
+databases at `READ COMMITTED`, which takes no such gap locks.
+
+A locked query takes `offset()`: `get()` and `first()` skip the rows as an unlocked query does and lock the rows
+they return. The database may lock the rows skipped too (PostgreSQL does), so keep a locked offset small.
+
+#### What a lock refuses
+
+These are refused with `ConfigurationError`:
+
+| Refused | Why |
+|---|---|
+| A locked query in a read-only context (an action with `mutates = False`) | A lock is a write, on every database |
+| `count()`, `aggregate()`, `page()` or `update()` of a locked query | They lock nothing you could hold (`page()`'s total is a `COUNT`): lock with `get()` or `first()`, with `offset()` and `limit()` for a numbered page |
+| `nowait=True` with `skip_locked=True` | Choose one |
+| A global model whose rows belong to an organization (`Membership`, `Invitation`, a model of yours with a belongs-to `Organization`), when the query doesn't filter that column with `=` or `__in` | Such a model gets no organization filter, so the lock would reach every organization's rows. Filter the column, which the error names, as for [`update()`](#updating-many-rows-at-once-update): `Membership.where(organization_id=ctx.organization_id, user_id=uid).for_update()` |
+
 ### The context rule
 
 Every query and save runs **inside a context**, which records who is acting and in which

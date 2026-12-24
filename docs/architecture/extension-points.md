@@ -101,7 +101,9 @@ middleware ([CSRF](../how-to/csrf.md#where-it-runs)).
 
 `bast.database.dialect` has four helpers for your own queries, marked public in the module's
 docstring: `dialect_name`, `nulls_last`, `like_contains` and `for_update`. They exist so a query you
-write by hand works on every supported database. They are not in the API reference, and the rest of that
+write by hand works on every supported database. To lock a model's rows, use the model query's
+[`for_update()`](../models.md#locking-rows-for_update) instead: it keeps the organization filter and the actor's
+scopes, and on SQLite takes the database's write lock. They are not in the API reference, and the rest of that
 module is internal. Databases other than SQLite, PostgreSQL, MySQL, MariaDB and SQL Server (Oracle,
 CockroachDB, other SQLAlchemy async dialects) are **best-effort**: Bast builds the engine from your URL,
 but its own tests do not cover them.

@@ -394,6 +394,11 @@ class Settings(BaseSettings):
     organization answers the same); `not_found`, 404 "Organization not found" for an unknown organization, a
     non-member and an API key of another organization alike (the code is `organization_not_found`). An
     organization named by an action argument (`Action.organization_argument`) is always refused so."""
+    organization_owners: Literal["one", "many"] = "many"
+    """How many owners an organization may have (`ORGANIZATION_OWNERS`, read with the `organizations` feature):
+    `many`, the default, any number (an owner may invite or grant `owner`); `one`, at most one, which the database
+    itself keeps with a unique index on memberships (`uq_memberships_one_owner`, written by `panther migration:create`)
+    and Bast's actions refuse first (`owner_taken`). It shapes the schema: change it, then make a migration."""
     error_codes: Annotated[dict[str, str], AfterValidator(_error_codes)] = Field(default_factory=dict)
     """The code each door shows for a Bast error (`ERROR_CODES`, a JSON object): `{"forbidden": "FORBIDDEN"}`
     answers `FORBIDDEN` wherever Bast would answer `forbidden`. Keys are Bast's own codes

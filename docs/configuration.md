@@ -222,6 +222,7 @@ and `SPACES_PATH_STYLE` are not in it). The tables below explain them all.
 | `INVITATION_RESEND_COOLDOWN` | `60` | Seconds after a delivery before an invitation can be resent |
 | `INVITATION_RECEIPT_TIMEOUT` | unset | Seconds after a delivery before a missing mail receipt lists the invitation as `failed` (`stale`); unset, `MAIL_JOB_MAX_AGE` plus 600 with `jobs`, 3600 without |
 | `ORGANIZATION_HEADER` | `X-Organization` | The request header that names the organization (`organizations` feature) |
+| `ORGANIZATION_OWNERS` | `many` | How many owners an organization may have: `many` (the default), any number; `one`, at most one, kept by a unique index on memberships. It shapes the schema: make a migration after changing it. See [One owner per organization](features/organizations.md#one-owner-per-organization) |
 | `ORGANIZATION_REFUSAL` | `forbidden` | How the header refuses an organization that is not the caller's: `forbidden` (the default) keeps 403 "You are not a member of this organization"; `not_found` answers 404 `organization_not_found`, "Organization not found". An organization argument always answers 404 |
 | `ERROR_CODES` | `{}` | The code clients see for each of Bast's own error codes, as a JSON object: `{"validation_error":"BAD_USER_INPUT"}`. See [Errors](reference/errors.md#renaming-basts-codes-error_codes) |
 | `DEFAULT_PAGE_SIZE` | `25` | Items per page when a list call does not say |

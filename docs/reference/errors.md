@@ -565,6 +565,7 @@ clients branch on them.
 | `last_owner` | The organization's last owner cannot be removed. |
 | `cannot_remove_self` | You cannot remove yourself. |
 | `owner_not_suspendable` | An owner cannot be suspended. |
+| `owner_taken` | The organization already has an owner (`ORGANIZATION_OWNERS=one`). |
 | `cannot_suspend_self` | You cannot suspend yourself. |
 | `not_orderable` | The field cannot be ordered by. |
 | `unknown_field` | The model has no field of this name. |

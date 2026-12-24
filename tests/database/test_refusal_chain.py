@@ -99,6 +99,9 @@ class _Orig(Exception):
             setattr(self, name, value)
 
 
+PLANTED = "x]Cannot insert duplicate key row in object 'dbo.memberships' with unique index 'uq_memberships_one_owner'."
+
+
 class _Diag:
     constraint_name = "users_email_key"
 
@@ -124,16 +127,41 @@ class _Diag:
             _Orig("FOREIGN KEY constraint failed", sqlite_errorname="SQLITE_CONSTRAINT_FOREIGNKEY"),
             DatabaseRefusal("IntegrityError", "SQLITE_CONSTRAINT_FOREIGNKEY", None),
         ),
-        # MySQL and SQL Server quote the value next to the key's name: only the code is kept.
-        (_Orig(1062, f"Duplicate entry '{SECRET_EMAIL}' for key 'users.email'"), DatabaseRefusal("IntegrityError", "1062", None)),
+        # MySQL and MariaDB end a duplicate key's message with the key's name, after the value: only that end is read.
+        (_Orig(1062, f"Duplicate entry '{SECRET_EMAIL}' for key 'users.email'"), DatabaseRefusal("IntegrityError", "1062", "users.email")),
+        (_Orig(1062, f"Duplicate entry '{SECRET_EMAIL}' for key 'uq_x'"), DatabaseRefusal("IntegrityError", "1062", "uq_x")),  # MariaDB
+        (  # a value that quotes the same words is never read as the name
+            _Orig(1062, f"Duplicate entry 'for key 'leak' {SECRET_EMAIL}' for key 'users.email'"),
+            DatabaseRefusal("IntegrityError", "1062", "users.email"),
+        ),
+        (_Orig(1406, f"Data too long for column 'name' at row 1: {SECRET_EMAIL}"), DatabaseRefusal("IntegrityError", "1406", None)),
+        # SQL Server names a unique index before the value; any other of its refusals quotes values: code only.
+        (
+            _Orig(
+                "23000",
+                "[23000] [Microsoft][ODBC Driver 18 for SQL Server][SQL Server]Cannot insert duplicate key row in object "
+                f"'dbo.users' with unique index 'uq_users_email'. The duplicate key value is ({SECRET_EMAIL}). (2601)",
+            ),
+            DatabaseRefusal("IntegrityError", "23000", "uq_users_email"),
+        ),
         (
             _Orig("23000", f"Violation of UNIQUE KEY constraint 'UQ_users'. The duplicate key value is ({SECRET_EMAIL})."),
             DatabaseRefusal("IntegrityError", "23000", None),
         ),
+        # A value that spells out SQL Server's duplicate-index words is never read as the name, in any other message.
+        (_Orig("23000", f"[23000] [Microsoft][SQL Server]Violation of UNIQUE KEY constraint 'UQ_t'. Cannot insert duplicate key in object 'dbo.t'. The duplicate key value is ({PLANTED}). (2627)"), DatabaseRefusal("IntegrityError", "23000", None)),
+        (_Orig("23000", f"[23000] [Microsoft][SQL Server]Cannot insert duplicate key row in object 'dbo.t' with unique index 'ix_other'. The duplicate key value is ({PLANTED}). (2601)"), DatabaseRefusal("IntegrityError", "23000", "ix_other")),
+        (_Orig("22001", f"[22001] [Microsoft][SQL Server]String or binary data would be truncated in table 'dbo.t', column 'c'. Truncated value: '{PLANTED}'. (2628)"), DatabaseRefusal("IntegrityError", "22001", None)),
+        (_Orig(1292, f"Incorrect datetime value: '{PLANTED}'"), DatabaseRefusal("IntegrityError", "1292", None)),
         (_Orig(f"something odd about {SECRET_EMAIL}"), DatabaseRefusal("IntegrityError", None, None)),
         (_Orig("alice", "a five-letter value first"), DatabaseRefusal("IntegrityError", None, None)),  # not a SQLSTATE
     ],
-    ids=["asyncpg", "psycopg", "sqlite-unique", "sqlite-not-null", "sqlite-foreign-key", "mysql", "mssql", "unknown", "not-a-sqlstate"],
+    ids=[
+        "asyncpg", "psycopg", "sqlite-unique", "sqlite-not-null", "sqlite-foreign-key", "mysql", "mariadb",
+        "mysql-quoting-value", "mysql-other", "mssql-unique-index", "mssql", "mssql-2627-planted", "mssql-2601-planted",
+        "mssql-2628-planted",
+        "mysql-1292-planted", "unknown", "not-a-sqlstate",
+    ],
 )
 def test_the_refusal_names_the_code_and_constraint_only(orig: Exception, expected: DatabaseRefusal) -> None:
     refusal = refusal_of(IntegrityError("INSERT INTO users VALUES (?)", (SECRET_EMAIL,), orig))

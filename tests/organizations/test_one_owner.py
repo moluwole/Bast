@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from pydantic import ValidationError
 from sqlalchemy import Index as SAIndex
 from sqlalchemy.dialects import mssql, mysql, postgresql, sqlite
 from sqlalchemy.schema import CreateIndex, DropIndex
@@ -19,7 +18,7 @@ from bast._context import context, system
 from bast.auth.models import User
 from bast.database import Database
 from bast.database import engine as bast_db
-from bast.errors import InvalidInput
+from bast.errors import ConfigurationError, InvalidInput
 from bast.hooks import get_hooks, install
 from bast.modules import install_modules
 from bast.models import registry
@@ -37,7 +36,7 @@ def _membership_index_names() -> set[str]:
 def test_the_setting_defaults_to_many_and_takes_only_one_or_many() -> None:
     assert bast_settings.Settings().organization_owners == "many"
     assert bast_settings.Settings(organization_owners="one").organization_owners == "one"
-    with pytest.raises(ValidationError):
+    with pytest.raises(ConfigurationError, match="ORGANIZATION_OWNERS: Input should be 'one' or 'many'"):
         bast_settings.Settings(organization_owners="two")  # pyright: ignore[reportArgumentType]
 
 
@@ -55,8 +54,6 @@ def test_configuring_one_owner_adds_the_index_and_many_takes_it_away() -> None:
 
 
 def test_the_registry_refuses_an_unknown_owners_mode() -> None:
-    from bast.errors import ConfigurationError
-
     with pytest.raises(ConfigurationError, match="organization_owners"):
         registry.configure(features=frozenset({"database", "auth", "organizations"}), organization_owners="two")
 

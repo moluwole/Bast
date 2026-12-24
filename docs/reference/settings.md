@@ -105,6 +105,7 @@ nothing is written. See [`worker`](../cli/commands.md#worker) and
 | `INVITATION_MAILS_PER_ORGANIZATION_PER_DAY` | integer, at least 0 | `0` | `organizations` | Invitation mails one organization may send in a rolling 24 hours; 0 for none. Needs `rate_limits` (start-up refused without it) |
 | `INVITATION_RESEND_COOLDOWN` | integer (seconds), at least 0 | `60` | `organizations` | Seconds after a delivery before the invitation can be resent; sooner is a `503` with `Retry-After` |
 | `INVITATION_RECEIPT_TIMEOUT` | integer (seconds), at least 60 | unset | `organizations` | Seconds after a delivery before an invitation whose mail receipt has not come back lists as `failed` (`stale`). Unset: `MAIL_JOB_MAX_AGE` plus 600 with `jobs`, 3600 without |
+| `ORGANIZATION_OWNERS` | `one` or `many` | `many` | `organizations` | How many owners an organization may have: `many`, any number; `one`, at most one, kept by a unique index on memberships and refused as `owner_taken`. It shapes the schema: make a migration after changing it ([one owner per organization](../features/organizations.md#one-owner-per-organization)) |
 | `ORGANIZATION_HEADER` | text | `X-Organization` | `organizations` (and every app) | The request header that names the organization. On an app without `organizations`, sending it is a `422` |
 
 ## API

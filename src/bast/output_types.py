@@ -17,7 +17,7 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Annotated, Any, Final, Literal, cast
 
-from bast._lazy import is_model_class, page_class
+from bast._lazy import is_model_class, offset_page_class, page_class
 from bast.errors import ConfigurationError
 
 _GRAPHQL_NAME: Final = re.compile(r"[_A-Za-z][_0-9A-Za-z]*")
@@ -57,7 +57,7 @@ def is_typeddict(tp: Any) -> bool:
 
 def is_object_output(tp: Any) -> bool:
     """Whether `tp` is an object output class: a Pydantic model that is not a Bast model nor a
-    `RootModel`, a dataclass (not a `Page`, which every door shows as a page), or a TypedDict. A class
+    `RootModel`, a dataclass (not a `Page` nor an `OffsetPage`, which every door shows as a page), or a TypedDict. A class
     only, never an instance or a generic alias."""
     if not isinstance(tp, type):
         return False
@@ -71,8 +71,11 @@ def is_object_output(tp: Any) -> bool:
 
 
 def _is_page(tp: Any) -> bool:
-    page = page_class()
-    return page is not None and (tp is page or typing.get_origin(tp) is page)
+    """Whether `tp` is a `Page` or an `OffsetPage` (bare or of a model): each door shows it as a page."""
+    for page in (page_class(), offset_page_class()):
+        if page is not None and (tp is page or typing.get_origin(tp) is page):
+            return True
+    return False
 
 
 def contains_object_output(tp: Any) -> bool:

@@ -33,7 +33,7 @@ from bast.models.base import Model
 from bast.models.fields import FieldSpec, is_filterable
 from bast.models.schema import input_type, is_input
 from bast.models.ids import resolve_filters, resolve_references
-from bast.models.query import Page
+from bast.models.query import OffsetPage, Page, page_bounds
 
 _ORDER: tuple[CrudOp, ...] = ("list", "get", "create", "update", "delete")
 
@@ -151,7 +151,23 @@ def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[...,
     returns: Any = None
     handle: Callable[..., Awaitable[Any]]
 
-    if op == "list":
+    if op == "list" and model.__bast__.pagination == "offset":
+        params = [_param("page", int | None, None), _param("page_size", int | None, None)]
+        params += [_param(spec.name, _filter_type(model, spec), None) for spec in _filter_fields(model)]
+        returns = OffsetPage[model]
+
+        async def offset_list_handle(self: Action, ctx: Context, **kwargs: Any) -> Any:
+            number = kwargs.pop("page")
+            size = kwargs.pop("page_size")
+            number = 1 if number is None else number
+            exact = await resolve_filters(model, {key: value for key, value in kwargs.items() if value is not None})
+            if exact is None:  # a belongs-to filter names no record this caller can see: no rows, same checks
+                number, size = page_bounds(number, size)
+                return OffsetPage[Any](items=[], total_count=0, page=number, page_size=size, has_next_page=False)
+            return await model.where(**exact).page(number=number, size=size)
+
+        handle = offset_list_handle
+    elif op == "list":
         filters = _filter_fields(model)
         params = [_param("first", int | None, None), _param("after", str | None, None)]
         params += [_param(spec.name, _filter_type(model, spec), None) for spec in filters]
@@ -221,7 +237,8 @@ def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[...,
 
     clash = {p.name for p in params} & {"self", "ctx"}
     if op == "list":
-        clash |= {spec.name for spec in fields} & {"first", "after"}
+        reserved = {"page", "page_size"} if model.__bast__.pagination == "offset" else {"first", "after"}
+        clash |= {spec.name for spec in fields} & reserved
     if clash:
         raise ConfigurationError(f"{model.__name__}: field(s) {', '.join(sorted(clash))} clash with reserved CRUD parameter names")
     handle.__signature__ = inspect.Signature(base + params, return_annotation=returns)  # pyright: ignore[reportFunctionMemberAccess]

@@ -41,6 +41,7 @@ from bast.auth.email_policy import check_async_rules
 from bast.auth.password_policy import check_new_password
 from bast.auth.tokens import hash_token, new_opaque_token
 from bast.database.dialect import for_update
+from bast.database.refusal import name_refusal
 from bast.errors import Busy, ConfigurationError, FieldError, InvalidInput, NotFound, PolicyDenied
 from bast.hooks import get_hooks
 from bast.policies import register_builtin as register_policy
@@ -58,7 +59,16 @@ from bast.organizations.delivery import (
     lifetime,
     served_invite_member,
 )
-from bast.organizations.models import DeliveryStatus, Invitation, Membership, MembershipStatus, Organization
+from bast.organizations.models import (
+    ONE_OWNER_INDEX,
+    DeliveryStatus,
+    Invitation,
+    Membership,
+    MembershipStatus,
+    Organization,
+    check_owner_free,
+    owner_taken_answer,
+)
 from bast.settings import get_settings
 
 INVITATION_TTL: Final = timedelta(days=7)
@@ -136,6 +146,8 @@ class InviteMember(Action):
     async def handle(self, ctx: Context, email: Email, role: Role) -> dict[str, Any]:
         organization_id = require_organization(ctx)
         check_grantable(ctx, role)
+        if role == "owner":  # with ORGANIZATION_OWNERS=one, such an invitation could never be accepted
+            await check_owner_free(organization_id)
         # The address policy's async rules (none by default) before the lock: an app's lookup never holds it.
         await check_async_rules(email)
         # The hooks run only for an app's override (`override=True`); the built-in itself runs none.
@@ -351,7 +363,7 @@ async def add_member(user_id: int, organization_id: int, role: str) -> tuple[Mem
       re-add does).
 
     It checks nothing: not the actor, not the role (any string, `owner` included), not whether the organization or
-    the user is live. The calling action authorises and validates; a membership in a soft-deleted organization, or
+    the user is live; only, with `ORGANIZATION_OWNERS=one`, that an `owner` is not a second one (`owner_taken`). The calling action authorises and validates; a membership in a soft-deleted organization, or
     of a soft-deleted user, gives no access while it stays deleted."""
     existing = await Membership.with_deleted().where(user_id=user_id, organization_id=organization_id).first()
     if existing is None:
@@ -360,10 +372,19 @@ async def add_member(user_id: int, organization_id: int, role: str) -> tuple[Mem
         return membership, True
     if not existing.is_deleted:
         return existing, False
+    if role == "owner":  # a restore does not go through `Membership.save`
+        await check_owner_free(organization_id, besides=existing.id)
     existing.role = role
     existing.status = MembershipStatus.ACTIVE
     await existing.restore()  # sets `created_at` to now (`Membership._bast_restored`)
     return existing, True
+
+
+async def _live_member(user: User, invitation: Invitation) -> bool:
+    """Whether `user` already has a live (not soft-deleted) membership in the invitation's organization."""
+    if cast("int | None", user.id) is None:  # an account this accept creates (unsaved: no id yet)
+        return False
+    return await Membership.where(user_id=user.id, organization_id=invitation.organization_id).first() is not None
 
 
 class AcceptInvitation(Action):
@@ -433,6 +454,10 @@ class AcceptInvitation(Action):
             await self.check(ctx, invitation, user, extra)
             if created:
                 await self.new_account(ctx, invitation, user, extra)
+        if invitation.role == "owner" and not await _live_member(user, invitation):
+            # One made before ORGANIZATION_OWNERS=one: refused, and it stays open. A live member keeps their
+            # membership as it is (`add_member`), so their accept can make no second owner.
+            await check_owner_free(invitation.organization_id, field="token")
         # Spent before anything else is written: a concurrent accept that lost is refused here.
         await _spend(ctx, invitation, now)
         if created:
@@ -520,6 +545,8 @@ class ResendInvitation(Action):
         invitation = await _locked_invitation(ctx, organization_id, invitation_id)
         _refuse_closed(invitation)
         check_grantable(ctx, invitation.role)
+        if invitation.role == "owner":  # with ORGANIZATION_OWNERS=one, it could not be accepted
+            await check_owner_free(organization_id)
         await _check_invitable(ctx, organization_id, invitation.email, besides=invitation.id)
         inviter = served_invite_member()()
         if override_of(type(inviter)) is not None:  # the app's own rules (a role ceiling, seats) as on a new invite
@@ -633,6 +660,13 @@ async def deliver_held(ctx: Context, invitation_id: int) -> dict[str, Any]:
     inviter = served_invite_member()()
     if await _still_held(inviter, ctx, invitation):  # released too early: it waits for the next release
         return {"delivered": False}
+    if invitation.role == "owner":  # with ORGANIZATION_OWNERS=one and an owner already, it could not be accepted
+        try:
+            await check_owner_free(organization_id)
+        except InvalidInput:
+            invitation.delivery_failure = "owner_taken"
+            await invitation.save()
+            return {"delivered": False}
     try:
         await deliver(ctx, inviter, invitation, organization)
     except DeliveryRefused as refused:  # raised by `before_delivery`, before Bast wrote anything
@@ -1240,3 +1274,12 @@ __all__ = [
     "SuspendMember",
     "release_invitations",
 ]
+
+
+# How each database names the one-owner index in its refusal (`bast.database.refusal.refusal_of`): its own name
+# (PostgreSQL, MariaDB, SQL Server), `table.name` (MySQL), the indexed column (SQLite: no other unique key is on it
+# alone). Registered here, where the data layer may be imported (`tests/architecture/test_doors.py`); the package
+# imports this module, so it is registered whenever the models are.
+name_refusal(
+    (ONE_OWNER_INDEX, f"memberships.{ONE_OWNER_INDEX}", "memberships.organization_id"), owner_taken_answer
+)

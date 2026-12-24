@@ -19,15 +19,16 @@ from weakref import WeakKeyDictionary
 from dataclasses import dataclass
 from typing import Any, Final
 
-from sqlalchemy import CheckConstraint, ColumnElement, Index, Table, event, func
+from sqlalchemy import CheckConstraint, ColumnElement, Index, MetaData, Table, event, func
 from sqlalchemy.dialects import mssql
 from sqlalchemy.engine import Connection, Dialect
 from sqlalchemy.exc import CompileError
 from sqlalchemy.ext.compiler import compiles
-from sqlalchemy.schema import CreateIndex
+from sqlalchemy.schema import CreateIndex, DropIndex
 from sqlalchemy.sql.compiler import DDLCompiler, SQLCompiler
 
 from bast.errors import ConfigurationError
+from bast.models.table_schema import Index as TableIndex
 from bast.models.table_schema import Lower, TableSchema, check_name_length, sql_text, statements
 
 _OBJECTS: Final["WeakKeyDictionary[Any, SchemaObject]"] = WeakKeyDictionary()
@@ -44,6 +45,37 @@ def schema_object(item: Any) -> "SchemaObject | None":
 def table_schema_of(table: Table) -> "tuple[str, TableSchema] | None":
     """`(model name, TableSchema)` of a table built with a model's table-level schema, or None."""
     return _TABLES.get(table)
+
+
+_SWITCHED_OFF: Final["WeakKeyDictionary[Table, tuple[tuple[Table, Index], ...]]"] = WeakKeyDictionary()
+
+
+def switched_off_indexes(table: Table) -> tuple[tuple[Table, Index], ...]:
+    """The indexes a setting leaves off `table` (`ORGANIZATION_OWNERS=many` leaves Membership's one-owner index),
+    each on a copy of the table in a metadata of its own: a migration that finds one in the database drops it with
+    Bast's statements for each database, and its downgrade creates it again (`bast.models.migrate`)."""
+    return _SWITCHED_OFF.get(table, ())
+
+
+def add_switched_off_index(
+    model: str,
+    table: Table,
+    declared: "TableIndex",
+    kept: Callable[[tuple[str, ...], str], tuple[str, ...]],
+    *,
+    tenant: bool,
+    case_form: bool,
+) -> None:
+    """Record `declared` as an index a setting leaves off `table` (`switched_off_indexes`), built as
+    `add_table_schema` would build it on the table."""
+    name = str(declared.name)
+    shadow = table.to_metadata(MetaData())
+    add_table_schema(
+        model, shadow, TableSchema(indexes=(declared,)), kept, tenant=tenant,
+        case_form=frozenset({name}) if case_form else frozenset(),
+    )
+    index = next(index for index in shadow.indexes if index.name == name)
+    _SWITCHED_OFF[table] = (*_SWITCHED_OFF.get(table, ()), (shadow, index))
 
 _DATABASE_NAMES: Final = {
     "postgresql": "PostgreSQL",
@@ -71,6 +103,11 @@ class SchemaObject:
     unique: bool = False
     partial: bool = False
     expression: bool = False
+    case_form: dict[str, str] | None = None
+    """For MySQL and MariaDB, the index's `where` by database when it is written over `CASE WHEN <where> THEN
+    <column> END` (NULL outside `where`, and NULLs repeat) instead of being refused. Only Bast's own one-owner index
+    has it (`build_table`): MySQL a functional key part, MariaDB (no functional indexes) an invisible virtual
+    column of the index's name with a unique index on it, added and dropped in one `ALTER TABLE`."""
 
 
 class PortableSQL(ColumnElement[bool]):
@@ -125,19 +162,71 @@ def _create_index_or_refuse(element: CreateIndex, compiler: DDLCompiler, **kw: A
     compiles as it always does."""
     index = element.element
     info = schema_object(index)
+    database = database_of(compiler.dialect)
+    if info is not None and info.case_form is not None and database in ("mysql", "mariadb"):
+        return _create_case_form(index, info.case_form[database], compiler)
     if info is not None:
-        reason = refusal(info, str(index.name), database_of(compiler.dialect))
+        reason = refusal(info, str(index.name), database)
         if reason is not None:
             raise CompileError(reason)
     return compiler.visit_create_index(element, **kw)  # pyright: ignore[reportUnknownMemberType]
 
 
-def add_table_schema(model: str, table: Table, schema: TableSchema, kept: Callable[[tuple[str, ...], str], tuple[str, ...]], *, tenant: bool) -> None:
+def _case_of(index: Index, where: str, compiler: DDLCompiler) -> tuple[str, str, str]:
+    """The quoted table, the quoted index name and `CASE WHEN <where> THEN <column> END` of a one-column
+    case-form index."""
+    preparer = compiler.preparer
+    assert index.table is not None  # an index Bast declared is always on its table
+    (column,) = index.columns
+    case = f"CASE WHEN {where} THEN {preparer.format_column(column)} END"
+    return preparer.format_table(index.table), preparer.quote(str(index.name)), case
+
+
+def _create_case_form(index: Index, where: str, compiler: DDLCompiler) -> str:
+    table, name, case = _case_of(index, where, compiler)
+    if not getattr(compiler.dialect, "is_mariadb", False):
+        return f"CREATE UNIQUE INDEX {name} ON {table} (({case}))"
+    (column,) = index.columns
+    kind = compiler.dialect.type_compiler_instance.process(column.type)
+    return f"ALTER TABLE {table} ADD COLUMN {name} {kind} AS ({case}) VIRTUAL INVISIBLE, ADD UNIQUE INDEX {name} ({name})"
+
+
+@compiles(CreateIndex, "mariadb")
+def _create_index_on_mariadb(element: CreateIndex, compiler: DDLCompiler, **kw: Any) -> str:
+    """A MariaDB connection's dialect is named `mariadb` (a revision's compile uses MySQL's with `is_mariadb`): the
+    case-form index gets its MariaDB form there too; any other index compiles as it always does there."""
+    info = schema_object(element.element)
+    if info is not None and info.case_form is not None:
+        return _create_case_form(element.element, info.case_form["mariadb"], compiler)
+    return compiler.visit_create_index(element, **kw)  # pyright: ignore[reportUnknownMemberType]
+
+
+@compiles(DropIndex, "mariadb")
+@compiles(DropIndex, "mysql")
+def _drop_index(element: DropIndex, compiler: DDLCompiler, **kw: Any) -> str:
+    """MariaDB: a case-form index drops its column with it, in one `ALTER TABLE`; any other drop as it always is."""
+    index = element.element
+    info = schema_object(index)
+    if info is not None and info.case_form is not None and getattr(compiler.dialect, "is_mariadb", False):
+        table, name, _ = _case_of(index, "", compiler)
+        return f"ALTER TABLE {table} DROP INDEX {name}, DROP COLUMN {name}"
+    return compiler.visit_drop_index(element, **kw)  # pyright: ignore[reportUnknownMemberType]
+
+
+def add_table_schema(
+    model: str,
+    table: Table,
+    schema: TableSchema,
+    kept: Callable[[tuple[str, ...], str], tuple[str, ...]],
+    *,
+    tenant: bool,
+    case_form: frozenset[str] = frozenset(),
+) -> None:
     """Add `schema`'s indexes and checks to `table`, and its triggers to the table's create and drop.
 
     `kept` leaves out of a column list what the app's features drop (`organization_id` without the
     `organizations` feature on a model with an optional organization); on a tenant model `organization_id`
-    is put first."""
+    is put first. The indexes named in `case_form` get MySQL's and MariaDB's CASE form (`SchemaObject.case_form`)."""
     _TABLES[table] = (model, schema)
     where = f"{model}.Meta.indexes"
     names: list[str] = []
@@ -171,7 +260,16 @@ def add_table_schema(model: str, table: Table, schema: TableSchema, kept: Callab
             options["mssql_where"] = SqlServerPresent(nullable)
         index = Index(name, *expressions, unique=declared.unique, **options)
         _OBJECTS[index] = SchemaObject(
-            where, "index", unique=declared.unique, partial=declared.where is not None, expression=bool(lowered)
+            where,
+            "index",
+            unique=declared.unique,
+            partial=declared.where is not None,
+            expression=bool(lowered),
+            case_form=(
+                {database: sql[database] for database in ("mysql", "mariadb")}
+                if name in case_form and declared.where is not None and (sql := sql_text(label, declared.where, "where"))
+                else None
+            ),
         )
     for check in schema.checks:
         name = f"ck_{table.name}_{check.name}"

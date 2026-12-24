@@ -12,7 +12,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 import pytest
-from pydantic import SecretStr, ValidationError
+from pydantic import SecretStr
 from starlette.applications import Starlette
 
 from bast import Bast, _json
@@ -22,7 +22,7 @@ from bast.audit import AuditEntry
 from bast.auth import User
 from bast.auth.tokens import issue_access_token
 from bast.database import engine as bast_db
-from bast.errors import BAST_ERROR_CODES, CredentialExpired, Unauthenticated, public_code
+from bast.errors import BAST_ERROR_CODES, ConfigurationError, CredentialExpired, Unauthenticated, public_code
 from bast.hooks import OrganizationNotFound
 from bast.jobs import run_pending
 from bast.jobs.runtime import runtime as jobs_runtime
@@ -100,15 +100,15 @@ def test_public_code_maps_a_bast_code(settings: Settings) -> None:
 
 
 def test_an_unknown_key_is_refused() -> None:
-    with pytest.raises(ValidationError) as caught:
+    with pytest.raises(ConfigurationError) as caught:
         _settings(error_codes={"forbiden": "X"})
-    assert "forbiden" in str(caught.value)
+    assert "forbiden" not in str(caught.value)  # the value is withheld
     assert "forbidden" in str(caught.value)
 
 
 @pytest.mark.parametrize("value", ["", "1ABC", "has space", "x" * 65, "a\nb"])
 def test_a_bad_value_is_refused(value: str) -> None:
-    with pytest.raises(ValidationError):
+    with pytest.raises(ConfigurationError):
         _settings(error_codes={"forbidden": value})
 
 
@@ -405,9 +405,9 @@ async def test_a_verified_user_passes_the_policy(client: TestClient, via: Via) -
 
 def test_an_app_code_cannot_be_a_key_of_the_mapping() -> None:
     """App codes are never mapped: the setting refuses one as a key (the full mapping above leaves it as it is)."""
-    with pytest.raises(ValidationError) as caught:
+    with pytest.raises(ConfigurationError) as caught:
         _settings(error_codes={"EMAIL_NOT_VERIFIED": "NOT_VERIFIED"})
-    assert "EMAIL_NOT_VERIFIED" in str(caught.value)
+    assert "ERROR_CODES" in str(caught.value) and "EMAIL_NOT_VERIFIED" not in str(caught.value)
 
 
 @pytest.mark.parametrize("via", DOORS)

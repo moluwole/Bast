@@ -129,6 +129,8 @@ def _refuse_model(query: "Query[Any]", values: dict[str, Any]) -> None:
         raise ConfigurationError("update() takes no order_by: it writes every matching row")
     if query._limit is not None:  # pyright: ignore[reportPrivateUsage]
         raise ConfigurationError("update() takes no limit: it writes every matching row")
+    if query._offset:  # pyright: ignore[reportPrivateUsage]
+        raise ConfigurationError("update() takes no offset: it writes every matching row")
 
 
 def refuse_unheld_organization(query: "Query[Any]", operation: str) -> None:

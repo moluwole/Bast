@@ -47,7 +47,7 @@ from bast._naming import pluralize, snake_case
 from bast.errors import ConfigurationError, NotFound
 from bast.models import registry
 from bast.modules import FEATURES
-from bast.models.ddl import add_table_schema
+from bast.models.ddl import add_switched_off_index, add_table_schema
 from bast.models.inheritance import (
     AbstractDeclaration,
     Entry,
@@ -96,11 +96,13 @@ if TYPE_CHECKING:
     from bast.models.query import Q, Query
 
 Operation = Literal["list", "get", "create", "update", "delete"]
+type Pagination = Literal["cursor", "offset"]
+"""How a model's generated `list` pages (`Meta.pagination`)."""
 OPERATIONS: Final[frozenset[str]] = frozenset({"list", "get", "create", "update", "delete"})
 META_OPTIONS: Final[frozenset[str]] = frozenset(
     {
         "table", "global_model", "expose", "tools", "plural", "requires", "excluded_by", "cached", "subscriptions",
-        "search", "public_id", "indexes", "checks", "triggers", "external",
+        "search", "public_id", "indexes", "checks", "triggers", "external", "pagination",
     }
 )
 
@@ -143,6 +145,9 @@ class ModelInfo:
     """`Meta.cached`: the cache of the generated `list` and `get`, by operation."""
     subscriptions: tuple[Literal["created", "updated", "deleted"], ...] = ()
     """`Meta.subscriptions`: the changes a client may subscribe to over GraphQL."""
+    pagination: "Pagination" = "cursor"
+    """`Meta.pagination`: how the generated `list` pages, by cursor (`first`, `after`: a `Page`) or by number
+    (`page`, `page_size`: an `OffsetPage` with the total)."""
     stamps: frozenset[str] = frozenset()
     """The belongs-to relations stamped with the acting user at the flush (`created_by`, `updated_by`): the names
     every class in the model's MRO lists in `__bast_stamps__` (`bast.auth.CreatedBy`, `bast.auth.UserStamps`), each
@@ -576,6 +581,7 @@ class _Meta:
     public_id: str | None = None
     table_schema: "dict[str, Any]" = dataclass_field(default_factory=lambda: {})
     """The raw `Meta.indexes`, `checks`, `triggers` and `external`, parsed once the fields are known."""
+    pagination: "Pagination" = "cursor"
 
 
 def _subscription_events(
@@ -713,10 +719,14 @@ def _parse_meta(cls: type, options: dict[str, Any]) -> _Meta:
     public_id = options.get("public_id")
     if public_id is not None and (not isinstance(public_id, str) or not public_id):
         raise ConfigurationError(f"{cls.__name__}.Meta.public_id must be a string: the name of a field")
+    pagination = options.get("pagination", "cursor")
+    if pagination not in ("cursor", "offset"):
+        raise ConfigurationError(f"{cls.__name__}.Meta.pagination must be \"cursor\" or \"offset\", got {pagination!r}")
     return _Meta(
         table, plural, global_model, expose, requires, excluded_by, tools, cached, subscriptions,
         options.get("search"), public_id,
         {key: options[key] for key in ("indexes", "checks", "triggers", "external") if key in options},
+        pagination,
     )
 
 
@@ -762,6 +772,7 @@ def _declare(cls: type[Model], *, abstract: bool = False) -> None:
         excluded_by=meta.excluded_by,
         tools=meta.tools,
         cached=meta.cached,
+        pagination=meta.pagination,
         subscriptions=meta.subscriptions,
         stamps=stamps,
         search=search,
@@ -1064,7 +1075,7 @@ def _utcnow() -> datetime:
     return datetime.now(UTC)
 
 
-def build_table(model: type[Model], metadata: MetaData) -> Table:
+def build_table(model: type[Model], metadata: MetaData, *, organization_owners: str = "many") -> Table:
     """The table of `model` as its features left it (`ModelInfo.apply_features`), in `metadata`.
 
     Foreign keys of belongs-to relations are added by `registry.configure()` once targets resolve. The model's
@@ -1074,7 +1085,10 @@ def build_table(model: type[Model], metadata: MetaData) -> Table:
     indexes in a private `_bast_indexes` one (see `_index`), and database defaults for columns in a private
     `_bast_server_defaults` one (column name to value), so a migration can add a NOT NULL column to rows. The
     app's extensions (`bast.models.extensions`) add their columns after the model's own fields, their database
-    defaults (`extension_server_defaults`), and their indexes and checks after the model's own.
+    defaults (`extension_server_defaults`), and their indexes and checks after the model's own. With
+    `organization_owners` "one", a model's private `_bast_one_owner_index` (`Membership`'s) is added too: on MySQL
+    and MariaDB, which have no partial indexes, it gets the CASE form (`bast.models.ddl`); with "many" it is kept
+    aside (`bast.models.ddl.switched_off_indexes`), so a migration drops it from a database made with "one".
     Only `organization_id`, when the `organizations` feature that its field requires is off, is left out of a set (a set left empty
     is a `ConfigurationError`); any other column the features leave out fails as an unknown column.
     On SQLite the table is AUTOINCREMENT: without it SQLite hands out a deleted row's id again, and stored
@@ -1126,7 +1140,14 @@ def build_table(model: type[Model], metadata: MetaData) -> Table:
             indexes=schema.indexes + info.extension_schema.indexes,
             checks=schema.checks + info.extension_schema.checks,
         )
-    add_table_schema(model.__name__, table, schema, kept, tenant=info.tenant)
+    case_form: frozenset[str] = frozenset()
+    one_owner: SchemaIndex | None = getattr(model, "_bast_one_owner_index", None)
+    if one_owner is not None and organization_owners == "one":
+        schema = replace(schema, indexes=(*schema.indexes, one_owner))
+        case_form = frozenset({str(one_owner.name)})
+    add_table_schema(model.__name__, table, schema, kept, tenant=info.tenant, case_form=case_form)
+    if one_owner is not None and organization_owners != "one":  # a database made with "one" may still have it
+        add_switched_off_index(model.__name__, table, one_owner, kept, tenant=info.tenant, case_form=True)
     return table
 
 

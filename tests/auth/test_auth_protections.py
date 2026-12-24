@@ -4,11 +4,12 @@ the `auth` feature refuses to start when email verification is `off`, the sign-i
 `production`, so an app that never set it is held to the check."""
 
 import logging
+import re
 from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from pydantic import SecretStr, ValidationError
+from pydantic import SecretStr
 
 from bast import Action, Bast
 from bast._context import Context
@@ -165,15 +166,17 @@ def test_auth_protections_off_reads_a_comma_list_from_the_environment(monkeypatc
 
 
 def test_an_unknown_name_in_auth_protections_off_is_refused() -> None:
-    with pytest.raises(ValidationError, match="AUTH_PROTECTIONS_OFF.*LOGIN_LOCKOUT\\b") as raised:
+    with pytest.raises(ConfigurationError, match="AUTH_PROTECTIONS_OFF") as raised:
         _settings(auth_protections_off=["LOGIN_LOCKOUT"])
     assert "EMAIL_VERIFICATION, LOGIN_LOCKOUT_ATTEMPTS, SESSION_MAX_AGE" in str(raised.value)
+    assert re.search(r"LOGIN_LOCKOUT\b", str(raised.value)) is None  # the value is withheld
 
 
 def test_a_lower_case_name_in_auth_protections_off_is_refused() -> None:
     # A name is the setting's own, exactly as the refusal prints it: no near misses.
-    with pytest.raises(ValidationError, match="session_max_age"):
+    with pytest.raises(ConfigurationError, match="AUTH_PROTECTIONS_OFF") as raised:
         _settings(auth_protections_off=["session_max_age"])
+    assert "session_max_age" not in str(raised.value)
 
 
 # --- 17tnw2bvm2x: a protection is required only while a Bast action it guards is served --------------------------

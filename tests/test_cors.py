@@ -8,7 +8,6 @@ from typing import Any
 
 import httpx
 import pytest
-from pydantic import ValidationError
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import Response
@@ -121,12 +120,12 @@ def test_json_list_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) ->
 @pytest.mark.parametrize("value", ['["https://a.example.com",', '["a", 1]', '[["a"]]', "[null]"])
 def test_bad_json_list_refused(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
     monkeypatch.setenv("CORS_ALLOWED_ORIGINS", value)
-    with pytest.raises(ValidationError):
+    with pytest.raises(ConfigurationError):
         Settings(_env_file=None)
 
 
 def test_max_age_cannot_be_negative() -> None:
-    with pytest.raises(ValidationError):
+    with pytest.raises(ConfigurationError):
         Settings(cors_max_age=-1)
 
 

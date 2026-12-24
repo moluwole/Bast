@@ -558,8 +558,8 @@ def test_odbc_connect_password_masked_when_app_is_not_loaded(monkeypatch: pytest
 def test_invalid_settings_list_only_field_names(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _restart(monkeypatch, ACCESS_TOKEN_TTL=f"not-a-number-{PASSWORD}")
     result = invoke("--app", "shopapp:app", "migration:run")
-    _assert_clean_failure(result, "access_token_ttl", code=2)
-    assert "invalid settings" in result.output
+    _assert_clean_failure(result, "ACCESS_TOKEN_TTL", code=2)
+    assert "Invalid settings (values withheld)" in result.output
 
 
 # --- panther: rollback, reset, keys, roles, alias, defaults ---------------------------------------

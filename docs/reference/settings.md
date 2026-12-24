@@ -15,7 +15,22 @@ settings in your own code, call `bast.settings.get_settings()`.
   fields. Read your own variables yourself.
 - Every setting is optional in `Settings`. Each feature checks the ones it needs when the app is built, and
   refuses to start with a message naming what is missing ([build](../architecture/build.md#feature-resolution)).
-- A value that cannot be parsed or breaks a limit below is a `ValidationError` when `Settings` is created.
+- **A blank value means the default.** A variable that is empty or only whitespace, in the environment or in
+  `.env`, gives the setting's default. So a platform that passes a declared but unset variable as an empty string
+  (Coolify, docker-compose) gets the default. A blank real variable still hides `.env`'s value, as any real
+  variable does. For a list, write `[]` to mean an empty one. Values given in code (`Settings(...)`) are kept as
+  given.
+- A value that cannot be parsed or breaks a limit below is a `ConfigurationError` when `Settings` is created. It
+  names each refused variable and the rule it broke, never the value, and has no exception chained to it, so no
+  traceback, log line or error tracker shows a value from the environment or `.env` (a `.env` that is not UTF-8
+  is refused the same way): `Invalid settings (values withheld): DEBUG: Input should
+  be a valid boolean, unable to interpret input`.
+- `REDIS_URL` is read as redis-py reads it when the settings are created (when redis is installed), so a URL it
+  cannot read is refused then, by name. A URL with an `@` after the host is refused even without redis: write an
+  `@` in the password, a path or an option value as `%40`.
+- A refusal shows Bast's own rule for each setting, or pydantic's type or range message (`Input should be a valid
+  integer`). Any other message (a validator in your own `Settings` subclass, a library's error, a pydantic message
+  that repeats part of the input) may quote the value, so it reads `is not a valid value`.
 - `SecretStr` settings hold secrets. Their value is hidden in logs and `repr`.
 - Booleans accept the usual forms (`true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`).
 - Files in `config/` (`mail.py`, `storage.py`, `schedule.py`) see the settings through `get_settings()`. A
@@ -90,14 +105,15 @@ nothing is written. See [`worker`](../cli/commands.md#worker) and
 | `INVITATION_MAILS_PER_ORGANIZATION_PER_DAY` | integer, at least 0 | `0` | `organizations` | Invitation mails one organization may send in a rolling 24 hours; 0 for none. Needs `rate_limits` (start-up refused without it) |
 | `INVITATION_RESEND_COOLDOWN` | integer (seconds), at least 0 | `60` | `organizations` | Seconds after a delivery before the invitation can be resent; sooner is a `503` with `Retry-After` |
 | `INVITATION_RECEIPT_TIMEOUT` | integer (seconds), at least 60 | unset | `organizations` | Seconds after a delivery before an invitation whose mail receipt has not come back lists as `failed` (`stale`). Unset: `MAIL_JOB_MAX_AGE` plus 600 with `jobs`, 3600 without |
+| `ORGANIZATION_OWNERS` | `one` or `many` | `many` | `organizations` | How many owners an organization may have: `many`, any number; `one`, at most one, kept by a unique index on memberships and refused as `owner_taken`. It shapes the schema: make a migration after changing it ([one owner per organization](../features/organizations.md#one-owner-per-organization)) |
 | `ORGANIZATION_HEADER` | text | `X-Organization` | `organizations` (and every app) | The request header that names the organization. On an app without `organizations`, sending it is a `422` |
 
 ## API
 
 | Variable | Type | Default | Used by | Description |
 |---|---|---|---|---|
-| `DEFAULT_PAGE_SIZE` | integer | `25` | Kernel (lists) | Page size when `first` is not given |
-| `MAX_PAGE_SIZE` | integer | `100` | Kernel (lists, GraphQL relations) | The largest page. A larger `first` is capped. A GraphQL has-many relation returns at most this many records |
+| `DEFAULT_PAGE_SIZE` | integer | `25` | Kernel (lists) | Page size when `first` (a cursor list) or `page_size` (a numbered list) is not given; for a numbered list, never more than `MAX_PAGE_SIZE` |
+| `MAX_PAGE_SIZE` | integer | `100` | Kernel (lists, GraphQL relations) | The largest page. A larger `first` is capped; a larger `page_size` (a numbered list, `Meta.pagination = "offset"`) is refused with `422 validation_error` (`above_maximum`). A GraphQL has-many relation returns at most this many records |
 | `DELETE_MODE` | `soft` or `hard` | `hard` (`DEFAULT_DELETE_MODE`) | Kernel (models with `SoftDelete`) | What `delete()` does to a `SoftDelete` model, the built-in `User`, `Organization` and `Membership` included, and so what every door's generated delete and `remove_member` do: `hard` removes it, `soft` marks the row deleted. Hard by default, so existing apps keep today's behaviour; set `DELETE_MODE=soft` to make plain deletes soft on opted-in models. A model without the mixin always hard-deletes. `soft_delete()`, `restore()` and `force_delete()` work under either. Read when `delete()` runs. See [Soft delete and stamps](../how-to/soft-delete-and-stamps.md) |
 | `ERROR_CODES` | JSON object of text to text | `{}` | every app | The code clients see for each of Bast's own error codes: `{"validation_error":"BAD_USER_INPUT"}`. Keys must be Bast's codes (see [Errors](errors.md#renaming-basts-codes-error_codes)); an unknown key stops the app at start-up. Values are 1 to 64 characters: a letter, then letters, digits and `_ . : -`. Codes of your own are never mapped. Statuses, messages and audit entries do not change. In the environment, give it as JSON: `ERROR_CODES='{"forbidden":"FORBIDDEN"}'` |
 | `GRAPHQL_MAX_DEPTH` | integer | `10` | GraphQL | Deepest selection nesting. Deeper queries are refused before they run |

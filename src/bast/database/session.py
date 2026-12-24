@@ -74,8 +74,8 @@ from bast.database.dialect import (
     _statement_timeout_sql,  # pyright: ignore[reportPrivateUsage]
 )
 from bast.database.engine import BastSession, get_database
-from bast.database.refusal import is_refused_value, refusal_of
-from bast.errors import BastError, Busy, InvalidInput
+from bast.database.refusal import is_refused_value, refusal_of, refused_input
+from bast.errors import BastError, Busy
 from bast.hooks import audit_record, get_hooks
 
 logger = logging.getLogger("bast.database")
@@ -272,7 +272,8 @@ class DatabaseSessions:
         with no `__cause__` or `__context__`, since `exc` holds the statement's bound values."""
         translated: BastError
         if is_refused_value(exc):
-            translated = InvalidInput("The request conflicts with existing data or contains an invalid value")
+            # A constraint Bast names (`name_refusal`) gets its own answer, as a save's refusal does.
+            return refused_input("The request conflicts with existing data or contains an invalid value", refusal_of(exc))
         elif isinstance(exc, DBAPIError) and (is_lock_timeout(exc.orig) or is_statement_timeout(exc.orig)):
             translated = Busy()
         else:

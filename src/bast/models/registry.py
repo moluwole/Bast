@@ -46,7 +46,7 @@ models: dict[str, type["Model"]] = {}
 
 _orm = _OrmRegistry(metadata=metadata)
 
-_configured: "tuple[frozenset[str], str | None, dict[type[Model], tuple[type[Model], ...]]] | None" = None
+_configured: "tuple[frozenset[str], str | None, dict[type[Model], tuple[type[Model], ...]], str] | None" = None
 """The features, public ids and extensions of the last successful `configure()`; None: start over at the next one."""
 _extensions: "dict[type[Model], tuple[type[Model], ...]]" = {}
 """The extensions of the last successful `configure()` (`configured_extensions`); emptied when it starts over."""
@@ -161,6 +161,11 @@ def configured_public_ids() -> str | None:
     return None if _configured is None else _configured[1]
 
 
+def configured_organization_owners() -> str:
+    """The `organization_owners` of the last `configure()` ("many" when not configured)."""
+    return "many" if _configured is None else _configured[3]
+
+
 def configured_extensions() -> "Extensions":
     """The extensions of the last successful `configure()`: the abstract models attached to each built-in model,
     in order (empty when none). A refused `configure()` never leaves its own here."""
@@ -168,7 +173,11 @@ def configured_extensions() -> "Extensions":
 
 
 def configure(
-    *, features: frozenset[str], public_ids: str | None = None, extensions: "Extensions | None" = None
+    *,
+    features: frozenset[str],
+    public_ids: str | None = None,
+    extensions: "Extensions | None" = None,
+    organization_owners: str = "many",
 ) -> None:
     """Build the tables of the models enabled by `features`, resolve their relations and map them.
 
@@ -181,6 +190,10 @@ def configure(
     not enabled is skipped. Other extensions than the last call's start over too, so a later call without them
     builds plain tables again.
 
+    `organization_owners` is the app's `ORGANIZATION_OWNERS`: with "one", the memberships table gets the unique
+    index that allows one live owner per organization (`bast.organizations.models.ONE_OWNER_INDEX`); "many" (the
+    default) adds nothing. Another value than the last call's starts over.
+
     See the module docstring. A ConfigurationError (an unknown relation target, one that needs a
     feature that is off, a has-many with no single back reference, a public id model whose belongs-to
     target has none, a refused extension) leaves nothing half-built.
@@ -189,8 +202,10 @@ def configure(
     features = frozenset(features)
     if public_ids is not None and (not isinstance(public_ids, str) or not public_ids.isidentifier()):  # pyright: ignore[reportUnnecessaryIsInstance]
         raise ConfigurationError(f"public_ids must be the name of a field, got {public_ids!r}")
+    if organization_owners not in ("one", "many"):
+        raise ConfigurationError(f"organization_owners must be 'one' or 'many', got {organization_owners!r}")
     attached = {target: tuple(added) for target, added in (extensions or {}).items() if added}
-    if (features, public_ids, attached) != _configured:
+    if (features, public_ids, attached, organization_owners) != _configured:
         _start_over()
     pending = [model for model in models.values() if not model.__bast__.mapped and model.__bast__.enabled(features)]
     if "organizations" in features and any(not model.__bast__.global_model for model in pending):
@@ -222,7 +237,7 @@ def configure(
         stale = metadata.tables.get(model.__bast__.table_name)
         if stale is not None:  # a table a snapshot restored for a model no longer registered
             metadata.remove(stale)
-        model.__table__ = build_table(model, metadata)
+        model.__table__ = build_table(model, metadata, organization_owners=organization_owners)
     for model, relations in resolved:
         for relation, target, remote_column in relations:
             relation.target = target
@@ -238,7 +253,7 @@ def configure(
         _map(model)
     _orm.configure()
     _index_referrers()
-    _configured = (features, public_ids, attached)
+    _configured = (features, public_ids, attached, organization_owners)
     _extensions = attached
     _change_logged = _change_logged or any(getattr(model, "_bast_change_logged", False) for model in pending)
 

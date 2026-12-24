@@ -11,8 +11,31 @@ from typing import Annotated, Any, NotRequired, TypedDict
 
 from pydantic import BaseModel, Field
 
-from bast import Action, Context, Id
+from bast import Action, Context, Id, Model, field, policy
+from bast._context import Actor
 from bast.storage import Upload
+
+
+class Member(Model):
+    """Someone known by another system's ids."""
+
+    external_ref: Id = field(max_length=64, unique=True)
+    badge: Id | None = None
+    region: Id = "eu"
+    plain: str = ""
+
+    class Meta:
+        global_model = True
+        expose = ["list", "get", "create", "update"]
+        tools = ["list", "get", "create", "update"]
+
+
+@policy("members.list")
+@policy("members.get")
+@policy("members.create")
+@policy("members.update")
+def _anyone(actor: Actor, record: Any | None) -> bool:
+    return True
 
 
 class Grant(BaseModel):

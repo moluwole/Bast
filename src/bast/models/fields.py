@@ -145,7 +145,7 @@ class FieldSpec:
     read_only: bool = False  # never client input (ruling R16); set by defaults and action code
     hidden: bool = False  # never output nor a list filter; secrets such as hashes
     requires: str | None = None  # the feature without which the field does not exist
-    api_type: Literal["bigint", "int32", "string"] | None = None  # how a door presents the value (`bast.types`)
+    api_type: Literal["bigint", "int32", "string", "id"] | None = None  # how a door presents the value (`bast.types`)
     max_digits: int | None = None  # a `Decimal` field's precision (`decimal_digits`)
     decimal_places: int | None = None  # a `Decimal` field's scale (`decimal_digits`)
 
@@ -278,8 +278,8 @@ def unwrap_optional(annotation: Any) -> tuple[Any, bool]:
 def unwrap_field(annotation: Any) -> tuple[Any, bool, ApiMarker | None]:
     """`unwrap_optional` for a field annotation, through one `Annotated` that carries an `ApiMarker`.
 
-    `BigInt`, `BigInt | None`, `Annotated[int, Int32]` and `Annotated[Decimal, AsString]` give the bare type
-    (`int`, `Decimal`), whether it is optional, and the marker. A marker on any other type is unsupported, and
+    `BigInt`, `BigInt | None`, `Annotated[int, Int32]`, `Annotated[Decimal, AsString]` and `Id` give the bare type
+    (`int`, `Decimal`, `str`), whether it is optional, and the marker. A marker on any other type is unsupported, and
     so is an `Annotated` with no marker, or with anything beside its marker (`Annotated[int, Int32, Field(ge=0)]`
     would lose the `Field`, as `Annotated[int, Field(ge=0)]` would)."""
     base, nullable = unwrap_optional(annotation)
@@ -289,13 +289,16 @@ def unwrap_field(annotation: Any) -> tuple[Any, bool, ApiMarker | None]:
     inner, *metadata = get_args(base)
     if marker is not None and len(metadata) != 1:
         raise UnsupportedType(MARKER_ALONE)
-    if marker is None or inner is not (Decimal if marker.kind == "string" else int):
+    if marker is None or inner is not _MARKED_TYPES[marker.kind]:
         raise UnsupportedType
     return inner, nullable, marker
 
 
+_MARKED_TYPES: Final[dict[str, type]] = {"bigint": int, "int32": int, "string": Decimal, "id": str}
+"""The Python type each `ApiMarker` kind marks on a model field."""
+
 MARKER_ALONE: Final = (
-    "a marker (BigInt, Int32, AsString) must be the only item of its Annotated: anything beside it would be lost"
+    "a marker (BigInt, Int32, AsString, Id) must be the only item of its Annotated: anything beside it would be lost"
 )
 
 

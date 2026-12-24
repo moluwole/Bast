@@ -17,7 +17,7 @@ What is cached is what the door gets, so a hit and a miss answer alike:
   action's declared return type on a hit, so the caller gets the same value cached or not (a `Decimal` stays a
   `Decimal`, a naive datetime naive, a model stays that model; a
   result typed `Any` or `dict` comes back as its JSON). GraphQL builds a record's relation fields from the
-  live record, so a result typed with a Model or Page is not cached there, nor one whose object classes
+  live record, so a result typed with a Model, a Page or an OffsetPage is not cached there, nor one whose object classes
   (Pydantic models, dataclasses, TypedDicts) hold one anywhere in their fields: the action simply runs.
 
 The input digest covers every input field as it was given, a secret's clear value and a field excluded from
@@ -227,9 +227,9 @@ def _mentions_records(tp: Any, seen: set[int]) -> bool:
     if is_model_class(tp):
         return True
     origin = typing.get_origin(tp)
-    if origin is not None and getattr(origin, "__name__", "") == "Page" and origin.__module__ == "bast.models.query":
+    if origin is not None and getattr(origin, "__name__", "") in _PAGES and origin.__module__ == "bast.models.query":
         return True
-    if isinstance(tp, type) and tp.__name__ == "Page" and tp.__module__ == "bast.models.query":
+    if isinstance(tp, type) and tp.__name__ in _PAGES and tp.__module__ == "bast.models.query":
         return True
     if is_object_output(tp):
         held = object_field_types(tp)
@@ -237,6 +237,8 @@ def _mentions_records(tp: Any, seen: set[int]) -> bool:
     return any(_mentions_records(arg, seen) for arg in typing.get_args(tp))
 
 
+_PAGES: Final = frozenset({"Page", "OffsetPage"})
+"""The page classes of `bast.models.query`: a result typed with one holds records."""
 FORM_JSON: Final = "json"
 FORM_VALUE: Final = "value"
 

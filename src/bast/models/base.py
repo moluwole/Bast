@@ -96,11 +96,13 @@ if TYPE_CHECKING:
     from bast.models.query import Q, Query
 
 Operation = Literal["list", "get", "create", "update", "delete"]
+type Pagination = Literal["cursor", "offset"]
+"""How a model's generated `list` pages (`Meta.pagination`)."""
 OPERATIONS: Final[frozenset[str]] = frozenset({"list", "get", "create", "update", "delete"})
 META_OPTIONS: Final[frozenset[str]] = frozenset(
     {
         "table", "global_model", "expose", "tools", "plural", "requires", "excluded_by", "cached", "subscriptions",
-        "search", "public_id", "indexes", "checks", "triggers", "external",
+        "search", "public_id", "indexes", "checks", "triggers", "external", "pagination",
     }
 )
 
@@ -143,6 +145,9 @@ class ModelInfo:
     """`Meta.cached`: the cache of the generated `list` and `get`, by operation."""
     subscriptions: tuple[Literal["created", "updated", "deleted"], ...] = ()
     """`Meta.subscriptions`: the changes a client may subscribe to over GraphQL."""
+    pagination: "Pagination" = "cursor"
+    """`Meta.pagination`: how the generated `list` pages, by cursor (`first`, `after`: a `Page`) or by number
+    (`page`, `page_size`: an `OffsetPage` with the total)."""
     stamps: frozenset[str] = frozenset()
     """The belongs-to relations stamped with the acting user at the flush (`created_by`, `updated_by`): the names
     every class in the model's MRO lists in `__bast_stamps__` (`bast.auth.CreatedBy`, `bast.auth.UserStamps`), each
@@ -576,6 +581,7 @@ class _Meta:
     public_id: str | None = None
     table_schema: "dict[str, Any]" = dataclass_field(default_factory=lambda: {})
     """The raw `Meta.indexes`, `checks`, `triggers` and `external`, parsed once the fields are known."""
+    pagination: "Pagination" = "cursor"
 
 
 def _subscription_events(
@@ -713,10 +719,14 @@ def _parse_meta(cls: type, options: dict[str, Any]) -> _Meta:
     public_id = options.get("public_id")
     if public_id is not None and (not isinstance(public_id, str) or not public_id):
         raise ConfigurationError(f"{cls.__name__}.Meta.public_id must be a string: the name of a field")
+    pagination = options.get("pagination", "cursor")
+    if pagination not in ("cursor", "offset"):
+        raise ConfigurationError(f"{cls.__name__}.Meta.pagination must be \"cursor\" or \"offset\", got {pagination!r}")
     return _Meta(
         table, plural, global_model, expose, requires, excluded_by, tools, cached, subscriptions,
         options.get("search"), public_id,
         {key: options[key] for key in ("indexes", "checks", "triggers", "external") if key in options},
+        pagination,
     )
 
 
@@ -762,6 +772,7 @@ def _declare(cls: type[Model], *, abstract: bool = False) -> None:
         excluded_by=meta.excluded_by,
         tools=meta.tools,
         cached=meta.cached,
+        pagination=meta.pagination,
         subscriptions=meta.subscriptions,
         stamps=stamps,
         search=search,

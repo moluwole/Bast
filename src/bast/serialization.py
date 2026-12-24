@@ -3,7 +3,8 @@
 `to_jsonable` converts a result into plain JSON values (dict, list, str, int, float, bool, None):
 
 - a `Model` through its output model (`Model.output_model()`), so only declared fields leave;
-- a `Page` as `{"items": [...], "next_cursor": ...}`;
+- a `Page` as `{"items": [...], "next_cursor": ...}`, and an `OffsetPage` as
+  `{"items": [...], "total_count": ..., "page": ..., "page_size": ..., "has_next_page": ...}`;
 - `Decimal` as a string (no float rounding), never with an exponent (`decimal_text`); a `BigInt` result as its
   base-10 string; `datetime` as ISO-8601 with its offset, UTC as `Z` (a naive datetime is taken to be UTC); `date`
   as ISO-8601;
@@ -36,12 +37,12 @@ from pydantic import BaseModel, TypeAdapter
 from pydantic_core import PydanticSerializationError, to_jsonable_python
 
 from bast import _json
-from bast._lazy import is_model_class, is_model_instance, page_class
+from bast._lazy import is_model_class, is_model_instance, offset_page_class, page_class
 
 if TYPE_CHECKING:
     from bast.actions import ActionSpec
     from bast.models.base import Model
-    from bast.models.query import Page
+    from bast.models.query import OffsetPage, Page
 
 
 def to_jsonable(value: object) -> Any:
@@ -55,6 +56,9 @@ def to_jsonable(value: object) -> Any:
     if page_type is not None and isinstance(value, page_type):
         page = cast("Page[Model]", value)
         return {"items": _models(page.items), "next_cursor": page.next_cursor}
+    numbered = _offset_page(value)
+    if numbered is not None:
+        return {"items": _models(numbered.items), **_offset_fields(numbered)}
     if isinstance(value, Decimal):
         return decimal_text(value)
     if isinstance(value, datetime):
@@ -159,6 +163,9 @@ def to_python(value: object) -> Any:
             adapter = model.output_list_adapter()
             items = adapter.dump_python(adapter.validate_python(page.items, from_attributes=True), mode="python")
         return {"items": items, "next_cursor": page.next_cursor}
+    numbered = _offset_page(value)
+    if numbered is not None:
+        return {"items": _python_models(numbered.items), **_offset_fields(numbered)}
     if isinstance(value, BaseModel):
         if _may_hold_records(type(value)):
             return _held_records(value.model_dump(mode="python"))
@@ -1165,8 +1172,42 @@ def declared_check(spec: "ActionSpec", render: Callable[[Any], Any] | None) -> C
     return declared.verify if isinstance(declared, JsonRenderer) else None
 
 
+def _offset_page(value: object) -> "OffsetPage[Model] | None":
+    """`value` if it is an `OffsetPage`, else None."""
+    offset_type = offset_page_class()
+    if offset_type is not None and isinstance(value, offset_type):
+        return cast("OffsetPage[Model]", value)
+    return None
+
+
+def _offset_fields(page: "OffsetPage[Model]") -> dict[str, Any]:
+    """An offset page's fields after `items`, in the order every door shows them."""
+    return {"total_count": page.total_count, "page": page.page, "page_size": page.page_size, "has_next_page": page.has_next_page}
+
+
+def _python_models(items: "list[Model]") -> list[Any]:
+    """A page's records as `to_python` gives them: those of one model dumped in python mode by its output model in
+    one pass, anything else item by item."""
+    if not items:
+        return []
+    model = _one_model(items)
+    if model is None:
+        return [to_python(item) for item in items]
+    adapter = model.output_list_adapter()
+    return adapter.dump_python(adapter.validate_python(items, from_attributes=True), mode="python")
+
+
 def _page_json(value: object) -> bytes | None:
-    """A page of records of one model as JSON bytes, written by the output model; else None."""
+    """A page (a `Page` or an `OffsetPage`) of records of one model as JSON bytes, written by the output model;
+    else None."""
+    numbered = _offset_page(value)
+    if numbered is not None:
+        model = _one_model(numbered.items) if numbered.items else None
+        if model is None:
+            return None
+        adapter = model.output_list_adapter()
+        items = adapter.dump_json(adapter.validate_python(numbered.items, from_attributes=True))
+        return b'{"items":' + items + b"," + encode(_offset_fields(numbered))[1:]
     page_type = page_class()
     if page_type is None or not isinstance(value, page_type):
         return None

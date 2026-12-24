@@ -49,7 +49,8 @@ What the client does so that holds:
   is selected down through its object fields (a type already on the path is only `__typename`), and its
   fields are mapped back to the keys REST sends. A union field is skipped: pass `select=` to read one.
 - **A delete gives `data` of `None`** through every door (REST answers 204 with no body).
-- **A list gives a page**: `{"items": [...], "next_cursor": ...}`.
+- **A list gives a page**: `{"items": [...], "next_cursor": ...}`, or for a numbered list (`Meta.pagination =
+  "offset"`) `{"items": [...], "total_count": ..., "page": ..., "page_size": ..., "has_next_page": ...}`.
 - **The internal door** runs the same pipeline in the process and renders the result as the other doors
   do.
 

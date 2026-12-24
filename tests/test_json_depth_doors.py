@@ -10,6 +10,7 @@ from typing import Any, Final
 import pytest
 
 from bast import Bast, Settings, _json
+from bast.errors import ConfigurationError
 from bast.mcp import PATH as MCP
 from bast.testing.lifespan import running
 from tests.support.body import drive
@@ -122,7 +123,7 @@ async def test_the_highest_cap_serves_an_object_and_an_array_at_it(fresh_process
 
 @pytest.mark.parametrize("value", [0, 201])
 def test_the_cap_is_bounded(value: int) -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ConfigurationError, match="REQUEST_MAX_JSON_DEPTH"):
         Settings(request_max_json_depth=value)
 
 

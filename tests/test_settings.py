@@ -1,9 +1,9 @@
 from pathlib import Path
 
 import pytest
-from pydantic import ValidationError
 
 from bast import settings as bast_settings
+from bast.errors import ConfigurationError
 from bast.settings import Settings, configure_settings, get_settings
 
 
@@ -119,10 +119,10 @@ def test_mcp_token_default_ttl_days(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize("days", [0, 3651, -1])
 def test_mcp_token_default_ttl_days_out_of_range_is_refused(days: int, monkeypatch: pytest.MonkeyPatch) -> None:
     """There is no "never expires": 0 (or anything outside 1-3650) is refused when settings load."""
-    with pytest.raises(ValidationError, match="mcp_token_default_ttl_days"):
+    with pytest.raises(ConfigurationError, match="MCP_TOKEN_DEFAULT_TTL_DAYS"):
         Settings(mcp_token_default_ttl_days=days)
     monkeypatch.setenv("MCP_TOKEN_DEFAULT_TTL_DAYS", str(days))
-    with pytest.raises(ValidationError, match="mcp_token_default_ttl_days"):
+    with pytest.raises(ConfigurationError, match="MCP_TOKEN_DEFAULT_TTL_DAYS"):
         Settings()
 
 
@@ -135,14 +135,14 @@ def test_graphql_max_connections_defaults_to_one(monkeypatch: pytest.MonkeyPatch
 
 @pytest.mark.parametrize("value", [0, -1])
 def test_graphql_max_connections_below_one_is_refused(value: int) -> None:
-    with pytest.raises(ValidationError, match="graphql_max_connections"):
+    with pytest.raises(ConfigurationError, match="GRAPHQL_MAX_CONNECTIONS"):
         Settings(graphql_max_connections=value)
 
 
 def test_graphql_max_connections_above_the_pool_is_refused() -> None:
     """A limit above the pool (`DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW`) would let one request
     take every connection again: refused when settings load."""
-    with pytest.raises(ValidationError, match="GRAPHQL_MAX_CONNECTIONS"):
+    with pytest.raises(ConfigurationError, match="GRAPHQL_MAX_CONNECTIONS"):
         Settings(database_pool_size=1, database_max_overflow=1, graphql_max_connections=3)
     at_pool = Settings(database_pool_size=1, database_max_overflow=1, graphql_max_connections=2)
     assert at_pool.graphql_max_connections == 2
@@ -159,10 +159,10 @@ def test_mcp_token_max_per_user(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize("cap", [0, 1001])
 def test_mcp_token_max_per_user_out_of_range_is_refused(cap: int, monkeypatch: pytest.MonkeyPatch) -> None:
     """There is no "unlimited": 0 (or anything outside 1-1000) is refused when settings load."""
-    with pytest.raises(ValidationError, match="mcp_token_max_per_user"):
+    with pytest.raises(ConfigurationError, match="MCP_TOKEN_MAX_PER_USER"):
         Settings(mcp_token_max_per_user=cap)
     monkeypatch.setenv("MCP_TOKEN_MAX_PER_USER", str(cap))
-    with pytest.raises(ValidationError, match="mcp_token_max_per_user"):
+    with pytest.raises(ConfigurationError, match="MCP_TOKEN_MAX_PER_USER"):
         Settings()
 
 
@@ -171,8 +171,9 @@ def test_trusted_proxies(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TRUSTED_PROXIES", "10.0.0.0/8, ::1")
     assert Settings().trusted_proxies == "10.0.0.0/8, ::1"
     monkeypatch.setenv("TRUSTED_PROXIES", "nonsense")
-    with pytest.raises(ValidationError, match="nonsense"):
+    with pytest.raises(ConfigurationError, match="TRUSTED_PROXIES") as info:
         Settings()
+    assert "nonsense" not in str(info.value)  # the entry is withheld
 
 
 def test_trusted_proxy_header(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -180,12 +181,12 @@ def test_trusted_proxy_header(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TRUSTED_PROXY_HEADER", "forwarded")
     assert Settings().trusted_proxy_header == "forwarded"
     monkeypatch.setenv("TRUSTED_PROXY_HEADER", "x-real-ip")
-    with pytest.raises(ValidationError, match="trusted_proxy_header"):
+    with pytest.raises(ConfigurationError, match="TRUSTED_PROXY_HEADER"):
         Settings()
 
 
 def test_allow_http_without_debug_is_refused() -> None:
-    with pytest.raises(ValidationError) as info:
+    with pytest.raises(ConfigurationError) as info:
         Settings(storage_allow_http_endpoint=True, debug=False)
     assert "STORAGE_ALLOW_HTTP_ENDPOINT" in str(info.value) and "DEBUG" in str(info.value)
     assert Settings(storage_allow_http_endpoint=True, debug=True).storage_allow_http_endpoint is True
@@ -198,10 +199,10 @@ def test_allow_http_refusal_names_the_setting_and_withholds_other_values(monkeyp
     monkeypatch.setenv("APP_KEY", app_key)
     monkeypatch.setenv("DATABASE_URL", database_url)
     monkeypatch.setenv("STORAGE_ALLOW_HTTP_ENDPOINT", "true")
-    with pytest.raises(ValidationError) as info:
+    with pytest.raises(ConfigurationError) as info:
         Settings()
-    assert [error["loc"] for error in info.value.errors()] == [("storage_allow_http_endpoint",)]
     text = str(info.value)
+    assert text.startswith("Invalid settings (values withheld): STORAGE_ALLOW_HTTP_ENDPOINT: ")
     assert "STORAGE_ALLOW_HTTP_ENDPOINT" in text and "DEBUG" in text
     for secret in (app_key, database_url):
         for start in range(0, len(secret) - 4):
@@ -219,7 +220,7 @@ def test_cli_names_the_allow_http_setting(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setenv("STORAGE_ALLOW_HTTP_ENDPOINT", "true")
     result = CliRunner().invoke(cli.main, ["--app", "noteapp:app", "run"])
     assert result.exit_code != 0
-    assert "invalid settings for storage_allow_http_endpoint (values withheld)" in result.output
+    assert "Invalid settings (values withheld): STORAGE_ALLOW_HTTP_ENDPOINT" in result.output
 
 
 @pytest.mark.parametrize("value", ["", "  "])

@@ -115,6 +115,56 @@ never set them no longer starts.
   `.env` (a fresh clone, CI) imports `app.py` as `production` and its `auth` app is refused.
 - See [In production: the sign-in protections](../features/auth.md#in-production-the-sign-in-protections).
 
+### A blank setting means its default, and a refused setting is a `ConfigurationError` that withholds its value
+
+**Likelihood of impact: medium** for an app or test that catches the error `Settings(...)` raises, or that sets a
+variable to an empty value on purpose.
+
+- **A blank value means the setting's default.** A variable that is empty or only whitespace, in the environment
+  or in `.env`, now gives the default. Coolify and docker-compose hand a declared but unset variable to the app as an
+  empty string; `DEBUG=`, `GRAPHQL_MAX_TOKENS=` and `ERROR_CODES=` used to stop the app at start-up, and now give
+  the default. A blank real variable still hides `.env`'s value, as any real variable does: a `.env` left in a
+  container by mistake never fills it. Values given in code (`Settings(app_name="")`) are kept as they are, and
+  `bast.settings.env(name)` follows the same rule (a blank variable is `None`).
+- **An empty value that meant something now means the default.** Write it another way:
+    - `CORS_ALLOWED_METHODS`, `CORS_ALLOWED_HEADERS` and `CORS_EXPOSED_HEADERS`: empty was an empty list. Write `[]`
+      for one now (a JSON list is already accepted).
+    - Every other text setting with a default (`APP_NAME`, `APP_URL`, `ORGANIZATION_HEADER`, `MAIL_MAILER`,
+      `MAILGUN_ENDPOINT`, `STORAGE_DISK`, `STORAGE_ROOT`, `VIEWS_TEMPLATES_DIR`, `VIEWS_STATIC_DIR`, `STATIC_URL`,
+      `VIEWS_CSP`, `SIGN_IN_PATH`, `REALTIME_REDIS_CHANNEL`, `CACHE_STORE`, `SEARCH_BACKEND`, `CACHE_PREFIX`): empty
+      was the empty text, which start-up refused for most of them; it is now the default. An empty text cannot be
+      set from the environment any more.
+    - `CACHE_PREFIX` with `config/cache.py`: an empty one gave each store the prefix `<name>:`; it now gives
+      `bast:cache:<name>:`, so the cache starts cold. To keep the old keys, give each store its `prefix` in
+      `config/cache.py` (`"prefix": "main:"`).
+    - Every setting with no default (`APP_KEY`, `APP_KEY_NEXT`, `APP_KEY_PREVIOUS`, `DATABASE_URL`, `REDIS_URL`,
+      `MAIL_HOST`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAIL_FROM_ADDRESS`, `MAILGUN_DOMAIN`, `MAILGUN_SECRET`,
+      `RESEND_KEY`, `SES_KEY`, `SES_SECRET`, `SES_REGION`, `SES_PROFILE`, `SPACES_KEY`, `SPACES_SECRET`,
+      `SPACES_REGION`, `SPACES_BUCKET`, `SPACES_ENDPOINT`): empty was the empty text, now it is unset. Notably an
+      empty `MAIL_USERNAME` used to make the SMTP mailer sign in with an empty name; now it does not sign in.
+    - `TRUSTED_PROXIES` of only spaces is now empty, its default.
+- **`Settings(...)` raises `ConfigurationError`, not pydantic's `ValidationError`** (or pydantic-settings'
+  `SettingsError` for a JSON setting that is not JSON). The message names each refused variable and the rule it
+  broke, never its value: `Invalid settings (values withheld): DATABASE_POOL_SIZE: Input should be greater than or
+  equal to 1`. Nothing is chained to it, so a traceback or an error tracker shows no value from the environment or `.env`
+  either (a value your own code passes to `Settings(...)` is still in your code's frames). Bast's own
+  messages no longer quote the value (an unknown `ERROR_CODES` key or `AUTH_PROTECTIONS_OFF` name, a
+  `TRUSTED_PROXIES` entry, the numbers behind a `GRAPHQL_MAX_CONNECTIONS` refusal). pydantic's own type and range
+  messages are still shown (`Input should be a valid integer`), but any other message (a validator in your own
+  `Settings` subclass, a library's error, a pydantic message that repeats part of the input, such as a UUID's bad
+  character or a union's tag) reads `is not a valid value`, since it may quote the value. Catch `ConfigurationError` (`bast.errors`) where you caught `ValidationError`, and match on
+  the variable's name in capitals.
+- **A `.env` that is not UTF-8** is refused the same way (`.env is not valid UTF-8`), rather than with a decoding
+  error that holds the whole file.
+- **`REDIS_URL` is checked when the settings are read**, as redis-py reads it (when redis is installed). A URL it
+  cannot read (another scheme, a port that is not a number or out of range, an option value of the wrong type) is
+  refused at start-up by name, instead of failing when a feature connects with a message that could quote part of
+  the password. An option redis-py reads but the client rejects later (an unknown name, a negative pool size) is
+  still refused only when a feature connects. Whether or not redis is installed, a URL with an `@` after the
+  host is refused too: an unencoded `#`, `/` or `?` in the password ends the host early, so percent-encode them,
+  and write an `@` in a path or an option value (`unix:///run/redis@1.sock`, `?client_name=app@web1`) as `%40`.
+- See [How settings are loaded](../reference/settings.md#how-settings-are-loaded).
+
 ### `validation_error` details have one shape: field to entries, each a code and a message
 
 **Likelihood of impact: high** for a client that reads `details` of a `422 validation_error`, and for an app that

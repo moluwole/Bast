@@ -9,10 +9,10 @@ import httpx
 import pytest
 from graphql import Source, build_schema, get_introspection_query, parse, specified_rules
 from graphql.language.parser import Parser
-from pydantic import ValidationError
 
 from bast import Bast, Settings
 from bast._graphql_shape import IndexedSource, shape_error, validate_document
+from bast.errors import ConfigurationError
 from tests.support.crafted_documents import crafted
 from tests.support.validations import Validations
 
@@ -523,5 +523,5 @@ async def test_raised_bounds_let_the_crafted_case_through_to_validation(
 )
 def test_each_bound_has_a_floor(setting: str, lowest: int) -> None:
     assert getattr(Settings(**{setting: lowest}), setting) == lowest
-    with pytest.raises(ValidationError):
+    with pytest.raises(ConfigurationError):
         Settings(**{setting: lowest - 1})

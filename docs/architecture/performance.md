@@ -173,15 +173,29 @@ What follows is read from the profiles in `RESULTS.md` and the code. It is not a
 
 ## Paging
 
-Lists are keyset-paginated: the cursor is an opaque token that encodes the sort key of the last item, and
-the next page asks for rows after it. There is no offset, so the cost of a page does not grow with how far
-you have paged. A query asks for one more row than the page size to know whether a next page exists.
+Lists are keyset-paginated by default: the cursor is an opaque token that encodes the sort key of the last
+item, and the next page asks for rows after it. There is no offset, so the cost of a page does not grow with
+how far you have paged. A query asks for one more row than the page size to know whether a next page exists.
 
 - `first` sets the page size. `DEFAULT_PAGE_SIZE` is 25 and `MAX_PAGE_SIZE` is 100. A larger `first` is
   capped, not refused. A `first` that is not a positive integer is `422`.
 - A GraphQL has-many relation field returns at most `MAX_PAGE_SIZE` records.
-- There is no total count in a page. Count with a query of your own.
+- There is no total count in a cursor page. Count with a query of your own, or use numbered pages.
 - A bad or tampered cursor is `422` (`details.after`).
+
+A model with `Meta.pagination = "offset"`, and `Query.page(number, size)`, page by number instead
+([numbered pages](../models.md#numbered-pages-page-and-metapagination)). Each page is two statements: a `COUNT` of
+every matching row, then the page with `LIMIT size OFFSET (number - 1) * size`. The select is skipped for a page
+past the last. This costs more than a cursor page in two ways:
+
+- **Depth.** The database reads and discards every row before the offset, so page 400 reads 10,000 rows to
+  show 25. An index on the ordering helps the database find the rows, but does not stop it reading them.
+- **The count.** It reads every matching row on every page. On a large table that is the larger of the two
+  costs.
+
+The two statements run in the request's transaction, but at the database's default isolation a write between
+them can make a page and its total differ by that write. `page_size` over `MAX_PAGE_SIZE` is refused (`422`,
+`above_maximum`), not capped. Use cursors for large or fast-changing lists, feeds, infinite scroll and exports.
 
 ## Pool settings
 

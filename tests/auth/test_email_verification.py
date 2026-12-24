@@ -7,7 +7,6 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from pydantic import ValidationError
 
 from bast import settings as bast_settings
 from bast._context import ANONYMOUS, Actor, Context, context
@@ -39,12 +38,12 @@ def test_settings_defaults(settings: Settings) -> None:
 
 
 def test_url_without_token_placeholder_refused(settings: Settings) -> None:
-    with pytest.raises(ValidationError):
+    with pytest.raises(ConfigurationError):
         Settings(email_verification_url="https://app.example.com/verify")
 
 
 def test_url_with_two_placeholders_refused(settings: Settings) -> None:
-    with pytest.raises(ValidationError):
+    with pytest.raises(ConfigurationError):
         Settings(email_verification_url="https://a.example.com/{token}?t={token}")
 
 
@@ -61,7 +60,7 @@ def test_url_with_one_placeholder_accepted(settings: Settings) -> None:
     "url", ["javascript:alert('{token}')", "http://example.com/verify?t={token}", "/verify?t={token}", "verify/{token}"]
 )
 def test_url_not_absolute_https_refused(settings: Settings, url: str) -> None:
-    with pytest.raises(ValidationError, match="https"):
+    with pytest.raises(ConfigurationError, match="EMAIL_VERIFICATION_URL: .*https"):
         Settings(email_verification_url=url)
 
 
@@ -79,13 +78,13 @@ def test_url_https_or_local_http_accepted(settings: Settings, url: str) -> None:
 
 
 def test_ttl_below_60_refused(settings: Settings) -> None:
-    with pytest.raises(ValidationError):
+    with pytest.raises(ConfigurationError):
         Settings(email_verification_ttl=59)
     assert Settings(email_verification_ttl=60).email_verification_ttl == 60
 
 
 def test_unknown_mode_refused(settings: Settings) -> None:
-    with pytest.raises(ValidationError):
+    with pytest.raises(ConfigurationError):
         Settings(email_verification="strict")  # type: ignore[arg-type]
 
 

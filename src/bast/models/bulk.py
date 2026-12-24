@@ -124,18 +124,25 @@ def _refuse_model(query: "Query[Any]", values: dict[str, Any]) -> None:
             raise ConfigurationError(
                 f"{name}.{touched[0]} is in its search entry: update() would leave the entry stale; save each record"
             )
-    owned_by = _organization_column(model)
-    if owned_by is not None and not _holds_to_one_organization(query, owned_by):
-        raise ConfigurationError(
-            f"{name} rows belong to an organization through {owned_by}, and a global model gets no organization "
-            f"filter: update() needs the query to filter {owned_by} (`where({owned_by}=...)`)"
-        )
+    refuse_unheld_organization(query, "update")
     if query._ordering:  # pyright: ignore[reportPrivateUsage]
         raise ConfigurationError("update() takes no order_by: it writes every matching row")
     if query._limit is not None:  # pyright: ignore[reportPrivateUsage]
         raise ConfigurationError("update() takes no limit: it writes every matching row")
     if query._offset:  # pyright: ignore[reportPrivateUsage]
         raise ConfigurationError("update() takes no offset: it writes every matching row")
+
+
+def refuse_unheld_organization(query: "Query[Any]", operation: str) -> None:
+    """`ConfigurationError` when `query` is of a global model whose rows belong to an organization through a column
+    and does not filter that column to one organization (`=` or `in`, outside any OR): `operation` (`update`, or
+    `for_update`, `Query.for_update`'s lock) would then reach every organization's rows."""
+    owned_by = _organization_column(query.model)
+    if owned_by is not None and not _holds_to_one_organization(query, owned_by):
+        raise ConfigurationError(
+            f"{query.model.__name__} rows belong to an organization through {owned_by}, and a global model gets no "
+            f"organization filter: {operation}() needs the query to filter {owned_by} (`where({owned_by}=...)`)"
+        )
 
 
 def _organization_column(model: type["Model"]) -> str | None:

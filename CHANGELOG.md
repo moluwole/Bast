@@ -20,6 +20,16 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   no migration. GraphQL's `ID` takes an integer and passes it on as text, where the other doors refuse a number. No
   existing schema changes until an app uses it; changing a `str` argument to `Id` then asks clients to declare their
   GraphQL variables `ID`. See [Identifiers](https://bast.readthedocs.io/en/latest/models/#identifiers-id).
+- **Row locks through the model query** (`Query.for_update(key_share=, nowait=, skip_locked=)`, 17tnw2bu3a5).
+  `get()`, `first()`, `first_or_fail()` and `paginate()` of a locked query read the rows with a row lock held
+  until the transaction ends, scoped as every query is (the organization filter, the actor's scopes, the
+  soft-delete filter), and refresh records the context already holds. `FOR UPDATE` on PostgreSQL, MySQL and
+  MariaDB (`key_share`: PostgreSQL's `FOR NO KEY UPDATE`), `WITH (UPDLOCK, ROWLOCK)` on SQL Server, and on SQLite
+  the database's write lock, taken first. `nowait` answers `Busy` at once (MySQL's error 3572 is now `Busy` too);
+  `skip_locked` leaves locked rows out. With `offset()` the rows skipped may be locked too. Refused in a read-only
+  context, with `count()`, `aggregate()`, `page()` and `update()`, for `nowait` with `skip_locked`, and, as for `update()`, for a global model whose rows belong to an
+  organization unless the query filters that column. See
+  [Locking rows](https://bast.readthedocs.io/en/latest/models/#locking-rows-for_update).
 - **Numbered pages with a total** (`Query.page()`, `Query.offset()`, `bast.OffsetPage`, `Meta.pagination`,
   17tnw2btzez). `page(number, size)` returns `OffsetPage(items, total_count, page, page_size, has_next_page)`: a
   `COUNT` and a `LIMIT`/`OFFSET` select, both scoped as `get()` is (organization, policy scopes, soft delete).

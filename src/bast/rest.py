@@ -79,6 +79,7 @@ from bast.hooks import get_hooks
 from bast.json_depth import too_deep, too_deep_message
 from bast.serialization import renderer_of
 from bast.settings import Settings
+from bast.types import api_marker
 from bast.uploads.multipart import INCOMPLETE_BODY, close_spools, parse_multipart
 from bast.uploads.upload import SpooledPart, media_type
 
@@ -314,14 +315,25 @@ async def _receive_body(request: Request) -> bytes:
     return body
 
 
+def _optional_id(annotation: Any) -> bool:
+    """Whether `annotation` is `Id | None`, a limit beside the `Id` or not (`Annotated[Id, Field(...)] | None`). An `Id`
+    that is not optional needs no test: Pydantic keeps its marker apart, and the annotation is `str`."""
+    if get_origin(annotation) not in (Union, UnionType):
+        return False
+    given = [arg for arg in get_args(annotation) if arg is not NoneType]
+    marker = api_marker(given[0]) if len(given) == 1 else None
+    return marker is not None and marker.kind == "id"
+
+
 def _text_fields(spec: ActionSpec) -> frozenset[str]:
-    """The inputs of `spec` typed `str` or `str | None`: a multipart form value for one is kept as
-    the string sent, never JSON-decoded (`"123"` stays a string)."""
+    """The inputs of `spec` typed `str`, `str | None`, or an `Id` (optional or not): a multipart form value for one
+    is kept as the string sent, never JSON-decoded (`"123"` stays a string)."""
     return frozenset(
         name
         for name, info in spec.input_model.model_fields.items()
         if info.annotation is str
         or (get_origin(info.annotation) in (Union, UnionType) and set(get_args(info.annotation)) == {str, NoneType})
+        or _optional_id(info.annotation)
     )
 
 

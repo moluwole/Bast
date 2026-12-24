@@ -180,7 +180,7 @@ def test_an_as_string_filter_still_takes_a_decimal(ledger: Any) -> None:
     assert adapter.validate_python(None) is None
 
 
-ALONE = r"unsupported field type .*: a marker \(BigInt, Int32, AsString\) must be the only item of its Annotated"
+ALONE = r"unsupported field type .*: a marker \(BigInt, Int32, AsString, Id\) must be the only item of its Annotated"
 
 
 def test_a_marker_beside_other_metadata_is_refused() -> None:

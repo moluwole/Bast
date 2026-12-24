@@ -129,6 +129,22 @@ on the models page):
 A refusal names the argument or variable and the rule, never the value: "Argument 'total': a Decimal is a
 decimal string or an integer", "Variable '$count': an Int is a whole number from -2147483648 to 2147483647".
 
+### Identifiers on each door
+
+A `bast.Id` is a `str` that GraphQL types as `ID`; see [Identifiers](../models.md#identifiers-id). The doors differ in
+one value, a number:
+
+| Sent for an `Id` | GraphQL | REST, MCP and the WebSocket |
+|---|---|---|
+| a string, `"007"` or `""` | the same text | the same text |
+| an integer, `5` | the text `"5"`, as GraphQL's specification asks of an `ID` | refused (`validation_error`) |
+| `5.0` | the text `"5"` in a variable; refused (`bad_request`) when written in the query | refused (`validation_error`) |
+| `5.5`, `true`, a list, an object | refused (`bad_request`) | refused (`validation_error`) |
+
+A number sent with a point or an exponent is read as a float, so a large one can arrive changed: send a string.
+A public id's `ID` arguments take an integer the same way. The JSON Schema of an `Id` is a `str`'s, `{"type":
+"string"}`. A multipart form value for one is kept as text, so `123` in a form is `"123"`.
+
 ### One type, three doors: a decimal sent as a JSON number
 
 The schemas document a decimal string: GraphQL's `Decimal` scalar, and `{"type": "string", "format":

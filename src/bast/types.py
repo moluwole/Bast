@@ -1,10 +1,13 @@
-"""Numeric types an API names: `BigInt`, and the `Int32` and `AsString` markers.
+"""Types an API names: `BigInt`, `Id`, and the `Int32` and `AsString` markers.
 
 This module owns three rows of the type table. `BigInt` is a 64-bit integer (`-2**63` to `2**63 - 1`): a
 Python `int` in code, and a base-10 string in JSON and GraphQL, because a JSON number loses integers past
 `2**53`. `Int32` marks an `int` field as a 32-bit integer (`-2**31` to `2**31 - 1`), and refuses any other on
 the way in. `AsString` marks a field whose value is carried as a string. `AsString` is the one explicit
 conversion: nothing else turns a number into a string, and no door does it silently.
+
+`Id` is a string that is an identifier: a plain `str` in Python, validated, written and described as one on every
+door, and shown as `ID` on GraphQL. It adds no check and no conversion.
 
 `Int32` and `AsString` are markers: `Annotated[int, Int32]`, read by a door with `api_marker`. `AsString` carries
 no behaviour here; `Int32` also checks the range when Pydantic validates the value. Their names are provisional
@@ -34,10 +37,10 @@ INT32_MAX: Final = 2**31 - 1
 
 @dataclass(frozen=True)
 class ApiMarker:
-    """A marker in an `Annotated` that tells a door how to present the value: `kind` is `"bigint"`, `"int32"`
-    or `"string"`."""
+    """A marker in an `Annotated` that tells a door how to present the value: `kind` is `"bigint"`, `"int32"`,
+    `"string"` or `"id"`."""
 
-    kind: Literal["bigint", "int32", "string"]
+    kind: Literal["bigint", "int32", "string", "id"]
 
 
 _BIGINT_DIGITS_MOST: Final = 20
@@ -126,7 +129,7 @@ def _validate_bigint(value: object, handler: ValidatorFunctionWrapHandler) -> in
 class BigIntSpec(ApiMarker):
     """The `ApiMarker` of `BigInt`, which also teaches Pydantic to validate and serialize it."""
 
-    kind: Literal["bigint", "int32", "string"] = "bigint"
+    kind: Literal["bigint", "int32", "string", "id"] = "bigint"
 
     def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> CoreSchema:
         return core_schema.no_info_wrap_validator_function(
@@ -163,7 +166,7 @@ class Int32Spec(ApiMarker):
     to an action, then fits GraphQL's `Int`. A value the app saves itself is not checked. The refusal holds no part
     of the value."""
 
-    kind: Literal["bigint", "int32", "string"] = "int32"
+    kind: Literal["bigint", "int32", "string", "id"] = "int32"
 
     def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> CoreSchema:
         inner = core_schema.no_info_wrap_validator_function(_refuse_stand_in, handler(source))
@@ -176,6 +179,7 @@ class Int32Spec(ApiMarker):
 BigInt: TypeAlias = Annotated[int, BigIntSpec()]  # noqa: UP040 (`api_marker` reads an `Annotated`, not a `type` alias)
 Int32: Final = Int32Spec()
 AsString: Final = ApiMarker("string")
+Id: TypeAlias = Annotated[str, ApiMarker("id")]  # noqa: UP040 (read by `api_marker`, as `BigInt`)
 
 
 def api_marker(annotation: Any) -> ApiMarker | None:
@@ -186,5 +190,5 @@ def api_marker(annotation: Any) -> ApiMarker | None:
         return None
     found = [meta for meta in get_args(annotation)[1:] if isinstance(meta, ApiMarker)]
     if len(found) > 1:
-        raise ConfigurationError("An annotation carries one of BigInt, Int32 and AsString, not several")
+        raise ConfigurationError("An annotation carries one of BigInt, Int32, AsString and Id, not several")
     return found[0] if found else None

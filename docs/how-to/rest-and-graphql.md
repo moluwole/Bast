@@ -150,6 +150,8 @@ kebab-case (`order_items` becomes `order-items`).
 - A Python `Enum` of strings in a parameter, an input class or a result is a GraphQL `enum`, its values the
   members' names. See [Enums](#enums).
 - A record parameter becomes `<param>Id` on an action (`pinNote(noteId: 1)`) and `id` on a model's `get`.
+- A string is `String`. One typed `bast.Id` (`member_id: Id`) is `ID`, and stays a string on REST and MCP. See
+  [Identifiers](../models.md#identifiers-id).
 - A `Decimal` is the `Decimal` scalar, sent as a decimal string (`"12.50"`); a variable for one is declared
   `Decimal!`, and a float is refused. A `BigInt` is the `BigInt` scalar, a string of digits. An `int` is `Int`,
   32 bits. See [Numbers on each door](../architecture/doors.md#numbers-on-each-door).

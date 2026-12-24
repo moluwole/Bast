@@ -21,7 +21,7 @@ from pydantic_core import PydanticCustomError
 
 from bast._redaction import MODEL_TAG
 from bast.models.fields import FieldSpec, decimal_digits
-from bast.types import AsString, BigInt, Int32
+from bast.types import AsString, BigInt, Id, Int32
 
 if TYPE_CHECKING:
     from bast.models.base import Model
@@ -72,6 +72,11 @@ def _output_decimal(places: int) -> Any:
     ]
 
 
+def marked_type(spec: FieldSpec) -> Any:
+    """A field's type as an input or output declares it: `BigInt` and `Id` as such, any other its Python type."""
+    return BigInt if spec.api_type == "bigint" else Id if spec.api_type == "id" else spec.python_type
+
+
 def input_type(spec: FieldSpec, model: "type[Model] | None" = None) -> Any:
     """The annotation a client-sent value of this field is validated against, in every generated input.
 
@@ -79,10 +84,10 @@ def input_type(spec: FieldSpec, model: "type[Model] | None" = None) -> Any:
     disagree: a bounded `str` carries its `max_length`, a `Decimal` the column's precision and
     scale, a `datetime` must be timezone-aware, and a belongs-to's `<name>_id` of `model` names its
     target as the target's records are named (`bast.models.ids.record_ref`: its public id when it has one).
-    A field declared `AsString` keeps its marker, for the GraphQL door to read; one declared `Int32` keeps its
+    A field declared `AsString` or `Id` keeps its marker, for the GraphQL door to read; one declared `Int32` keeps its
     marker, which refuses a value outside 32 bits.
     """
-    tp: Any = BigInt if spec.api_type == "bigint" else spec.python_type
+    tp: Any = marked_type(spec)
     relation = None if model is None or spec.relation is None else model.__bast__.relations.get(spec.relation)
     if relation is not None and relation.target is not None:
         from bast.models.ids import record_ref
@@ -93,8 +98,8 @@ def input_type(spec: FieldSpec, model: "type[Model] | None" = None) -> Any:
         tp = _input_decimal(*decimal_digits(spec))
     elif tp is datetime:
         tp = AwareDatetime
-    elif tp is str and spec.max_length is not None:
-        tp = Annotated[str, Field(max_length=spec.max_length)]
+    elif spec.python_type is str and spec.max_length is not None:
+        tp = Annotated[tp, Field(max_length=spec.max_length)]
     if spec.api_type == "string":
         tp = Annotated[tp, AsString]
     elif spec.api_type == "int32":  # refused outside 32 bits when sent, to fit GraphQL's `Int`
@@ -109,12 +114,7 @@ def is_input(model: type["Model"], spec: FieldSpec) -> bool:
 
 
 def _output_type(spec: FieldSpec) -> Any:
-    if spec.api_type == "bigint":
-        tp: Any = BigInt
-    elif spec.python_type is Decimal:
-        tp = _output_decimal(decimal_digits(spec)[1])
-    else:
-        tp = spec.python_type
+    tp: Any = _output_decimal(decimal_digits(spec)[1]) if spec.python_type is Decimal else marked_type(spec)
     if spec.api_type == "string":  # the marker kept, for the GraphQL door to read
         tp = Annotated[tp, AsString]
     return tp | None if spec.nullable else tp

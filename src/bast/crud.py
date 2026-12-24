@@ -27,11 +27,11 @@ from pydantic import Field
 from bast.actions import Action, ActionSpec, CrudOp, registry, spec_for
 from bast._context import Context
 from bast.errors import ConfigurationError
-from bast.types import AsString, BigInt
+from bast.types import AsString
 from bast._naming import snake_case
 from bast.models.base import Model
 from bast.models.fields import FieldSpec, is_filterable
-from bast.models.schema import input_type, is_input
+from bast.models.schema import input_type, is_input, marked_type
 from bast.models.ids import resolve_filters, resolve_references
 from bast.models.query import OffsetPage, Page, page_bounds
 
@@ -123,11 +123,11 @@ def _param(name: str, annotation: Any, default: Any = inspect.Parameter.empty) -
 
 def _filter_type(model: type[Model], spec: FieldSpec) -> Any:
     """A list filter's annotation: the field's type, or for a belongs-to's `<name>_id` the target's id type. A field
-    declared `AsString` keeps its marker, so the GraphQL door types its filter as its input and output (`String`);
+    declared `AsString` or `Id` keeps its marker, so the GraphQL door types its filter as its input and output;
     the action still gets the field's Python type."""
     if spec.relation is not None:
         return input_type(replace(spec, nullable=True), model)
-    tp: Any = BigInt if spec.api_type == "bigint" else spec.python_type
+    tp: Any = marked_type(spec)
     if spec.api_type == "string":
         tp = Annotated[tp, AsString]
     return tp | None

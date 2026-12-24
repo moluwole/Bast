@@ -14,6 +14,12 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **A string that is GraphQL `ID`: `bast.Id`** (17tnw2bvrcq). An action parameter, a result, a field of an input or
+  result class (also in `list[Id]`), or a model field typed `Id` or `Id | None` is `ID` on GraphQL instead of `String`.
+  It is a `str` in Python, and REST, MCP and the WebSocket treat it as one; a model's column is a `str`'s, so there is
+  no migration. GraphQL's `ID` takes an integer and passes it on as text, where the other doors refuse a number. No
+  existing schema changes until an app uses it; changing a `str` argument to `Id` then asks clients to declare their
+  GraphQL variables `ID`. See [Identifiers](https://bast.readthedocs.io/en/latest/models/#identifiers-id).
 - **Row locks through the model query** (`Query.for_update(key_share=, nowait=, skip_locked=)`, 17tnw2bu3a5).
   `get()`, `first()`, `first_or_fail()` and `paginate()` of a locked query read the rows with a row lock held
   until the transaction ends, scoped as every query is (the organization filter, the actor's scopes, the

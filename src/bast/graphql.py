@@ -15,7 +15,7 @@ their record parameters as `<param>Id`. Two fields or types with the same name a
 `ConfigurationError` when the schema is built.
 
 Types: a model is an object type named after it, with its output fields (`Decimal` as the `Decimal` scalar,
-`bast.types.BigInt` as the `BigInt` scalar, `int` as `Int`, `AsString` as `String`, datetimes as `DateTime` in
+`bast.types.BigInt` as the `BigInt` scalar, `int` as `Int`, `AsString` as `String`, `bast.Id` as `ID`, datetimes as `DateTime` in
 the REST spelling, JSON dicts as `JSON`, `Literal` as `String`), plus a
 field per relation whose target model is itself served through `get` or `list`: belongs-to as a
 nullable object, has-many as a nullable list (at most `max_page_size` records, by id). Every
@@ -243,9 +243,9 @@ from bast.doors import (
 from bast.errors import BastError, Busy, ConfigurationError, InvalidInput, TooLarge, public_code, shown_name
 from bast.hooks import Caller, get_hooks
 from bast.json_depth import too_deep, too_deep_message
-from bast.types import BIGINT_MAX, BIGINT_MIN, INT32_MAX, INT32_MIN, ApiMarker, api_marker, bigint_text, parse_bigint
+from bast.types import BIGINT_MAX, BIGINT_MIN, INT32_MAX, INT32_MIN, ApiMarker, Id, api_marker, bigint_text, parse_bigint
 from bast.output_types import bare, contains_object_output, has_serializer, is_object_output, object_fields, reshapes, serializes_itself
-from bast.output_types import typeddict_required_keys, valid_graphql_name
+from bast.output_types import strip_qualifiers, typeddict_required_keys, valid_graphql_name
 from bast.output_types import is_typeddict as _is_typeddict
 from bast.serialization import (
     DECIMAL_TEXT_MOST,
@@ -556,19 +556,19 @@ _SCALARS: Final[dict[object, ScalarDefinition]] = {
 UPLOAD_TYPE_NAME: Final = "Upload"
 
 
-_SCALAR_MARKERS: Final = ("bigint", "string")
-"""The `ApiMarker` kinds that decide a value's GraphQL type (`_value_type`): `BigInt`, and `AsString`."""
+_SCALAR_MARKERS: Final = ("bigint", "string", "id")
+"""The `ApiMarker` kinds that decide a value's GraphQL type (`_value_type`): `BigInt`, `AsString` and `Id`."""
 
 
 def _strip_annotated(tp: Any) -> Any:
-    """`tp` without its `Annotated` wrappers, except a `BigInt` or an `AsString` (its marker decides the scalar:
-    `_value_type`)."""
+    """`tp` without its `Annotated` wrappers, except a `BigInt`, an `AsString` or an `Id` (its marker decides the
+    scalar: `_value_type`)."""
     marker = api_marker(tp)
     return tp if marker is not None and marker.kind in _SCALAR_MARKERS else bare(tp)
 
 
 def _marked(annotation: Any, info: Any) -> Any:
-    """A Pydantic field's annotation with its `BigInt` or `AsString` marker: Pydantic moves the metadata of a
+    """A Pydantic field's annotation with its `BigInt`, `AsString` or `Id` marker: Pydantic moves the metadata of a
     field's own `Annotated` out of `info.annotation` into `info.metadata`, and `_value_type` reads the marker from
     the annotation."""
     for item in getattr(info, "metadata", ()):
@@ -640,6 +640,8 @@ def _value_type(tp: Any, enum_type: "Callable[[type[enum.Enum]], Any] | None" = 
         return BigIntScalar
     if marker is not None and marker.kind == "string":  # `AsString`: the decimal (or base-10) string as it is
         return str
+    if marker is not None and marker.kind == "id":  # `Id`: a string that is an identifier
+        return strawberry.ID
     if tp is bool or tp is int or tp is float or tp is str:
         return tp
     if getattr(tp, "__bast_record_ref__", False):  # an id naming a record (`bast.models.ids.record_ref`)
@@ -793,6 +795,15 @@ def _typeddict_field_info(annotation: Any) -> Any:
     return FieldInfo.from_annotation(tp)
 
 
+def _holds_id(tp: Any) -> bool:
+    """Whether an annotation holds an `Id`: itself, or inside an `Annotated`, a union, a list or another container.
+    It never raises (`api_marker` refuses two markers): it is asked of keys whose markers nothing else reads."""
+    metadata = getattr(tp, "__metadata__", ()) if get_origin(tp) is Annotated else ()
+    return any(isinstance(item, ApiMarker) and item.kind == "id" for item in metadata) or any(
+        _holds_id(arg) for arg in get_args(tp)
+    )
+
+
 def _input_fields(cls: type) -> list[_InputField] | None:
     """The fields of an object input class, or None when they cannot be described (JSON then)."""
     fields: list[_InputField] = []
@@ -808,6 +819,8 @@ def _input_fields(cls: type) -> list[_InputField] | None:
         required = typeddict_required_keys(cls, extras)
         for index, (name, annotation) in enumerate(hints.items()):
             info = _typeddict_field_info(extras.get(name))
+            if _holds_id(extras.get(name)):  # `hints` has no `Annotated`, so no `Id` marker
+                annotation = strip_qualifiers(extras[name])
             description = None if info is None else info.description
             fields.append(_InputField(f"f{index}", keys[name], camel(name), annotation, name not in required, description))
     else:
@@ -1147,6 +1160,8 @@ def _leaf(tp: Any) -> _Present:
     REST's adapter of the enclosing class builds it; one it cannot build even so refuses every value. A
     value that does not match the annotation is refused (`ResultMismatch`, naming types only), as REST
     refuses it."""
+    if tp == Id:  # a `str` like any other: only its GraphQL type differs
+        tp = str
     if tp is str or tp is int or tp is bool or tp is float:
         return _plain_leaf(tp)
     if _bigint_in_json(tp):  # each `BigInt` the base-10 string its declared type writes, as REST writes it

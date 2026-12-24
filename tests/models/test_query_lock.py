@@ -161,10 +161,12 @@ def _step(name: str, query: Query[Customer]) -> Query[Customer]:
         return query.order_by("-name")
     if name == "limit":
         return query.limit(3)
+    if name == "offset":
+        return query.offset(0)
     return query.alive()
 
 
-@pytest.mark.parametrize("step", ["where", "order_by", "limit", "alive"])
+@pytest.mark.parametrize("step", ["where", "order_by", "limit", "offset", "alive"])
 async def test_the_lock_is_kept_by_every_later_builder_step(database: Database, step: str) -> None:
     org = await make_org("one")
     customer_id = await make_customer(org)
@@ -189,6 +191,23 @@ async def test_a_second_for_update_replaces_the_first(database: Database) -> Non
         assert expected in read and "NOWAIT" not in read, read
 
 
+@pytest.mark.parametrize("order", ["offset_then_lock", "lock_then_offset"])
+async def test_a_locked_read_with_an_offset_skips_rows_and_locks(database: Database, order: str) -> None:
+    org = await make_org("one")
+    await make_customer(org, "Ada")
+    second = await make_customer(org, "Bea")
+    base = Customer.query().order_by("id")
+    query = base.offset(1).for_update() if order == "offset_then_lock" else base.for_update().offset(1)
+    with sent(database) as statements:
+        async with context(actor=SYSTEM, org=org):
+            found = await query.get()
+    assert [c.id for c in found] == [second]
+    [read] = selects_of(statements, "customers")
+    expected = _LOCK.get(dialect(database), {}).get((False, False, False))
+    if expected is not None:
+        assert expected in read, read
+
+
 def test_for_update_returns_a_new_query_and_leaves_the_original_unlocked() -> None:
     base = Customer.where(name="Ada")
     locked = base.for_update()
@@ -211,6 +230,16 @@ async def test_a_locked_count_is_refused(database: Database) -> None:
     async with context(actor=SYSTEM, org=org):
         with pytest.raises(ConfigurationError, match="for_update"):
             await Customer.query().for_update().count()
+
+
+async def test_a_locked_numbered_page_is_refused_before_any_statement(database: Database) -> None:
+    org = await make_org("one")
+    await make_customer(org)
+    with sent(database) as statements:
+        async with context(actor=SYSTEM, org=org):
+            with pytest.raises(ConfigurationError, match=r"page\(\) of a locked query"):
+                await Customer.query().for_update().page(1, 10)
+    assert selects_of(statements, "customers") == []
 
 
 def test_a_locked_aggregate_is_refused() -> None:

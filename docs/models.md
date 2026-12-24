@@ -1384,6 +1384,9 @@ one of them (error 1213), which today answers `500`, with nothing written. A cli
 succeeds. Ticket 17tnw2bw0h8 makes a deadlock a retryable `Busy` (`503`), and 17tnw2bw0fy considers running these
 databases at `READ COMMITTED`, which takes no such gap locks.
 
+A locked query takes `offset()`: `get()` and `first()` skip the rows as an unlocked query does and lock the rows
+they return. The database may lock the rows skipped too (PostgreSQL does), so keep a locked offset small.
+
 #### What a lock refuses
 
 These are refused with `ConfigurationError`:
@@ -1391,7 +1394,7 @@ These are refused with `ConfigurationError`:
 | Refused | Why |
 |---|---|
 | A locked query in a read-only context (an action with `mutates = False`) | A lock is a write, on every database |
-| `count()`, `aggregate()` or `update()` of a locked query | They lock nothing you could hold: lock with `get()` or `first()` |
+| `count()`, `aggregate()`, `page()` or `update()` of a locked query | They lock nothing you could hold (`page()`'s total is a `COUNT`): lock with `get()` or `first()`, with `offset()` and `limit()` for a numbered page |
 | `nowait=True` with `skip_locked=True` | Choose one |
 | A global model whose rows belong to an organization (`Membership`, `Invitation`, a model of yours with a belongs-to `Organization`), when the query doesn't filter that column with `=` or `__in` | Such a model gets no organization filter, so the lock would reach every organization's rows. Filter the column, which the error names, as for [`update()`](#updating-many-rows-at-once-update): `Membership.where(organization_id=ctx.organization_id, user_id=uid).for_update()` |
 

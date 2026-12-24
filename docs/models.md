@@ -142,22 +142,28 @@ class Member(Model):
     badge: Id | None = None  # GraphQL ID
 ```
 
-`Id` works on a model field, an action's parameters and results, and the fields of the classes they use, alone, in
-`Id | None` and in `list[Id]`. On a model it types the field, its create and update arguments and its list filter.
+`Id` and `Id | None` work on a model field, where they type the field, its create and update arguments and its list
+filter. On an action they work on parameters, results and the fields of the
+[input and result classes](how-to/rest-and-graphql.md#how-graphql-fields-are-chosen) it uses, and so does `list[Id]`
+(a model field cannot be a list). Name it as `Id` itself: an input typed with an alias (`type MemberId = Id`) is
+`JSON` on GraphQL, as for any `type` alias.
 
 - **It is a `str`** in your code and to the type checker. REST, MCP and the WebSocket take, refuse, send and
   describe it exactly as they do a `str`, and its column is a `str`'s, so changing a field from one to the other
   needs no migration.
+- **Changing an existing `str` to `Id` changes your GraphQL schema.** A client that declares a variable `$ref: String!`
+  for that argument is refused until it declares `$ref: ID!`. REST and MCP clients see no difference.
 - **It checks nothing.** Bast does not look the record up or ask whether the caller may use it: that is your
   action's work. To have Bast load a record from its id, take a
   [record parameter](actions.md#record-parameters) instead.
 - **GraphQL takes an integer for any `ID`** and passes it on as text, by its specification: `memberId: 5` arrives as
-  `"5"`. REST, MCP and the WebSocket refuse the number `5`, as for a `str`. Send a string and every door agrees.
+  `"5"`. REST, MCP and the WebSocket refuse the number `5`, as for a `str`. Send a string and every door agrees. See
+  [Identifiers on each door](architecture/doors.md#identifiers-on-each-door).
 - **To limit its length,** use `field(max_length=64)` on a model and `Annotated[Id, Field(max_length=64)]` on an
   action's parameter.
 
-A model's own keys are not `Id` fields: `id` and `<name>_id` are GraphQL `ID` when the model has a
-[public id](#public-ids), and `Int` when it does not.
+The keys Bast adds are not `Id` fields: a model's `id` is GraphQL `ID` when the model has a [public id](#public-ids),
+and `Int` when it does not, and a relation's `<name>_id` follows the model it points to.
 
 ### Numbers: `BigInt`, `Int32` and `AsString`
 

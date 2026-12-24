@@ -137,9 +137,11 @@ one value, a number:
 | Sent for an `Id` | GraphQL | REST, MCP and the WebSocket |
 |---|---|---|
 | a string, `"007"` or `""` | the same text | the same text |
-| an integer, `5` or `5.0` | the text `"5"`, as GraphQL's specification asks of an `ID` | refused (`validation_error`) |
+| an integer, `5` | the text `"5"`, as GraphQL's specification asks of an `ID` | refused (`validation_error`) |
+| `5.0` | the text `"5"` in a variable; refused (`bad_request`) when written in the query | refused (`validation_error`) |
 | `5.5`, `true`, a list, an object | refused (`bad_request`) | refused (`validation_error`) |
 
+A number sent with a point or an exponent is read as a float, so a large one can arrive changed: send a string.
 A public id's `ID` arguments take an integer the same way. The JSON Schema of an `Id` is a `str`'s, `{"type":
 "string"}`. A multipart form value for one is kept as text, so `123` in a form is `"123"`.
 

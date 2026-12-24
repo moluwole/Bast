@@ -20,7 +20,7 @@ from bast.settings import Settings
 from bast.testing import TestClient
 from bast.testing.database import create_tables, drop_tables, test_database_url
 from bast.testing.result import ALL_DOORS, Via
-from bast.types import AsString, api_marker
+from bast.types import AsString, Int32, api_marker
 
 APP = "tests.apps.id_strings"
 FEATURES = ("database", "mcp", "realtime", "storage")
@@ -162,6 +162,8 @@ async def test_an_integer_is_text_on_graphql_only(client: TestClient, via: Via, 
     if via == "graphql":
         assert result.ok() == "918273"
         assert (await client.graphql("mutation { echoId(memberId: 5) }"))["data"] == {"echoId": "5"}
+        written = await client.graphql("mutation { echoId(memberId: 5.0) }")  # in the document itself: no integer
+        assert [error["extensions"]["code"] for error in written["errors"]] == ["bad_request"]
     else:
         assert result.error == "validation_error"
         assert "918273" not in f"{result.message}{result.details}"
@@ -206,15 +208,17 @@ async def test_a_form_value_stays_text(client: TestClient) -> None:
 
 
 def test_a_typeddict_key_without_an_id_is_typed_as_before() -> None:
-    """Keeping the marker is for a key that holds an `Id` only."""
+    """Keeping the marker is for a key that holds an `Id` only. Any other key's markers are not read (a `BigInt` key is
+    typed `Int`, a known gap of its own), so two of them on one key do not stop the app."""
     from typing import TypedDict
 
     from bast.graphql import _input_fields  # pyright: ignore[reportPrivateUsage]
 
     class Sums(TypedDict):
         total: BigInt
+        both: Annotated[BigInt, Int32]
         name: str
 
     fields = _input_fields(Sums)
     assert fields is not None
-    assert [field.annotation for field in fields] == [int, str]
+    assert [field.annotation for field in fields] == [int, int, str]

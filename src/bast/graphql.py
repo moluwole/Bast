@@ -796,9 +796,12 @@ def _typeddict_field_info(annotation: Any) -> Any:
 
 
 def _holds_id(tp: Any) -> bool:
-    """Whether an annotation holds an `Id`: itself, or inside an `Annotated`, a union, a list or another container."""
-    marker = api_marker(tp)
-    return (marker is not None and marker.kind == "id") or any(_holds_id(arg) for arg in get_args(tp))
+    """Whether an annotation holds an `Id`: itself, or inside an `Annotated`, a union, a list or another container.
+    It never raises (`api_marker` refuses two markers): it is asked of keys whose markers nothing else reads."""
+    metadata = getattr(tp, "__metadata__", ()) if get_origin(tp) is Annotated else ()
+    return any(isinstance(item, ApiMarker) and item.kind == "id" for item in metadata) or any(
+        _holds_id(arg) for arg in get_args(tp)
+    )
 
 
 def _input_fields(cls: type) -> list[_InputField] | None:

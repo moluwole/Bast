@@ -14,6 +14,7 @@ from bast.errors import FieldError, InvalidInput
 from bast.models.base import Model
 from bast.models.fields import field
 from bast.models.soft_delete import SoftDelete
+from bast.models.table_schema import Index
 
 if TYPE_CHECKING:
     from bast._context import Context
@@ -52,6 +53,51 @@ class MembershipStatus:
     SUSPENDED: Final = "suspended"
 
 
+ONE_OWNER_INDEX: Final = "uq_memberships_one_owner"
+"""The unique index that allows one live owner per organization, with `ORGANIZATION_OWNERS=one`: over
+`organization_id`, on the rows with role `owner` that are not soft-deleted, whatever their status."""
+
+_LIVE_OWNER: Final = {
+    "postgresql": "role = 'owner' AND is_deleted = false",
+    "sqlite": "role = 'owner' AND is_deleted = 0",
+    "mysql": "role = 'owner' AND is_deleted = 0",
+    "mariadb": "role = 'owner' AND is_deleted = 0",
+    "mssql": "role = 'owner' AND is_deleted = 0",
+}
+
+
+OWNER_TAKEN: Final = "This organization already has an owner"
+
+
+async def check_owner_free(organization_id: int, *, besides: int | None = None, field: str = "role") -> None:
+    """With `ORGANIZATION_OWNERS=one`, refuse (`InvalidInput`, detail `owner_taken` on `field`) when the organization
+    already has a live owner membership other than the one with id `besides`: as `uq_memberships_one_owner` counts
+    them, any row with role `owner` that is not soft-deleted, whatever its status or its user's. Nothing with "many".
+    One read. The way Bast's writes refuse a second owner before the database does."""
+    from bast._context import current_context
+    from bast.models import registry
+
+    if registry.configured_organization_owners() != "one":
+        return
+    # Not flushed first: a row whose role was just set to owner would otherwise meet the index before the check.
+    with current_context().session.no_autoflush:
+        owners = await (
+            Membership.with_deleted().where(organization_id=organization_id, role="owner", is_deleted=False).get()
+        )
+    if any(owner.id != besides for owner in owners):
+        raise InvalidInput(OWNER_TAKEN, details={field: FieldError(code="owner_taken", message=OWNER_TAKEN)})
+
+
+def owner_taken_answer() -> InvalidInput | None:
+    """The answer to a write the one-owner index refused (a race past `check_owner_free`); None with "many"."""
+    from bast.models import registry
+
+    if registry.configured_organization_owners() != "one":
+        return None
+    return InvalidInput(OWNER_TAKEN, details={"role": FieldError(code="owner_taken", message=OWNER_TAKEN)})
+
+
+
 class Membership(SoftDelete):
     """A user's role in one organization (one membership per user and organization), and its status.
 
@@ -75,6 +121,7 @@ class Membership(SoftDelete):
 
     _bast_unique_together: ClassVar[tuple[tuple[str, ...], ...]] = (("user_id", "organization_id"),)
     _bast_server_defaults: ClassVar[dict[str, str]] = {"status": MembershipStatus.ACTIVE}
+    _bast_one_owner_index: ClassVar[Index] = Index("organization_id", unique=True, where=_LIVE_OWNER, name=ONE_OWNER_INDEX)
 
     class Meta:
         global_model = True
@@ -85,7 +132,11 @@ class Membership(SoftDelete):
         (soft-deleted) or live, is refused before anything is written: the unique key would refuse the insert and fail
         the whole context. Add members with `add_member`, which restores a removed row and leaves a live one as it
         is. The message reaches API clients, so it names no function, and it is one message either way, so a client
-        cannot tell a removed member from a live one by it. One read, only for a new row."""
+        cannot tell a removed member from a live one by it. One read, only for a new row. With
+        `ORGANIZATION_OWNERS=one`, a live owner row beside another live owner is refused (`check_owner_free`): one
+        more read, only for an owner row."""
+        if self.role == "owner" and not self.is_deleted:
+            await check_owner_free(self.organization_id, besides=cast("int | None", self.id))
         if cast("int | None", self.id) is None:  # unsaved: no id until the insert
             existing = await (
                 Membership.with_deleted().where(user_id=self.user_id, organization_id=self.organization_id).first()
@@ -151,7 +202,8 @@ class Invitation(Model):
     """An invitation to join an organization with a role; only the sha256 hex of the token is stored.
 
     Its mail's state is `delivery_status` (`DeliveryStatus`), with `delivery_failure` (`mail`, `stale` as
-    `ListInvitations` shows it, or an app's `DeliveryRefused` reason). `deliveries` counts the tokens minted so far:
+    `ListInvitations` shows it, `owner_taken` for a held owner invitation a release found with
+    `ORGANIZATION_OWNERS=one` and an owner already, or an app's `DeliveryRefused` reason). `deliveries` counts the tokens minted so far:
     each delivery mints a new one (the old link stops working) and its receipt carries the count, so a receipt for
     an older delivery changes nothing. `expires_at` is NULL until the mail is handed over (held), or until it is sent
     (`INVITATION_EXPIRY_STARTS=sent`); an invitation with no expiry cannot be accepted."""

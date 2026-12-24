@@ -104,7 +104,7 @@ from pydantic import TypeAdapter, ValidationError
 from bast._naming import pluralize, slugify, snake_case
 from bast.app import Bast
 from bast.config import load_features
-from bast.errors import ConfigurationError
+from bast.errors import ConfigurationError, InvalidInput
 from bast.graphql import PATH as GRAPHQL_PATH
 
 if TYPE_CHECKING:  # the database extra (alembic, SQLAlchemy) is imported only by the commands that use it
@@ -1738,6 +1738,8 @@ def users_grant(ctx: click.Context, email: str, role: str, organization: str | N
         message = asyncio.run(_grant(app, email, role, organization))
     except GrantError as exc:
         raise click.ClickException(str(exc)) from None
+    except InvalidInput as exc:  # a refused membership: a second owner with ORGANIZATION_OWNERS=one
+        raise click.ClickException(f"Could not grant the role: {exc}") from None
     except _database_errors() as exc:
         raise click.ClickException(_mask(f"Could not grant the role: {type(exc).__name__}", spec)) from None
     click.echo(message)

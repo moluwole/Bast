@@ -160,6 +160,7 @@ is the safer one:
 
 Name the keys your app's personal data travels under, and what to do with each:
 
+<!-- skip: next "needs a project with audit on (config/app.py) and a database" -->
 ```python
 # app.py
 import bast

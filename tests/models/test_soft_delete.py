@@ -13,7 +13,6 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from pydantic import ValidationError
 
 import bast
 import bast.models
@@ -274,7 +273,7 @@ def test_delete_mode_defaults_to_the_constant_reads_env_and_refuses_other_values
     monkeypatch.setenv("DELETE_MODE", "hard")
     assert Settings().delete_mode == "hard"
     monkeypatch.setenv("DELETE_MODE", "never")
-    with pytest.raises(ValidationError):
+    with pytest.raises(ConfigurationError):
         Settings()
 
 

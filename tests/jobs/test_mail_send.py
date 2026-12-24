@@ -672,10 +672,8 @@ async def test_a_retry_past_the_max_age_is_parked(build: Build, clock: Clock) ->
 
 
 def test_mail_job_max_age_is_at_least_an_hour() -> None:
-    from pydantic import ValidationError
-
     assert Settings(mail_job_max_age=3600).mail_job_max_age == 3600
-    with pytest.raises(ValidationError):
+    with pytest.raises(ConfigurationError):
         Settings(mail_job_max_age=3599)
 
 

@@ -15,7 +15,22 @@ settings in your own code, call `bast.settings.get_settings()`.
   fields. Read your own variables yourself.
 - Every setting is optional in `Settings`. Each feature checks the ones it needs when the app is built, and
   refuses to start with a message naming what is missing ([build](../architecture/build.md#feature-resolution)).
-- A value that cannot be parsed or breaks a limit below is a `ValidationError` when `Settings` is created.
+- **A blank value means the default.** A variable that is empty or only whitespace, in the environment or in
+  `.env`, gives the setting's default. So a platform that passes a declared but unset variable as an empty string
+  (Coolify, docker-compose) gets the default. A blank real variable still hides `.env`'s value, as any real
+  variable does. For a list, write `[]` to mean an empty one. Values given in code (`Settings(...)`) are kept as
+  given.
+- A value that cannot be parsed or breaks a limit below is a `ConfigurationError` when `Settings` is created. It
+  names each refused variable and the rule it broke, never the value, and has no exception chained to it, so no
+  traceback, log line or error tracker shows a value from the environment or `.env` (a `.env` that is not UTF-8
+  is refused the same way): `Invalid settings (values withheld): DEBUG: Input should
+  be a valid boolean, unable to interpret input`.
+- `REDIS_URL` is read as redis-py reads it when the settings are created (when redis is installed), so a URL it
+  cannot read is refused then, by name. A URL with an `@` after the host is refused even without redis: write an
+  `@` in the password, a path or an option value as `%40`.
+- A refusal shows Bast's own rule for each setting, or pydantic's type or range message (`Input should be a valid
+  integer`). Any other message (a validator in your own `Settings` subclass, a library's error, a pydantic message
+  that repeats part of the input) may quote the value, so it reads `is not a valid value`.
 - `SecretStr` settings hold secrets. Their value is hidden in logs and `repr`.
 - Booleans accept the usual forms (`true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`).
 - Files in `config/` (`mail.py`, `storage.py`, `schedule.py`) see the settings through `get_settings()`. A

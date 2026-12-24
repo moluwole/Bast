@@ -43,6 +43,12 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `alter_column` in the next `migration:create`. SQLite keeps a decimal as a float, exact to about 15 significant
   digits (ticket 17tnw2bvrbh). See
   [Decimal digits and places](https://bast.readthedocs.io/en/latest/models/#decimal-digits-and-places).
+- **A blank setting means its default** (17tnw2bu8h7). A variable that is empty or only whitespace, in the
+  environment or `.env`, gives the default, for every setting, scalar or JSON; a blank real variable still hides
+  `.env`'s value. A platform that passes a declared but unset variable as `""` (Coolify,
+  docker-compose) no longer stops the app (`DEBUG=`, `GRAPHQL_MAX_TOKENS=`, `ERROR_CODES=`). `bast.settings.env()`
+  follows the same rule. An empty list is written `[]`. See
+  [Upgrading](https://bast.readthedocs.io/en/latest/project/upgrading/).
 - **An app's own address rules** (`Bast(email_policy=[...])`, 17tnw2bvm2w). A new address (Register, InviteMember,
   ChangeEmail) must pass the app's list of rules, each `rule(address) -> message | None`, sync or async. The default
   is `[DefaultAddress()]`, Bast's default rule, unchanged. `[]` keeps only the mail check, so `a@intranet` and
@@ -710,6 +716,14 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   other control characters, and a lone surrogate passed to `check_new_password` ended in a `500` from the hasher.
   Now each answers `422 validation_error` with the one entry `password_invalid_character`, before and whatever the
   password policy. A password set before keeps signing in.
+- **A refused setting never shows its value** (17tnw2bu8h7). `Settings(...)` raises a `ConfigurationError` that
+  names each refused variable and the rule it broke, with no exception chained to it, instead of pydantic's
+  `ValidationError`, whose text quoted the input (a password in a URL reached stderr and the logs). Bast's own
+  messages no longer quote values either, and a `.env` that is not UTF-8 is refused without its content. `REDIS_URL` is read as redis-py reads it when the settings are created,
+  so a URL it cannot read is refused by name; before, redis-py's error could quote the start of the password
+  (`redis://u:pw#x@h` read as port `pw`). A URL with an `@` after the host is refused too: write an `@` in the password, a path or
+  an option as `%40`. A message Bast did not write (a `Settings` subclass's validator, a library's error, a pydantic
+  message that repeats part of the input) reads `is not a valid value`.
 - **A rate limit keyed on a `Decimal` input groups equal values** (17tnw2bujnp): `RateLimit(by="input:<name>")`
   on a field that takes a `Decimal` counts by value, so `12.5`, `12.50` and `1.25E+1`, as numbers or strings,
   share one counter, as do `0`, `-0` and `0E+5`. Before, rewriting the number gave it a fresh counter.

@@ -87,7 +87,7 @@ def test_settings_reach_the_runtime(fresh_process: None) -> None:
     [("cache_max_value_bytes", 0), ("cache_lock_timeout", 0), ("cache_timeout", 0), ("cache_memory_max_entries", 0)],
 )
 def test_settings_must_be_positive(name: str, value: int) -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ConfigurationError, match=name.upper()):
         Settings(**{name: value})  # pyright: ignore[reportArgumentType]
 
 

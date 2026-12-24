@@ -6,7 +6,6 @@ on databases they do not concern."""
 from typing import Any
 
 import pytest
-from pydantic import ValidationError
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
@@ -16,6 +15,7 @@ from sqlalchemy.pool import NullPool
 from bast.database import Database
 from bast.database.dialect import dialect_name
 from bast.database.engine import engine_options
+from bast.errors import ConfigurationError
 from bast.settings import Settings
 
 POOL_KEYS = {"pool_size", "max_overflow", "pool_recycle", "pool_pre_ping", "pool_timeout"}
@@ -84,7 +84,7 @@ def test_options_never_set_init_command(url: str) -> None:
 )
 def test_pool_settings_refuse_nonsense(field: str, value: int) -> None:
     options: dict[str, Any] = {field: value}
-    with pytest.raises(ValidationError, match=field):
+    with pytest.raises(ConfigurationError, match=field.upper()):
         Settings(**options)
 
 

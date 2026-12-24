@@ -2,7 +2,7 @@
 the hooks."""
 
 import pytest
-from pydantic import SecretStr, ValidationError
+from pydantic import SecretStr
 
 import bast
 from bast import Bast
@@ -82,12 +82,12 @@ def test_the_policy_and_the_settings_are_installed_on_the_hooks(settings: Settin
 
 
 def test_the_settings_are_checked() -> None:
-    with pytest.raises(ValidationError):
+    with pytest.raises(ConfigurationError, match="AUDIT_RETENTION_DAYS"):
         Settings(audit_retention_days=-1)
-    with pytest.raises(ValidationError):
+    with pytest.raises(ConfigurationError, match="CHANGE_LOG_RETENTION_DAYS"):
         Settings(change_log_retention_days=-1)
-    with pytest.raises(ValidationError):
+    with pytest.raises(ConfigurationError, match="AUDIT_CLIENT_ADDRESS"):
         Settings(audit_client_address="blur")  # type: ignore[arg-type]
-    with pytest.raises(ValidationError):
+    with pytest.raises(ConfigurationError, match="AUDIT_USER_AGENT"):
         Settings(audit_user_agent="truncate")  # type: ignore[arg-type]
     assert Settings(audit_retention_days=0, audit_client_address="keep").audit_retention_days == 0

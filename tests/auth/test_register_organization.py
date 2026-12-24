@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Any, Literal
 
 import pytest
-from pydantic import ValidationError
 
 from bast import Bast, Context, ExtraInput, Settings
 from bast._context import context, system
@@ -36,7 +35,7 @@ def test_the_setting_reads_the_environment(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def test_an_unknown_value_is_refused() -> None:
-    with pytest.raises(ValidationError):
+    with pytest.raises(ConfigurationError):
         Settings(register_organization="optional")  # type: ignore[arg-type]
 
 

@@ -743,6 +743,11 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   writes `op.drop_column(..., mssql_drop_default=True)` for such a column, in every app's migrations, so the
   constraint is dropped first; the other databases ignore the flag. It comes from the `drop_tables_whole` hook in
   `migrations/env.py`. Revisions already written are unchanged.
+- **Rolling back a dropped unique constraint works on PostgreSQL 12 to 14** (17tnw2buh7k). The rollback of a dropped
+  unique constraint, or of a dropped table that has one, said `UNIQUE NULLS DISTINCT`, which PostgreSQL before 15
+  refuses as a syntax error. `panther migration:create` now leaves out `postgresql_nulls_not_distinct=False`, which is
+  the default; a `NULLS NOT DISTINCT` constraint is kept. It comes from the `drop_tables_whole` hook in
+  `migrations/env.py`. Revisions already written are unchanged: see the upgrade guide.
 - **A slowdown on organization-scoped requests**: the organization step's membership query is built once. Each
   organization-scoped request built and hashed that statement anew, about 75 microseconds of Python a request;
   it is now built once per configuration and run with the request's user and organization as bound values.

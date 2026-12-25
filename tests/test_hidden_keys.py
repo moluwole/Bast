@@ -18,6 +18,7 @@ from bast import OffsetPage, Page, Settings
 from bast._context import context, system
 from bast._lazy import is_model_class
 from bast.actions import registry
+from bast.hooks import get_hooks
 from bast.output_types import contains_object_output
 from bast.pipeline import run_action
 from bast.serialization import JsonRenderer, ResultMismatch, TemplateRenderer, dumps, renderer_for, template_renderer_of
@@ -95,6 +96,19 @@ async def test_a_hidden_key_reaches_no_door(client: TestClient, form: str, via: 
 async def test_nor_from_the_cache(client: TestClient, form: str, via: Via) -> None:
     for _ in range(2):
         _shows_only_the_value((await client.call(f"cached_{form}", {}, via=via)).ok())
+
+
+@pytest.mark.parametrize("via", ["rest", "tool", "websocket"])
+async def test_an_answer_cached_before_the_upgrade_is_never_sent(client: TestClient, via: Via) -> None:
+    """An older Bast kept the finished body under a key ending `:json`, hidden keys and all."""
+    await client.call("cached_generic", {}, via=via)
+    runtime = get_hooks().cache
+    assert runtime is not None
+    entries: Any = cast(Any, runtime.store(None)[1])._entries
+    [(key, (body, expires))] = [item for item in entries.items() if b'{"value":1}' in item[1][0]]
+    del entries[key]
+    entries[key.rpartition(":")[0] + ":json"] = (body.replace(b'"value":1', b'"value":1,"token":"LEAK"'), expires)
+    assert (await client.call("cached_generic", {}, via=via)).ok() == {"value": 1}
 
 
 @EVERY_FORM

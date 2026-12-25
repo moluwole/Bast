@@ -15,6 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, fields, is_dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from enum import Enum
 from typing import Annotated, Any, Final, Literal, cast
 
 from bast._lazy import is_model_class, offset_page_class, page_class
@@ -29,24 +30,49 @@ def valid_graphql_name(name: str) -> bool:
     return bool(_GRAPHQL_NAME.fullmatch(name)) and not name.startswith("__")
 
 
-def graphql_name[C: type](name: str) -> Callable[[C], C]:
-    """A class decorator naming the GraphQL type a result class becomes: `@graphql_name("CreateProjectResult")`.
+def graphql_name[C: type](
+    name: str | None = None, *, page: str | None = None, offset_page: str | None = None
+) -> Callable[[C], C]:
+    """A class decorator naming the GraphQL types a result class becomes: `@graphql_name("CreateProjectResult")`.
 
-    Without it the type is named after the class. `ConfigurationError` when `name` is not a string, or not a
-    GraphQL name (see `valid_graphql_name`): a typo is refused here rather than turning the class into `JSON`."""
-    if not isinstance(name, str):  # pyright: ignore[reportUnnecessaryIsInstance]  (a check for untyped callers)
-        raise ConfigurationError(f"graphql_name takes the type name as a string, got {name!r}")
-    if not valid_graphql_name(name):
-        raise ConfigurationError(
-            f"graphql_name takes a GraphQL name (letters, digits and underscores, not starting with a digit "
-            f"nor with '__'), got {name!r}"
-        )
+    `name` is the class's own type (without it, the class's name). `page` and `offset_page` are the types of a
+    `Page` and an `OffsetPage` of it; they are for result classes only, not a Bast model nor an enum. Give at least
+    one. `ConfigurationError` when one is not a string, or not a GraphQL name (see `valid_graphql_name`): a typo is
+    refused here rather than turning the class into `JSON`."""
+    given: dict[str, str] = {}
+    for attribute, argument, value in (
+        ("__bast_graphql_name__", "", name),
+        ("__bast_graphql_page_name__", "page=", page),
+        ("__bast_graphql_offset_page_name__", "offset_page=", offset_page),
+    ):
+        if value is not None:
+            _check_graphql_name(argument, value)
+            given[attribute] = value
+    if not given:
+        raise ConfigurationError("graphql_name takes at least one name: the type's own, page= or offset_page=")
 
     def decorate(cls: C) -> C:
-        setattr(cls, "__bast_graphql_name__", name)  # noqa: B010
+        if (page is not None or offset_page is not None) and (is_model_class(cls) or issubclass(cls, Enum)):
+            raise ConfigurationError(
+                f"graphql_name(page=, offset_page=) names the pages of a result class, and {cls.__qualname__} is not one "
+                "(a Pydantic model, a dataclass or a TypedDict)"
+            )
+        for attribute, value in given.items():
+            setattr(cls, attribute, value)
         return cls
 
     return decorate
+
+
+def _check_graphql_name(argument: str, value: object) -> None:
+    """`ConfigurationError`, naming the `argument` of `graphql_name`, when `value` is not a GraphQL name."""
+    if not isinstance(value, str):
+        raise ConfigurationError(f"graphql_name takes the type name as a string, got {argument}{value!r}")
+    if not valid_graphql_name(value):
+        raise ConfigurationError(
+            f"graphql_name takes a GraphQL name (letters, digits and underscores, not starting with a digit "
+            f"nor with '__'), got {argument}{value!r}"
+        )
 
 
 def is_typeddict(tp: Any) -> bool:

@@ -9,7 +9,8 @@ call that succeeded only), then dispatch the emitted events. A result that does 
 declared type (a Pydantic model, dataclass or TypedDict in the return annotation) fails the action on
 every door, before the commit: a door's declared-type renderer checks it as it renders, and for any
 other door (GraphQL, calls from code) the pipeline runs the same check itself.
-A door that turns the result into its answer anyway (REST: JSON bytes) passes `render`: pending
+A door that turns the result into its answer anyway passes `render` (REST: JSON bytes; GraphQL, for a mutation: a
+check that it can send what the client selected, which returns the result as it is): pending
 changes are flushed (as the commit would, under the same checks), then the result is rendered
 inside the action's context, before its transaction ends, so the records it holds are dropped
 before the commit is awaited rather than kept alive across it. A result that cannot be rendered

@@ -229,7 +229,8 @@ fields and `BigInt` or `Int32` fields are never named. A key is still GraphQL `I
 A value GraphQL's `Int` cannot hold is never cut short or sent as a float. Sent in, it is refused
 (`bad_request`, "Argument 'count': an Int is a whole number from -2147483648 to 2147483647"). Sent out, the
 field fails with `internal_error` and "The value of Ledger.count does not fit Int", and the server logs a
-warning naming the field. REST, MCP and the WebSocket send a plain `int` of any size as a number.
+warning naming the field; a mutation [saves nothing](how-to/rest-and-graphql.md#when-graphql-cannot-send-a-mutations-result)
+then. REST, MCP and the WebSocket send a plain `int` of any size as a number.
 
 How each door reads and writes a `Decimal` is in [Numbers on each door](architecture/doors.md#numbers-on-each-door).
 

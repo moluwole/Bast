@@ -678,6 +678,14 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **A GraphQL mutation whose result cannot be sent saves nothing** (17tnw2bwg0v). GraphQL built a mutation's answer after
+  the commit, so a result it could not send (an `int` past 32 bits in an `Int` field, a `None` where the type has no
+  null, a `NaN`) was `internal_error` with the write saved, and a retry wrote twice. What the client selected is now
+  checked before the commit: the action is rolled back, audited `failed`, and its events are not sent. The whole
+  mutation field is then `null`, and only the first such value is reported. The answer shows each record as it is just
+  before the commit, as on REST: a change an event handler makes to the returned object is no longer in it (make it in
+  `handle`), and computed fields run inside the action. A relation still loads after the commit and fails alone.
+  Queries and the other doors are unchanged. See the upgrade guide.
 - **The rollback of a dropped table or column works on every database** (17tnw2bv8eh). `migration:create` wrote
   the downgrade that puts a dropped table or column back with the types the database it ran on reads back
   (`sa.DATETIME()`, `sa.INTEGER()`, a public id as a 36-character string, an unnamed primary key), so a revision

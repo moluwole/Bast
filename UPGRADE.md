@@ -153,6 +153,30 @@ variable to an empty value on purpose.
   and write an `@` in a path or an option value (`unix:///run/redis@1.sock`, `?client_name=app@web1`) as `%40`.
 - See [How settings are loaded](docs/reference/settings.md#how-settings-are-loaded).
 
+### A GraphQL mutation whose result cannot be sent saves nothing
+
+**Likelihood of impact: low.** It matters to an app whose mutation returns a value GraphQL cannot send, or whose event
+handlers change the object an action returned.
+
+GraphQL used to build a mutation's answer after the commit. A result it could not send (an `int` past 32 bits in an
+`Int` field, a `None` where the type has no null) was answered `internal_error` with the write already saved, so a
+client that retried wrote twice. The answer is now built and checked just before the commit, as on REST, and such a
+mutation is rolled back. There is no setting for the old behaviour. What clients and your code can notice:
+
+- **The whole mutation field is `null`** when a value in it cannot be sent. Before, only the nearest field that may be
+  null was, and the rest of the object was answered.
+- **Only the first value that cannot be sent is reported**, not one error for each. Its message, code, path and
+  location are as before.
+- **The answer shows each record as it is just before the commit.** Values the database or a model hook fills in when
+  the record is written are still in it. A change an **event handler** makes to the object the action returned no
+  longer is, because handlers run after the commit. Make that change in the action's `handle`.
+- **Computed fields and properties of a result run inside the action**, before the commit, instead of after it. One
+  that raises now undoes the write.
+
+A relation field still loads after the commit: if it fails, it alone is `null` and the mutation stays saved. Queries,
+and every other door, are unchanged. See
+[When GraphQL cannot send a mutation's result](docs/how-to/rest-and-graphql.md#when-graphql-cannot-send-a-mutations-result).
+
 ### `validation_error` details have one shape: field to entries, each a code and a message
 
 **Likelihood of impact: high** for a client that reads `details` of a `422 validation_error`, and for an app that

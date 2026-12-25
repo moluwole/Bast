@@ -21,6 +21,11 @@ field per relation whose target model is itself served through `get` or `list`: 
 nullable object, has-many as a nullable list (at most `max_page_size` records, by id). Every
 root field is nullable, so one failing field never erases its siblings' data. An action returning `None` answers `true`.
 
+A mutation's answer is built and checked inside its action, before the commit (`_Answer`, the `render` the pipeline
+calls): if GraphQL cannot send a value the client selected, the action fails, nothing is saved, the whole field is
+null and the error names the first such value. A relation is loaded after the commit, in its own read-only context,
+so one that fails is null on its own and the mutation stays saved. A read is not checked ahead: it has nothing to undo.
+
 Typed results: a Pydantic model (not a Bast model, not a `RootModel`), dataclass or TypedDict in a
 return annotation, at the root, behind `| None`, in `list[...]` or nested in another one, is an
 object type named after the class (or `bast.graphql_name`), its own docstring the description, one
@@ -184,7 +189,10 @@ from graphql import (
     FieldNode,
     FragmentSpreadNode,
     GraphQLError,
+    GraphQLIncludeDirective,
     GraphQLInputObjectType,
+    GraphQLResolveInfo,
+    GraphQLSkipDirective,
     InlineFragmentNode,
     IntValueNode,
     Node,
@@ -198,10 +206,15 @@ from graphql import (
     ValidationRule,
     VariableDefinitionNode,
     Visitor,
+    VariableValues,
+    get_directive_values,
+    is_leaf_type,
+    located_error,
     visit,
 )
 from graphql import SKIP, ValueNode, VisitorAction
-# graphql-core's signature names `GraphQLList[Unknown]` (its type parameter is not public), hence the ignore:
+# graphql-core's signatures name `GraphQLList[Unknown]` (its type parameter is not public), hence the ignores:
+from graphql import is_list_type, is_non_null_type  # pyright: ignore[reportUnknownVariableType]
 from graphql.utilities.validate_input_value import validate_input_literal  # pyright: ignore[reportUnknownVariableType]
 from graphql.validation import ValuesOfCorrectTypeRule
 from cross_web import AsyncHTTPRequestAdapter
@@ -220,7 +233,7 @@ from strawberry.http import GraphQLHTTPResponse, GraphQLRequestData
 from strawberry.scalars import JSON
 from strawberry.schema.config import StrawberryConfig
 from strawberry.schema.exceptions import CannotGetOperationTypeError, InvalidOperationTypeError
-from strawberry.schema.schema_converter import CustomGraphQLEnumType
+from strawberry.schema.schema_converter import CustomGraphQLEnumType, GraphQLCoreConverter
 from strawberry.types.scalar import ScalarDefinition
 from strawberry.types import ExecutionContext, ExecutionResult
 from strawberry.types.field import StrawberryField
@@ -1333,6 +1346,163 @@ def _enum_values(value: Any) -> Any:
     if isinstance(value, list | tuple):
         return [_enum_values(item) for item in cast(list[Any] | tuple[Any, ...], value)]
     return value
+
+
+# --- a mutation's answer, checked before the commit ------------------------------------------------
+
+
+type _At = tuple["_At | None", str | int]
+"""Where a value sits in the response: the place holding it, and its key or index there."""
+type _Check = Callable[[Any, _At], None]
+"""Raises the located `GraphQLError` for the first value GraphQL cannot send, of one presented value at a place."""
+
+
+def _located(exc: Exception, nodes: list[FieldNode], at: _At) -> GraphQLError:
+    path: list[str | int] = []
+    place: _At | None = at
+    while place is not None:
+        place, key = place
+        path.append(key)
+    return located_error(exc, nodes, path[::-1])
+
+
+def _included(info: GraphQLResolveInfo[Any], node: FieldNode | FragmentSpreadNode | InlineFragmentNode) -> bool:
+    """Whether the client's `@skip` and `@include` leave `node` in its request."""
+    if not node.directives:
+        return True
+    values: Any = info.variable_values  # Strawberry gives its resolvers the plain dict of them
+    if not isinstance(values, VariableValues):
+        values = VariableValues({}, values)
+    skip = get_directive_values(GraphQLSkipDirective, node, values)
+    include = get_directive_values(GraphQLIncludeDirective, node, values)
+    return not (skip and skip["if"]) and not (include and not include["if"])
+
+
+def _selected(info: GraphQLResolveInfo[Any], nodes: list[FieldNode]) -> dict[str, list[FieldNode]]:
+    """The fields selected of the object the fields `nodes` answer, by response key, through fragments, each with
+    every node that selects it. Bast's schema has no interface or union, so a fragment always applies."""
+    found: dict[str, list[FieldNode]] = {}
+    spread: set[str] = set()
+
+    def collect(selections: SelectionSetNode) -> None:
+        for node in selections.selections:
+            if isinstance(node, FieldNode):
+                if _included(info, node):
+                    found.setdefault((node.alias or node.name).value, []).append(node)
+            elif isinstance(node, InlineFragmentNode):
+                if _included(info, node):
+                    collect(node.selection_set)
+            elif isinstance(node, FragmentSpreadNode) and node.name.value not in spread and _included(info, node):
+                spread.add(node.name.value)
+                collect(info.fragments[node.name.value].selection_set)
+
+    for node in nodes:
+        if node.selection_set is not None:
+            collect(node.selection_set)
+    return found
+
+
+def _answer_check(info: GraphQLResolveInfo[Any], returns: Any, nodes: list[FieldNode], field: str) -> _Check:
+    """The check of a presented value of the GraphQL type `returns`, answered at the fields `nodes` (`field` is their
+    schema coordinate): null only where the type allows it, and each selected leaf through its own type's
+    `coerce_output_value`, which is what sends it. So it refuses exactly what graphql-core would, with the same
+    error at the same place, and stops at the first. A relation field (the one kind with a resolver) loads after
+    the commit and is not checked. An object's selection is read once, however many rows the value has."""
+    if is_non_null_type(returns):
+        inner = _answer_check(info, cast(Any, returns).of_type, nodes, field)
+
+        def present_value(value: Any, at: _At) -> None:
+            if value is None:
+                raise _located(TypeError(f"Cannot return null for non-nullable field {field}."), nodes, at)
+            inner(value, at)
+
+        return present_value
+    if is_list_type(returns):
+        item = _answer_check(info, cast(Any, returns).of_type, nodes, field)
+
+        def each_item(value: Any, at: _At) -> None:
+            if value is not None:
+                for index, each in enumerate(value):
+                    item(each, (at, index))
+
+        return each_item
+    if is_leaf_type(returns):
+        coerce = returns.coerce_output_value
+
+        def leaf(value: Any, at: _At) -> None:
+            if value is not None:
+                try:
+                    coerce(value)
+                except Exception as exc:  # noqa: BLE001  (whatever a type raises, graphql-core answers as this error)
+                    raise _located(exc, nodes, at) from None
+
+        return leaf
+    fields: list[tuple[str, str, list[FieldNode], _Check]] | None = None
+
+    def selected_fields() -> list[tuple[str, str, list[FieldNode], _Check]]:
+        found: list[tuple[str, str, list[FieldNode], _Check]] = []
+        for key, selected in _selected(info, nodes).items():
+            name = selected[0].name.value
+            if name == "__typename":
+                continue
+            definition = returns.fields[name]
+            declared: Any = definition.extensions[GraphQLCoreConverter.DEFINITION_BACKREF]
+            if declared.base_resolver is None:
+                check = _answer_check(info, definition.type, selected, f"{returns.name}.{name}")
+                found.append((key, declared.python_name, selected, check))
+        return found
+
+    def each_field(value: Any, at: _At) -> None:
+        nonlocal fields
+        if value is None:
+            return
+        if fields is None:  # read at the first object, as graphql-core does: a directive's null variable fails there
+            try:
+                fields = selected_fields()
+            except Exception as exc:  # noqa: BLE001  (as above)
+                raise _located(exc, nodes, at) from None
+        for key, name, selected, check in fields:
+            place = (at, key)
+            try:
+                child = _read_field(value, name)
+            except Exception as exc:  # noqa: BLE001  (as above)
+                raise _located(exc, selected, place) from None
+            check(child, place)
+
+    return each_field
+
+
+class _Answer:
+    """A mutation's answer, built and checked before its action commits: the `render` the resolver gives
+    `run_served`, as REST gives its JSON writer. It presents the result (`shown`: sent once the action has
+    committed) and checks what the client selected of it (`_answer_check`); a value GraphQL cannot send fails the
+    action as a `ResultMismatch` (`refused`), so nothing it wrote is saved, and the resolver answers `error`. It
+    returns the action's own result, which is what action middleware sees."""
+
+    __slots__ = ("caller", "error", "info", "output", "refused", "shown")
+
+    def __init__(self, output: _Output, caller: _Caller, info: GraphQLResolveInfo[Any]) -> None:
+        self.output = output
+        self.caller = caller
+        self.info = info
+        self.shown: Any = None
+        self.error: GraphQLError | None = None
+        self.refused: ResultMismatch | None = None
+
+    def __call__(self, result: Any) -> Any:
+        info = self.info
+        shown = self.output.present(result, self.caller)
+        returns = cast(Any, info).return_type
+        check = _answer_check(info, returns, info.field_nodes, f"{info.parent_type}.{info.field_name}")
+        try:
+            check(shown, (None, info.path.key))
+        except GraphQLError as error:
+            self.error = error
+            self.refused = ResultMismatch("GraphQL cannot send a value of the result")  # (never the value)
+        if self.refused is not None:
+            raise self.refused
+        self.shown = shown
+        return result
 
 
 # --- errors ---------------------------------------------------------------------------------------
@@ -2954,6 +3124,7 @@ class _Builder:
         async def resolve(info: strawberry.Info, **kwargs: Any) -> Any:
             raw = {arg.field: self.plain(kwargs[arg.param]) for arg in args if arg.param in kwargs}
             request = cast(_RequestContext, info.context)
+            answer: _Answer | None = None
             try:
                 async with request.slots:  # the caller lookup, a refusal's audit entry and the action
                     served = await request.caller(spec, raw)
@@ -2961,13 +3132,19 @@ class _Builder:
                     if request.multipart:
                         raw = _upload_input(spec, raw)
                     http = request.request
+                    if spec.mutates:  # a read has nothing to roll back
+                        raw_info = cast(Any, info)._raw_info  # graphql-core's: Strawberry's has no fragments
+                        answer = _Answer(output, caller, raw_info)
                     result = await run_served(
                         spec, raw, served,
                         via="graphql", headers=http.headers,
                         client=http.client.host if http.client else None,
+                        render=answer,
                     )
-                return output.present(result, caller)
+                return output.present(result, caller) if answer is None else answer.shown
             except Exception as exc:
+                if answer is not None and answer.error is not None and exc is answer.refused:
+                    raise answer.error from None
                 raise _as_graphql_error(exc, f"action {spec.name}") from None
 
         params = [inspect.Parameter("info", inspect.Parameter.KEYWORD_ONLY, annotation=strawberry.Info)]

@@ -361,8 +361,8 @@ class ([what stays `JSON`](#what-stays-json)), the page is typed and its `items`
 (`Page[Box[int]]`) has no GraphQL name of its own, so its page is `JSON`, whatever `graphql_name` says: name a
 subclass (`class IntBox(Box[int])`) and return a page of that.
 
-GraphQL's `Int` is 32 bits, so a `total_count` or an `int` in a row beyond that fails on GraphQL only, after the action
-has committed. Declare such a row field `BigInt`.
+GraphQL's `Int` is 32 bits, so a `total_count` or an `int` in a row beyond that fails on GraphQL only. In a mutation
+[nothing is saved then](#when-graphql-cannot-send-a-mutations-result). Declare such a row field `BigInt`.
 
 ### Naming a type
 
@@ -460,6 +460,21 @@ MCP does the same, and tells the client the shape. A tool whose action returns a
 `outputSchema`, the JSON Schema of that class, and every result carries `structuredContent` with the same
 JSON as the text item. This holds when the return type is one object class. A tool that returns `X | None`,
 `list[X]`, a page, a model, a `dict` or a scalar declares no output schema and sends text only. See [MCP](../features/mcp.md#what-a-tool-returns).
+
+### When GraphQL cannot send a mutation's result
+
+Bast builds a mutation's answer before the action commits. If GraphQL cannot send a value the client selected (an
+`int` past 32 bits in an `Int` field, a `None` where the type has no null, a `NaN` in a `Float`), the action fails:
+
+- nothing it wrote is saved, its events are not sent, and it is audited as `failed`, so the client can safely retry;
+- the whole mutation field is `null`, with one `internal_error` naming the first such value, also when there are more.
+
+A field the client did not select is not checked. The answer shows each record as it was just before the commit, as
+REST's does, so a change an event handler makes to the returned object is not in it.
+
+**Relations are the exception.** A relation field loads after the commit, so a value in it that GraphQL cannot send
+is `null` with an error while the mutation stays saved. A query has nothing to undo: its failing field is `null` and
+the rest of the object is answered.
 
 ### Known gaps
 
@@ -623,7 +638,7 @@ Both calls above answer `imported: 2` and the notes appear in `GET /api/notes`.
 | GraphQL `bad_request`: `Field ... must have a selection of subfields` | The action returns a model, dataclass or `TypedDict`, which is an object type. Select its fields: `jobStatus(jobId: "...") { state }` |
 | GraphQL `bad_request`: `Variable '$x' of type 'String!' used in position expecting type 'Decimal!'` | The argument is a `Decimal`. Declare the variable `Decimal!` and send a decimal string |
 | GraphQL `bad_request`: `Argument 'x': a Decimal is a decimal string or an integer` | A float was sent for a `Decimal`. Send `"12.50"`, not `12.50` |
-| GraphQL `internal_error`: `The value of Type.field does not fit Int` | An `int` result is past 32 bits. Declare it `BigInt` |
+| GraphQL `internal_error`: `The value of Type.field does not fit Int` | An `int` result is past 32 bits. Declare it `BigInt`. In a mutation, [nothing was saved](#when-graphql-cannot-send-a-mutations-result) |
 | GraphQL `bad_request`: `Cannot query field ...` | The field is not in the schema. Names are camelCase, and a write is under `mutation` |
 | GraphQL `200` but `data` is `null` | The field failed. Read `errors[0].extensions.code` |
 | A subscription WebSocket closes `4406`, or fails at once in a browser | The client did not offer `graphql-transport-ws`. Use the `graphql-ws` library, not `subscriptions-transport-ws` |

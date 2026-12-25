@@ -140,7 +140,8 @@ GET only when `Settings.graphql_ide_enabled` (`GRAPHQL_IDE`, or `DEBUG` when tha
 keep its headers editor (the credential) in the browser's `localStorage`;
 introspection is on; queries nested deeper than `Settings.graphql_max_depth`, or selecting more than
 `Settings.graphql_max_root_fields` root fields (aliases and root fragments included), are refused before anything
-runs (`bad_request`); a document over `Settings.graphql_max_document_bytes` is refused before it is parsed, and,
+runs (`bad_request`); a document over `Settings.graphql_max_document_bytes` or
+`Settings.graphql_max_document_lines` is refused before it is parsed, and,
 before validation, one over `Settings.graphql_max_tokens`, `graphql_max_selections` or `graphql_max_overlaps`
 (`bast._graphql_shape`, which the WebSocket's subscriptions share: one schema); a document of more than one
 operation without `operationName` is refused (400 `bad_request`; `error` on the WebSocket) before an operation
@@ -246,7 +247,7 @@ from strawberry.types.graphql import OperationType
 
 from bast import policies
 from bast._context import Actor, Via, open_context
-from bast._graphql_shape import ShapeLimiter
+from bast._graphql_shape import ShapeLimiter, lines_error
 from bast._lazy import is_model_class, offset_page_class, page_class
 from bast._naming import camel, snake_case
 from bast.actions import ActionSpec
@@ -2164,9 +2165,9 @@ def _over_http() -> ExecutionResult:
     return ExecutionResult(data=None, errors=[error])
 
 
-def _too_large(cap: int) -> ExecutionResult:
-    """The answer to a document over `GRAPHQL_MAX_DOCUMENT_BYTES`, refused before it is parsed."""
-    message = f"A GraphQL document may be at most {cap} bytes"
+def _unparsed(message: str) -> ExecutionResult:
+    """The answer to a document refused before it is parsed: over `GRAPHQL_MAX_DOCUMENT_BYTES` or
+    `GRAPHQL_MAX_DOCUMENT_LINES`."""
     return ExecutionResult(data=None, errors=[GraphQLError(message, extensions={"code": public_code("bad_request")})])
 
 
@@ -2333,15 +2334,18 @@ class GraphQLApp(GraphQL[_RequestContext, None]):
         root_value: None,
         request_data: GraphQLRequestData,
     ) -> ExecutionResult:
-        """Strawberry's, except that a document over `GRAPHQL_MAX_DOCUMENT_BYTES` is answered `bad_request`
-        before it is parsed (`_too_large`), and that a subscription is not an allowed operation: Strawberry finds
-        the operation's type from its one parse, before validation, and it is answered `bad_request`
-        (`_over_http`). The document is parsed once, by Strawberry, with the token cap (`bast._graphql_shape`)."""
+        """Strawberry's, except that a document over `GRAPHQL_MAX_DOCUMENT_BYTES` or `GRAPHQL_MAX_DOCUMENT_LINES`
+        is answered `bad_request` before the schema is given it, so nothing parses it (`_unparsed`), and that a
+        subscription is not an allowed operation: Strawberry finds the operation's type from its one parse, before
+        validation, and it is answered `bad_request` (`_over_http`). The document is parsed once, by Strawberry, with the token cap (`bast._graphql_shape`)."""
         query = request_data.query
         cap = self._settings.graphql_max_document_bytes
         if isinstance(query, str):  # pyright: ignore[reportUnnecessaryIsInstance]  # Strawberry refuses other types
             if len(query.encode(errors="surrogatepass")) > cap:  # a lone surrogate is the parser's to refuse
-                return _too_large(cap)
+                return _unparsed(f"A GraphQL document may be at most {cap} bytes")
+            error = lines_error(query, self._settings.graphql_max_document_lines)
+            if error is not None:
+                return _unparsed(error)
         allowed = OperationType.from_http(request_adapter.method) - {OperationType.SUBSCRIPTION}
         if not self.allow_queries_via_get and request_adapter.method == "GET":
             allowed -= {OperationType.QUERY}

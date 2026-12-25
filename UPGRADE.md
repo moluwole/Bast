@@ -1107,6 +1107,21 @@ already written are not changed.
 - The flag comes from the `drop_tables_whole` hook in `migrations/env.py`. A project made before that hook
   existed adds it as in [Migrations](docs/features/database.md#migrations) ("MySQL rollbacks of an old project").
 
+### A GraphQL document may have at most 5,000 lines (`GRAPHQL_MAX_DOCUMENT_LINES`)
+
+**Likelihood of impact: low.** A GraphQL document of more than 5,000 lines is now refused with `bad_request`, "A GraphQL
+document may have at most 5000 lines", before it is parsed: on `POST /graphql` and for a WebSocket `subscribe`. Blank
+lines and the lines inside a block string (`"""`) count. A document of line breaks alone took over twice as long to
+parse as text of the same size, on the event loop.
+
+Ordinary queries are far below it: the full introspection query is about 110 lines.
+
+- **If a client of yours pastes a long text into the document,** send it as a variable instead:
+  `mutation ($body: String!) { createNote(body: $body) { id } }`. Variables are not counted.
+- **If a client really sends a document that long,** raise `GRAPHQL_MAX_DOCUMENT_LINES`. There is no separate off
+  switch: a value above the cap on bytes (`GRAPHQL_MAX_DOCUMENT_BYTES`, 65536) never refuses anything.
+- See the [GraphQL door's limits](docs/architecture/doors.md#limits).
+
 ### PostgreSQL 12 to 14: rolling back a dropped unique constraint
 
 **Likelihood of impact: low**, and only on PostgreSQL 12, 13 or 14. `panther migration:rollback` failed there with

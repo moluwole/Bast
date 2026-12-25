@@ -2957,13 +2957,14 @@ class _Builder:
         return _nullable(_value_type(tp, self.enum_type, result=True), nullable), _Output("value")
 
     def finish_types(self) -> None:
-        """Give every object and page class its fields, then hand them to Strawberry."""
-        for model in list(self.object_classes):
-            self._model_fields(model)
+        """Give every object and page class its fields, then hand them to Strawberry. The pages go first: a model that
+        only a page shows gets its object class there, and needs its fields too."""
         for model, cls in self.page_classes.items():
             _page_fields(cls, self.object_class(model), numbered=False)
         for model, cls in self.offset_page_classes.items():
             _page_fields(cls, self.object_class(model), numbered=True)
+        for model in list(self.object_classes):
+            self._model_fields(model)
         outputs = [cls for cls in self.output_classes.values() if cls is not None]
         pages = [*self.page_classes.values(), *self.offset_page_classes.values(), *self.typed_page_classes.values()]
         for cls in [*self.object_classes.values(), *pages, *outputs]:

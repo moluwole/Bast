@@ -155,8 +155,8 @@ variable to an empty value on purpose.
 
 ### A GraphQL result that may be `None` is nullable in the schema
 
-**Likelihood of impact: medium** for an app with generated GraphQL client types and a result typed `Any`, or a union of
-several types with `None`. No impact otherwise.
+**Likelihood of impact: medium** for an app with generated GraphQL client types and a result of one of the types below.
+No impact otherwise.
 
 A field of a result class was nullable in GraphQL only when its type was one type `| None`. Any other type that allows
 `None` was `JSON!`, so a `None` the action was free to return was answered `internal_error`. These are now nullable:
@@ -166,10 +166,17 @@ A field of a result class was nullable in GraphQL only when its type was one typ
 | `data: Any`, `data: object` | `JSON!` | `JSON` |
 | `value: int \| str \| None` | `JSON!` | `JSON` |
 | `kind: Literal["a", None]` | `JSON!` | `JSON` |
-| `raw: JsonValue`, or any type alias, `RootModel` or enum that may be `None` | `JSON!` | `JSON` |
+| `nothing: None` | `JSON!` | `JSON` |
+| `raw: JsonValue`, or another alias of a type above | `JSON!` | `JSON` |
+| a type variable left open (`value: T` in a generic class used without its type) | `JSON!` | `JSON` |
+| a `RootModel` of a type that allows `None`, or an enum with a member whose value is `None` | `JSON!` | `JSON` |
 | `rows: list[Any]`, or a list of any type above | `[JSON!]!` | `[JSON]!` |
 
 Values are sent as before, and queries need no change. Arguments and input fields keep their types.
+
+Bast's own check of a result still refuses a `None` in a few of these, on REST too, whatever the client selects: a field
+typed `JsonValue`, a generic alias (`type Maybe[V] = V | None`), or a union whose only `None` is inside a `Literal`
+(`int | Literal["a", None]`). Add `| None` to the field (`JsonValue | None`) and it is answered.
 
 - **If you generate client types,** run the generator again. These fields and list items may now be `null`: handle that
   where your client's type checker asks.

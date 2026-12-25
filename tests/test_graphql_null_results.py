@@ -4,9 +4,10 @@
 import dataclasses
 import enum
 import re
-from typing import Annotated, Any, Literal, TypedDict
+from typing import Annotated, Any, Literal, TypedDict, TypeVar
 
 import pytest
+import typing_extensions
 from pydantic import BaseModel, Field, JsonValue, RootModel, computed_field, create_model
 
 from bast import Action, BigInt, Context
@@ -17,6 +18,13 @@ type MaybeOf[V] = V | None
 type Same[V] = V
 type Tree = dict[str, "Tree"] | None
 type Branch = dict[str, "Branch"] | int
+type Deep[V] = Same[V | int]
+type Written = "int | None"
+type Unknown[V] = V | Missing  # noqa: F821  (a name that cannot be resolved)
+Json = typing_extensions.TypeAliasType("Json", "dict[str, Json] | None")
+T = TypeVar("T")
+Limited = TypeVar("Limited", int, str)
+Bound = TypeVar("Bound", bound=int)
 
 
 class Root(RootModel[int | None]):
@@ -24,6 +32,25 @@ class Root(RootModel[int | None]):
 
 
 class FullRoot(RootModel[int]):
+    pass
+
+
+class Later(RootModel["Name | None"]):
+    """Its type is read before `Name` exists."""
+
+
+Name = int
+
+
+class Selfish(RootModel["Selfish | int"]):
+    pass
+
+
+class Ping(RootModel["Pong | int"]):
+    pass
+
+
+class Pong(RootModel["Ping | str"]):
     pass
 
 
@@ -50,6 +77,15 @@ NULLABLE: list[Any] = [
     Tree,
     Root,
     Level,
+    None,
+    T,
+    Same[Same[Any]],
+    Same[Same[int | str | None]],
+    Deep[None],
+    Written,
+    Json,
+    Later,
+    Unknown[int],
 ]
 """Types that allow `None` (or whose value can be `null`), none of them the `X | None` of one type."""
 REQUIRED: list[Any] = [
@@ -62,6 +98,13 @@ REQUIRED: list[Any] = [
     Literal["a", 1],
     BigInt | str,
     Same[int],
+    Same[Same[int]],
+    Deep[str],
+    Limited,
+    Bound,
+    Selfish,
+    Ping,
+    Pong,
     Branch,
     FullRoot,
     Size,

@@ -336,9 +336,10 @@ async def test_a_null_the_result_type_allows_does_not_undo_a_recorded_attempt(cl
 
 async def test_every_null_a_result_type_allows_is_answered(client: TestClient) -> None:
     body = await client.graphql(
-        "mutation { answersEmpty { anything either oneOf things eithers computed } answersNoneItems }"
+        "mutation { answersEmpty { anything either oneOf things eithers level root computed } answersNoneItems }"
     )
-    empty = {"anything": None, "either": None, "oneOf": None, "things": [None, 1], "eithers": [None, "a"], "computed": None}
+    empty = dict.fromkeys(("anything", "either", "oneOf", "level", "root", "computed"))
+    empty |= {"things": [None, 1], "eithers": [None, "a"]}
     assert body == {"data": {"answersEmpty": empty, "answersNoneItems": [None, 1]}}
     assert await saved() == 2
 

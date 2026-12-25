@@ -282,8 +282,10 @@ A field of a result class is non-null unless its type says otherwise:
 
 - `project: Project | None` is nullable. `errors: list[UserError]` is `[UserError!]!`.
 - So is a field whose type allows `None` in any other way: `Any`, `object`, `int | str | None`, `Literal["a", None]`,
-  or a type alias of one, such as Pydantic's `JsonValue`. It is `JSON`, not `JSON!`. A list item follows the same rule:
+  a type alias of one, such as Pydantic's `JsonValue`, a `RootModel` of one, or an enum with a `None` value. It is `JSON`, not `JSON!`. A list item follows the same rule:
   `list[Any]` is `[JSON]!`. Arguments and input fields do not: there, only `X | None` is nullable.
+  In a field typed `JsonValue` or a generic alias, write `JsonValue | None` if it can be `None`: Bast's check of the
+  result refuses the `None` otherwise, on every door.
 - A `TypedDict` key marked `NotRequired`, or any key of a `total=False` class, is nullable. A key the action
   leaves out is `null`. This holds under `from __future__ import annotations` too: Bast reads `NotRequired` and
   `Required` from the resolved annotations.
@@ -481,7 +483,8 @@ A client chooses what it selects, so it also chooses whether such a value is met
 whatever the client does (a failed attempt, a quota), return only values GraphQL can send:
 
 - no `int` past 32 bits in an `Int` field: if a number can grow past that, declare it `BigInt`;
-- no `NaN` or infinity in a `float` or a `Decimal`: return `None` in a field declared `float | None` instead.
+- no `NaN` or infinity in a `float` or a `Decimal`: return `None` in a field declared `float | None` instead;
+- no custom serializer that turns a whole object into `None`, unless the field is declared `X | None`.
 
 A variable used in an `@skip` or `@include` of a mutation's selection must not be `null`. Such a mutation is refused
 with `bad_request` ("Variable '$yes': must not be null") before its action runs, even if the part it guards would have

@@ -164,6 +164,7 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from uuid import UUID
 from tempfile import SpooledTemporaryFile
+from functools import partial
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -638,19 +639,25 @@ def _output_alias(tp: Any) -> Any:
     return tp
 
 
-def _may_be_null(tp: Any, given: Mapping[Any, Any] | None = None, seen: frozenset[int] = frozenset()) -> bool:
+type _Given = Mapping[Any, Callable[[], bool]]
+"""What each type variable of a generic alias stands for, as whether it may be `null` (`_may_be_null`)."""
+_NOTHING_GIVEN: Final[_Given] = {}
+
+
+def _may_be_null(tp: Any, given: _Given = _NOTHING_GIVEN, seen: frozenset[int] = frozenset()) -> bool:
     """Whether a result of the type `tp` may be `null`: it allows `None` anywhere but inside a container (`Any`,
     `object`, a union or a `Literal` with `None`, a type alias of one, such as `JsonValue`, an unbound type variable),
-    or Bast writes one of its values as `null` (a `RootModel` of such a type, an enum with a `None` member). `given`
-    is what a generic alias's type variables stand for; `seen` holds the aliases being read, for one naming itself."""
+    or Bast writes one of its values as `null` (a `RootModel` of such a type, an enum with a `None` member). A type
+    that cannot be read (a name still written as a string) may be. `given` is what the type variables of the generic
+    alias being read stand for; `seen` holds the aliases and `RootModel`s being read, for one naming itself."""
     tp = bare(tp)
-    if tp is None or tp is type(None) or tp is Any or tp is object:
+    if tp is None or tp is type(None) or tp is Any or tp is object or isinstance(tp, str | ForwardRef):
         return True
     if isinstance(tp, TypeVar):
-        if given is not None and tp in given:
-            return _may_be_null(given[tp], None, seen)
+        if tp in given:
+            return given[tp]()
         limits = tp.__constraints__ or ((tp.__bound__,) if tp.__bound__ is not None else ())
-        return not limits or any(_may_be_null(limit, None, seen) for limit in limits)
+        return not limits or any(_may_be_null(limit) for limit in limits)
     origin = get_origin(tp)
     args = get_args(tp)
     if origin is Union or origin is types.UnionType:
@@ -658,18 +665,29 @@ def _may_be_null(tp: Any, given: Mapping[Any, Any] | None = None, seen: frozense
     if origin is Literal:
         return None in args
     alias: Any = tp if origin is None else origin
-    if hasattr(alias, "__value__"):  # a type alias, `typing_extensions`' own class of it (`JsonValue`) included
+    inside = seen | {id(alias)}
+    try:  # a type alias: read so, `typing_extensions`' own class of it (`JsonValue`) counts too
+        value = getattr(alias, "__value__", alias)
+    except Exception:  # noqa: BLE001  (evaluated only now, it names something that does not exist)
+        return True
+    if value is not alias:
         if id(alias) in seen:
             return False
-        passed = [given.get(arg, arg) if given and isinstance(arg, TypeVar) else arg for arg in args]
-        return _may_be_null(alias.__value__, dict(zip(alias.__type_params__, passed, strict=False)), seen | {id(alias)})
+        # Each argument is read as the place that passes it reads it, not as the alias's own body.
+        names = zip(alias.__type_params__, args, strict=False)
+        passed = {name: partial(_may_be_null, arg, given, seen) for name, arg in names}
+        return _may_be_null(value, passed, inside)
     if not isinstance(tp, type):
         return False
     if issubclass(tp, enum.Enum):
         return any(member.value is None for member in tp)
     from pydantic import RootModel
 
-    return issubclass(tp, RootModel) and _may_be_null(cast(Any, tp).model_fields["root"].annotation, None, seen)
+    if not issubclass(tp, RootModel) or id(alias) in seen:
+        return False
+    model = cast(Any, tp)
+    _resolve_references(model)
+    return _may_be_null(model.model_fields["root"].annotation, seen=inside)
 
 
 def _unwrap_output_optional(tp: Any) -> tuple[Any, bool]:
@@ -761,6 +779,19 @@ def _is_object_input(tp: Any) -> bool:
     return isinstance(tp, type) and issubclass(tp, BaseModel) and not issubclass(tp, RootModel) and not is_model_class(tp)
 
 
+def _resolve_references(model: "type[BaseModel]") -> None:
+    """Rebuild an incomplete `model` (`_model_fields`); one that cannot be is left as it is."""
+    if model.__pydantic_complete__:
+        return
+    try:
+        # `_types_namespace` is private, but the only way to rebuild without Pydantic adding
+        # the calling frame's locals (this function's) to the names it resolves. Should a
+        # release drop it, the call raises and the fields stay `JSON`: never retried without it.
+        model.model_rebuild(raise_errors=False, _types_namespace={})
+    except Exception:  # noqa: BLE001  (any error evaluating an annotation: e.g. `NotGeneric[int]`)
+        logger.debug("Could not resolve the forward references of %s", model.__qualname__, exc_info=True)
+
+
 def _model_fields(model: "type[BaseModel]") -> "dict[str, FieldInfo]":
     """`model.model_fields`, with the string forward references of an object input model resolved
     as Pydantic resolves them when it first validates the model: an incomplete model is rebuilt
@@ -773,14 +804,8 @@ def _model_fields(model: "type[BaseModel]") -> "dict[str, FieldInfo]":
     way the field has no GraphQL shape, so it is `JSON`. Pydantic cannot validate such a model
     either, so an app refuses to start on an action that takes one (`actions.ensure_input_complete`);
     the `JSON` fallback remains for a schema built directly."""
-    if _is_object_input(model) and not model.__pydantic_complete__:
-        try:
-            # `_types_namespace` is private, but the only way to rebuild without Pydantic adding
-            # the calling frame's locals (this function's) to the names it resolves. Should a
-            # release drop it, the call raises and the fields stay `JSON`: never retried without it.
-            model.model_rebuild(raise_errors=False, _types_namespace={})
-        except Exception:  # noqa: BLE001  (any error evaluating an annotation: e.g. `NotGeneric[int]`)
-            logger.debug("Could not resolve the forward references of %s", model.__qualname__, exc_info=True)
+    if _is_object_input(model):
+        _resolve_references(model)
     return model.model_fields
 
 

@@ -10,7 +10,7 @@ from decimal import Decimal
 from typing import Any, Literal, TypedDict
 from uuid import UUID
 
-from pydantic import BaseModel, computed_field
+from pydantic import BaseModel, RootModel, computed_field
 
 from bast import Action, BigInt, Context, Model, OffsetPage, Page, on, policy
 from bast._context import Actor, current_context_or_none
@@ -247,6 +247,15 @@ class CheckPin(Action):
         return Checked(ok=False)
 
 
+class Level(enum.Enum):
+    NONE = None
+    HIGH = 1
+
+
+class MaybeCount(RootModel[int | None]):
+    pass
+
+
 class Empty(BaseModel):
     """`None` wherever its types allow it."""
 
@@ -255,6 +264,8 @@ class Empty(BaseModel):
     one_of: Literal["a", None] = None
     things: list[Any] = [None, 1]
     eithers: list[int | str | None] = [None, "a"]
+    level: Level = Level.NONE
+    root: MaybeCount = MaybeCount(None)
 
     @computed_field
     @property

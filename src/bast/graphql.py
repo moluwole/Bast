@@ -42,6 +42,10 @@ GraphQL name, a camelCase clash, a renamed dataclass or TypedDict field. So do u
 classes, and every other result that is not a model, a page or a scalar. A type name taken twice
 is a `ConfigurationError`.
 
+A page of a result class (`Page[Row]`, `OffsetPage[Row]`) as an action's whole result, or that `| None`, is an object
+type `<Row's type>Page` or `<Row's type>OffsetPage` (or `graphql_name(page=, offset_page=)` on the row class), with the
+fields of a page of a model (`_Builder.typed_page_type`). Anywhere else a page is `JSON`.
+
 Enums: an `Enum` of strings (`_string_enum`: a `StrEnum`, a `str` mixin, a plain `Enum` of strings) in an action's
 arguments, input fields or results is a GraphQL enum named after the class (or `bast.graphql_name`), one per class
 (`_Builder.enum_type`). Its values are the members' names, each standing for the member's value: an argument reaches
@@ -245,7 +249,7 @@ from bast.hooks import Caller, get_hooks
 from bast.json_depth import too_deep, too_deep_message
 from bast.types import BIGINT_MAX, BIGINT_MIN, INT32_MAX, INT32_MIN, ApiMarker, Id, api_marker, bigint_text, parse_bigint
 from bast.output_types import bare, contains_object_output, has_serializer, is_object_output, object_fields, reshapes, serializes_itself
-from bast.output_types import strip_qualifiers, typeddict_required_keys, valid_graphql_name
+from bast.output_types import TypedPage, strip_qualifiers, typed_page, typeddict_required_keys, valid_graphql_name
 from bast.output_types import is_typeddict as _is_typeddict
 from bast.serialization import (
     DECIMAL_TEXT_MOST,
@@ -1104,13 +1108,15 @@ def _read_field(root: Any, name: str) -> object:
 
 @dataclass(frozen=True)
 class _PageRow:
-    items: list[_Row]
+    items: list[Any]
+    """Each a `_Row`, or a result class's row as its presenter gives it."""
+
     next_cursor: str | None
 
 
 @dataclass(frozen=True)
 class _OffsetPageRow:
-    items: list[_Row]
+    items: list[Any]
     total_count: int
     page: int
     page_size: int
@@ -1266,6 +1272,28 @@ def _list_presenter(item: _Present) -> _Present:
     return present
 
 
+def _page_row(page: "Page[Any]", items: list[Any]) -> _PageRow:
+    return _PageRow(items, page.next_cursor)
+
+
+def _offset_page_row(page: "OffsetPage[Any]", items: list[Any]) -> _OffsetPageRow:
+    return _OffsetPageRow(items, page.total_count, page.page, page.page_size, page.has_next_page)
+
+
+def _page_presenter(page: type, item: _Present) -> _Present:
+    """The presenter of a page of a result class (`page`: `Page` or `OffsetPage`), each row by `item`; any other value
+    is refused (`ResultMismatch`), as REST refuses it."""
+    items = _list_presenter(item)
+    row: Callable[[Any, list[Any]], Any] = _offset_page_row if page is offset_page_class() else _page_row
+
+    def present(value: Any, caller: _Caller) -> Any:
+        if not isinstance(value, page):
+            raise _mismatch(page, value)
+        return row(value, items(value.items, caller))
+
+    return present
+
+
 @dataclass(frozen=True)
 class _Output:
     """How an action's result becomes a GraphQL value (`typed`: through `presenter`, compiled from the
@@ -1286,13 +1314,10 @@ class _Output:
             return _Row(cast("Model", value), caller)
         if self.kind == "page":
             page = cast("Page[Model]", value)
-            return _PageRow([_Row(item, caller) for item in page.items], page.next_cursor)
+            return _page_row(page, [_Row(item, caller) for item in page.items])
         if self.kind == "offset_page":
             numbered = cast("OffsetPage[Model]", value)
-            return _OffsetPageRow(
-                [_Row(item, caller) for item in numbered.items],
-                numbered.total_count, numbered.page, numbered.page_size, numbered.has_next_page,
-            )
+            return _offset_page_row(numbered, [_Row(item, caller) for item in numbered.items])
         if self.kind == "models":
             return [_Row(item, caller) for item in cast("list[Model]", value)]
         return to_jsonable(_enum_values(value))
@@ -2344,6 +2369,19 @@ def _strongly_connected_components(nodes: list[type], successors: Mapping[type, 
     return components
 
 
+def _page_fields(cls: Any, item: Any, numbered: bool) -> None:
+    """Give the page type `cls` its fields, for Strawberry to read: `items` of `item`, and an offset page's (`numbered`)
+    or a cursor page's."""
+    if numbered:
+        cls.__annotations__ = {"items": list[item], "total_count": int, "page": int, "page_size": int, "has_next_page": bool}
+        cls.total_count = strawberry.field(name="totalCount")
+        cls.page_size = strawberry.field(name="pageSize")
+        cls.has_next_page = strawberry.field(name="hasNextPage")
+    else:
+        cls.__annotations__ = {"items": list[item], "next_cursor": Optional[str]}  # noqa: UP045
+        cls.next_cursor = strawberry.field(name="nextCursor")
+
+
 class _Builder:
     def __init__(self, specs: tuple[ActionSpec, ...], warn_int: bool = True) -> None:
         self.specs = specs
@@ -2358,6 +2396,8 @@ class _Builder:
         self.object_classes: dict[type["Model"], type] = {}
         self.page_classes: dict[type["Model"], type] = {}
         self.offset_page_classes: dict[type["Model"], type] = {}
+        self.typed_page_classes: dict[tuple[type, type], type] = {}
+        """(`Page` or `OffsetPage`, the class of its rows) -> the object type of such a page."""
         self.input_classes: dict[type, type | None] = {}
         """Object input class -> its generated input type (None: it stays `JSON`)."""
         self.input_fields: dict[type, list[_InputField]] = {}
@@ -2438,6 +2478,32 @@ class _Builder:
             cls = type(name, (), {"__doc__": doc})
             self.offset_page_classes[model] = cls
         return cls
+
+    def typed_page_type(self, found: TypedPage) -> tuple[Any, _Present] | None:
+        """(object type, presenter) of a page of a result class, or None when it has no GraphQL name (the page stays
+        `JSON`). It is named as `bast.graphql_name(page=, offset_page=)` says on the row class itself (never a base),
+        else after the row's GraphQL name; a row class GraphQL cannot follow makes its items `JSON`."""
+        numbered = found.page is offset_page_class()
+        own = found.item.__dict__
+        row_name = own.get("__bast_graphql_name__") or found.item.__name__
+        chosen = own.get("__bast_graphql_offset_page_name__" if numbered else "__bast_graphql_page_name__")
+        name = chosen or f"{row_name}{'OffsetPage' if numbered else 'Page'}"
+        if not _valid_name(name):
+            return None
+        item_type, item = self.output_type(found.item)
+        cls = self.typed_page_classes.get((found.page, found.item))
+        if cls is None:
+            kind = "offset page" if numbered else "page"
+            self._claim_type_name(name, f"the {kind} of {found.item.__module__}.{found.item.__qualname__}")
+            doc = (
+                f"One numbered page of {row_name} results, with the total."
+                if numbered
+                else f"One page of {row_name} results; `nextCursor` gives the next page."
+            )
+            cls = type(name, (), {"__doc__": doc})
+            _page_fields(cls, item_type, numbered)
+            self.typed_page_classes[found.page, found.item] = cls
+        return cls, _page_presenter(found.page, item)
 
     def input_class(self, cls: type) -> type | None:
         """The `<Name>Input` type of an object input class, or None when it cannot have one (its
@@ -2613,6 +2679,10 @@ class _Builder:
             return _nullable(self.offset_page_class(args[0]), nullable), _Output("offset_page")
         if origin is list and len(args) == 1 and is_model_class(args[0]):
             return _nullable(list[self.object_class(args[0])], nullable), _Output("models")
+        found = typed_page(annotation)
+        if found is not None:
+            typed = self.typed_page_type(found) or (JSON, _declared_values(tp))
+            return _nullable(typed[0], nullable), _Output("typed", typed[1])
         if contains_object_output(tp):
             graphql_type, present = self.output_type(tp)
             return _nullable(graphql_type, nullable), _Output("typed", present)
@@ -2625,17 +2695,12 @@ class _Builder:
         for model in list(self.object_classes):
             self._model_fields(model)
         for model, cls in self.page_classes.items():
-            item = self.object_class(model)
-            cls.__annotations__ = {"items": list[item], "next_cursor": Optional[str]}  # noqa: UP045
-            cls.next_cursor = strawberry.field(name="nextCursor")  # pyright: ignore[reportAttributeAccessIssue]
+            _page_fields(cls, self.object_class(model), numbered=False)
         for model, cls in self.offset_page_classes.items():
-            item = self.object_class(model)
-            cls.__annotations__ = {"items": list[item], "total_count": int, "page": int, "page_size": int, "has_next_page": bool}
-            cls.total_count = strawberry.field(name="totalCount")  # pyright: ignore[reportAttributeAccessIssue]
-            cls.page_size = strawberry.field(name="pageSize")  # pyright: ignore[reportAttributeAccessIssue]
-            cls.has_next_page = strawberry.field(name="hasNextPage")  # pyright: ignore[reportAttributeAccessIssue]
+            _page_fields(cls, self.object_class(model), numbered=True)
         outputs = [cls for cls in self.output_classes.values() if cls is not None]
-        for cls in [*self.object_classes.values(), *self.page_classes.values(), *self.offset_page_classes.values(), *outputs]:
+        pages = [*self.page_classes.values(), *self.offset_page_classes.values(), *self.typed_page_classes.values()]
+        for cls in [*self.object_classes.values(), *pages, *outputs]:
             strawberry.type(cls, name=cls.__name__, description=cls.__doc__)
         self._close_required_cycles()
         for cls in self.input_fields:

@@ -269,7 +269,8 @@ Field and argument names are camelCase (`customer_id` becomes `customerId`).
 
 So the `Query` and `Mutation` split follows `mutates`, not the HTTP method. `<Type>Page` has `items`
 and `nextCursor`. `<Type>OffsetPage` has `items`, `totalCount`, `page`, `pageSize` and `hasNextPage`, and is
-also the type of an action returning `OffsetPage[<Type>]`. For the generated get, update and delete, `id` fills the first record parameter.
+also the type of an action returning `OffsetPage[<Type>]`. A page of a result class is named after the class in the
+same way (`MemberRowPage`), or as `bast.graphql_name(page=, offset_page=)` says. For the generated get, update and delete, `id` fills the first record parameter.
 Other actions take their record parameters as `<param>Id`. An action that returns nothing answers
 `true`. A result that is a Pydantic model, a dataclass or a `TypedDict` is an object type named after the class (see below). Any other result that is not a model, a page or a scalar is the `JSON` scalar.
 
@@ -289,7 +290,8 @@ Every root field is nullable, so one failing field does not erase the data of it
   action's return annotation is an object type named after the class, with camelCase fields that are non-null
   unless the type is optional. A Bast model inside it keeps its output fields and its relations run the
   policies of the caller. REST, MCP and the WebSocket render the same declared type, and a value that does
-  not match it is refused as `internal_error` on every door. See [typed results](../how-to/rest-and-graphql.md#typed-results-payloads-value-objects-and-read-models).
+  not match it is refused as `internal_error` on every door. A `Page` or `OffsetPage` of such a class, as an
+  action's whole result, is typed and checked by its rows. See [typed results](../how-to/rest-and-graphql.md#typed-results-payloads-value-objects-and-read-models).
 - **Typed inputs.** An argument annotated with a Pydantic model (not a Bast model or a `RootModel`) or
   a `TypedDict` becomes an input object type named `<ClassName>Input`, once per class however many
   actions use it. Lists and nested objects work. Constraints stay with the Pydantic model, so

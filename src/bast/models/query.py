@@ -16,6 +16,7 @@ locks, the database's write lock): the scope above applies to the lock as to the
 
 import base64
 import binascii
+import inspect
 import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -112,12 +113,26 @@ class Q:
         return f"Q({', '.join(self._filters)})"
 
 
+def _mapped[M, R](items: list[M], fn: Callable[[M], R]) -> list[R]:
+    """`fn` of each item, in order; an async `fn` is refused before any call (its rows would be coroutines)."""
+    if inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(getattr(fn, "__call__", None)):  # noqa: B004
+        raise TypeError(
+            "map takes a plain function, not an async one: load what the rows need first, in one query, then call map"
+        )
+    return [fn(item) for item in items]
+
+
 @dataclass(frozen=True)
-class Page[M: "Model"]:
+class Page[M]:
     """One page of results; pass `next_cursor` as `after` to get the next (None on the last page)."""
 
     items: list[M]
     next_cursor: str | None
+
+    def map[R](self, fn: Callable[[M], R]) -> "Page[R]":
+        """A page of `fn(item)` for each item, in order, with the same cursor: a page of records as one of rows.
+        `fn` is a plain function, so load what the rows need first."""
+        return Page(_mapped(self.items, fn), self.next_cursor)
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,7 +145,7 @@ class _Lock:
 
 
 @dataclass(frozen=True)
-class OffsetPage[M: "Model"]:
+class OffsetPage[M]:
     """One numbered page of results, with the total: what `Query.page(number, size)` returns.
 
     `items` are the page's records; `total_count` is how many records the query matches (every page, not this
@@ -142,6 +157,11 @@ class OffsetPage[M: "Model"]:
     page: int
     page_size: int
     has_next_page: bool
+
+    def map[R](self, fn: Callable[[M], R]) -> "OffsetPage[R]":
+        """A page of `fn(item)` for each item, in order, with the same total and page fields: a page of records as
+        one of rows. `fn` is a plain function, so load what the rows need first."""
+        return OffsetPage(_mapped(self.items, fn), self.total_count, self.page, self.page_size, self.has_next_page)
 
 
 def page_bounds(number: Any, size: Any) -> tuple[int, int]:

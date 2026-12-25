@@ -15,6 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, fields, is_dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from enum import Enum
 from typing import Annotated, Any, Final, Literal, cast
 
 from bast._lazy import is_model_class, offset_page_class, page_class
@@ -29,24 +30,49 @@ def valid_graphql_name(name: str) -> bool:
     return bool(_GRAPHQL_NAME.fullmatch(name)) and not name.startswith("__")
 
 
-def graphql_name[C: type](name: str) -> Callable[[C], C]:
-    """A class decorator naming the GraphQL type a result class becomes: `@graphql_name("CreateProjectResult")`.
+def graphql_name[C: type](
+    name: str | None = None, *, page: str | None = None, offset_page: str | None = None
+) -> Callable[[C], C]:
+    """A class decorator naming the GraphQL types a result class becomes: `@graphql_name("CreateProjectResult")`.
 
-    Without it the type is named after the class. `ConfigurationError` when `name` is not a string, or not a
-    GraphQL name (see `valid_graphql_name`): a typo is refused here rather than turning the class into `JSON`."""
-    if not isinstance(name, str):  # pyright: ignore[reportUnnecessaryIsInstance]  (a check for untyped callers)
-        raise ConfigurationError(f"graphql_name takes the type name as a string, got {name!r}")
-    if not valid_graphql_name(name):
-        raise ConfigurationError(
-            f"graphql_name takes a GraphQL name (letters, digits and underscores, not starting with a digit "
-            f"nor with '__'), got {name!r}"
-        )
+    `name` is the class's own type (without it, the class's name). `page` and `offset_page` are the types of a
+    `Page` and an `OffsetPage` of it; they are for result classes only, not a Bast model nor an enum. Give at least
+    one. `ConfigurationError` when one is not a string, or not a GraphQL name (see `valid_graphql_name`): a typo is
+    refused here rather than turning the class into `JSON`."""
+    given: dict[str, str] = {}
+    for attribute, argument, value in (
+        ("__bast_graphql_name__", "", name),
+        ("__bast_graphql_page_name__", "page=", page),
+        ("__bast_graphql_offset_page_name__", "offset_page=", offset_page),
+    ):
+        if value is not None:
+            _check_graphql_name(argument, value)
+            given[attribute] = value
+    if not given:
+        raise ConfigurationError("graphql_name takes at least one name: the type's own, page= or offset_page=")
 
     def decorate(cls: C) -> C:
-        setattr(cls, "__bast_graphql_name__", name)  # noqa: B010
+        if (page is not None or offset_page is not None) and (is_model_class(cls) or issubclass(cls, Enum)):
+            raise ConfigurationError(
+                f"graphql_name(page=, offset_page=) names the pages of a result class, and {cls.__qualname__} is not one "
+                "(a Pydantic model, a dataclass or a TypedDict)"
+            )
+        for attribute, value in given.items():
+            setattr(cls, attribute, value)
         return cls
 
     return decorate
+
+
+def _check_graphql_name(argument: str, value: object) -> None:
+    """`ConfigurationError`, naming the `argument` of `graphql_name`, when `value` is not a GraphQL name."""
+    if not isinstance(value, str):
+        raise ConfigurationError(f"graphql_name takes the type name as a string, got {argument}{value!r}")
+    if not valid_graphql_name(value):
+        raise ConfigurationError(
+            f"graphql_name takes a GraphQL name (letters, digits and underscores, not starting with a digit "
+            f"nor with '__'), got {argument}{value!r}"
+        )
 
 
 def is_typeddict(tp: Any) -> bool:
@@ -211,6 +237,66 @@ def object_fields(cls: Any) -> list[ObjectField] | None:
         ObjectField(name, strip_qualifiers(annotation), name not in required, _field_info(strip_qualifiers(annotation), None))
         for name, annotation in hints.items()
     ]
+
+
+# --- a page of a result class -----------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class TypedPage:
+    """A whole return type that is a page of a result class: `page` (`Page` or `OffsetPage`), `item` (the class of
+    its rows) and whether it is declared `| None`."""
+
+    page: type
+    item: type
+    nullable: bool
+
+
+def typed_page(tp: Any) -> TypedPage | None:
+    """The page of a result class that the whole return type `tp` is (`Page[Row]`, `OffsetPage[Row]`, or one of them
+    `| None`), through `Annotated` and plain type aliases of the page and of the row; None for anything else: a page
+    of a Bast model, of a value, of `Row | None` or of a union, a page inside a list or another class (ask of the
+    whole type only), a subclass of a page, and a page or row with a serializer of its own (`reshapes`).
+
+    Every door asks this one question, so they show the same pages as typed."""
+    found = _named_type(tp)
+    nullable = False
+    if typing.get_origin(found) in (typing.Union, types.UnionType):
+        rest = [arg for arg in typing.get_args(found) if arg is not type(None)]
+        if len(rest) != 1:
+            return None
+        nullable = True
+        found = _named_type(rest[0])
+    args = typing.get_args(found)
+    if not _is_page(found) or len(args) != 1:
+        return None
+    item = _named_type(args[0])
+    return TypedPage(cast(type, typing.get_origin(found)), item, nullable) if is_object_output(item) else None
+
+
+def _named_type(tp: Any) -> Any:
+    """What `tp` names, through `Annotated` and plain type aliases; None when a serializer of its own reshapes it, or
+    for an alias that is only itself."""
+    seen: set[int] = set()
+    while True:
+        if typing.get_origin(tp) is Annotated:
+            if any(reshapes(item) for item in tp.__metadata__):
+                return None
+            tp = typing.get_args(tp)[0]
+        elif isinstance(tp, typing.TypeAliasType):
+            if id(tp) in seen:
+                return None
+            seen.add(id(tp))
+            tp = tp.__value__
+        else:
+            return tp
+
+
+def page_fields(found: TypedPage) -> list[ObjectField]:
+    """The fields of a typed page, as `object_fields` gives a class's: `items` a list of its row class."""
+    hints = typing.get_type_hints(found.page)
+    hints["items"] = list[found.item]
+    return [ObjectField(item.name, hints[item.name], False, None) for item in fields(found.page)]
 
 
 def object_field_types(cls: Any) -> list[Any] | None:
@@ -381,7 +467,7 @@ def shape_check(output_type: Any) -> "ShapeCheck | None":
     a value Pydantic dumped without a warning: a value holding itself is refused by that dump, never reached
     here."""
     compiler = _Compiler()
-    root = compiler.compile(output_type)
+    root = compiler.root(output_type)
     if root is None:
         return None
     plans = compiler.plans
@@ -426,6 +512,15 @@ class _Compiler:
         self.plans: dict[type, _Plan] = {}
         self.aliases: set[int] = set()
         """The PEP 695 type aliases whose value is being compiled: one met again inside its own value ends there."""
+
+    def root(self, output_type: Any) -> _Node | None:
+        """The node of a whole return type. Only here is a page of a result class looked into (`typed_page`): one
+        inside another type is "not `None`", as Pydantic's dump leaves it."""
+        found = typed_page(output_type)
+        if found is None:
+            return self.compile(output_type)
+        page = self.object(found.page, page_fields(found))
+        return _OrNone(page) if found.nullable else page
 
     def compile(self, tp: Any) -> _Node | None:  # noqa: C901  (one branch per kind of annotation)
         while typing.get_origin(tp) is Annotated:
@@ -476,14 +571,15 @@ class _Compiler:
             return _NotNone(type_label(tp)) if value is None else _Values(type_label(tp), value)
         return _NotNone(type_label(tp))
 
-    def object(self, cls: type) -> _Object:
+    def object(self, cls: type, held: list[ObjectField] | None = None) -> _Object:
+        """The node of `cls`, its plan compiled from its fields (`held`, for a page: its class does not say its rows)."""
         if cls in self.plans:
             return _Object(cls)
         mapping = is_typeddict(cls)
         plan = _Plan(cls, type_label(cls), mapping)
         self.plans[cls] = plan
         required: set[str] = set()
-        for field in object_fields(cls) or ():
+        for field in held or object_fields(cls) or ():
             if field.excluded:
                 continue
             inner = self.compile(field.annotation)
@@ -859,10 +955,25 @@ def locate_mismatch(output_type: Any, value: Any) -> Any:
     whose value Pydantic refuses, found by walking the declared type, named by types and declared names only
     (Pydantic's own message quotes the value). It is the slow path: run only once a dump failed."""
     try:
-        _locate(output_type, value, set())
+        found = typed_page(output_type)
+        if found is None:
+            _locate(output_type, value, set())
+        elif value is not None or not found.nullable:
+            _locate_in_page(found, value)
     except _Refused as refused:
         return mismatch(output_type, refused.expected, refused.got, refused.path)
     return mismatch(output_type, type_label(output_type), type(value).__qualname__)
+
+
+def _locate_in_page(found: TypedPage, value: Any) -> None:
+    if not isinstance(value, found.page):
+        raise _Refused(type_label(found.page), type(value).__qualname__)
+    for field in page_fields(found):
+        try:
+            _locate(field.annotation, getattr(value, field.name), set())
+        except _Refused as refused:
+            refused.path.append(field.name)
+            raise
 
 
 def _locate(tp: Any, value: Any, seen: set[int]) -> None:  # noqa: C901  (one branch per kind of annotation)

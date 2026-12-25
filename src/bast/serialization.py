@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from bast.actions import ActionSpec
     from bast.models.base import Model
     from bast.models.query import OffsetPage, Page
+    from bast.output_types import TypedPage
 
 
 def to_jsonable(value: object) -> Any:
@@ -530,8 +531,21 @@ class _Converter:
 
     def converter(self, output_type: Any) -> Callable[[Any], Any] | None:
         """The compiled converter of a dump of `output_type` (not `None`), or None when it is JSON as it is."""
-        root = self.compile(output_type)
+        from bast.output_types import typed_page  # on use: the kernel takes no feature module at import
+
+        found = typed_page(output_type)
+        root = self.compile(output_type) if found is None else self.page(found)
         return None if root is None else _generate_converter(root, self.objects)
+
+    def page(self, found: "TypedPage") -> _ConvertNode | None:
+        """The node of a page of a result class: its fields, each row by its class. Only a whole return type is one
+        (`typed_page`); a page inside another type is written by `json_values` whole."""
+        from bast.output_types import page_fields
+
+        held = page_fields(found)
+        converts = [(field.name, node) for field in held if (node := self.compile(field.annotation)) is not None]
+        self.objects[found.page] = converts
+        return _Fields(found.page) if converts else None
 
     def leaf(self, kind: str) -> _Leaf | None:
         return None if self.verify else _Leaf(kind)
@@ -965,14 +979,18 @@ class JsonRenderer:
     to that dump: a declared type holding one is a `ConfigurationError` (`json_only_serializer`). Build one per
     action (see `renderer_of`), not per call."""
 
-    __slots__ = ("adapter", "check", "convert", "fast", "output_type", "scan", "serializer", "verified")
+    __slots__ = ("adapter", "check", "convert", "fast", "output_type", "page", "scan", "serializer", "verified")
 
     def __init__(self, output_type: Any) -> None:
         from bast.errors import ConfigurationError
-        from bast.output_types import shape_check  # on use: the kernel takes no feature module at import
+        from bast.output_types import shape_check, typed_page  # on use: the kernel takes no feature module at import
 
         self.output_type: Any = output_type
         self.adapter: TypeAdapter[Any] = TypeAdapter(output_type)
+        page = typed_page(output_type)
+        self.page = None if page is None else page.page
+        if page is not None and not self.adapter.pydantic_complete:
+            self.adapter.rebuild(raise_errors=True)  # raises, naming the annotation: else every call would fail
         self.serializer = self.adapter.serializer
         refused = json_only_serializer(self.adapter.core_schema)
         if refused is not None:
@@ -1030,6 +1048,10 @@ class JsonRenderer:
             dumped = self.adapter.dump_python(value, mode="python", warnings="error", fallback=fallback)
         except PydanticSerializationError:
             raise result_mismatch(self.output_type, value) from None
+        except AttributeError:
+            if self.page is None or isinstance(value, self.page):
+                raise  # the app's own (a computed field)
+            raise result_mismatch(self.output_type, value) from None  # the other kind of page: a field it lacks
         if self.check is not None:
             self.check(value)
         return dumped
@@ -1101,12 +1123,12 @@ class TemplateRenderer:
 def renderer_for(output_type: Any) -> Callable[[object], bytes]:
     """How a door that sends JSON renders an action declared to return `output_type`: a `JsonRenderer` when
     the annotation mentions an object output class (a Pydantic model, a dataclass or a TypedDict; see
-    `bast.output_types`) or a `BigInt` (`holds_bigint`: its base-10 string comes from its declared type), else
+    `bast.output_types`), is a page of one (`typed_page`) or holds a `BigInt` (`holds_bigint`: its base-10 string comes from its declared type), else
     `dumps` itself, so every other result is sent as it always was. A new `JsonRenderer` is built on each call:
     call it once per action."""
-    from bast.output_types import contains_object_output  # on use: the kernel takes no feature module at import
+    from bast.output_types import contains_object_output, typed_page  # on use: the kernel takes no feature module at import
 
-    typed = contains_object_output(output_type) or holds_bigint(output_type)
+    typed = contains_object_output(output_type) or typed_page(output_type) is not None or holds_bigint(output_type)
     return JsonRenderer(output_type) if typed else dumps
 
 

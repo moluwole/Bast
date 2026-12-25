@@ -52,6 +52,8 @@ Import these from `bast`. They are always available; models and queries need the
 
 ::: bast.errors.NotFound
 
+::: bast.models.query.OffsetPage
+
 ::: bast.models.query.Page
 
 ::: bast.errors.PolicyDenied

@@ -256,6 +256,7 @@ the declared shape. Bast turns the returned value into JSON like this:
 | a model | the record, without hidden fields |
 | a list of models, or a `Page` (`await query.paginate(...)`) | a list, or `{"items": [...], "next_cursor": ...}` |
 | an `OffsetPage` (`await query.page(...)`) | `{"items": [...], "total_count": ..., "page": ..., "page_size": ..., "has_next_page": ...}`; GraphQL `<Type>OffsetPage` |
+| a page of your own rows, `Page[Row]` or `OffsetPage[Row]` (`page.map(...)`) | the same bodies, each row its declared fields; GraphQL `<Row>Page` and `<Row>OffsetPage` ([a page of rows](how-to/rest-and-graphql.md#a-page-of-rows)) |
 | `dict`, `list`, `str`, `int`, `bool` | as is |
 | a pydantic `BaseModel`, a dataclass or a `TypedDict` | its declared fields as JSON. GraphQL makes it an object type you select fields from ([typed results](how-to/rest-and-graphql.md#typed-results-payloads-value-objects-and-read-models)) |
 | `Decimal`, `datetime`, `date` | `"13.50"`, `"2026-12-04T21:57:06.657121Z"`, `"2026-12-04"` |

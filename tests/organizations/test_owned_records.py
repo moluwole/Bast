@@ -182,8 +182,9 @@ async def test_a_refused_row_costs_and_leaves_what_an_unknown_id_does(
     assert refused[1][f"touch_{key}"] == 1  # one query for the record
 
 
+@pytest.mark.parametrize("static", [False, True])
 async def test_a_models_own_find_or_fail_still_decides_what_the_rule_lets_through(
-    town: Town, monkeypatch: pytest.MonkeyPatch
+    town: Town, monkeypatch: pytest.MonkeyPatch, static: bool
 ) -> None:
     """An app's override hides more (an archived row, say). It is asked only about a row of the caller's organization, so
     it can never tell another organization's row from an unknown id."""
@@ -191,13 +192,16 @@ async def test_a_models_own_find_or_fail_still_decides_what_the_rule_lets_throug
     asked: list[int] = []
     hidden = town.own["depot"].id
 
-    async def find_or_fail(cls: Any, id: int) -> Any:
+    async def find_or_fail(id: int) -> Any:
         asked.append(id)
         if id == hidden:
             raise NotFound("Archived")
-        return await cls.find(id)
+        return await m.Depot.find(id)
 
-    monkeypatch.setattr(m.Depot, "find_or_fail", classmethod(find_or_fail))
+    async def on_the_class(cls: Any, id: int) -> Any:
+        return await find_or_fail(id)
+
+    monkeypatch.setattr(m.Depot, "find_or_fail", staticmethod(find_or_fail) if static else classmethod(on_the_class))
     async with context(actor=SYSTEM, org=None):
         shown = m.Depot(title="shown", home_id=town.mine)
         await shown.save()

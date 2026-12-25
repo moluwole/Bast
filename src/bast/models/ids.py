@@ -367,7 +367,7 @@ async def load_record(model: "type[Model]", value: Any, *, across: bool = False)
     record = await held._only()  # pyright: ignore[reportPrivateUsage]
     if record is None:
         raise NotFound(f"{model.__name__} not found")
-    if public is None and model.find_or_fail.__func__ is not Model.find_or_fail.__func__:
+    if public is None and getattr(model.find_or_fail, "__func__", None) is not Model.find_or_fail.__func__:
         # An override may hide more. It is asked only once the row is known to be the organization's, so what it
         # answers never tells another organization's row from an unknown id.
         return await model.find_or_fail(value)

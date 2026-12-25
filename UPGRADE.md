@@ -76,7 +76,10 @@ affected, search your actions, jobs and reports for a `handle` or `query` parame
   Write an action of your own if some callers may reach it. If the model's `get` policy lets anonymous callers in, they
   now always get `404`, because they act in no organization: serve them a `public` action that opts out.
 - **Any field named `organization_id` counts,** whatever its type or meaning. If yours holds something else, such as
-  another system's id, rename it (the column too, with a migration).
+  another system's id, rename it (the column too, with a migration). Until then its records are refused: `404`, or
+  `422` for a type that is not a number or text, such as a UUID.
+- **A model of this kind that overrides `find_or_fail`:** Bast asks the override only about a row it already found in the
+  caller's organization. The override can hide more rows, but no longer reach more, such as soft-deleted ones.
 - **Realtime:** subscribing to such a record needs the same as `get`, and a change to another organization's row is no
   longer delivered. Before, it was only when code acting in the subscriber's own organization made the change.
 

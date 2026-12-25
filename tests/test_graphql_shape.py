@@ -333,9 +333,10 @@ def quantities(count: int) -> str:
 
 
 @pytest.mark.serial  # times validation against a bound: run it with the CPU to itself
-async def test_documents_at_the_bounds_are_validated_quickly(http: httpx.AsyncClient, validations: Validations) -> None:
-    """Each document is within the default bounds and close to one of them; the first is the slowest found (about
-    7 ms on an Apple M-series laptop)."""
+async def test_documents_at_the_bounds_are_validated_quickly(fresh_process: None, validations: Validations) -> None:
+    """Each document is within the default shape bounds and close to one of them; the first is the slowest found
+    (about 7 ms on an Apple M-series laptop). `GRAPHQL_MAX_DOCUMENT_LINES` is raised: the documents padded with
+    newlines are over its default, and show that locating an error costs no more in a long document."""
     chained = "{ " + type_chain(98) + " " + quantities(186) + " }"  # 599 selections, 995 tokens
     wide = "{ " + " ".join(f"x{i}: __typename" for i in range(331)) + " }"  # 4 + 331 selections, 995 tokens
     repeated = "{ " + " ".join("x: __typename" for _ in range(45)) + " }"  # 990 pairs
@@ -351,14 +352,16 @@ async def test_documents_at_the_bounds_are_validated_quickly(http: httpx.AsyncCl
         "root fields", "Int is a whole number", "Cannot query field", "error limit reached", "only one", "can only be used",
         "must have a selection of subfields",  # `quote` answers a `QuoteOut` object: no tokens are left to select into it
     )
-    for query in (chained, wide, repeated, merged, literals, padded, unused, operations, directives):
-        assert shape_error(parse(query, max_tokens=1000), max_selections=600, max_overlaps=1000) is None
-        validations.seconds.clear()
-        for _ in range(BEST_OF):  # a busy machine slows a run, not the cost
-            body = await post(http, query, "Q" if query is operations else None)
-            assert all(any(text in e["message"] for text in expected) for e in body.get("errors", []))
-        assert len(validations.seconds) == BEST_OF
-        assert min(validations.seconds) < 0.05, validations.seconds
+    transport = httpx.ASGITransport(app=bare(graphql_max_document_lines=65536))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+        for query in (chained, wide, repeated, merged, literals, padded, unused, operations, directives):
+            assert shape_error(parse(query, max_tokens=1000), max_selections=600, max_overlaps=1000) is None
+            validations.seconds.clear()
+            for _ in range(BEST_OF):  # a busy machine slows a run, not the cost
+                body = await post(http, query, "Q" if query is operations else None)
+                assert all(any(text in e["message"] for text in expected) for e in body.get("errors", []))
+            assert len(validations.seconds) == BEST_OF
+            assert min(validations.seconds) < 0.05, validations.seconds
 
 
 async def test_an_error_is_located_as_graphql_core_locates_it(http: httpx.AsyncClient) -> None:

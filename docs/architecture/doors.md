@@ -331,6 +331,7 @@ a request, each taking one of the request's `GRAPHQL_MAX_CONNECTIONS` turns (see
 | Root fields (aliases and root fragments included) | `GRAPHQL_MAX_ROOT_FIELDS` | 20 | Refused before anything runs, `bad_request` |
 | JSON nesting of an HTTP body or a WebSocket message (arrays and objects from its root; `variables` included) | `REQUEST_MAX_JSON_DEPTH` | 64 | Refused before the JSON is decoded: `400 bad_request` on `POST /graphql`, closed `4400` on the WebSocket. An HTTP body must be UTF-8 |
 | Document size of an HTTP request (the `query` string, UTF-8 bytes; variables not counted) | `GRAPHQL_MAX_DOCUMENT_BYTES` | 65536 | Refused before parsing, `bad_request` |
+| Lines in a document (`\n`, `\r` and `\r\n` each end one, inside a block string too) | `GRAPHQL_MAX_DOCUMENT_LINES` | 5000 | Refused before parsing, `bad_request` |
 | Tokens in a document (names, punctuation, values and comments; a string or a comment is one token, commas and whitespace are none) | `GRAPHQL_MAX_TOKENS` | 1000 | Parsing stops at the first token over: refused before validation, `bad_request` |
 | Selections once fragments are expanded (fields, fragment spreads, inline fragments) | `GRAPHQL_MAX_SELECTIONS` | 600 | Refused before validation, `bad_request` |
 | Overlapping pairs: two fields with one response name, two fragment spreads, or a field and a fragment spread, at one place | `GRAPHQL_MAX_OVERLAPS` | 1000 | Refused before validation, `bad_request` |
@@ -355,7 +356,11 @@ test suite in parallel takes about four times as long), and counting a refused o
 selection may hold 25 spreads of one-field fragments before its pairs pass the default.
 GraphiQL's introspection query uses about 500 of the 600 selections and under 200 of the 1000 tokens. Parsing is still linear in the document's
 size, and one comment or string is one token however long, so `GRAPHQL_MAX_DOCUMENT_BYTES` bounds what is parsed:
-64 KiB of comment, string or whitespace parses in under 5 ms. A subscription sent over HTTP is refused after one
+64 KiB of text in a block string is answered in about 5 ms. Line breaks cost more, because graphql-core builds a block
+string a line at a time: 64 KiB of them took about 12 ms. `GRAPHQL_MAX_DOCUMENT_LINES` keeps such a document near
+the cost of text. It is checked by each door, after its cap on bytes, by counting the breaks as graphql-core does;
+a document over either cap is never parsed. The limit is on the document, not on `variables`: a long text sent as a
+variable is not counted. A subscription sent over HTTP is refused after one
 parse, before validation. Validation reports at most 100 errors, and each is located in the document by bisecting
 a table of its line breaks rather than by scanning it from the start (for an error at several nodes, such as a
 name defined twice, Bast replaces graphql-core's `get_locations` to do the same), so a document padded with newlines (which

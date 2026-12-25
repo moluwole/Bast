@@ -295,7 +295,7 @@ when it happens:
 | What | Sent | Then |
 |---|---|---|
 | The document is refused before anything runs: a syntax error, an unknown field, wrong variables, past `GRAPHQL_MAX_DEPTH`, more than one root field, not a subscription | `error`, a list of errors with code `bad_request` | the subscription never started; the id is free |
-| The document (`query`) is over `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` (8 KiB): refused before it is parsed or validated | `error`, code `bad_request` | as above |
+| The document (`query`) is over `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` (8 KiB) or `GRAPHQL_MAX_DOCUMENT_LINES` (5000): refused before it is parsed or validated | `error`, code `bad_request` | as above |
 | The document is over `GRAPHQL_MAX_TOKENS`, `GRAPHQL_MAX_SELECTIONS` or `GRAPHQL_MAX_OVERLAPS`: refused before it is validated | `error`, code `bad_request` | as above |
 | More than `GRAPHQL_MAX_SUBSCRIPTIONS` subscriptions at once | `error`, code `bad_request` | as above |
 | `subscribe` sent faster than the connection's pace (a burst of 20, then 5 a second, as on `/realtime`) | `error`, code `rate_limited` | as above; send it again later |
@@ -455,6 +455,7 @@ and TLS: see [Security](../project/security.md#what-bast-leaves-to-you).
 |---|---|---|
 | Subscriptions per connection | `GRAPHQL_MAX_SUBSCRIPTIONS` (20) | the `subscribe` is answered `error`, `bad_request` |
 | Size of a subscription's document (the `query` string, in UTF-8 bytes) | `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` (8192) | the `subscribe` is answered `error`, `bad_request`, before the document is parsed or validated |
+| Lines in a subscription's document | `GRAPHQL_MAX_DOCUMENT_LINES` (5000) | the `subscribe` is answered `error`, `bad_request`, before the document is parsed or validated |
 | Tokens in a subscription's document | `GRAPHQL_MAX_TOKENS` (1000) | the `subscribe` is answered `error`, `bad_request`, when parsing reaches the first token over |
 | Selections once fragments are expanded | `GRAPHQL_MAX_SELECTIONS` (600) | the `subscribe` is answered `error`, `bad_request`, before the document is validated |
 | Overlapping pairs (two fields with one response name, two fragment spreads, or a field and a fragment spread, at one place) | `GRAPHQL_MAX_OVERLAPS` (1000) | the `subscribe` is answered `error`, `bad_request`, before the document is validated |
@@ -477,7 +478,7 @@ loop, in time that grows with its size and faster still with its shape: without 
 for seconds. A refused document still spends its subscribe from the pace. Raise it only as far as your largest
 real subscription needs; whichever of it and `REALTIME_MAX_MESSAGE_BYTES` is smaller applies.
 
-The size cap bounds how much there is to parse. What bounds validation is the document's shape, checked after
+The size cap, and `GRAPHQL_MAX_DOCUMENT_LINES`, shared with HTTP, bound how much there is to parse. What bounds validation is the document's shape, checked after
 parsing and before validation, as on `POST /graphql`: `GRAPHQL_MAX_TOKENS`, `GRAPHQL_MAX_SELECTIONS` and
 `GRAPHQL_MAX_OVERLAPS`, kernel settings shared by both doors and explained with the [GraphQL door's
 limits](../architecture/doors.md#limits). Validation's slowest rule compares every pair of fields sharing a

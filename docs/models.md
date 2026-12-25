@@ -1099,10 +1099,11 @@ What that means for you:
       `"set_null"`.
     - *A cascaded row that points at itself* with `restrict` or no `on_delete`. PostgreSQL, SQL Server and SQLite delete
       it. MySQL and MariaDB refuse.
-- **Deleting several records in one flush** (`ctx.session.delete(...)` on each) can also differ. When an organization and
-  a tenant row of it go in the same flush, nothing tells SQLAlchemy to delete the row first. PostgreSQL refuses if the
-  organization goes first; SQLite looks at the end, when both are gone, and lets it through. Delete the rows first, each
-  with `delete()`.
+- **Deleting several records in one flush** (`ctx.session.delete(...)` on each) can also differ. PostgreSQL
+  refuses as soon as a record goes before a row that points at it; SQLite looks at the end, when both are gone, and lets
+  it through. This happens when nothing tells SQLAlchemy which goes first, as with an organization and a tenant row of
+  it, and when the row would only have gone later, through another record's `cascade`. Delete the rows first, each with
+  `delete()`.
 - **A raw SQL delete on SQL Server is refused** while rows point at the target. Only Bast's own delete runs the
   action there, and the key is `NO ACTION`. On PostgreSQL, MySQL and MariaDB the database runs the action for
   raw SQL too.

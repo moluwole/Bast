@@ -682,6 +682,16 @@ Testing helpers follow: `client.call(..., via="graphql")` selects a typed result
 - **The app may refuse to start.** The row class and its page now take GraphQL type names, so one that is already taken is a `ConfigurationError`: rename with `bast.graphql_name("...", page="...", offset_page="...")`. So is a row class with a serializer or a `ser_json_*` setting that applies only in JSON mode (use `when_used="always"` and the default settings), and one with an annotation Pydantic cannot resolve (import or define the type).
 - **Answers cached before the upgrade are served until they expire**, on REST, MCP and the WebSocket, with any undeclared field they hold. Clear the cache when you deploy if that matters.
 
+### Cached results that cannot be stored exactly run every time on GraphQL and from code
+
+**Likelihood of impact: high if an action with `cached` returns a Pydantic model, a dataclass or a `TypedDict` that does not read back from its JSON as it was; low for a cached `dict` or `Any` result that holds a `Decimal`; none otherwise.** Such an action could give one answer on the first call and another on every call after it, until the `ttl` ended. Now every call gets the first call's answer. REST and MCP do not change.
+
+- **Some cached actions now run on every call** from GraphQL and from code. The usual causes are a hidden field, an alias, a validator that changes the value, and a row that is a subclass. The full list is in [results that cannot be stored exactly](docs/features/cache.md#results-that-cannot-be-stored-exactly).
+- **A row with a hidden field is never cached there**, even when the field has a default. The docs used to advise a default to make such a row cacheable: that advice was wrong.
+- **To find these actions,** look for `its result cannot be cached for GraphQL or calls from code` in the `bast.cache` log. It is logged once per action and process and names the field. To cache one again, return a class that holds only what clients may see.
+- **A `Decimal` in a cached `dict` or `Any` result has one spelling on GraphQL.** A second call used to answer `"0E-8"` where the first answered `"0.00000000"`; both now answer `"0.00000000"`. Code that reads such a hit gets that spelling too.
+- **Entries cached before the upgrade are not read** on GraphQL and from code: each such action runs once more after you deploy.
+
 ### The client address: an audit column and a new `ActionCall` field
 
 **Likelihood of impact: high for an app with `audit` on, low otherwise.** Actions and middleware can now read

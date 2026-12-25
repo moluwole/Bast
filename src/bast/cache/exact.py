@@ -35,7 +35,7 @@ def _url_types() -> list[type]:
     """Pydantic's own URL classes (`AnyUrl`, `HttpUrl`, `PostgresDsn`, ...), not an app's subclass of one."""
     named = cast(dict[str, Any], vars(pydantic_networks))
     return [
-        cast(type, held)
+        held
         for name, held in named.items()
         if name.endswith(("Url", "Dsn")) and isinstance(held, type) and held.__module__ == pydantic_networks.__name__
     ]
@@ -69,7 +69,7 @@ def difference(before: object, after: object) -> str | None:
 
 
 def _same(before: Any, after: Any, where: str) -> None:
-    kind = cast(type, type(before))
+    kind = type(cast(object, before))
     if kind is not type(after):
         raise _Differs(f"{where} does not read back from its JSON as it was")
     if kind in _EQUAL:
@@ -140,7 +140,7 @@ def _same_object(before: Any, after: Any, slots: tuple[tuple[str, Any], ...]) ->
 
 
 @cache
-def _is_named_tuple(kind: type) -> bool:
+def _is_named_tuple(kind: type[Any]) -> bool:
     """A NamedTuple with no state but its items."""
     return (
         hasattr(kind, "_fields")
@@ -151,7 +151,7 @@ def _is_named_tuple(kind: type) -> bool:
 
 
 @cache
-def _state_of(kind: type) -> tuple[tuple[str, Any], ...] | None:
+def _state_of(kind: type[Any]) -> tuple[tuple[str, Any], ...] | None:
     """The slots of a Pydantic model or a dataclass whose whole state is its `__dict__` and those slots; None for any
     other class. One built on another type (a dict, an exception) holds more than that, which shows in its size."""
     if kind.__itemsize__ != 0:

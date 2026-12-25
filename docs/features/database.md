@@ -189,6 +189,26 @@ Server 1222, SQLite "database is locked") is rolled back and answered as `busy`:
 `Retry-After: 1`, GraphQL error code `busy`, message "The database is busy; try again in a moment". It is
 audited as failed (`Busy`) and logged as a warning, without a traceback. Clients may retry it.
 
+## Cancelled statements
+
+A request deadline, a job's time limit, a client that disconnects or your own `asyncio.timeout` can cancel a
+statement while it runs. Bast then closes that connection, the database rolls its transaction back, and the
+cancellation goes on to the caller. An audit entry that cannot be written at that point is logged and does not
+replace the cancellation.
+
+- **On SQLite**, a cancelled statement that is waiting for the write lock first finishes its wait, up to the
+  busy timeout (`DATABASE_LOCK_TIMEOUT`, or 5 seconds). The caller gets the cancellation after that.
+- **During the commit**, the database may have stored the change already. The caller still gets the
+  cancellation, the action is audited as `failed` with `CancelledError`, and its events are not dispatched. Do not
+  take a cancellation as proof that nothing was saved: make work that you retry safe to run twice.
+- **If you catch the cancellation inside a context** (an `asyncio.timeout` around one query), the context cannot
+  go on once a statement was cut off: its next use, or its commit, raises `PendingRollbackError`.
+
+On SQLite, Bast opens its own kind of connection, which releases the database's lock as it closes. An engine you
+make with `create_engine` and your own `creator`, `async_creator` or `connect_args["async_creator_fn"]` opens
+yours instead, and one with your own sqlite3 `factory` closes as sqlite3 does: a cancelled write can then keep the
+database locked until Python frees its cursor.
+
 ## Strings: types, collation and case
 
 Bast makes a string compare the same way on every database where it can: equal only when it is the

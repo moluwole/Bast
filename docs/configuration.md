@@ -447,6 +447,10 @@ app = Bast(modules=["myshop.models", ...], config_package="myshop.config")
 An app given `features=[...]` reads no `config/` package at all, unless you also pass
 `config_package`.
 
+An in-memory SQLite database (`:memory:`) lives in one connection. A statement cancelled while it runs, by a
+deadline for example, closes its connection, and the whole database goes with it: the next query finds no
+tables. For a test that cancels work, use a file, such as `sqlite+aiosqlite:///./test.db`.
+
 ## Start-up errors
 
 When a check fails, `panther run` exits with an error. The real output starts with a `Usage:` line

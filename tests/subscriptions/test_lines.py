@@ -66,6 +66,16 @@ async def test_a_document_at_the_setting_is_served(served: AppFactory) -> None:
         await until(lambda: bool(hub_holders("gql/model/notes/created")))
 
 
+async def test_a_document_over_both_caps_is_answered_the_byte_cap(served: AppFactory) -> None:
+    async with (
+        served(graphql_max_subscription_document_bytes=10, graphql_max_document_lines=1) as client,
+        acked(client) as ws,
+    ):
+        await subscribe(ws, "a", FOUR_LINES)
+        answer = await ws.receive_json()
+    assert answer["payload"][0]["message"] == "A subscription document may be at most 10 bytes"
+
+
 async def test_a_refused_subscribe_spends_a_token(served: AppFactory, monkeypatch: pytest.MonkeyPatch) -> None:
     """As one over the byte cap does, so a client cannot send refused documents faster than the subscribe pace."""
     left = [True, True, False]

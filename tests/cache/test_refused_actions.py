@@ -25,6 +25,7 @@ class Calls:
         self.runs += 1
         async with asyncio.timeout(2):
             await self.barrier.wait()
+        await asyncio.sleep(0.02)  # so a call that does not wait for this one is seen running beside it
         return self.payload, b"result"
 
 
@@ -81,6 +82,29 @@ async def test_a_store_that_is_down_refuses_nothing(install: MakeRuntime) -> Non
     working = runtime.stores
     runtime.stores = {"main": DownStore()}  # pyright: ignore[reportAttributeAccessIssue]
     await call(runtime, Calls(b"stored"))
+    runtime.stores = working
+    calls = Calls(b"stored")
+    await asyncio.gather(call(runtime, calls), call(runtime, calls))
+    assert calls.runs == 1
+
+
+class ReadOnlyStore(DownStore):
+    """Reads and locks as an empty store; every write fails."""
+
+    async def get_many(self, keys: Any) -> Any:
+        return [None for _ in keys]
+
+    async def add(self, *args: Any, **options: Any) -> bool:
+        return True
+
+
+async def test_a_store_that_cannot_write_refuses_nothing(install: MakeRuntime) -> None:
+    runtime = install()
+    working = runtime.stores
+    runtime.stores = {"main": ReadOnlyStore()}  # pyright: ignore[reportAttributeAccessIssue]
+    first = Calls(b"stored")
+    await call(runtime, first)
+    assert first.runs == 1
     runtime.stores = working
     calls = Calls(b"stored")
     await asyncio.gather(call(runtime, calls), call(runtime, calls))

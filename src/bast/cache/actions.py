@@ -12,10 +12,11 @@ What is cached is what the door gets, so a hit and a miss answer alike:
 - `json`, for a door that renders with `bast.serialization.dumps` or a `JsonRenderer` (REST, MCP): the rendered
   bytes;
 - `exact`, for a door that renders nothing (GraphQL, `run_action` from code) when the result holds no
-  records. A typed result (see `bast.serialization.renderer_for`) is stored as Pydantic's JSON of its declared type,
-  checked as every door checks it, and only when that JSON reads back identical to it (`bast.cache.exact`): the caller
-  gets the same value cached or not. Any other result (`Any`, `dict`) is stored as its JSON form (`to_jsonable`) and
-  comes back as that. GraphQL builds a record's relation fields from the live record, so a result typed with a Model, a
+  records. A typed result (see `bast.serialization.renderer_for`) is checked as every door checks it, then stored as
+  Pydantic's JSON of its declared type, only when that JSON reads back identical to it (`bast.cache.exact`): the caller
+  gets the same value cached or not. So is any other result whose type builds a class or runs a validator when it is
+  read back (a generic dataclass, a NamedTuple, a RootModel). The rest (`Any`, `dict`) is stored as its JSON form
+  (`to_jsonable`) and comes back as that. GraphQL builds a record's relation fields from the live record, so a result typed with a Model, a
   Page or an OffsetPage is not cached there, nor one whose object classes (Pydantic models, dataclasses, TypedDicts)
   hold one anywhere in their fields: the action simply runs.
 
@@ -40,16 +41,15 @@ from enum import Enum
 from typing import Any, Final
 
 from pydantic import BaseModel, SecretBytes, SecretStr, TypeAdapter
-from pydantic_core import PydanticSerializationError
 
 from bast import _json
 from bast._context import Context
 from bast._lazy import is_model_class
 from bast.actions import ActionSpec
 from bast.cache.api import encode_value
-from bast.cache.exact import ExactReader
+from bast.cache.exact import ExactReader, rebuilds, schema_of
 from bast.cache.runtime import CacheRuntime, Where
-from bast.output_types import is_object_output, object_field_types
+from bast.output_types import is_object_output, object_field_types, object_fields
 from bast.serialization import JsonRenderer, dumps, renderer_of, to_jsonable
 
 type Produce = Callable[[], Awaitable[Any]]
@@ -82,9 +82,9 @@ def _say_uncacheable(spec: ActionSpec, why: str) -> None:
 
 
 _holds_records: dict[int, tuple[ActionSpec, bool]] = {}
-_holds_secrets: dict[int, tuple[ActionSpec, bool]] = {}
+_holds_secrets: dict[int, tuple[ActionSpec, str | None]] = {}
 _adapters: dict[int, tuple[ActionSpec, TypeAdapter[Any]]] = {}
-_readers: dict[int, tuple[ActionSpec, ExactReader]] = {}
+_readers: dict[int, tuple[ActionSpec, ExactReader | None]] = {}
 
 
 def _adapter(spec: ActionSpec) -> TypeAdapter[Any]:
@@ -97,12 +97,13 @@ def _adapter(spec: ActionSpec) -> TypeAdapter[Any]:
     return adapter
 
 
-def _reader(spec: ActionSpec, adapter: TypeAdapter[Any]) -> ExactReader:
-    """What reads a typed action's stored results back (built once per spec)."""
+def _reader(spec: ActionSpec, adapter: TypeAdapter[Any], typed: bool) -> ExactReader | None:
+    """What reads an action's stored results back exactly (built once per spec). None for a type whose JSON reads back
+    as plain values: `Any`, `dict`, `list[int]`."""
     known = _readers.get(id(spec))
     if known is not None and known[0] is spec:
         return known[1]
-    reader = ExactReader(adapter)
+    reader = ExactReader(adapter) if typed or rebuilds(schema_of(adapter)) else None
     _readers[id(spec)] = (spec, reader)
     return reader
 
@@ -144,31 +145,41 @@ def holds_records(spec: ActionSpec) -> bool:
     return found
 
 
-def holds_secrets(spec: ActionSpec) -> bool:
-    """Whether the action's return type can hold a secret (computed once per spec): its JSON form masks it, so a
-    hit could never give it back."""
+def secret_in(spec: ActionSpec) -> str | None:
+    """Where the action's return type can hold a secret, `Class.field` or "the result", or None (computed once per
+    spec): its JSON form masks it, so a hit could never give it back."""
     known = _holds_secrets.get(id(spec))
     if known is not None and known[0] is spec:
         return known[1]
-    found = _mentions_secrets(spec.output_type, set())
+    found = _secret_in(spec.output_type, "the result", set())
     _holds_secrets[id(spec)] = (spec, found)
     return found
 
 
-def _mentions_secrets(tp: Any, seen: set[int]) -> bool:
+def holds_secrets(spec: ActionSpec) -> bool:
+    """Whether the action's return type can hold a secret (see `secret_in`)."""
+    return secret_in(spec) is not None
+
+
+def _secret_in(tp: Any, where: str, seen: set[int]) -> str | None:
     if id(tp) in seen:
-        return False
+        return None
     seen.add(id(tp))
-    if isinstance(tp, typing.TypeAliasType):  # a PEP 695 type alias: what it names
-        return _mentions_secrets(tp.__value__, seen)
-    if isinstance(typing.get_origin(tp), typing.TypeAliasType):  # a generic one, subscripted: its value and its arguments
-        return _mentions_secrets(typing.get_origin(tp).__value__, seen) or any(_mentions_secrets(arg, seen) for arg in typing.get_args(tp))
     if isinstance(tp, type) and issubclass(tp, SecretStr | SecretBytes):
-        return True
-    if isinstance(tp, type) and (issubclass(tp, BaseModel) or is_object_output(tp)):
-        held = object_field_types(tp)
-        return held is None or any(_mentions_secrets(field, seen) for field in held)  # unresolvable: assume one
-    return any(_mentions_secrets(arg, seen) for arg in typing.get_args(tp))
+        return where
+    parts: list[tuple[Any, str]]
+    if isinstance(tp, typing.TypeAliasType):  # a PEP 695 type alias: what it names
+        parts = [(tp.__value__, where)]
+    elif isinstance(origin := typing.get_origin(tp), typing.TypeAliasType):  # a generic one, subscripted: and its arguments
+        parts = [(part, where) for part in (origin.__value__, *typing.get_args(tp))]
+    elif isinstance(tp, type) and (issubclass(tp, BaseModel) or is_object_output(tp)):
+        fields = object_fields(tp)
+        if fields is None:  # its annotations cannot be resolved: assume one
+            return tp.__name__
+        parts = [(field.annotation, f"{tp.__name__}.{field.name}") for field in fields]
+    else:
+        parts = [(arg, where) for arg in typing.get_args(tp)]
+    return next((found for part, at in parts if (found := _secret_in(part, at, seen)) is not None), None)
 
 
 def _mentions_records(tp: Any, seen: set[int]) -> bool:
@@ -217,8 +228,9 @@ def form_for(spec: ActionSpec, render: Callable[[Any], Any] | None) -> str | Non
         return FORM_JSON
     if render is not None or holds_records(spec):
         return None
-    if holds_secrets(spec):
-        _say_uncacheable(spec, "its type holds a secret, which its JSON masks")
+    secret = secret_in(spec)
+    if secret is not None:
+        _say_uncacheable(spec, f"{secret} may hold a secret, which its JSON masks")
         return None
     return FORM_VALUE
 
@@ -255,45 +267,47 @@ async def run_cached(
         return await runtime.remember(where, key, tag_keys, cached.ttl, produce_json, lambda payload: payload)
 
     declared = renderer_of(spec)
-    if isinstance(declared, JsonRenderer):
-        adapter = declared.adapter
-        reader = _reader(spec, adapter)
+    checked = declared if isinstance(declared, JsonRenderer) else None
+    adapter = _adapter(spec) if checked is None else checked.adapter
+    reader = _reader(spec, adapter, typed=checked is not None)
+    if reader is not None:
 
-        async def produce_typed() -> tuple[bytes | None, Any]:
+        async def produce_exact() -> tuple[bytes | None, Any]:
             result = await call()
-            # Checked against its declared type before anything is stored (a refused miss raises, so it never becomes a
-            # hit). As the pipeline does before it checks, pending rows are written.
-            if ctx.has_session:
-                await ctx.session.flush()
-            declared.verify(result)
+            if checked is not None:
+                # Checked against its declared type before anything is stored (a refused miss raises, so it never becomes
+                # a hit). As the pipeline does before it checks, pending rows are written.
+                if ctx.has_session:
+                    await ctx.session.flush()
+                checked.verify(result)
             # Pydantic's JSON of the declared type, not the doors' bytes: it is never sent, only read back, and a naive
-            # datetime stays naive in it (the doors write it with `Z`). It holds what the doors send and nothing else,
-            # so never a hidden value.
+            # datetime stays naive in it (the doors write it with `Z`). It leaves out what the type hides, so never holds
+            # a hidden value.
             try:
                 payload = adapter.dump_json(result, warnings="error")
-            except PydanticSerializationError as exc:  # text that is not UTF-8: no door could send it, code can take it
+            except Exception as exc:  # noqa: BLE001  (not its declared type, text that is not UTF-8, the app's own code)
                 _say_uncacheable(spec, f"JSON cannot hold it ({type(exc).__name__})")
                 return None, result
+            if len(payload) > runtime.max_value_bytes:  # `remember` refuses it and says so: not worth comparing
+                return payload, result
             refused = reader.refusal(payload, result)
             if refused is not None:
                 _say_uncacheable(spec, refused)
                 return None, result
             return payload, result
 
-        return await runtime.remember(where, key, tag_keys, cached.ttl, produce_typed, reader.read, action=spec.name)
-
-    untyped = _adapter(spec)
+        return await runtime.remember(where, key, tag_keys, cached.ttl, produce_exact, reader.read, action=spec.name)
 
     async def produce_untyped() -> tuple[bytes | None, Any]:
         result = await call()
         try:
-            payload = _untyped_payload(untyped, result)
+            payload = _untyped_payload(adapter, result)
         except TypeError as exc:  # a secret, or a value JSON cannot hold: answered, never stored
             _say_uncacheable(spec, f"JSON cannot hold it ({type(exc).__name__})")
             return None, result
         return payload, result  # this caller gets the result itself; the others, and hits, rebuild it
 
-    return await runtime.remember(where, key, tag_keys, cached.ttl, produce_untyped, untyped.validate_json, action=spec.name)
+    return await runtime.remember(where, key, tag_keys, cached.ttl, produce_untyped, adapter.validate_json, action=spec.name)
 
 
 def _untyped_payload(adapter: TypeAdapter[Any], result: Any) -> bytes:
@@ -306,6 +320,6 @@ def _untyped_payload(adapter: TypeAdapter[Any], result: Any) -> bytes:
         return payload
     try:
         same = to_jsonable(adapter.validate_json(payload)) == sent
-    except (ValueError, TypeError):  # it does not read back at all: a miss each time, as `remember` logs
+    except Exception:  # noqa: BLE001  (it does not read back at all: a miss each time, as `remember` logs)
         return payload
     return payload if same else _json.dumps(sent)

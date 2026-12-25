@@ -3,17 +3,28 @@ whose JSON does not read back as the row (`INEXACT`) or does (`EXACT`), counting
 
 import asyncio
 import dataclasses
+import functools
+import uuid
 from collections import Counter
 from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
 from enum import Enum
-from typing import Annotated, Any, NamedTuple
+from typing import Annotated, Any, NamedTuple, TypedDict
 
-from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, PrivateAttr, RootModel, SecretStr, field_validator, model_serializer
+from pydantic import (
+    AfterValidator, BaseModel, ByteSize, ConfigDict, Field, PlainSerializer, PrivateAttr, RootModel, Secret, SecretStr,
+    SerializeAsAny, computed_field, field_serializer, field_validator, model_serializer,
+)  # fmt: skip
 
 from bast import Action, BigInt, Context
 from bast.cache import Cached
+
+try:
+    from asyncpg.pgproto.pgproto import UUID as _DriverUUID  # pyright: ignore[reportMissingTypeStubs, reportUnknownVariableType]
+except ImportError:  # the driver is optional: the row then holds an ordinary one
+    _DriverUUID = uuid.UUID
+DriverUUID: type[uuid.UUID] = _DriverUUID
 
 CALLS: Counter[str] = Counter()
 SECRET = "tok-secret-never-cached"
@@ -160,6 +171,112 @@ class PlainCard:
     level: int = 1
 
 
+@dataclasses.dataclass
+class HiddenBox[T]:
+    id: T
+    restricted: bool = Field(default=False, exclude=True)
+
+
+@dataclasses.dataclass
+class CountedBox[T]:
+    id: T
+    count: int = 0
+
+    def __post_init__(self) -> None:
+        self.count += 1
+
+
+@dataclasses.dataclass
+class TokenBox[T]:
+    id: T
+    token: SecretStr
+
+
+@dataclasses.dataclass
+class GenericBox[T]:
+    id: T
+
+
+class HiddenKeys[T](TypedDict):
+    id: T
+    token: Annotated[str, Field(exclude=True)]
+
+
+class HiddenItems(NamedTuple):
+    id: int
+    row: ExcludedRow
+
+
+class HiddenList(RootModel[list[ExcludedRow]]):
+    pass
+
+
+type HiddenAlias = list[ExcludedRow]
+
+
+class FieldSerializerRow(BaseModel):
+    id: int
+    card: str
+
+    @field_serializer("card")
+    def shown(self, value: str) -> str:
+        return "****" + value[-4:]
+
+
+class AnyHolderRow(BaseModel):
+    id: int
+    held: SerializeAsAny[Tag]
+
+
+class WiderTag(Tag):
+    extra: int = 7
+
+
+class SecretFieldRow(BaseModel):
+    id: int
+    held: Secret[str]
+
+
+class ComputedRow(BaseModel):
+    id: int
+
+    @computed_field
+    @functools.cached_property
+    def double(self) -> int:
+        return self.id * 2
+
+
+class DriverRow(BaseModel):
+    ref: uuid.UUID
+
+
+class DeferredRow(BaseModel):
+    model_config = ConfigDict(defer_build=True)
+
+    id: int
+
+
+class SizedRow(BaseModel):
+    size: ByteSize
+
+
+class Keys(TypedDict):
+    id: int
+    name: str
+
+
+class Narrow(BaseModel):
+    id: int
+
+
+class Wide(BaseModel):
+    id: int
+    level: int = 1
+
+
+REF = uuid.UUID("12345678-1234-5678-1234-567812345678")
+
+
 def _generic() -> GenericHolderRow:
     inner = GenericRow(1)
     inner.restricted = True
@@ -228,6 +345,32 @@ INEXACT: dict[str, Case] = {
         list[BoxSecretRow], lambda: [BoxSecretRow(id=1, held=SecretBox(SecretStr(SECRET)))],
         lambda rows: rows[0].held.token.get_secret_value(), SECRET, "secret",
     ),
+    "subclass": Case(list[Tag], lambda: [WiderTag(name="a")], lambda rows: rows[0].extra, 7, "WiderTag"),
+    "hidden_box": Case(list[HiddenBox[int]], lambda: [HiddenBox(1, True)], _restricted, True, "HiddenBox.restricted"),
+    "counted_box": Case(CountedBox[int], lambda: CountedBox(1), lambda row: row.count, 1, "CountedBox.count"),
+    "token_box": Case(
+        TokenBox[int], lambda: TokenBox(1, SecretStr(SECRET)), lambda row: row.token.get_secret_value(), SECRET, "TokenBox.token"
+    ),
+    "hidden_items": Case(
+        HiddenItems, lambda: HiddenItems(1, ExcludedRow(id=1, restricted=True)), lambda held: held.row.restricted, True,
+        "ExcludedRow.restricted",
+    ),
+    "hidden_list": Case(
+        HiddenList, lambda: HiddenList([ExcludedRow(id=1, restricted=True)]), lambda held: held.root[0].restricted, True,
+        "ExcludedRow.restricted",
+    ),
+    "hidden_alias": Case(HiddenAlias, lambda: [ExcludedRow(id=1, restricted=True)], _restricted, True, "ExcludedRow.restricted"),
+    "field_serializer": Case(
+        list[FieldSerializerRow], lambda: [FieldSerializerRow(id=1, card=CARD)], lambda rows: rows[0].card, CARD, "FieldSerializerRow.card"
+    ),
+    "as_any": Case(
+        AnyHolderRow, lambda: AnyHolderRow(id=1, held=WiderTag(name="a")), lambda row: row.held.extra, 7, "AnyHolderRow.held"
+    ),
+    "secret_field": Case(
+        SecretFieldRow, lambda: SecretFieldRow(id=1, held=Secret(SECRET)), lambda row: row.held.get_secret_value(), SECRET,
+        "SecretFieldRow.held",
+    ),
+    "added": Case(Annotated[int, AfterValidator(lambda value: value + 1)], lambda: 1, lambda held: held, 1, "the result"),
 }
 
 EXACT: dict[str, Case] = {
@@ -239,14 +382,23 @@ EXACT: dict[str, Case] = {
         dict[str, Any], lambda: {"tax": Decimal("0.00000000"), "big": [Decimal("1E+3")], "plain": Decimal("12.50")},
         lambda held: Decimal(held["tax"]), 0,
     ),
+    "generic_box": Case(list[GenericBox[int]], lambda: [GenericBox[int](1)], lambda rows: rows, [GenericBox(1)]),
+    "computed": Case(list[ComputedRow], lambda: [ComputedRow(id=2)], lambda rows: rows[0].double, 4),
+    "driver_uuid": Case(list[DriverRow], lambda: [DriverRow(ref=DriverUUID(str(REF)))], lambda rows: rows[0].ref, REF),
+    "deferred": Case(DeferredRow, lambda: DeferredRow(id=1), lambda row: row.id, 1),
+    "sized": Case(SizedRow, lambda: SizedRow(size=ByteSize(5)), lambda row: row.size, 5),
+    "keys": Case(list[Keys], lambda: [{"name": "a", "id": 1}], lambda rows: list(rows[0].items()), [("name", "a"), ("id", 1)]),
+    "narrow": Case(list[Wide | Narrow], lambda: [Narrow(id=1)], lambda rows: rows, [Narrow(id=1)]),
     "typed_decimals": Case(list[Decimal], lambda: [Decimal("1E+3")], lambda held: held[0].as_tuple(), Decimal("1E+3").as_tuple()),
 }
 
 
 NO_DOOR: dict[str, Case] = {
+    "hidden_keys": Case(HiddenKeys[int], lambda: {"id": 1, "token": SECRET}, lambda held: held["token"], SECRET, "token"),
+    "unstorable": Case(dict[str, Any], lambda: {"token": SecretStr(SECRET)}, lambda held: held["token"], SECRET, "JSON cannot hold it"),
     "not_utf8": Case(TextRow, lambda: TextRow(id=1, text="\ud800"), lambda row: row.text, "\ud800", "JSON cannot hold it"),
 }
-"""A result only code can take: no door can send it."""
+"""Results called from code only: text no door can send, and one whose hidden key is not the cache's to judge."""
 
 
 def _declare(name: str, case: Case) -> None:

@@ -286,7 +286,7 @@ What is cached is what the door would have returned, so a hit and a miss look th
 
 - **REST and MCP** (`json` form): the rendered body. A hit sends the same bytes.
 - **GraphQL and `run_action` from code** (`exact` form): the result, when it holds no records. A typed result (a
-  Pydantic model, a dataclass or a `TypedDict`, also in a list) is stored as JSON only if that JSON reads back
+  Pydantic model, a dataclass, a `NamedTuple` or a `TypedDict`, generic ones included, also in a list) is stored as JSON only if that JSON reads back
   identical to it ([below](#results-that-cannot-be-stored-exactly)), so a hit is the same value of the same class. A
   result typed `Any` or `dict` comes back as its JSON form: a tuple as a list, a `Decimal` as a string.
 - **A record result in GraphQL runs uncached.** GraphQL builds a record's related fields from the live record,
@@ -308,7 +308,12 @@ These are never stored there:
 - a row with a secret, a private attribute, or a serializer that masks or leaves out a value;
 - a row whose alias or validator makes its JSON read back as something else;
 - a row that is a subclass of the declared class;
-- a value of a type Bast cannot compare: a datetime in a named time zone (use UTC), your own subclass of `str`.
+- a value of a type Bast cannot compare: a datetime in a named time zone (use UTC), your own subclass of `str`, a `deque`
+  inside a row;
+- a value of another type than its field declares: an `int` in a dataclass's `float` field.
+
+The same check covers any other return type with a validator of its own, such as `Annotated[int, AfterValidator(...)]`.
+A `cached_property` is worked out again on the row read back and compared, so it must give the same value each time.
 
 The `bast.cache` logger says so once per action and process, at WARNING, naming the class, the field and the reason, never
 a value:

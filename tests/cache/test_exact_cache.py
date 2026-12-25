@@ -114,6 +114,43 @@ async def test_a_result_json_cannot_hold_is_answered_and_not_stored(
     assert [case.names in record.getMessage() for record in caplog.records] == [True]
 
 
+async def test_a_hidden_key_of_a_generic_typed_dict_never_reaches_the_store(rows: ModuleType) -> None:
+    assert [(await from_code("hidden_keys"))["token"] for _ in range(2)] == [rows.SECRET] * 2
+    assert rows.CALLS["hidden_keys"] == 2 and not results()
+
+
+@pytest.mark.parametrize("name", ["tuple_secret", "root_secret", "token_box", "secret_field"])
+async def test_no_secret_reaches_the_store(rows: ModuleType, name: str) -> None:
+    await from_code(name)
+    assert not any(rows.SECRET.encode() in value for value, _ in entries().values())
+
+
+def test_a_type_that_holds_a_secret_is_not_even_tried(rows: ModuleType) -> None:
+    assert cached_actions.form_for(registry["show_root_secret"], None) is None
+
+
+async def test_an_oversized_result_is_not_compared_first(
+    rows: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = get_hooks().cache
+    assert runtime is not None
+    monkeypatch.setattr(runtime, "max_value_bytes", 1)
+
+    def compared(*_: object) -> None:
+        pytest.fail("compared")
+
+    monkeypatch.setattr(exact.ExactReader, "refusal", compared)
+    assert [await from_code("card") for _ in range(2)] == [rows.EXACT["card"].expected] * 2
+    assert rows.CALLS["card"] == 2 and not results()
+
+
+async def test_two_identical_calls_of_an_uncacheable_untyped_action_overlap(rows: ModuleType) -> None:
+    await from_code("unstorable")
+    rows.GATES["unstorable"] = asyncio.Barrier(2)
+    answers = await asyncio.gather(from_code("unstorable"), from_code("unstorable"))
+    assert [answer["token"].get_secret_value() for answer in answers] == [rows.SECRET] * 2
+
+
 async def test_two_identical_calls_of_an_uncacheable_action_overlap(rows: ModuleType) -> None:
     await from_code("excluded")
     rows.GATES["excluded"] = asyncio.Barrier(2)  # neither call ends unless both are running

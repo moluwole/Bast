@@ -323,7 +323,7 @@ def test_cursors_freed_on_another_thread_while_the_connection_closes_do_not_stop
     interval = sys.getswitchinterval()
     sys.setswitchinterval(1e-6)
     try:
-        for _ in range(200):
+        for _ in range(1000):
             conn = sqlite3.connect(path, factory=CleanClose, check_same_thread=False)
             conn.execute("INSERT INTO t (v) VALUES (1)")
             cursors = [conn.cursor() for _ in range(300)]

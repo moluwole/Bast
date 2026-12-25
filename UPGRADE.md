@@ -126,7 +126,8 @@ cannot see, such as another organization's or a soft-deleted one. A soft delete 
   Each line is a row to fix: its table, its `id`, the table it points at, and the number of the foreign key (listed by
   `PRAGMA foreign_key_list(<table>)`). Delete the row, or point it at a record that exists.
 - **One delete PostgreSQL allows is refused on SQLite,** as on SQL Server: a `cascade` that deletes two rows, one of them
-  pointing at the other, when the one pointed at goes first. Give that relation an `on_delete` too. See
+  pointing at the other, when the one pointed at goes first. Delete the rows that point at the other first, or give
+  that relation its own `on_delete`. See
   [Who runs the action](docs/models.md#when-the-target-is-deleted-on_delete).
 - **Only deletes through Bast are checked.** A raw SQL delete, and a save that points at a row that does not exist, still
   go through on SQLite.

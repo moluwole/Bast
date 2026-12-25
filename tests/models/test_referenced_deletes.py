@@ -90,6 +90,22 @@ class Shapes:
             class Meta:
                 global_model = True
 
+        class RdDecal(Model):  # as the clip, but its relation to the bin has an action of its own
+            name: str
+            shelf: RdShelf | None = field(on_delete="cascade")
+            bin: RdBin | None = field(on_delete="cascade")
+
+            class Meta:
+                global_model = True
+
+        class RdEmblem(Model):  # the same, with the other action
+            name: str
+            shelf: RdShelf | None = field(on_delete="cascade")
+            bin: RdBin | None = field(on_delete="set_null")
+
+            class Meta:
+                global_model = True
+
         class RdNode(Model):
             name: str
             parent: "RdNode | None"
@@ -101,7 +117,10 @@ class Shapes:
         registry.configure(features=ALL)
         self.Shelf, self.Book, self.Card, self.Loan = RdShelf, RdBook, RdCard, RdLoan
         self.Bin, self.Tag, self.Node, self.Atlas, self.Clip = RdBin, RdTag, RdNode, RdAtlas, RdClip
-        self.all: list[type[Model]] = [RdShelf, RdBook, RdCard, RdLoan, RdBin, RdTag, RdNode, RdAtlas, RdClip]
+        self.Decal, self.Emblem = RdDecal, RdEmblem
+        self.all: list[type[Model]] = [
+            RdShelf, RdBook, RdCard, RdLoan, RdBin, RdTag, RdNode, RdAtlas, RdClip, RdDecal, RdEmblem
+        ]  # fmt: skip
 
 
 @pytest.fixture
@@ -178,7 +197,8 @@ async def test_many_unreferenced_records_are_checked_together(
             await ctx.session.delete(box)
         with _statements(database) as seen:
             await ctx.session.flush()
-    checks = [statement for statement in seen if statement.lstrip().upper().startswith("SELECT")]
+    reads = [statement for statement in seen if statement.lstrip().upper().startswith("SELECT")]
+    checks = [statement for statement in reads if "rd_decals.id" not in statement]  # that one is the cascade's own
     assert len(checks) == (9 if database.engine.dialect.name == "sqlite" else 0), seen
     assert await _ids(m.Bin) == set()
 
@@ -244,6 +264,24 @@ async def test_a_cascade_that_reaches_the_referenced_row_first_is_refused_except
     with pytest.raises(InvalidInput, match=REFUSED.format("RdShelf")):
         await _delete(m.Shelf, shelf_id)
     assert (await _ids(m.Shelf), len(await _ids(m.Bin)), len(await _ids(m.Clip))) == ({shelf_id}, 1, 1)
+
+
+async def test_that_cascade_goes_through_once_the_referring_rows_are_deleted_first(m: Shapes) -> None:
+    """The first way out docs/models.md gives, on every database."""
+    shelf_id = await _two_paths(m, m.Clip)
+    async with context(actor=SYSTEM, org=None):
+        for clip in await m.Clip.query().get():
+            await clip.delete()
+        await (await m.Shelf.find_or_fail(shelf_id)).delete()
+    assert (await _ids(m.Shelf), await _ids(m.Bin), await _ids(m.Clip)) == (set(), set(), set())
+
+
+@pytest.mark.parametrize("second", ["Decal", "Emblem"])
+async def test_that_cascade_goes_through_when_the_second_relation_has_its_own_action(m: Shapes, second: str) -> None:
+    """The second way out docs/models.md gives (`cascade`, `set_null`), on every database."""
+    model: type[Model] = getattr(m, second)
+    await _delete(m.Shelf, await _two_paths(m, model))
+    assert (await _ids(m.Shelf), await _ids(m.Bin), await _ids(model)) == (set(), set(), set())
 
 
 async def test_a_child_deleted_in_the_same_flush_does_not_block(m: Shapes) -> None:

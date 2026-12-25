@@ -682,8 +682,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   SQLite's foreign keys off, so such a delete went through and left those rows pointing at nothing. `delete()`,
   `force_delete()`, the generated deletes and removing a member now answer "This X is still referenced by other
   records" when a row points at the record with `on_delete="restrict"`, with no `on_delete`, or as a tenant row of the
-  organization, seen by the caller or not. Bast checks at the end of the delete's flush, one query per foreign key that
-  points at the model; no other database runs one. Rows already left behind are not repaired: the upgrade guide says how
+  organization, seen by the caller or not. Bast checks inside the delete's flush, one query per foreign key that
+  points at the model, and the same for each model a `cascade` deletes from; no other database runs one. Rows already left behind are not repaired: the upgrade guide says how
   to find them. Raw SQL deletes, inserts and updates are still not checked on SQLite.
 - **A result that may be `None` is nullable on GraphQL** (17tnw2bwg0v). A field or list item typed `Any`, `object`, a union
   of several types with `None`, a `Literal` with `None`, or an alias of one (`JsonValue`) was `JSON!`, and a `None` in it

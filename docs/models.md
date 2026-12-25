@@ -1087,14 +1087,16 @@ What that means for you:
 - **On SQLite, Bast refuses the delete itself.** At the end of the delete's flush it looks for a row that still
   points at a deleted one, through a relation with `restrict` or no `on_delete`, or a tenant model's
   `organization_id`: one query per such foreign key (per 1,000 deleted rows), and none for a model nothing points at.
-  If it finds one, the whole flush is undone. Only deletes through Bast are checked: a raw SQL delete, and a save
+  Rows a `cascade` deletes get the same queries, right after they are deleted. If it finds one, the whole flush is undone. Only deletes through Bast are checked: a raw SQL delete, and a save
   that points at a row that does not exist, still go through on SQLite.
 - **Two shapes under a `cascade` differ by database.**
     - *Two cascaded rows, one pointing at the other.* Deleting a project deletes its lists and its cards, and a card
-      also points at a list with `restrict` or no `on_delete`. PostgreSQL deletes them all. The others refuse when the
-      list goes before the card. On SQLite and SQL Server that follows the models' names, in alphabetical order; on
-      MySQL and MariaDB the database decides. To get one answer everywhere, give the card's relation to its list
-      `on_delete="cascade"` or `"set_null"`.
+      also points at a list with `restrict` or no `on_delete`. PostgreSQL deletes them all. On the others the order
+      matters: the delete is refused when the list goes before the card. SQL Server deletes in the alphabetical order of
+      the models' names, and SQLite follows SQL Server. MySQL and MariaDB choose the order themselves; in Bast's tests
+      they refused this shape too. So an app on PostgreSQL can see SQLite refuse a delete that PostgreSQL allows. To get
+      one answer everywhere, delete the cards first, or give the card's relation to its list `on_delete="cascade"` or
+      `"set_null"`.
     - *A cascaded row that points at itself* with `restrict` or no `on_delete`. PostgreSQL, SQL Server and SQLite delete
       it. MySQL and MariaDB refuse.
 - **A raw SQL delete on SQL Server is refused** while rows point at the target. Only Bast's own delete runs the

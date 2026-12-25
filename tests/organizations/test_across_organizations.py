@@ -98,6 +98,13 @@ def test_a_public_action_that_opts_out_starts(owned: type[Model], settings: Sett
     start(settings)
 
 
+def test_a_public_subclass_of_one_that_opts_out_refuses_to_start(owned: type[Model], settings: Settings) -> None:
+    parent = declare(policy="public", handle={"plan": owned}, across_organizations=("plan",))
+    type("CoverChild", (parent,), {"__module__": __name__, "__doc__": "A child.", "path": "/cover-child"})
+    with pytest.raises(ConfigurationError, match=r"Action CoverChild: .*across_organizations = \(\"plan\",\)"):
+        start(settings)
+
+
 def test_an_action_that_is_not_public_starts_without_opting_out(owned: type[Model], settings: Settings) -> None:
     declare(handle={"plan": owned})
     start(settings)

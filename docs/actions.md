@@ -288,7 +288,9 @@ class ReviewInvitation(Action):
 - **A `public` action must name every such parameter,** optional ones too, or the app refuses to start. A public
   action runs in no organization, so the record could never be found. A job or an `internal` action needs no such
   line: it runs in the organization of the code that starts it.
-- **It is not inherited.** A subclass that needs it sets it again.
+- **It is not inherited,** unlike `policy`, `mutates` or `organization_argument`. A subclass of an action that names
+  a parameter is held to the caller's organization until it sets `across_organizations` itself, and a `public` one
+  refuses to start.
 - **It is refused where it would do nothing:** on a tenant model, whose records never load from another
   organization, and on a model that belongs to none.
 

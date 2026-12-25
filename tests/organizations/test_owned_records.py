@@ -12,8 +12,9 @@ from uuid import uuid4
 
 import pytest
 
-from bast import Settings
+from bast import Settings, run_action
 from bast._context import Actor, context, system
+from bast.actions import registry
 from bast.actors import ref_of
 from bast.audit import AuditEntry
 from bast.errors import NotFound
@@ -214,6 +215,27 @@ async def test_an_opted_out_public_action_takes_any_row_in_no_organization(town:
         assert (await caller.call("public_reach", {"depot_id": depot}, via=via)).ok() == {"id": depot, "organization": None}
 
 
+@EVERY_DOOR
+async def test_a_subclass_of_an_action_that_opts_out_refuses_as_any_other(town: Town, via: Via) -> None:
+    refused = await town.ann.call("heir_reach", {"target_id": town.foreign["depot"].id}, via=via)
+    same_refusal(refused, await town.ann.call("heir_reach", {"target_id": UNKNOWN}, via=via))
+    assert app_module().RAN == []
+    own = town.own["depot"].id
+    assert (await town.ann.call("heir_reach", {"target_id": own}, via=via)).ok() == {"id": own}
+
+
+async def test_a_public_internal_action_refuses_another_organizations_row(town: Town) -> None:
+    """It starts with no opt-out (the app has one), and runs in the organization of the code that calls it."""
+    m = app_module()
+    foreign, own = town.foreign["membership"].id, town.own["membership"].id
+    spec = registry["public_inside"]
+    with pytest.raises(NotFound, match="Membership not found"):
+        await run_action(spec, {"member_id": foreign}, actor=town.actor(), organization_id=town.mine, via="internal")
+    assert m.RAN == []
+    await run_action(spec, {"member_id": own}, actor=town.actor(), organization_id=town.mine, via="internal")
+    assert m.RAN == [("public_inside", own)]
+
+
 # --- jobs --------------------------------------------------------------------------------------------
 
 
@@ -228,6 +250,19 @@ async def test_a_job_refuses_another_organizations_row_when_it_is_dispatched(tow
     assert sorted(m.RAN) == [
         ("reach_member", town.foreign["membership"].id), ("see_member", town.own["membership"].id),
     ]  # fmt: skip
+
+
+async def test_a_public_job_refuses_another_organizations_row(town: Town) -> None:
+    """When it is dispatched, and when one already queued runs."""
+    m = app_module()
+    foreign, own = town.foreign["membership"].id, town.own["membership"].id
+    async with context(actor=town.actor(), org=town.mine):
+        with pytest.raises(NotFound, match="Membership not found"):
+            await m.PublicSeeMember.dispatch(member_id=foreign)
+        await m.PublicSeeMember.dispatch(member_id=own)
+    await queue_as(m.PublicSeeMember, {"member_id": foreign}, ref_of(town.actor(), town.mine))
+    assert await run_pending() == 2
+    assert m.RAN == [("public_see_member", own)]
 
 
 @pytest.mark.parametrize("queued_in", ["mine", None])

@@ -5,8 +5,10 @@ tests/organizations/test_owned_records.py (17tnw2bvq8r).
   delete, and opted into realtime; `Allowance` has a plain `organization_id` that may be NULL; `Permit` is named by a
   public id.
 - `read_<name>` and `touch_<name>` take each of them, and Bast's own `Membership`, `Invitation` and `ApiKey`; `reach_<name>`
-  opts out with `across_organizations`. `pair_up` takes two, and opts out of one; `public_reach` is a public one.
-- `SeeMember` is a job taking a membership, `ReachMember` one that opts out. `RAN` keeps what their `handle` was given.
+  opts out with `across_organizations`. `pair_up` takes two, and opts out of one; `public_reach` is a public one;
+  `heir_reach` is a subclass of one that opts out, and does not itself.
+- `SeeMember` is a job taking a membership, `ReachMember` one that opts out. `RAN` keeps what their `handle` was given;
+  `PublicSeeMember` and `PublicInside` are a public job and a public `internal` action, which start with no opt-out.
 
 It declares its models itself, so it is built with the `fresh_process` fixture."""
 
@@ -15,6 +17,7 @@ from uuid import UUID, uuid4
 
 from bast import Action, Context, Job, Model, field, policy
 from bast._context import Actor
+from bast.actions import registry
 from bast.auth.models import ApiKey
 from bast.organizations.models import Invitation, Membership, Organization
 
@@ -110,6 +113,33 @@ class PublicReach(Action):
 
     async def handle(self, ctx: Context, depot: Depot) -> dict[str, Any]:
         return {"id": depot.id, "organization": ctx.organization_id}
+
+
+class HeirReach(registry["reach_depot"].action_cls):
+    """A subclass of an action that opts out: it does not inherit that."""
+
+    path = "/heir-reach"
+    tool = True
+
+
+class PublicInside(Action):
+    """A public action only the app's own code calls."""
+
+    policy = "public"
+    internal = True
+
+    async def handle(self, ctx: Context, member: Membership) -> dict[str, Any]:
+        RAN.append(("public_inside", member.id))
+        return {"id": member.id}
+
+
+class PublicSeeMember(Job):
+    """A public job."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, member: Membership) -> None:
+        RAN.append(("public_see_member", member.id))
 
 
 class SeeMember(Job):

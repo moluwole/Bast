@@ -1,17 +1,21 @@
 """Which marked actions the app serves as tools, checked at startup."""
 
+import logging
 import re
 from collections.abc import Iterable, Sequence
 from typing import Annotated, Any, Final, cast, get_args, get_origin
 
 from mcp.types import Tool, ToolAnnotations
-from pydantic import TypeAdapter
+from pydantic import PydanticInvalidForJsonSchema, TypeAdapter
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 from pydantic_core import core_schema
 
+from bast._lazy import offset_page_class
 from bast.actions import ActionSpec, runs_with
 from bast.errors import ConfigurationError
-from bast.output_types import is_object_output
+from bast.output_types import TypedPage, is_object_output, type_label, typed_page
+
+logger = logging.getLogger("bast.mcp")
 
 TOOL_NAME_RE: Final = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 """What MCP allows in a tool name."""
@@ -74,20 +78,15 @@ def tool_definitions(specs: Sequence[ActionSpec]) -> list[Tool]:
     ]
 
 
-_declares: dict[str, tuple[ActionSpec, bool]] = {}
+_output_schemas: dict[str, tuple[ActionSpec, dict[str, Any] | None]] = {}
 
 
 def declares_output_schema(spec: ActionSpec) -> bool:
     """Whether the tool declares an output schema, so its result carries structured content: only when the
-    action is declared to return one object class (a Pydantic model, a dataclass or a TypedDict), not an
-    optional one nor a list of them (MCP wants an object at the root of the schema). Decided once per spec,
-    kept by action name (bounded by the registry, as `serialization.renderer_of`)."""
-    held = _declares.get(spec.name)
-    if held is not None and held[0] is spec:
-        return held[1]
-    found = is_object_output(_root(spec.output_type))
-    _declares[spec.name] = (spec, found)
-    return found
+    action is declared to return one object class (a Pydantic model, a dataclass or a TypedDict) or a page of one
+    (`Page[Row]`, `OffsetPage[Row]`), not an optional one nor a list of them (MCP wants an object at the root of the
+    schema)."""
+    return _output_schema(spec) is not None
 
 
 def _root(tp: Any) -> Any:
@@ -97,11 +96,43 @@ def _root(tp: Any) -> Any:
 
 
 def _output_schema(spec: ActionSpec) -> dict[str, Any] | None:
-    """The JSON Schema of what the tool returns (its serialization shape), when it declares one."""
-    if not declares_output_schema(spec):
+    """The JSON Schema of what the tool returns (its serialization shape), when it declares one. Built once per spec,
+    kept by action name (bounded by the registry, as `serialization.renderer_of`)."""
+    held = _output_schemas.get(spec.name)
+    if held is not None and held[0] is spec:
+        return held[1]
+    page = typed_page(spec.output_type)
+    schema: dict[str, Any] | None = None
+    if page is not None:
+        schema = None if page.nullable else _page_schema(spec, page)
+    elif is_object_output(_root(spec.output_type)):
+        schema = _schema_of(_root(spec.output_type))
+    _output_schemas[spec.name] = (spec, schema)
+    return schema
+
+
+def _schema_of(tp: Any) -> dict[str, Any]:
+    return _inline_root_ref(TypeAdapter(tp).json_schema(mode="serialization", schema_generator=ToolJsonSchema))
+
+
+def _page_schema(spec: ActionSpec, page: TypedPage) -> dict[str, Any] | None:
+    """The schema of a page of a result class. None, with a warning, when a row holds a type that has no JSON Schema:
+    the tool still answers, without structured content."""
+    try:
+        schema = _schema_of(spec.output_type)
+    except PydanticInvalidForJsonSchema:
+        logger.warning(
+            "Tool %r declares no output schema: its row class %s holds a type that has no JSON Schema, so its answers "
+            "carry no structured content", spec.name, type_label(page.item),
+        )
         return None
-    adapter = TypeAdapter(_root(spec.output_type))
-    return _inline_root_ref(adapter.json_schema(mode="serialization", schema_generator=ToolJsonSchema))
+    numbered = page.page is offset_page_class()
+    schema["description"] = (  # not the Python class's docstring, which is for the app's author
+        "One numbered page of results, with the total."
+        if numbered
+        else "One page of results; `next_cursor` gives the next page, and is null on the last."
+    )
+    return schema
 
 
 _LOCAL_DEFS: Final = "#/$defs/"

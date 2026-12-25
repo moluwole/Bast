@@ -215,6 +215,7 @@ from graphql import (
 from graphql import SKIP, ValueNode, VisitorAction
 # graphql-core's signatures name `GraphQLList[Unknown]` (its type parameter is not public), hence the ignores:
 from graphql import is_list_type, is_non_null_type  # pyright: ignore[reportUnknownVariableType]
+from graphql.pyutils import is_iterable  # pyright: ignore[reportUnknownVariableType]
 from graphql.utilities.validate_input_value import validate_input_literal  # pyright: ignore[reportUnknownVariableType]
 from graphql.validation import ValuesOfCorrectTypeRule
 from cross_web import AsyncHTTPRequestAdapter
@@ -1422,7 +1423,9 @@ def _answer_check(info: GraphQLResolveInfo[Any], returns: Any, nodes: list[Field
 
         def each_item(value: Any, at: _At) -> None:
             if value is not None:
-                for index, each in enumerate(value):
+                if not is_iterable(value):  # graphql-core's own rule: a text, bytes or a mapping is no list
+                    raise _located(GraphQLError(f"Expected Iterable, but did not find one for field '{field}'."), nodes, at)
+                for index, each in enumerate(cast(Iterable[Any], value)):
                     item(each, (at, index))
 
         return each_item

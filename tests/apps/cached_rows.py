@@ -260,7 +260,7 @@ class SizedRow(BaseModel):
     size: ByteSize
 
 
-class Keys(TypedDict):
+class CachedKeys(TypedDict):
     id: int
     name: str
 
@@ -397,7 +397,7 @@ INEXACT: dict[str, Case] = {
         AnyHolderRow, lambda: AnyHolderRow(id=1, held=WiderTag(name="a")), lambda row: row.held.extra, 7, "AnyHolderRow.held"
     ),
     "swapped_keys": Case(
-        list[Keys], lambda: [{"name": "a", "id": 1}], lambda rows: list(rows[0]), ["name", "id"], "another order",
+        list[CachedKeys], lambda: [{"name": "a", "id": 1}], lambda rows: list(rows[0]), ["name", "id"], "another order",
     ),
     "secret_named": Case(
         list[SecretNamedRow], lambda: [SecretNamedRow(id=1, token=SecretStr(SECRET))],

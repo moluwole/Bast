@@ -170,6 +170,10 @@ mutation is rolled back. There is no setting for the old behaviour. What clients
 - **The answer shows each record as it is just before the commit.** Values the database or a model hook fills in when
   the record is written are still in it. A change an **event handler** makes to the object the action returned no
   longer is, because handlers run after the commit. Make that change in the action's `handle`.
+- **A `null` variable in `@skip` or `@include` refuses the mutation** with `bad_request` ("Variable '$yes': must not be
+  null") before its action runs. GraphQL lets a client send `null` for `$yes: Boolean = true`; before, the mutation was
+  saved, and it succeeded if the part the directive guards was empty. Send `true` or `false`, or leave the variable out
+  to use its default.
 - **Computed fields and properties of a result run inside the action**, before the commit, instead of after it. One
   that raises now undoes the write.
 

@@ -204,6 +204,32 @@ class Fine(Action):
         return Receipt(total=1)
 
 
+class Wrong(BaseModel):
+    code: str
+
+
+class Tried(BaseModel):
+    ok: bool
+    error: Wrong | None = None
+
+
+pins: list[str] = []
+"""The PINs that reached `TryPin.handle`."""
+
+
+class TryPin(Action):
+    """Record each wrong PIN with the answer that says so, as an app that limits attempts does."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, pin: str) -> Tried:
+        pins.append(pin)
+        if pin == "right":
+            return Tried(ok=True)
+        await _save()
+        return Tried(ok=False, error=Wrong(code="wrong_pin"))
+
+
 class AnswersNothing(Action):
     """Save a bill, then answer None where the type allows it."""
 

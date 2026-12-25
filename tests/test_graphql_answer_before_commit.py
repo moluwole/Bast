@@ -249,13 +249,75 @@ async def test_a_field_selected_twice_is_checked_with_both_selections(client: Te
     assert await saved() == 0
 
 
-async def test_a_null_variable_in_a_directive_is_refused_before_the_commit(client: TestClient) -> None:
-    """The variable may be null and `@include(if:)` may not: only reading the selection shows it."""
-    document = "mutation Run($yes: Boolean = true) { fine { label total @include(if: $yes) } }"
+# --- a null variable in a directive: refused before the action runs --------------------------------
+
+NULL_VARIABLE = "Variable '$yes': must not be null"
+
+
+@pytest.mark.parametrize("pin", ["wrong", "right"])
+@pytest.mark.parametrize(
+    "selection",
+    [
+        "{ ok error { code @include(if: $yes) } }",
+        "{ ok error { code @skip(if: $yes) } }",
+        "{ ok error @include(if: $yes) { code } }",
+        "{ ok error { ... @include(if: $yes) { code } } }",
+        "{ ok error { ...Code @skip(if: $yes) } }",
+        "{ ok error { ...Nested } }",
+        "{ ok error @skip(if: true) { code @include(if: $yes) } }",
+    ],
+)
+async def test_a_client_cannot_undo_a_recorded_attempt(client: TestClient, selection: str, pin: str) -> None:
+    """The variable may be null and a directive's `if` may not, which GraphQL notices only at an object that is there:
+    a client could undo its wrong attempts alone. So the action never runs, whatever it would answer."""
+    document = f"mutation Try($yes: Boolean = true) {{ tryPin(pin: \"{pin}\") {selection} }}"
+    if "...Code" in selection:
+        document += " fragment Code on Wrong { code }"
+    if "...Nested" in selection:
+        document += " fragment Nested on Wrong { ... { code @include(if: $yes) } }"
     body = await client.graphql(document, {"yes": None})
-    assert body["data"] == {"fine": None}
-    assert only_error(body)["path"] == ["fine"]
+    assert body["data"] == {"tryPin": None}
+    error = only_error(body)
+    assert (error["message"], error["path"]) == (NULL_VARIABLE, ["tryPin"])
+    assert error["extensions"] == {"code": "bad_request"}
+    assert sys.modules[MODULE].pins == []
     assert await saved() == 0
+
+
+async def test_a_null_variable_in_a_relations_selection_is_refused_too(client: TestClient) -> None:
+    document = "mutation Run($yes: Boolean = true) { paidBill { number payer { visits @include(if: $yes) } } }"
+    body = await client.graphql(document, {"yes": None})
+    assert only_error(body)["message"] == NULL_VARIABLE
+    assert await saved() == 0
+
+
+async def test_only_the_mutation_with_the_null_variable_is_refused(client: TestClient) -> None:
+    document = """mutation Run($yes: Boolean = true) {
+        first: fine { total } second: fine { total @include(if: $yes) } third: fine { total }
+    }"""
+    body = await client.graphql(document, {"yes": None})
+    assert body["data"] == {"first": {"total": 1}, "second": None, "third": {"total": 1}}
+    error = only_error(body)
+    assert (error["message"], error["path"]) == (NULL_VARIABLE, ["second"])
+    assert await saved() == 2
+
+
+async def test_a_null_variable_on_a_mutation_itself_runs_none_of_the_request(client: TestClient) -> None:
+    """GraphQL refuses the whole request there, before any of its mutations."""
+    document = "mutation Run($yes: Boolean = true) { fine { total } other: fine @include(if: $yes) { total } }"
+    body = await client.graphql(document, {"yes": None})
+    assert body["data"] is None
+    assert await saved() == 0
+
+
+@pytest.mark.parametrize("variables", [{}, {"yes": True}, {"yes": False}])
+async def test_a_directive_variable_with_a_value_or_its_default_is_accepted(
+    client: TestClient, variables: dict[str, Any]
+) -> None:
+    document = "mutation Run($yes: Boolean = true) { fine { label total @include(if: $yes) } }"
+    body = await client.graphql(document, variables)
+    shown = {"label": "receipt", "total": 1} if variables.get("yes", True) else {"label": "receipt"}
+    assert body == {"data": {"fine": shown}}
 
 
 # --- unchanged ------------------------------------------------------------------------------------

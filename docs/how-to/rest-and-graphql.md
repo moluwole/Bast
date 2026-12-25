@@ -466,11 +466,21 @@ JSON as the text item. This holds when the return type is one object class. A to
 Bast builds a mutation's answer before the action commits. If GraphQL cannot send a value the client selected (an
 `int` past 32 bits in an `Int` field, a `None` where the type has no null, a `NaN` in a `Float`), the action fails:
 
-- nothing it wrote is saved, its events are not sent, and it is audited as `failed`, so the client can safely retry;
+- nothing it wrote is saved, its events are not sent, and it is audited as `failed`. What it did outside the database
+  (an email sent, a card charged) is not undone: do that in an event handler or a job. Work it had already committed in
+  chunks stays, as after any error;
 - the whole mutation field is `null`, with one `internal_error` naming the first such value, also when there are more.
 
 A field the client did not select is not checked. The answer shows each record as it was just before the commit, as
 REST's does, so a change an event handler makes to the returned object is not in it.
+
+A client chooses what it selects, so it also chooses whether such a value is met. If an action must record something
+whatever the client does (a failed attempt, a quota), return values GraphQL can always send: declare an `int` that can
+grow `BigInt`.
+
+A variable used in an `@skip` or `@include` of a mutation's selection must not be `null`. Such a mutation is refused
+with `bad_request` ("Variable '$yes': must not be null") before its action runs, even if the part it guards would have
+been empty. Other mutations in the request still run.
 
 **Relations are the exception.** A relation field loads after the commit, so a value in it that GraphQL cannot send
 is `null` with an error while the mutation stays saved. A query has nothing to undo: its failing field is `null` and

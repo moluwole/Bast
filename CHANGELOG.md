@@ -684,7 +684,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   checked before the commit: the action is rolled back, audited `failed`, and its events are not sent. The whole
   mutation field is then `null`, and only the first such value is reported. The answer shows each record as it is just
   before the commit, as on REST: a change an event handler makes to the returned object is no longer in it (make it in
-  `handle`), and computed fields run inside the action. A relation still loads after the commit and fails alone.
+  `handle`), and computed fields run inside the action. A `null` variable in an `@skip` or `@include` of a mutation's
+  selection is now `bad_request` before the action runs. A relation still loads after the commit and fails alone.
   Queries and the other doors are unchanged. See the upgrade guide.
 - **The rollback of a dropped table or column works on every database** (17tnw2bv8eh). `migration:create` wrote
   the downgrade that puts a dropped table or column back with the types the database it ran on reads back

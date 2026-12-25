@@ -24,7 +24,9 @@ root field is nullable, so one failing field never erases its siblings' data. An
 A mutation's answer is built and checked inside its action, before the commit (`_Answer`, the `render` the pipeline
 calls): if GraphQL cannot send a value the client selected, the action fails, nothing is saved, the whole field is
 null and the error names the first such value. A relation is loaded after the commit, in its own read-only context,
-so one that fails is null on its own and the mutation stays saved. A read is not checked ahead: it has nothing to undo.
+so one that fails is null on its own and the mutation stays saved. A null variable in an `@skip` or `@include` of
+a mutation's selection is `bad_request` before the action runs (`_refuse_null_directives`). A read is not checked
+ahead: it has nothing to undo.
 
 Typed results: a Pydantic model (not a Bast model, not a `RootModel`), dataclass or TypedDict in a
 return annotation, at the root, behind `| None`, in `list[...]` or nested in another one, is an
@@ -205,8 +207,9 @@ from graphql import (
     TypeInfoVisitor,
     ValidationRule,
     VariableDefinitionNode,
-    Visitor,
+    VariableNode,
     VariableValues,
+    Visitor,
     get_directive_values,
     is_leaf_type,
     located_error,
@@ -1403,12 +1406,45 @@ def _selected(info: GraphQLResolveInfo[Any], nodes: list[FieldNode]) -> dict[str
     return found
 
 
+def _refuse_null_directives(info: GraphQLResolveInfo[Any]) -> None:
+    """Refuse a mutation whose selection, at any depth and through its fragments, has an `@skip` or `@include` with a
+    null variable, before its action runs. `$yes: Boolean = true` may be null and a directive's `if` may not;
+    graphql-core notices only at an object that is there, so the client could undo some of the action's outcomes and
+    keep others: a refused sign-in's record, not the accepted one's. Refused whatever the action would answer."""
+    values: Any = info.variable_values
+    if isinstance(values, VariableValues):
+        values = values.coerced
+    spread: set[str] = set()
+
+    def read(selections: SelectionSetNode | None) -> None:
+        for node in () if selections is None else selections.selections:
+            for directive in node.directives or ():
+                if directive.name.value not in ("skip", "include"):
+                    continue
+                for argument in directive.arguments or ():
+                    given = argument.value
+                    if isinstance(given, VariableNode) and values.get(given.name.value) is None:
+                        raise GraphQLError(
+                            _placed(f"Variable '${given.name.value}'", [], "must not be null"),
+                            extensions={"code": public_code("bad_request")},
+                        )
+            if isinstance(node, FieldNode | InlineFragmentNode):
+                read(node.selection_set)
+            elif isinstance(node, FragmentSpreadNode) and node.name.value not in spread:
+                spread.add(node.name.value)
+                read(info.fragments[node.name.value].selection_set)
+
+    for node in info.field_nodes:
+        read(node.selection_set)
+
+
 def _answer_check(info: GraphQLResolveInfo[Any], returns: Any, nodes: list[FieldNode], field: str) -> _Check:
     """The check of a presented value of the GraphQL type `returns`, answered at the fields `nodes` (`field` is their
     schema coordinate): null only where the type allows it, and each selected leaf through its own type's
     `coerce_output_value`, which is what sends it. So it refuses exactly what graphql-core would, with the same
     error at the same place, and stops at the first. A relation field (the one kind with a resolver) loads after
-    the commit and is not checked. An object's selection is read once, however many rows the value has."""
+    the commit and is not checked. An object's selection is read once, however many rows the value has
+    (its directives' variables have values: `_refuse_null_directives`)."""
     if is_non_null_type(returns):
         inner = _answer_check(info, cast(Any, returns).of_type, nodes, field)
 
@@ -1440,30 +1476,20 @@ def _answer_check(info: GraphQLResolveInfo[Any], returns: Any, nodes: list[Field
                     raise _located(exc, nodes, at) from None
 
         return leaf
-    fields: list[tuple[str, str, list[FieldNode], _Check]] | None = None
-
-    def selected_fields() -> list[tuple[str, str, list[FieldNode], _Check]]:
-        found: list[tuple[str, str, list[FieldNode], _Check]] = []
-        for key, selected in _selected(info, nodes).items():
-            name = selected[0].name.value
-            if name == "__typename":
-                continue
-            definition = returns.fields[name]
-            declared: Any = definition.extensions[GraphQLCoreConverter.DEFINITION_BACKREF]
-            if declared.base_resolver is None:
-                check = _answer_check(info, definition.type, selected, f"{returns.name}.{name}")
-                found.append((key, declared.python_name, selected, check))
-        return found
+    fields: list[tuple[str, str, list[FieldNode], _Check]] = []
+    for key, selected in _selected(info, nodes).items():
+        name = selected[0].name.value
+        if name == "__typename":
+            continue
+        definition = returns.fields[name]
+        declared: Any = definition.extensions[GraphQLCoreConverter.DEFINITION_BACKREF]
+        if declared.base_resolver is None:
+            check = _answer_check(info, definition.type, selected, f"{returns.name}.{name}")
+            fields.append((key, declared.python_name, selected, check))
 
     def each_field(value: Any, at: _At) -> None:
-        nonlocal fields
         if value is None:
             return
-        if fields is None:  # read at the first object, as graphql-core does: a directive's null variable fails there
-            try:
-                fields = selected_fields()
-            except Exception as exc:  # noqa: BLE001  (as above)
-                raise _located(exc, nodes, at) from None
         for key, name, selected, check in fields:
             place = (at, key)
             try:
@@ -3128,6 +3154,8 @@ class _Builder:
             raw = {arg.field: self.plain(kwargs[arg.param]) for arg in args if arg.param in kwargs}
             request = cast(_RequestContext, info.context)
             answer: _Answer | None = None
+            if spec.mutates:
+                _refuse_null_directives(cast(Any, info)._raw_info)
             try:
                 async with request.slots:  # the caller lookup, a refusal's audit entry and the action
                     served = await request.caller(spec, raw)

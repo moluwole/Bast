@@ -122,7 +122,7 @@ databases, which already refuse it.
 
 Bast leaves SQLite's foreign keys off, so deleting a record that rows still pointed at used to succeed there and
 leave those rows pointing at nothing. PostgreSQL, MySQL, MariaDB and SQL Server refuse the same delete. Now SQLite does
-too: `delete()`, `force_delete()`, the generated delete on every door and removing a member raise `InvalidInput`
+too: `delete()`, `force_delete()` and the generated delete on every door raise `InvalidInput`
 ("This Order is still referenced by other records", a 422 on REST) when a row points at the record through a relation
 with `on_delete="restrict"` or no `on_delete`. A tenant model's row counts for its organization. So does a row the caller
 cannot see, such as another organization's or a soft-deleted one. A soft delete is not affected.
@@ -139,8 +139,12 @@ cannot see, such as another organization's or a soft-deleted one. A soft delete 
   `PRAGMA foreign_key_list(<table>)`). Delete the row, or point it at a record that exists.
 - **One delete PostgreSQL allows is refused on SQLite,** as on SQL Server: a `cascade` that deletes two rows, one of them
   pointing at the other, when the one pointed at goes first. Delete the rows that point at the other first, or give
-  that relation its own `on_delete`. See
+  that relation `on_delete="cascade"` or `"set_null"`. See
   [Who runs the action](../models.md#when-the-target-is-deleted-on_delete).
+- **Removing a member is refused too,** when a row of yours points at the membership with `on_delete="restrict"` or no
+  `on_delete`. The answer is the general one, "The request conflicts with existing data or contains an invalid value",
+  as on the other databases. The member keeps their access: delete that row first, or end the access with
+  `suspend_member`.
 - **Only deletes through Bast are checked.** A raw SQL delete, and a save that points at a row that does not exist, still
   go through on SQLite.
 

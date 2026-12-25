@@ -11,12 +11,13 @@ import datetime
 import importlib
 import sys
 from collections.abc import AsyncIterator, Callable, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 import pytest
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 import bast.mcp.tokens  # noqa: F401  # McpToken registered at collection, as in the full suite (see the report)
 from bast import Bast, Settings
@@ -24,6 +25,7 @@ from bast._context import context, system
 from bast.auth.models import User
 from bast.database import engine as bast_db
 from bast.errors import InvalidInput, PolicyDenied
+from bast.organizations.actions import RemoveMember
 from bast.organizations.models import Invitation, Membership, Organization
 from bast.testing import TestClient, doors_for
 from bast.testing.database import create_tables, drop_tables, test_database_url
@@ -304,6 +306,29 @@ async def test_removing_a_member_a_row_still_points_at_is_refused(client: TestCl
 
     refused.assert_error("validation_error")
     assert refused.message == "The request conflicts with existing data or contains an invalid value"
+    async with context(actor=SYSTEM, org=org_id):
+        assert await Membership.where(id=membership.id).first() is not None
+        assert (await app.XaMembershipZone.find_or_fail(link.id)).membership_id == membership.id
+
+
+async def test_a_caught_refusal_to_remove_a_member_commits_nothing(client: TestClient) -> None:
+    """Code that calls the action itself and swallows the error keeps nothing of the refused removal: not the delete,
+    and not the links Bast emptied before it (17tnw2buwg0)."""
+    app = _app()
+    _, member, org_id = await _owner_and_member(client, "caught")
+    membership = await _stored_membership(member.id, org_id)
+    async with context(actor=SYSTEM, org=org_id):
+        zone = app.XaZone(name="Dock")
+        await zone.save()
+        link = app.XaMembershipZone(membership_id=membership.id, zone_id=zone.id)
+        await link.save()
+        await app.XaMembershipBadge(membership_id=membership.id).save()
+
+    with suppress(SQLAlchemyError):  # the failed transaction may refuse the commit too
+        async with context(actor=SYSTEM, org=org_id) as ctx:
+            with pytest.raises(IntegrityError):
+                await RemoveMember().handle(ctx, member.id)
+
     async with context(actor=SYSTEM, org=org_id):
         assert await Membership.where(id=membership.id).first() is not None
         assert (await app.XaMembershipZone.find_or_fail(link.id)).membership_id == membership.id

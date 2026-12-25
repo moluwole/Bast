@@ -1099,6 +1099,10 @@ What that means for you:
       `"set_null"`.
     - *A cascaded row that points at itself* with `restrict` or no `on_delete`. PostgreSQL, SQL Server and SQLite delete
       it. MySQL and MariaDB refuse.
+- **Deleting several records in one flush** (`ctx.session.delete(...)` on each) can also differ. When an organization and
+  a tenant row of it go in the same flush, nothing tells SQLAlchemy to delete the row first. PostgreSQL refuses if the
+  organization goes first; SQLite looks at the end, when both are gone, and lets it through. Delete the rows first, each
+  with `delete()`.
 - **A raw SQL delete on SQL Server is refused** while rows point at the target. Only Bast's own delete runs the
   action there, and the key is `NO ACTION`. On PostgreSQL, MySQL and MariaDB the database runs the action for
   raw SQL too.
@@ -1114,11 +1118,13 @@ What that means for you:
   and MariaDB, where the database runs the action, Bast reaches only the direct children and the descendants
   it finds through instances in the session: a loaded grandchild under a child that is not loaded keeps its
   old state until it is read again. On SQLite and SQL Server Bast reaches every row the action changed.
-- **Some of Bast's own deletes do not run the action.** Revoking an API key, and clearing out expired tokens,
-  browser sessions and old log entries, delete with a statement, not through a model's `delete()`. So an
+- **Some of Bast's own deletes do not run the action.** Revoking an API key, signing out of a browser session, deleting
+  the MCP tokens of a removed member or a soft-deleted user, and clearing out expired tokens, browser sessions and old
+  log entries delete with a statement, not through a model's `delete()`. So an
   `on_delete` that points at those models is the database's alone: on PostgreSQL, MySQL and MariaDB it runs, on
   SQLite nothing happens and nothing is refused, and on SQL Server the delete is refused. Test it on the database
-  you deploy to. Removing a member is not one of them: it runs the action, and is refused, on every database.
+  you deploy to. Deleting the membership of a removed member is not one of them: a row that points at
+  the membership has its action run, or refuses the removal, on every database.
 
 **Changing `on_delete` later** is a schema change: run `panther migration:create` and `panther migration:run`.
 The migration drops the foreign key and creates it again with the new clause (on SQLite, through a table

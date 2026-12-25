@@ -222,9 +222,11 @@ async def delete_actions(session: "AsyncSession", model: "type[Model]", ids: lis
     """Around a plain DELETE statement of `model`'s rows `ids` (one that is no flush: the organization actions'
     cleanup of a removed member's membership), do what a flush would: before the block, run its referrers'
     `on_delete` actions where the database does not (`EMULATED_ON_DELETE`); after it, refuse rows that still point at
-    a deleted one where the foreign keys do not (`UNENFORCED_FOREIGN_KEYS`). A block that raises (its row was
-    already gone) is not checked. Instances already in the session are not fixed up."""
+    a deleted one where the foreign keys do not (`UNENFORCED_FOREIGN_KEYS`). Where Bast runs the actions, an error in
+    any of these steps, the block's own included, rolls the transaction back and leaves it failed, as a refused flush
+    does: a caller that catches it cannot commit half of the delete. Instances already in the session are not fixed up."""
     from bast.database.dialect import dialect_name
+    from bast.models.persistence import _fail_transaction  # pyright: ignore[reportPrivateUsage]  # lazy, as `_chunk_size`
 
     dialect = dialect_name(session)
     if not ids or dialect not in EMULATED_ON_DELETE:
@@ -237,10 +239,14 @@ async def delete_actions(session: "AsyncSession", model: "type[Model]", ids: lis
         checked=dialect in UNENFORCED_FOREIGN_KEYS,
         deleted={model: set(ids)},
     )
-    await session.run_sync(lambda sync: _emulate(plan, sync.connection(), model, ids))
-    yield
-    if plan.checked:
-        await session.run_sync(lambda sync: _refuse_referenced(plan, sync.connection()))
+    try:
+        await session.run_sync(lambda sync: _emulate(plan, sync.connection(), model, ids))
+        yield
+        if plan.checked:
+            await session.run_sync(lambda sync: _refuse_referenced(plan, sync.connection()))
+    except Exception as error:
+        await session.run_sync(_fail_transaction, error)
+        raise
 
 
 def _chunk_size(dialect: str) -> int:

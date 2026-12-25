@@ -338,11 +338,12 @@ class Model:
         return record
 
     @classmethod
-    async def _load_input(cls, value: Any) -> Self:
-        """For framework use (the record loader): the record a validated input id names (`bast.models.ids`)."""
+    async def _load_input(cls, value: Any, *, across: bool = False) -> Self:
+        """For framework use (the record loader): the record a validated input id names (`bast.models.ids`), of any
+        organization with `across`."""
         from bast.models.ids import load_record
 
-        return cast(Self, await load_record(cls, value))
+        return cast(Self, await load_record(cls, value, across=across))
 
     @classmethod
     async def find_by_public_id(cls, value: Any) -> Self | None:

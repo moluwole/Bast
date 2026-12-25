@@ -842,7 +842,9 @@ the backfill refuses if other organizations already hold rows. The step-by-step 
 ## Advanced use
 
 - **Global models.** `class Meta: global_model = True` makes a model shared by everyone (a list of
-  countries, say). It has no `organization_id` and no scoping.
+  countries, say). It has no `organization_id` and no scoping. If its rows do belong to an organization, as
+  `Membership`'s do, an action's record parameter is still
+  [held to the caller's organization](../actions.md#records-that-belong-to-an-organization), but your queries are not.
 - **Unique fields.** A unique field on a tenant model is unique *per organization*. Its `max_length`
   is capped at 766 (see [A unique or indexed string needs `max_length`](database.md#a-unique-or-indexed-string-needs-max_length)).
 - **Scripts and seeds** pass the organization to `bast.context(actor=..., org=ID)`; without
@@ -958,6 +960,8 @@ app = Bast(membership_check=membership_check)
 | `X-Organization and organization_id name different organizations` | 422 | the header and the organization argument disagree |
 | `organization_id must be an organization id` | 422 | the organization argument is missing or not an integer |
 | `Action ...: organization_argument: ...` | start-up | the declared field is not a required `int` input, or the action is `public` |
+| `Action ...: a public action runs in no organization, so its parameter ... would never be found` | start-up | a `public` action takes a record that belongs to an organization: [name the parameter in `across_organizations`](../actions.md#records-that-belong-to-an-organization), or use another policy |
+| `Action ...: across_organizations names ...` | start-up | the parameter's model is a tenant model or belongs to no organization: remove the name |
 | `membership_check needs the 'organizations' feature: it checks memberships` | start-up | `Bast(membership_check=...)` in an app without `organizations` |
 | `membership_check must be an async function: ...` | start-up | the check is a plain function |
 | `This API key belongs to another organization` | 403 | an API key sent with another organization's id |

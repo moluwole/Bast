@@ -209,7 +209,9 @@ Every model with a served CRUD `get` has a channel per record: `"<plural>.<id>"`
 `Meta` (`orders.42`, `order_items.7`). There is nothing to declare.
 
 Subscribing needs **what `get` needs**: the record must be visible to the caller in their organization
-through the list scopes, and the `get` policy must allow it. A record that does not exist, or that the
+through the list scopes, and the `get` policy must allow it. That includes a record of a
+[global model whose rows belong to an organization](../actions.md#records-that-belong-to-an-organization):
+another organization's is `not_found`. A record that does not exist, or that the
 caller's scopes hide, is `not_found`. One the policy refuses is `forbidden`. The id is written as `str(id)`,
 with **no leading zeros** (`orders.042` is not a channel), so one record has one name.
 

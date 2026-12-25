@@ -11,6 +11,10 @@ class DatabaseRecords:
 
     async def load(self, spec: ActionSpec, ids: Mapping[str, Any]) -> dict[str, Any]:
         """Each record parameter's record, in the current context's organization (NotFound if absent): by its
-        public id for a model with one, else by its primary key (`bast.models.ids.load_record`)."""
-        records = spec.record_params
-        return {param: await records[param]._load_input(wanted) for param, wanted in ids.items()}  # pyright: ignore[reportPrivateUsage]
+        public id for a model with one, else by its primary key (`bast.models.ids.load_record`). One the action
+        names in `across_organizations` is of any organization, when its model is global."""
+        records, across = spec.record_params, spec.across_organizations
+        return {
+            param: await records[param]._load_input(wanted, across=param in across)  # pyright: ignore[reportPrivateUsage]
+            for param, wanted in ids.items()
+        }

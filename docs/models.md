@@ -1317,7 +1317,8 @@ A global model whose rows still belong to an organization through a column gets 
 `Organization`. So on such a model `update()` is refused with `ConfigurationError`, naming the model and the
 column, unless the query filters that column itself: `Membership.where(organization_id=org_id, user_id=uid)`.
 The filter must be `=` or `__in`, and outside any `Q(...) | Q(...)`. This holds in every context, a system
-job's too. Reads are unchanged. A model with two belongs-to `Organization` relations is guarded through the
+job's too. Queries that read are unchanged, but an action's record parameter of such a model is
+[held to the caller's organization](actions.md#records-that-belong-to-an-organization). A model with two belongs-to `Organization` relations is guarded through the
 first one declared only.
 
 `update()` also keeps the rules a save keeps:

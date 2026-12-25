@@ -229,7 +229,8 @@ A parameter typed as a model, such as `notebook: Notebook`, is a **record parame
 
 - **Clients send its id**, as `notebook_id`.
 - **Bast loads the row** before the policy runs, and passes your code the loaded object.
-- **A missing id is a 404.** The same goes for an id in another organization, or one a scope
+- **A missing id is a 404.** The same goes for an id in another organization (also for a
+  [global model whose rows belong to one](#records-that-belong-to-an-organization)), or one a scope
   hides. Your code never runs:
   ```json
   {"error":{"code":"not_found","message":"Notebook not found","details":null}}
@@ -245,6 +246,60 @@ from bast import policies
 
 await policies.check("notebooks.get", ctx.actor, other_notebook)   # raises PolicyDenied if refused
 ```
+
+#### Records that belong to an organization
+
+With the `organizations` feature, a record parameter is loaded in the caller's organization. That holds for a
+tenant model, and for a **global model whose rows each belong to an organization**: one that declares an
+`organization_id` or a belongs-to `Organization`. Bast's `Membership`, `Invitation`, `ApiKey` and `AuditEntry` are
+such models, and so is one of yours with `Meta.global_model = True` and either of the two.
+
+For such a model, all of these are the same `404 not_found` as an id that does not exist, on every door and in jobs:
+
+- another organization's row;
+- a row whose organization is `NULL`;
+- any row, when the call acts in no organization.
+
+The generated `get`, `update` and `delete` follow the same rule, and so does subscribing to one record.
+
+An action that must reach other organizations' records, such as a support tool, names those parameters in
+`across_organizations`:
+
+```python
+from typing import Any
+
+from bast import Action, Context
+from bast.organizations import Invitation
+
+
+class ReviewInvitation(Action):
+    """Show support staff an invitation of any organization."""
+
+    policy = "support.staff"
+    mutates = False
+    across_organizations = ("invitation",)
+
+    async def handle(self, ctx: Context, invitation: Invitation) -> dict[str, Any]:
+        return {"email": invitation.email, "organization_id": invitation.organization_id}
+```
+
+- **Your action then decides who may see the record.** Bast no longer checks its organization, and the policy sees
+  the first record parameter only. A parameter you do not name is still held to the caller's organization.
+- **A `public` action must name every such parameter,** optional ones too, or the app refuses to start. A public
+  action runs in no organization, so the record could never be found. A job or an `internal` action needs no such
+  line: it runs in the organization of the code that starts it.
+- **It is not inherited.** A subclass that needs it sets it again.
+- **It is refused where it would do nothing:** on a tenant model, whose records never load from another
+  organization, and on a model that belongs to none.
+
+What this rule does not cover:
+
+- **`User` and `Organization` belong to no organization**, so a parameter typed as either loads any row. Check in the
+  policy or in `handle` that the caller may act on it. To act in an organization the client names, use
+  [`organization_argument`](features/organizations.md) instead.
+- **Queries in your code and the generated `list`** get no organization filter on a global model. Filter by
+  `ctx.organization_id` yourself, and give an exposed `list` a [scope](policies.md#scopes).
+- **A model with two belongs-to `Organization`** is held through the first one declared.
 
 ## What an action returns
 
@@ -334,6 +389,7 @@ REST still calls it with `POST`.
 | `tool_description` | none | The tool's description for the agent (default: the action's docstring) |
 | `requires` | `()` | Features the action needs; without them it is not served |
 | `excluded_by` | `()` | Features that switch the action off |
+| `across_organizations` | `()` | The record parameters that may be any organization's, for a [global model whose rows belong to one](#records-that-belong-to-an-organization) |
 
 Marking is not inherited: a subclass of an action marked `tool = True` is not a tool unless it sets
 `tool = True` itself, and it does not take its parent's `tool_description` (it falls back to its own

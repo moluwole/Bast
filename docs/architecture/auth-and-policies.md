@@ -185,7 +185,7 @@ receives the actor and a query and returns a narrower query.
 | Caller step (auth, organization) | Every REST and GraphQL request, MCP call, and WebSocket `auth` and `call` | Jobs (they resolve the stored actor again), internal contexts |
 | Policy | Every `run_action`, first record parameter only | Further record parameters; queries you make inside `handle` |
 | Scope | Record loading, `Model.where`, `Model.query()` with a context | Raw SQL, hand-built statements, system actors |
-| Organization filter | All model queries and saves with a context | Raw SQL, hand-built statements, global models |
+| Organization filter | All model queries and saves with a context; a record parameter of a [global model whose rows belong to an organization](../actions.md#records-that-belong-to-an-organization) | Raw SQL, hand-built statements, other queries of global models |
 | Relation policy | GraphQL relation fields (the target's `get` or `list` policy) | REST, which has no relation fields |
 
 ## Threat-model notes

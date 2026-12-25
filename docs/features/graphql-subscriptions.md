@@ -336,7 +336,9 @@ These are the guarantees of a query, held for the life of the subscription:
   event, to the organization of the context that made it. A change made in no organization reaches only
   connections that have none. So a global model's change made by a job or a system context with no
   organization reaches only connections authenticated with no organization, not the subscribers in
-  organizations; made in an organization, it reaches only that organization's subscribers.
+  organizations; made in an organization, it reaches only that organization's subscribers. When the model's rows
+  [belong to an organization](../actions.md#records-that-belong-to-an-organization), a change to another
+  organization's row is skipped, whichever organization it was made in.
 - **The connection's credential is held as on `/realtime`.** An access token's expiry closes `4440` at `exp`; a
   revoked key or a sign-out everywhere closes `4441`; a removed member closes `4442`; every subscription ends
   with its connection. See [How a connection learns it must end](realtime.md#how-a-connection-learns-it-must-end).

@@ -979,7 +979,7 @@ class JsonRenderer:
     to that dump: a declared type holding one is a `ConfigurationError` (`json_only_serializer`). Build one per
     action (see `renderer_of`), not per call."""
 
-    __slots__ = ("adapter", "check", "convert", "fast", "output_type", "scan", "serializer", "verified")
+    __slots__ = ("adapter", "check", "convert", "fast", "output_type", "page", "scan", "serializer", "verified")
 
     def __init__(self, output_type: Any) -> None:
         from bast.errors import ConfigurationError
@@ -987,7 +987,9 @@ class JsonRenderer:
 
         self.output_type: Any = output_type
         self.adapter: TypeAdapter[Any] = TypeAdapter(output_type)
-        if typed_page(output_type) is not None and not self.adapter.pydantic_complete:
+        page = typed_page(output_type)
+        self.page = None if page is None else page.page
+        if page is not None and not self.adapter.pydantic_complete:
             self.adapter.rebuild(raise_errors=True)  # raises, naming the annotation: else every call would fail
         self.serializer = self.adapter.serializer
         refused = json_only_serializer(self.adapter.core_schema)
@@ -1046,6 +1048,10 @@ class JsonRenderer:
             dumped = self.adapter.dump_python(value, mode="python", warnings="error", fallback=fallback)
         except PydanticSerializationError:
             raise result_mismatch(self.output_type, value) from None
+        except AttributeError:
+            if self.page is None or isinstance(value, self.page):
+                raise  # the app's own (a computed field)
+            raise result_mismatch(self.output_type, value) from None  # the other kind of page: a field it lacks
         if self.check is not None:
             self.check(value)
         return dumped

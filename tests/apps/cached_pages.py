@@ -2,12 +2,12 @@
 page of a result class, counting how often each really runs."""
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, TypedDict
+from typing import Annotated, Any, NotRequired, TypedDict
 
-from pydantic import BaseModel, SecretStr
+from pydantic import BaseModel, Field, Secret, SecretStr, SerializeAsAny
 
 from bast import Action, Context, Model, OffsetPage, Page
 from bast.cache import Cached
@@ -42,6 +42,51 @@ class MedalRow(BaseModel):
 
 class SecretRow(BaseModel):
     code: SecretStr
+
+
+class FlagRow(BaseModel):
+    restricted: bool = Field(default=False, exclude=True)
+    status: str = Field(default="clear", exclude_if=lambda value: value == "under investigation")
+
+
+class LeftOutRow(BaseModel):
+    restricted: bool = Field(default=False, exclude=True)
+
+
+class LeftOutSometimesRow(BaseModel):
+    status: str = Field(default="clear", exclude_if=lambda value: value == "under investigation")
+
+
+class LeftOutKeys(TypedDict):
+    note: NotRequired[Annotated[str, Field(exclude=True)]]
+
+
+class HoldsLeftOut(BaseModel):
+    held: list[LeftOutRow]
+
+
+@dataclass
+class SetLater:
+    points: int
+    grade: str = field(default="none", init=False)
+
+
+class GenericSecretRow(BaseModel):
+    code: Secret[str]
+
+
+class AsAnyRow(BaseModel):
+    held: SerializeAsAny[ScoreRow]
+
+
+class AsAnyListRow(BaseModel):
+    held: list[SerializeAsAny[ScoreRow]]
+
+
+NOT_WHOLE: tuple[Any, ...] = (
+    FlagRow, LeftOutRow, LeftOutSometimesRow, LeftOutKeys, HoldsLeftOut, SetLater, GenericSecretRow, AsAnyRow, AsAnyListRow,
+)
+"""Rows whose JSON does not hold all of the row."""
 
 
 class CachedAction(Action, abstract=True):
@@ -90,3 +135,11 @@ class Medals(CachedAction):
     async def handle(self, ctx: Context) -> Page[MedalRow]:
         CALLS["medals"] += 1
         return Page([MedalRow(medal=None)], None)
+
+
+class Flags(CachedAction):
+    """Rows with values clients are not sent."""
+
+    async def handle(self, ctx: Context) -> Page[FlagRow]:
+        CALLS["flags"] += 1
+        return Page([FlagRow(restricted=True, status="under investigation")], None)

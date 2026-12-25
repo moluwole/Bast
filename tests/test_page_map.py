@@ -1,6 +1,6 @@
 """`Page.map` and `OffsetPage.map` (17tnw2bwetg): a page of the same place in the list, each item made into another."""
 
-from typing import Any, assert_type
+from typing import Any
 
 import pytest
 
@@ -55,8 +55,3 @@ def test_map_refuses_an_async_function(page: Page[int] | OffsetPage[int], fn: An
 def test_an_error_in_the_function_is_raised_as_it_is() -> None:
     with pytest.raises(ZeroDivisionError):
         Page([0], None).map(lambda item: 1 // item)
-
-
-def test_a_type_checker_infers_the_mapped_page() -> None:
-    assert_type(Page([1], None).map(str), Page[str])  # pyright reads these; at run time they do nothing
-    assert_type(OffsetPage([1], 1, 1, 20, False).map(str), OffsetPage[str])

@@ -42,7 +42,7 @@ from decimal import Decimal
 from enum import Enum
 from typing import Any, Final, cast
 
-from pydantic import BaseModel, SecretBytes, SecretStr, TypeAdapter
+from pydantic import BaseModel, Secret, SecretBytes, SecretStr, SerializeAsAny, TypeAdapter
 
 from bast import _json
 from bast._context import Context
@@ -144,11 +144,12 @@ def reads_back(spec: ActionSpec) -> bool:
     spec), so a `value` entry can ever be a hit. It cannot when a required field is left out of every dump
     (`exclude=True`) or of some (`exclude_if`), at any depth, or when a model that forbids extra fields dumps a
     computed field: such an action runs uncached in the `value` form, rather than missing (and logging) on every
-    call."""
+    call. A page of a result class must also be given back whole (`_whole`)."""
     known = _reads_back.get(id(spec))
     if known is not None and known[0] is spec:
         return known[1]
-    found = _readable(spec.output_type, set())
+    page = typed_page(spec.output_type)
+    found = _readable(spec.output_type, set()) and (page is None or _whole(page.item, set()))
     _reads_back[id(spec)] = (spec, found)
     return found
 
@@ -175,6 +176,41 @@ def _readable(tp: Any, seen: set[int]) -> bool:  # noqa: C901  (one branch per k
     if issubclass(tp, BaseModel) and tp.model_config.get("extra") == "forbid" and tp.model_computed_fields:
         return False
     return True
+
+
+def _whole(tp: Any, seen: set[int]) -> bool:
+    """Whether the JSON of a page's rows holds all of each row, so a hit is the row that was stored: no field is left out
+    of the dump (`exclude=True`, `exclude_if`), set after `__init__` (a dataclass's `field(init=False)`), dumped by its
+    value's own class (`SerializeAsAny`) or masked (`Secret`), at any depth. Read back, such a field would be its default
+    or its mask, and nothing would say so. Asked of pages only: a list of rows is 17tnw2bwg0h."""
+    if typing.get_origin(tp) is typing.Annotated:
+        held, *metadata = typing.get_args(tp)
+        return not any(isinstance(entry, _AS_ANY) for entry in metadata) and _whole(held, seen)
+    if id(tp) in seen:
+        return True
+    seen.add(id(tp))
+    origin = typing.get_origin(tp)
+    if isinstance(tp, typing.TypeAliasType):
+        return _whole(tp.__value__, seen)
+    if isinstance(origin, typing.TypeAliasType) and not _whole(origin.__value__, seen):
+        return False
+    if any(isinstance(cls, type) and issubclass(cls, Secret) for cls in (tp, origin)):
+        return False
+    if not (isinstance(tp, type) and is_object_output(tp)):
+        return all(_whole(arg, seen) for arg in typing.get_args(tp))
+    plain = cast(Any, tp)
+    if dataclasses.is_dataclass(plain) and not all(item.init for item in dataclasses.fields(plain)):
+        return False
+    return all(
+        not field.excluded
+        and field.exclude_if is None
+        and not any(isinstance(entry, _AS_ANY) for entry in cast(list[Any], getattr(field.info, "metadata", None) or []))
+        and _whole(field.annotation, seen)
+        for field in object_fields(tp) or []
+    )
+
+
+_AS_ANY: Final = cast(type, SerializeAsAny)
 
 
 def _required_fields(cls: type) -> set[str]:

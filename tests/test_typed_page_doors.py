@@ -70,12 +70,22 @@ async def test_a_cursor_page_of_rows(client: TestClient, via: Via) -> None:
 
 
 @EVERY_DOOR
-async def test_a_wrong_row_is_an_internal_error_and_rolls_back(client: TestClient, via: Via) -> None:
+@pytest.mark.parametrize(
+    ("name", "refusal"),
+    [
+        ("sign_wrongly", r"expected PlayerRow, got Player at items\[0\]"),
+        ("count_wrongly", "expected int, got str at total_count"),
+        ("page_wrongly", "expected Page, got OffsetPage"),
+    ],
+)
+async def test_a_wrong_page_is_an_internal_error_and_rolls_back(
+    client: TestClient, via: Via, name: str, refusal: str
+) -> None:
     if via == "internal":  # a call from code raises the mismatch itself
-        with pytest.raises(ResultMismatch, match=r"expected PlayerRow, got Player at items\[0\]"):
-            await client.call("sign_wrongly", {}, via=via)
+        with pytest.raises(ResultMismatch, match=refusal):
+            await client.call(name, {}, via=via)
     else:
-        result = await client.call("sign_wrongly", {}, via=via)
+        result = await client.call(name, {}, via=via)
         assert result.failed_with("internal_error")
         assert "never-kept" not in str(result)
     assert await _count() == 0
@@ -124,6 +134,17 @@ async def test_a_tool_returning_a_page_of_rows_declares_its_schema(client: TestC
             assert result.is_error is not True
             assert result.structured_content is not None
             assert result.structured_content["items"] == [{"player_id": ids[0], "label": "ADA"}]
+
+
+async def test_rows_that_hold_a_record_fit_their_schema(client: TestClient) -> None:
+    [ada] = await _players("ada")
+    async with mcp_client(client.app) as mcp:
+        tools = {tool.name: tool for tool in (await mcp.list_tools()).tools}
+        assert tools["holdings"].output_schema is not None
+        content = (await mcp.call_tool("holdings", {})).structured_content
+    assert content is not None
+    [row] = content["items"]
+    assert row["player"]["id"] == ada and row["others"] == [row["player"]] and row["score"] == str(2**60)
 
 
 async def test_other_pages_declare_no_schema_and_send_no_structured_content(client: TestClient) -> None:

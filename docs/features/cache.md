@@ -302,6 +302,9 @@ What is cached is what the door would have returned, so a hit and a miss look th
   with `Field(exclude=True)` or `exclude_if`, at any depth, or a model that forbids extra fields and has a
   computed field) runs uncached on GraphQL and from code: it is never stored. Give the excluded field a default
   (or make the key `NotRequired`) to cache it.
+- **A page of rows that the store could not give back whole** runs uncached there too: a row with any field left out
+  of the dump (`exclude=True` or `exclude_if`, even with a default), a dataclass `field(init=False)`, a
+  `SerializeAsAny` or a Pydantic `Secret`, at any depth. A hit would hold the default or the mask in its place.
 - **Any other entry that does not read back as the return type** is a miss, logged at most once a minute: the
   action runs, never fails.
 

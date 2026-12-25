@@ -357,7 +357,12 @@ page of records, and each row is checked and written as in `list[MemberRow]`. Th
 
 This holds when the page is the action's whole result, or that `| None`. A page inside a list or another result
 class is `JSON`, and so is a page of plain values, of `Row | None` or of a union. If GraphQL cannot follow the row
-class ([what stays `JSON`](#what-stays-json)), the page is typed and its `items` are `[JSON!]!`.
+class ([what stays `JSON`](#what-stays-json)), the page is typed and its `items` are `[JSON!]!`. A generic row class
+(`Page[Box[int]]`) has no GraphQL name of its own, so its page is `JSON`, whatever `graphql_name` says: name a
+subclass (`class IntBox(Box[int])`) and return a page of that.
+
+GraphQL's `Int` is 32 bits, so a `total_count` or an `int` in a row beyond that fails on GraphQL only, after the action
+has committed. Declare such a row field `BigInt`.
 
 ### Naming a type
 

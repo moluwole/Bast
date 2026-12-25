@@ -9,7 +9,7 @@ from typing import Any, TypedDict
 
 from pydantic import BaseModel, ConfigDict
 
-from bast import Action, Context, Model, OffsetPage, Page, graphql_name
+from bast import Action, BigInt, Context, Model, OffsetPage, Page, graphql_name
 
 
 class Player(Model):
@@ -34,6 +34,14 @@ class PlayerData:
 class PlayerKeys(TypedDict):
     player_id: int
     label: str
+
+
+class HoldingRow(BaseModel):
+    """Rows holding a record and a `BigInt`."""
+
+    player: Player
+    others: list[Player]
+    score: BigInt
 
 
 class Opaque:
@@ -99,6 +107,18 @@ class RowsByCursor(Action):
         return found.map(lambda player: PlayerRow(player_id=player.id, label=player.name.upper()))
 
 
+class Holdings(Action):
+    """Rows that hold records."""
+
+    policy = "public"
+    mutates = False
+    tool = True
+
+    async def handle(self, ctx: Context) -> OffsetPage[HoldingRow]:
+        found = await _numbered(1, 2)
+        return found.map(lambda player: HoldingRow(player=player, others=[player], score=2**60))
+
+
 class SignWrongly(Action):
     """Save a player, then answer the record where a row is declared."""
 
@@ -109,6 +129,30 @@ class SignWrongly(Action):
         player = Player(name="never-kept")
         await player.save()
         answer: Any = Page([player], None)
+        return answer
+
+
+class CountWrongly(Action):
+    """Save a player, then answer a page whose total is text."""
+
+    policy = "public"
+    tool = True
+
+    async def handle(self, ctx: Context) -> OffsetPage[PlayerRow]:
+        await Player(name="never-kept").save()
+        total: Any = "never-kept"
+        return OffsetPage([], total, 1, 2, False)
+
+
+class PageWrongly(Action):
+    """Save a player, then answer the other kind of page."""
+
+    policy = "public"
+    tool = True
+
+    async def handle(self, ctx: Context) -> Page[PlayerRow]:
+        await Player(name="never-kept").save()
+        answer: Any = OffsetPage[PlayerRow]([], 0, 1, 2, False)
         return answer
 
 

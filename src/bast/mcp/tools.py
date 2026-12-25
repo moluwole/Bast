@@ -2,7 +2,7 @@
 
 import logging
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import Annotated, Any, Final, cast, get_args, get_origin
 
 from mcp.types import Tool, ToolAnnotations
@@ -62,6 +62,39 @@ class ToolJsonSchema(GenerateJsonSchema):
         return {"type": "string", "format": "decimal"}
 
 
+class PageJsonSchema(ToolJsonSchema):
+    """The generator of a page of rows' output schema: what Bast's renderer writes (`serialization.JsonRenderer`), since
+    a client refuses an answer that does not fit. Pydantic's own names every field by its alias; here a class's fields
+    go by their aliases only where it is written so (`serialize_by_alias=True`). A `float` may be null (NaN and the
+    infinities are written so). A serializer that does not say what it returns has no schema
+    (`PydanticInvalidForJsonSchema`)."""
+
+    def _named(self, schema: Any, generate: Callable[[Any], JsonSchemaValue]) -> JsonSchemaValue:
+        outer = self.by_alias
+        self.by_alias = schema.get("config", {}).get("serialize_by_alias") is True
+        try:
+            return generate(schema)
+        finally:
+            self.by_alias = outer
+
+    def model_schema(self, schema: core_schema.ModelSchema) -> JsonSchemaValue:
+        return self._named(schema, super().model_schema)
+
+    def dataclass_schema(self, schema: core_schema.DataclassSchema) -> JsonSchemaValue:
+        return self._named(schema, super().dataclass_schema)
+
+    def typed_dict_schema(self, schema: core_schema.TypedDictSchema) -> JsonSchemaValue:
+        return self._named(schema, super().typed_dict_schema)
+
+    def float_schema(self, schema: core_schema.FloatSchema) -> JsonSchemaValue:
+        return {"anyOf": [super().float_schema(schema), {"type": "null"}]}
+
+    def ser_schema(self, schema: Any) -> JsonSchemaValue | None:
+        if schema["type"] in ("function-plain", "function-wrap") and schema.get("return_schema") is None:
+            return self.handle_invalid_for_json_schema(schema, "a serializer that does not say what it returns")
+        return super().ser_schema(schema)
+
+
 def tool_definitions(specs: Sequence[ActionSpec]) -> list[Tool]:
     """What `tools/list` tells a client about each marked action in `specs`, in order: its name, its
     `tool_description` (else its docstring), its input model's JSON Schema, and the hints Bast knows."""
@@ -111,19 +144,19 @@ def _output_schema(spec: ActionSpec) -> dict[str, Any] | None:
     return schema
 
 
-def _schema_of(tp: Any) -> dict[str, Any]:
-    return _inline_root_ref(TypeAdapter(tp).json_schema(mode="serialization", schema_generator=ToolJsonSchema))
+def _schema_of(tp: Any, generator: type[ToolJsonSchema] = ToolJsonSchema) -> dict[str, Any]:
+    return _inline_root_ref(TypeAdapter(tp).json_schema(mode="serialization", schema_generator=generator))
 
 
 def _page_schema(spec: ActionSpec, page: TypedPage) -> dict[str, Any] | None:
-    """The schema of a page of a result class. None, with a warning, when a row holds a type that has no JSON Schema:
-    the tool still answers, without structured content."""
+    """The schema of a page of a result class. None, with a warning, when a row holds a type that has no JSON Schema or
+    a serializer that does not say what it returns: the tool still answers, without structured content."""
     try:
-        schema = _schema_of(spec.output_type)
+        schema = _schema_of(spec.output_type, PageJsonSchema)
     except PydanticInvalidForJsonSchema:
         logger.warning(
-            "Tool %r declares no output schema: its row class %s holds a type that has no JSON Schema, so its answers "
-            "carry no structured content", spec.name, type_label(page.item),
+            "Tool %r declares no output schema: its row class %s holds a type that has no JSON Schema, or a serializer "
+            "without a return annotation, so its answers carry no structured content", spec.name, type_label(page.item),
         )
         return None
     numbered = page.page is offset_page_class()

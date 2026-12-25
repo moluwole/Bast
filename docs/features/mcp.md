@@ -92,8 +92,8 @@ tools per caller. Each tool has:
   generated create, and nothing for any other action. Hints are advice to the client; they enforce nothing.
 - an **output schema**, when the action is declared to return one object class: a Pydantic model (not a
   Bast model), a dataclass or a `TypedDict`, or a `Page` or `OffsetPage` of one. It is the JSON Schema of the
-  result as REST sends it, so a hidden field is not in it. A page whose rows hold a type with no JSON Schema
-  declares none, and the app logs a warning at start that names the tool. A tool that returns `X | None`, `list[X]`, a record, a `dict` or a scalar declares none.
+  result as REST sends it, so a hidden field is not in it. A page whose rows hold a type with no JSON Schema,
+  or a serializer without a return annotation, declares none, and the app logs a warning at start that names the tool. A tool that returns `X | None`, `list[X]`, a record, a `dict` or a scalar declares none.
 
 ## What a tool returns
 

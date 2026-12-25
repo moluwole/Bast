@@ -88,3 +88,21 @@ async def test_rows_that_can_hold_a_record_or_a_secret_run_uncached(client: Test
     row = scores.ScoreRow
     for uncached in (Page[scores.MedalRow], Page[scores.SecretRow], Page[scores.Medal], Page, Page[Any], Page[int], list[Page[row]]):
         assert form(uncached) is None, uncached
+
+
+async def test_a_row_the_store_cannot_give_back_whole_runs_uncached(client: TestClient, scores: ModuleType) -> None:
+    """Read back, a value left out of the dump would be its default, and a masked secret its mask."""
+    spec = registry["row_scores"]
+    for row in scores.NOT_WHOLE:
+        for page in (Page[row], OffsetPage[row], Page[row] | None):
+            assert form_for(dataclasses.replace(spec, output_type=page), None) is None, row
+    for via in ("internal", "graphql"):
+        first = (await client.call("flags", {}, via=via)).ok()
+        assert (await client.call("flags", {}, via=via)).ok() == first
+    assert scores.CALLS["flags"] == 4
+
+
+async def test_a_list_of_such_rows_is_cached_as_before(client: TestClient, scores: ModuleType) -> None:
+    """Lists are 17tnw2bwg0h's."""
+    listed = dataclasses.replace(registry["row_scores"], output_type=list[scores.FlagRow])
+    assert form_for(listed, None) == FORM_VALUE

@@ -165,6 +165,63 @@ variable to an empty value on purpose.
   and write an `@` in a path or an option value (`unix:///run/redis@1.sock`, `?client_name=app@web1`) as `%40`.
 - See [How settings are loaded](../reference/settings.md#how-settings-are-loaded).
 
+### A GraphQL result that may be `None` is nullable in the schema
+
+**Likelihood of impact: medium** for an app with generated GraphQL client types and a result of one of the types below.
+No impact otherwise.
+
+A field of a result class was nullable in GraphQL only when its type was one type `| None`. Any other type that allows
+`None` was `JSON!`, so a `None` the action was free to return was answered `internal_error`. These are now nullable:
+
+| In a result | Before | Now |
+|---|---|---|
+| `data: Any`, `data: object` | `JSON!` | `JSON` |
+| `value: int \| str \| None` | `JSON!` | `JSON` |
+| `kind: Literal["a", None]` | `JSON!` | `JSON` |
+| `nothing: None` | `JSON!` | `JSON` |
+| `raw: JsonValue`, or another alias of a type above | `JSON!` | `JSON` |
+| a type variable left open (`value: T` in a generic class used without its type) | `JSON!` | `JSON` |
+| a `RootModel` of a type that allows `None`, or an enum with a member whose value is `None` | `JSON!` | `JSON` |
+| `rows: list[Any]`, or a list of any type above | `[JSON!]!` | `[JSON]!` |
+
+Values are sent as before, and queries need no change. Arguments and input fields keep their types.
+
+Bast's own check of a result still refuses a `None` in a few of these, on REST too, whatever the client selects: a field
+typed `JsonValue`, a generic alias (`type Maybe[V] = V | None`), or a union whose only `None` is inside a `Literal`
+(`int | Literal["a", None]`). Add `| None` to the field (`JsonValue | None`) and it is answered.
+
+- **If you generate client types,** run the generator again. These fields and list items may now be `null`: handle that
+  where your client's type checker asks.
+- **If a value is never `None`,** say so in the type (`int | str`, not `Any`), and the field stays non-null.
+
+### A GraphQL mutation whose result cannot be sent saves nothing
+
+**Likelihood of impact: low.** It matters to an app whose mutation returns a value GraphQL cannot send, or whose event
+handlers change the object an action returned.
+
+GraphQL used to build a mutation's answer after the commit. A result it could not send (an `int` past 32 bits in an
+`Int` field, a `None` where the type has no null) was answered `internal_error` with the write already saved, so a
+client that retried wrote twice. The answer is now built and checked just before the commit, as on REST, and such a
+mutation is rolled back. There is no setting for the old behaviour. What clients and your code can notice:
+
+- **The whole mutation field is `null`** when a value in it cannot be sent. Before, only the nearest field that may be
+  null was, and the rest of the object was answered.
+- **Only the first value that cannot be sent is reported**, not one error for each. Its message, code, path and
+  location are as before.
+- **The answer shows each record as it is just before the commit.** Values the database or a model hook fills in when
+  the record is written are still in it. A change an **event handler** makes to the object the action returned no
+  longer is, because handlers run after the commit. Make that change in the action's `handle`.
+- **A `null` variable in an `@skip` or `@include` of a mutation's selection refuses it** with `bad_request` ("Variable '$yes': must not be
+  null") before its action runs. GraphQL lets a client send `null` for `$yes: Boolean = true`; before, the mutation was
+  saved, and it succeeded if the part the directive guards was empty. Send `true` or `false`, or leave the variable out
+  to use its default.
+- **Computed fields and properties of a result run inside the action**, before the commit, instead of after it. One
+  that raises undoes the write (for a Pydantic result it already did).
+
+A relation field still loads after the commit: if it fails, it alone is `null` and the mutation stays saved. Queries,
+and every other door, are unchanged. See
+[When GraphQL cannot send a mutation's result](../how-to/rest-and-graphql.md#when-graphql-cannot-send-a-mutations-result).
+
 ### `validation_error` details have one shape: field to entries, each a code and a message
 
 **Likelihood of impact: high** for a client that reads `details` of a `422 validation_error`, and for an app that

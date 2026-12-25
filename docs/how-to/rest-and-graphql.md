@@ -281,6 +281,11 @@ type Summary {
 A field of a result class is non-null unless its type says otherwise:
 
 - `project: Project | None` is nullable. `errors: list[UserError]` is `[UserError!]!`.
+- So is a field whose type allows `None` in any other way: `Any`, `object`, `int | str | None`, `Literal["a", None]`,
+  a type alias of one, such as Pydantic's `JsonValue`, a `RootModel` of one, or an enum with a `None` value. It is `JSON`, not `JSON!`. A list item follows the same rule:
+  `list[Any]` is `[JSON]!`. Arguments and input fields do not: there, only `X | None` is nullable.
+  In a field typed `JsonValue` or a generic alias, write `JsonValue | None` if it can be `None`: Bast's check of the
+  result refuses the `None` otherwise, on every door.
 - A `TypedDict` key marked `NotRequired`, or any key of a `total=False` class, is nullable. A key the action
   leaves out is `null`. This holds under `from __future__ import annotations` too: Bast reads `NotRequired` and
   `Required` from the resolved annotations.
@@ -361,8 +366,8 @@ class ([what stays `JSON`](#what-stays-json)), the page is typed and its `items`
 (`Page[Box[int]]`) has no GraphQL name of its own, so its page is `JSON`, whatever `graphql_name` says: name a
 subclass (`class IntBox(Box[int])`) and return a page of that.
 
-GraphQL's `Int` is 32 bits, so a `total_count` or an `int` in a row beyond that fails on GraphQL only, after the action
-has committed. Declare such a row field `BigInt`.
+GraphQL's `Int` is 32 bits, so a `total_count` or an `int` in a row beyond that fails on GraphQL only. In a mutation
+[nothing is saved then](#when-graphql-cannot-send-a-mutations-result). Declare such a row field `BigInt`.
 
 ### Naming a type
 
@@ -460,6 +465,35 @@ MCP does the same, and tells the client the shape. A tool whose action returns a
 `outputSchema`, the JSON Schema of that class, and every result carries `structuredContent` with the same
 JSON as the text item. This holds when the return type is one object class. A tool that returns `X | None`,
 `list[X]`, a page, a model, a `dict` or a scalar declares no output schema and sends text only. See [MCP](../features/mcp.md#what-a-tool-returns).
+
+### When GraphQL cannot send a mutation's result
+
+Bast builds a mutation's answer before the action commits. If GraphQL cannot send a value the client selected (an
+`int` past 32 bits in an `Int` field, a `None` where the type has no null, a `NaN` in a `Float`), the action fails:
+
+- nothing it wrote is saved, its events are not sent, and it is audited as `failed`. What it did outside the database
+  (an email sent, a card charged) is not undone: do that in an event handler or a job. Work it had already committed in
+  chunks stays, as after any error;
+- the whole mutation field is `null`, with one `internal_error` naming the first such value, also when there are more.
+
+A field the client did not select is not checked. The answer shows each record as it was just before the commit, as
+REST's does, so a change an event handler makes to the returned object is not in it.
+
+A client chooses what it selects, so it also chooses whether such a value is met. If an action must record something
+whatever the client does (a failed attempt, a quota), return only values GraphQL can send:
+
+- no `int` past 32 bits in an `Int` field: if a number can grow past that, declare it `BigInt`;
+- no `NaN` or infinity in a `float` or a `Decimal`: return `None` in a field declared `float | None` instead;
+- no custom serializer that turns a whole object into `None`, unless the field is declared `X | None`.
+
+A variable used in an `@skip` or `@include` of a mutation's selection must not be `null`. Such a mutation is refused
+with `bad_request` ("Variable '$yes': must not be null") before its action runs, even if the part it guards would have
+been empty. Other mutations in the request still run. (On the mutation itself, as in `pay @include(if: $yes)`, GraphQL
+refuses the whole request, and none of it runs.)
+
+**Relations are the exception.** A relation field loads after the commit, so a value in it that GraphQL cannot send
+is `null` with an error while the mutation stays saved. A query has nothing to undo: its failing field is `null` and
+the rest of the object is answered.
 
 ### Known gaps
 
@@ -623,7 +657,7 @@ Both calls above answer `imported: 2` and the notes appear in `GET /api/notes`.
 | GraphQL `bad_request`: `Field ... must have a selection of subfields` | The action returns a model, dataclass or `TypedDict`, which is an object type. Select its fields: `jobStatus(jobId: "...") { state }` |
 | GraphQL `bad_request`: `Variable '$x' of type 'String!' used in position expecting type 'Decimal!'` | The argument is a `Decimal`. Declare the variable `Decimal!` and send a decimal string |
 | GraphQL `bad_request`: `Argument 'x': a Decimal is a decimal string or an integer` | A float was sent for a `Decimal`. Send `"12.50"`, not `12.50` |
-| GraphQL `internal_error`: `The value of Type.field does not fit Int` | An `int` result is past 32 bits. Declare it `BigInt` |
+| GraphQL `internal_error`: `The value of Type.field does not fit Int` | An `int` result is past 32 bits. Declare it `BigInt`. In a mutation, [nothing was saved](#when-graphql-cannot-send-a-mutations-result) |
 | GraphQL `bad_request`: `Cannot query field ...` | The field is not in the schema. Names are camelCase, and a write is under `mutation` |
 | GraphQL `200` but `data` is `null` | The field failed. Read `errors[0].extensions.code` |
 | A subscription WebSocket closes `4406`, or fails at once in a browser | The client did not offer `graphql-transport-ws`. Use the `graphql-ws` library, not `subscriptions-transport-ws` |

@@ -67,6 +67,10 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   writes it, so a `Decimal` in it may keep an exponent: declare the return type. A result class with a
   serializer that runs only in JSON mode (`when_used="json"`) or a `ser_json_*` setting is refused when the app
   starts: a typed result is dumped in Python mode. See [typed results](how-to/rest-and-graphql.md#typed-results-payloads-value-objects-and-read-models).
+- **A mutation is saved even if one of its relations cannot be sent.** Bast checks a mutation's own result before the
+  commit and saves nothing if GraphQL cannot send it, but relation fields load after the commit: one that fails is
+  `null` with an error. See [when GraphQL cannot send a mutation's
+  result](how-to/rest-and-graphql.md#when-graphql-cannot-send-a-mutations-result).
 - The relation-load limit counts relation fields resolved, not queries, and there is no finer cost
   analysis.
 - **GraphQL's `Int` is 32 bits** (-2,147,483,648 to 2,147,483,647), and a plain `int` is `Int` there, though

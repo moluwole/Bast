@@ -21,6 +21,13 @@ field per relation whose target model is itself served through `get` or `list`: 
 nullable object, has-many as a nullable list (at most `max_page_size` records, by id). Every
 root field is nullable, so one failing field never erases its siblings' data. An action returning `None` answers `true`.
 
+A mutation's answer is built and checked inside its action, before the commit (`_Answer`, the `render` the pipeline
+calls): if GraphQL cannot send a value the client selected, the action fails, nothing is saved, the whole field is
+null and the error names the first such value. A relation is loaded after the commit, in its own read-only context,
+so one that fails is null on its own and the mutation stays saved. A null variable in an `@skip` or `@include` of
+a mutation's selection is `bad_request` before the action runs (`_refuse_null_directives`). A read is not checked
+ahead: it has nothing to undo.
+
 Typed results: a Pydantic model (not a Bast model, not a `RootModel`), dataclass or TypedDict in a
 return annotation, at the root, behind `| None`, in `list[...]` or nested in another one, is an
 object type named after the class (or `bast.graphql_name`), its own docstring the description, one
@@ -28,8 +35,9 @@ per class however many actions use it (`UserError` -> `UserError`, `list[P]` -> 
 taken as an input is `UserErrorInput` there). Its fields are camelCase: a model's fields (not
 `exclude=True`) and computed fields, a dataclass's fields, a TypedDict's keys; each field's
 metadata holds the key REST renders under `OUTPUT_KEY`. A field is non-null unless its type is
-optional or the key `NotRequired` (or `total=False`): `errors: list[UserError]` is `[UserError!]!`.
-A nested Bast model is its usual object type (its public `ID`, its relations loaded with the
+optional, allows `None` in any other way (`Any`, `int | str | None`: `_may_be_null`) or the key `NotRequired` (or
+`total=False`), and so is a list item (`list[Any]` is `[JSON]`); an argument is only for `X | None`: `errors:
+list[UserError]` is `[UserError!]!`. A nested Bast model is its usual object type (its public `ID`, its relations loaded with the
 caller's policies, as at the top level); a nested object class its type; recursive classes are
 fine. The value is presented from the declared type (`_Builder.output_type`): each object as a
 plain namespace (a TypedDict's `dict` read with `.get`, a missing key null; anything else with `getattr`),
@@ -156,6 +164,7 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from uuid import UUID
 from tempfile import SpooledTemporaryFile
+from functools import partial
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -166,8 +175,9 @@ from typing import (
     NewType,
     NoReturn,
     Optional,
-    Union,
     TypeAliasType,
+    TypeVar,
+    Union,
     cast,
     get_args,
     get_origin,
@@ -184,7 +194,10 @@ from graphql import (
     FieldNode,
     FragmentSpreadNode,
     GraphQLError,
+    GraphQLIncludeDirective,
     GraphQLInputObjectType,
+    GraphQLResolveInfo,
+    GraphQLSkipDirective,
     InlineFragmentNode,
     IntValueNode,
     Node,
@@ -197,11 +210,18 @@ from graphql import (
     TypeInfoVisitor,
     ValidationRule,
     VariableDefinitionNode,
+    VariableNode,
+    VariableValues,
     Visitor,
+    get_directive_values,
+    is_leaf_type,
+    located_error,
     visit,
 )
 from graphql import SKIP, ValueNode, VisitorAction
-# graphql-core's signature names `GraphQLList[Unknown]` (its type parameter is not public), hence the ignore:
+# graphql-core's signatures name `GraphQLList[Unknown]` (its type parameter is not public), hence the ignores:
+from graphql import is_list_type, is_non_null_type  # pyright: ignore[reportUnknownVariableType]
+from graphql.pyutils import is_iterable  # pyright: ignore[reportUnknownVariableType]
 from graphql.utilities.validate_input_value import validate_input_literal  # pyright: ignore[reportUnknownVariableType]
 from graphql.validation import ValuesOfCorrectTypeRule
 from cross_web import AsyncHTTPRequestAdapter
@@ -220,7 +240,7 @@ from strawberry.http import GraphQLHTTPResponse, GraphQLRequestData
 from strawberry.scalars import JSON
 from strawberry.schema.config import StrawberryConfig
 from strawberry.schema.exceptions import CannotGetOperationTypeError, InvalidOperationTypeError
-from strawberry.schema.schema_converter import CustomGraphQLEnumType
+from strawberry.schema.schema_converter import CustomGraphQLEnumType, GraphQLCoreConverter
 from strawberry.types.scalar import ScalarDefinition
 from strawberry.types import ExecutionContext, ExecutionResult
 from strawberry.types.field import StrawberryField
@@ -619,10 +639,62 @@ def _output_alias(tp: Any) -> Any:
     return tp
 
 
+type _Given = Mapping[Any, Callable[[], bool]]
+"""What each type variable of a generic alias stands for, as whether it may be `null` (`_may_be_null`)."""
+_NOTHING_GIVEN: Final[_Given] = {}
+
+
+def _may_be_null(tp: Any, given: _Given = _NOTHING_GIVEN, seen: frozenset[int] = frozenset()) -> bool:
+    """Whether a result of the type `tp` may be `null`: it allows `None` anywhere but inside a container (`Any`,
+    `object`, a union or a `Literal` with `None`, a type alias of one, such as `JsonValue`, an unbound type variable),
+    or Bast writes one of its values as `null` (a `RootModel` of such a type, an enum with a `None` member). A type
+    that cannot be read (a name still written as a string) may be. `given` is what the type variables of the generic
+    alias being read stand for; `seen` holds the aliases and `RootModel`s being read, for one naming itself."""
+    tp = bare(tp)
+    if tp is None or tp is type(None) or tp is Any or tp is object or isinstance(tp, str | ForwardRef):
+        return True
+    if isinstance(tp, TypeVar):
+        if tp in given:
+            return given[tp]()
+        limits = tp.__constraints__ or ((tp.__bound__,) if tp.__bound__ is not None else ())
+        return not limits or any(_may_be_null(limit) for limit in limits)
+    origin = get_origin(tp)
+    args = get_args(tp)
+    if origin is Union or origin is types.UnionType:
+        return any(_may_be_null(arg, given, seen) for arg in args)
+    if origin is Literal:
+        return None in args
+    alias: Any = tp if origin is None else origin
+    inside = seen | {id(alias)}
+    try:  # a type alias: read so, `typing_extensions`' own class of it (`JsonValue`) counts too
+        value = getattr(alias, "__value__", alias)
+    except Exception:  # noqa: BLE001  (evaluated only now, it names something that does not exist)
+        return True
+    if value is not alias:
+        if id(alias) in seen:
+            return False
+        # Each argument is read as the place that passes it reads it, not as the alias's own body.
+        names = zip(alias.__type_params__, args, strict=False)
+        passed = {name: partial(_may_be_null, arg, given, seen) for name, arg in names}
+        return _may_be_null(value, passed, inside)
+    if not isinstance(tp, type):
+        return False
+    if issubclass(tp, enum.Enum):
+        return any(member.value is None for member in tp)
+    from pydantic import RootModel
+
+    if not issubclass(tp, RootModel) or id(alias) in seen:
+        return False
+    model = cast(Any, tp)
+    _resolve_references(model)
+    return _may_be_null(model.model_fields["root"].annotation, seen=inside)
+
+
 def _unwrap_output_optional(tp: Any) -> tuple[Any, bool]:
-    """`_unwrap_optional` for an output annotation, through plain type aliases (`_output_alias`)."""
+    """`_unwrap_optional` for an output annotation, through plain type aliases (`_output_alias`): also nullable when its
+    type allows `None` in any other way (`_may_be_null`), so that a `None` there is an answer, never an error."""
     inner, nullable = _unwrap_optional(_output_alias(tp))
-    return _output_alias(inner), nullable
+    return _output_alias(inner), nullable or _may_be_null(tp)
 
 
 def _string_enum(tp: Any) -> bool:
@@ -636,9 +708,13 @@ def _string_enum(tp: Any) -> bool:
     )
 
 
-def _value_type(tp: Any, enum_type: "Callable[[type[enum.Enum]], Any] | None" = None) -> Any:
+def _value_type(
+    tp: Any, enum_type: "Callable[[type[enum.Enum]], Any] | None" = None, *, result: bool = False
+) -> Any:
     """The GraphQL type (as a Strawberry annotation) of a non-model value; JSON when nothing fits. `enum_type` (the
-    schema builder's `_Builder.enum_type`) types an enum of strings (`_string_enum`); without it one is `JSON`."""
+    schema builder's `_Builder.enum_type`) types an enum of strings (`_string_enum`); without it one is `JSON`.
+    A `result`'s list items are nullable whenever their type allows `None` (`_may_be_null`), an argument's only when
+    it is `X | None`."""
     marker = api_marker(tp)
     if marker is not None and marker.kind == "bigint":
         return BigIntScalar
@@ -666,7 +742,8 @@ def _value_type(tp: Any, enum_type: "Callable[[type[enum.Enum]], Any] | None" = 
         args = get_args(tp)
         if len(args) == 1:
             inner, nullable = _unwrap_optional(args[0])
-            item = _value_type(inner, enum_type)
+            item = _value_type(inner, enum_type, result=result)
+            nullable = nullable or (result and _may_be_null(args[0]))
             return list[Optional[item]] if nullable else list[item]  # noqa: UP045
     return JSON
 
@@ -702,6 +779,19 @@ def _is_object_input(tp: Any) -> bool:
     return isinstance(tp, type) and issubclass(tp, BaseModel) and not issubclass(tp, RootModel) and not is_model_class(tp)
 
 
+def _resolve_references(model: "type[BaseModel]") -> None:
+    """Rebuild an incomplete `model` (`_model_fields`); one that cannot be is left as it is."""
+    if model.__pydantic_complete__:
+        return
+    try:
+        # `_types_namespace` is private, but the only way to rebuild without Pydantic adding
+        # the calling frame's locals (this function's) to the names it resolves. Should a
+        # release drop it, the call raises and the fields stay `JSON`: never retried without it.
+        model.model_rebuild(raise_errors=False, _types_namespace={})
+    except Exception:  # noqa: BLE001  (any error evaluating an annotation: e.g. `NotGeneric[int]`)
+        logger.debug("Could not resolve the forward references of %s", model.__qualname__, exc_info=True)
+
+
 def _model_fields(model: "type[BaseModel]") -> "dict[str, FieldInfo]":
     """`model.model_fields`, with the string forward references of an object input model resolved
     as Pydantic resolves them when it first validates the model: an incomplete model is rebuilt
@@ -714,14 +804,8 @@ def _model_fields(model: "type[BaseModel]") -> "dict[str, FieldInfo]":
     way the field has no GraphQL shape, so it is `JSON`. Pydantic cannot validate such a model
     either, so an app refuses to start on an action that takes one (`actions.ensure_input_complete`);
     the `JSON` fallback remains for a schema built directly."""
-    if _is_object_input(model) and not model.__pydantic_complete__:
-        try:
-            # `_types_namespace` is private, but the only way to rebuild without Pydantic adding
-            # the calling frame's locals (this function's) to the names it resolves. Should a
-            # release drop it, the call raises and the fields stay `JSON`: never retried without it.
-            model.model_rebuild(raise_errors=False, _types_namespace={})
-        except Exception:  # noqa: BLE001  (any error evaluating an annotation: e.g. `NotGeneric[int]`)
-            logger.debug("Could not resolve the forward references of %s", model.__qualname__, exc_info=True)
+    if _is_object_input(model):
+        _resolve_references(model)
     return model.model_fields
 
 
@@ -1333,6 +1417,188 @@ def _enum_values(value: Any) -> Any:
     if isinstance(value, list | tuple):
         return [_enum_values(item) for item in cast(list[Any] | tuple[Any, ...], value)]
     return value
+
+
+# --- a mutation's answer, checked before the commit ------------------------------------------------
+
+
+type _At = tuple["_At | None", str | int]
+"""Where a value sits in the response: the place holding it, and its key or index there."""
+type _Check = Callable[[Any, _At], None]
+"""Raises the located `GraphQLError` for the first value GraphQL cannot send, of one presented value at a place."""
+
+
+def _located(exc: Exception, nodes: list[FieldNode], at: _At) -> GraphQLError:
+    path: list[str | int] = []
+    place: _At | None = at
+    while place is not None:
+        place, key = place
+        path.append(key)
+    return located_error(exc, nodes, path[::-1])
+
+
+def _included(info: GraphQLResolveInfo[Any], node: FieldNode | FragmentSpreadNode | InlineFragmentNode) -> bool:
+    """Whether the client's `@skip` and `@include` leave `node` in its request."""
+    if not node.directives:
+        return True
+    values: Any = info.variable_values  # Strawberry gives its resolvers the plain dict of them
+    if not isinstance(values, VariableValues):
+        values = VariableValues({}, values)
+    skip = get_directive_values(GraphQLSkipDirective, node, values)
+    include = get_directive_values(GraphQLIncludeDirective, node, values)
+    return not (skip and skip["if"]) and not (include and not include["if"])
+
+
+def _selected(info: GraphQLResolveInfo[Any], nodes: list[FieldNode]) -> dict[str, list[FieldNode]]:
+    """The fields selected of the object the fields `nodes` answer, by response key, through fragments, each with
+    every node that selects it. Bast's schema has no interface or union, so a fragment always applies."""
+    found: dict[str, list[FieldNode]] = {}
+    spread: set[str] = set()
+
+    def collect(selections: SelectionSetNode) -> None:
+        for node in selections.selections:
+            if isinstance(node, FieldNode):
+                if _included(info, node):
+                    found.setdefault((node.alias or node.name).value, []).append(node)
+            elif isinstance(node, InlineFragmentNode):
+                if _included(info, node):
+                    collect(node.selection_set)
+            elif isinstance(node, FragmentSpreadNode) and node.name.value not in spread and _included(info, node):
+                spread.add(node.name.value)
+                collect(info.fragments[node.name.value].selection_set)
+
+    for node in nodes:
+        if node.selection_set is not None:
+            collect(node.selection_set)
+    return found
+
+
+def _refuse_null_directives(info: GraphQLResolveInfo[Any]) -> None:
+    """Refuse a mutation whose selection, at any depth and through its fragments, has an `@skip` or `@include` with a
+    null variable, before its action runs. `$yes: Boolean = true` may be null and a directive's `if` may not;
+    graphql-core notices only at an object that is there, so the client could undo some of the action's outcomes and
+    keep others: a refused sign-in's record, not the accepted one's. Refused whatever the action would answer."""
+    values: Any = info.variable_values
+    if isinstance(values, VariableValues):
+        values = values.coerced
+    spread: set[str] = set()
+
+    def read(selections: SelectionSetNode | None) -> None:
+        for node in () if selections is None else selections.selections:
+            for directive in node.directives or ():
+                if directive.name.value not in ("skip", "include"):
+                    continue
+                for argument in directive.arguments or ():
+                    given = argument.value
+                    if isinstance(given, VariableNode) and values.get(given.name.value) is None:
+                        raise GraphQLError(
+                            _placed(f"Variable '${given.name.value}'", [], "must not be null"),
+                            extensions={"code": public_code("bad_request")},
+                        )
+            if isinstance(node, FieldNode | InlineFragmentNode):
+                read(node.selection_set)
+            elif isinstance(node, FragmentSpreadNode) and node.name.value not in spread:
+                spread.add(node.name.value)
+                read(info.fragments[node.name.value].selection_set)
+
+    for node in info.field_nodes:
+        read(node.selection_set)
+
+
+def _answer_check(info: GraphQLResolveInfo[Any], returns: Any, nodes: list[FieldNode], field: str) -> _Check:
+    """The check of a presented value of the GraphQL type `returns`, answered at the fields `nodes` (`field` is their
+    schema coordinate): null only where the type allows it, and each selected leaf through its own type's
+    `coerce_output_value`, which is what sends it. So it refuses exactly what graphql-core would, with the same
+    error at the same place, and stops at the first. A relation field (the one kind with a resolver) loads after
+    the commit and is not checked. An object's selection is read once, however many rows the value has
+    (its directives' variables have values: `_refuse_null_directives`)."""
+    if is_non_null_type(returns):
+        inner = _answer_check(info, cast(Any, returns).of_type, nodes, field)
+
+        def present_value(value: Any, at: _At) -> None:
+            if value is None:
+                raise _located(TypeError(f"Cannot return null for non-nullable field {field}."), nodes, at)
+            inner(value, at)
+
+        return present_value
+    if is_list_type(returns):
+        item = _answer_check(info, cast(Any, returns).of_type, nodes, field)
+
+        def each_item(value: Any, at: _At) -> None:
+            if value is not None:
+                if not is_iterable(value):  # graphql-core's own rule: a text, bytes or a mapping is no list
+                    raise _located(GraphQLError(f"Expected Iterable, but did not find one for field '{field}'."), nodes, at)
+                for index, each in enumerate(cast(Iterable[Any], value)):
+                    item(each, (at, index))
+
+        return each_item
+    if is_leaf_type(returns):
+        coerce = returns.coerce_output_value
+
+        def leaf(value: Any, at: _At) -> None:
+            if value is not None:
+                try:
+                    coerce(value)
+                except Exception as exc:  # noqa: BLE001  (whatever a type raises, graphql-core answers as this error)
+                    raise _located(exc, nodes, at) from None
+
+        return leaf
+    fields: list[tuple[str, str, list[FieldNode], _Check]] = []
+    for key, selected in _selected(info, nodes).items():
+        name = selected[0].name.value
+        if name == "__typename":
+            continue
+        definition = returns.fields[name]
+        declared: Any = definition.extensions[GraphQLCoreConverter.DEFINITION_BACKREF]
+        if declared.base_resolver is None:
+            check = _answer_check(info, definition.type, selected, f"{returns.name}.{name}")
+            fields.append((key, declared.python_name, selected, check))
+
+    def each_field(value: Any, at: _At) -> None:
+        if value is None:
+            return
+        for key, name, selected, check in fields:
+            place = (at, key)
+            try:
+                child = _read_field(value, name)
+            except Exception as exc:  # noqa: BLE001  (as above)
+                raise _located(exc, selected, place) from None
+            check(child, place)
+
+    return each_field
+
+
+class _Answer:
+    """A mutation's answer, built and checked before its action commits: the `render` the resolver gives
+    `run_served`, as REST gives its JSON writer. It presents the result (`shown`: sent once the action has
+    committed) and checks what the client selected of it (`_answer_check`); a value GraphQL cannot send fails the
+    action as a `ResultMismatch` (`refused`), so nothing it wrote is saved, and the resolver answers `error`. It
+    returns the action's own result, which is what action middleware sees."""
+
+    __slots__ = ("caller", "error", "info", "output", "refused", "shown")
+
+    def __init__(self, output: _Output, caller: _Caller, info: GraphQLResolveInfo[Any]) -> None:
+        self.output = output
+        self.caller = caller
+        self.info = info
+        self.shown: Any = None
+        self.error: GraphQLError | None = None
+        self.refused: ResultMismatch | None = None
+
+    def __call__(self, result: Any) -> Any:
+        info = self.info
+        shown = self.output.present(result, self.caller)
+        returns = cast(Any, info).return_type
+        check = _answer_check(info, returns, info.field_nodes, f"{info.parent_type}.{info.field_name}")
+        try:
+            check(shown, (None, info.path.key))
+        except GraphQLError as error:
+            self.error = error
+            self.refused = ResultMismatch("GraphQL cannot send a value of the result")  # (never the value)
+        if self.refused is not None:
+            raise self.refused
+        self.shown = shown
+        return result
 
 
 # --- errors ---------------------------------------------------------------------------------------
@@ -2648,7 +2914,7 @@ class _Builder:
         """(GraphQL type, presenter) of a non-optional output annotation: an object output class is its
         object type, a Bast model its object type (presented as a `_Row` with the caller, so its public
         ids and relations work as at the top level), a `list` a list, anything else `_value_type`,
-        presented in REST's JSON spelling (`_leaf`). A plain type alias is typed as its value (`_output_alias`)."""
+        presented in REST's JSON spelling (`_leaf`). A list item that may be `None` is nullable. A plain type alias is typed as its value (`_output_alias`)."""
         bare = _output_alias(tp)
         if is_model_class(bare):
             return self.object_class(bare), _row_presenter(bare)
@@ -2687,8 +2953,8 @@ class _Builder:
             graphql_type, present = self.output_type(tp)
             return _nullable(graphql_type, nullable), _Output("typed", present)
         if _bigint_in_json(tp):  # `BigInt | str`, `dict[str, BigInt]`: REST's values, each BigInt its string
-            return _nullable(_value_type(tp), nullable), _Output("typed", _declared_values(tp))
-        return _nullable(_value_type(tp, self.enum_type), nullable), _Output("value")
+            return _nullable(_value_type(tp, result=True), nullable), _Output("typed", _declared_values(tp))
+        return _nullable(_value_type(tp, self.enum_type, result=True), nullable), _Output("value")
 
     def finish_types(self) -> None:
         """Give every object and page class its fields, then hand them to Strawberry."""
@@ -2954,6 +3220,9 @@ class _Builder:
         async def resolve(info: strawberry.Info, **kwargs: Any) -> Any:
             raw = {arg.field: self.plain(kwargs[arg.param]) for arg in args if arg.param in kwargs}
             request = cast(_RequestContext, info.context)
+            answer: _Answer | None = None
+            if spec.mutates:
+                _refuse_null_directives(cast(Any, info)._raw_info)
             try:
                 async with request.slots:  # the caller lookup, a refusal's audit entry and the action
                     served = await request.caller(spec, raw)
@@ -2961,13 +3230,19 @@ class _Builder:
                     if request.multipart:
                         raw = _upload_input(spec, raw)
                     http = request.request
+                    if spec.mutates:  # a read has nothing to roll back
+                        raw_info = cast(Any, info)._raw_info  # graphql-core's: Strawberry's has no fragments
+                        answer = _Answer(output, caller, raw_info)
                     result = await run_served(
                         spec, raw, served,
                         via="graphql", headers=http.headers,
                         client=http.client.host if http.client else None,
+                        render=answer,
                     )
-                return output.present(result, caller)
+                return output.present(result, caller) if answer is None else answer.shown
             except Exception as exc:
+                if answer is not None and answer.error is not None and exc is answer.refused:
+                    raise answer.error from None
                 raise _as_graphql_error(exc, f"action {spec.name}") from None
 
         params = [inspect.Parameter("info", inspect.Parameter.KEYWORD_ONLY, annotation=strawberry.Info)]

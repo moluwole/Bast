@@ -678,6 +678,19 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **A result that may be `None` is nullable on GraphQL** (17tnw2bwg0v). A field or list item typed `Any`, `object`, a union
+  of several types with `None`, a `Literal` with `None`, or an alias of one (`JsonValue`) was `JSON!`, and a `None` in it
+  was `internal_error`. It is now `JSON`. Arguments and input fields are unchanged. Clients with generated types must
+  generate them again. See the upgrade guide.
+- **A GraphQL mutation whose result cannot be sent saves nothing** (17tnw2bwg0v). GraphQL built a mutation's answer after
+  the commit, so a result it could not send (an `int` past 32 bits in an `Int` field, a `None` where the type has no
+  null, a `NaN`) was `internal_error` with the write saved, and a retry wrote twice. What the client selected is now
+  checked before the commit: the action is rolled back, audited `failed`, and its events are not sent. The whole
+  mutation field is then `null`, and only the first such value is reported. The answer shows each record as it is just
+  before the commit, as on REST: a change an event handler makes to the returned object is no longer in it (make it in
+  `handle`), and computed fields run inside the action. A `null` variable in an `@skip` or `@include` of a mutation's
+  selection is now `bad_request` before the action runs. A relation still loads after the commit and fails alone.
+  Queries and the other doors are unchanged. See the upgrade guide.
 - **A cached typed result gives the same answer on every call, on GraphQL and from code** (17tnw2bwg0h). It was
   stored as JSON and read back unchecked, so a row with an alias, a hidden field, a validator or a masking serializer
   could come back with another value until the `ttl` ended. A result is now stored only when its JSON reads back

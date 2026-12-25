@@ -117,7 +117,12 @@ REST passes a `render` function (the serializer) unless the response is `204`. T
 3. Takes the id of the returned record for the audit entry, but only after the render succeeded.
 
 A result that cannot be rendered fails the action like any error in `handle`: it is rolled back and
-audited as `failed`. GraphQL does not pass `render`: it builds its answer after `run_action` returns.
+audited as `failed`.
+
+For a mutation, GraphQL passes a `render` that builds its answer and checks each value the client selected, so
+[a result GraphQL cannot send](../how-to/rest-and-graphql.md#when-graphql-cannot-send-a-mutations-result) is rolled
+back too. Relation fields are loaded after the commit and are not part of the check. For a query it passes none and
+builds the answer after `run_action` returns.
 
 ## 8. Commit
 

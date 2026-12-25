@@ -989,7 +989,7 @@ class JsonRenderer:
         self.adapter: TypeAdapter[Any] = TypeAdapter(output_type)
         page = typed_page(output_type)
         self.page = None if page is None else page.page
-        if page is not None and not self.adapter.pydantic_complete:
+        if not self.adapter.pydantic_complete:
             self.adapter.rebuild(raise_errors=True)  # raises, naming the annotation: else every call would fail
         self.serializer = self.adapter.serializer
         refused = json_only_serializer(self.adapter.core_schema)

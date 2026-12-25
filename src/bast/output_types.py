@@ -7,9 +7,11 @@ GraphQL door gives it a named object type.
 This module imports no engine: it is the kernel's view of object outputs.
 """
 
+import inspect
 import keyword
 import logging
 import re
+import sys
 import types
 import typing
 from collections.abc import Callable, Mapping
@@ -123,7 +125,9 @@ def contains_object_output(tp: Any) -> bool:
 
 
 def _contains_object_output(tp: Any, seen: dict[int, Any]) -> bool:  # noqa: C901, PLR0911  (one branch per kind of annotation)
-    if tp is None or tp is Any or tp is object or tp is Ellipsis or isinstance(tp, str | typing.ForwardRef | typing.TypeVar):
+    if isinstance(tp, list):  # the parameters of a `Callable`
+        return any(_contains_object_output(arg, seen) for arg in cast("list[Any]", tp))
+    if tp is None or tp is Any or tp is object or tp is Ellipsis or tp in _HOLDS_NOTHING or isinstance(tp, _OPEN):
         return False
     if is_object_output(tp):
         return True
@@ -156,6 +160,13 @@ def _contains_object_output(tp: Any, seen: dict[int, Any]) -> bool:  # noqa: C90
     return not isinstance(named, type) and not _is_page(tp)
 
 
+_HOLDS_NOTHING: Final = (typing.Never, typing.NoReturn, typing.LiteralString)
+"""Typing forms that are no class and hold none."""
+
+_OPEN: Final = (str, typing.ForwardRef, typing.TypeVar, typing.TypeVarTuple, typing.ParamSpec)
+"""A name in quotes and a type variable left open: not looked into, so a hidden key behind one is sent."""
+
+
 def is_type_alias(tp: Any) -> bool:
     """Whether `tp` is a type alias (`type X = ...`), made by `typing` or by `typing_extensions` (`JsonValue`): two
     classes, on Pythons before 3.14."""
@@ -170,19 +181,28 @@ def is_named_tuple(tp: Any) -> bool:
 
 def named_tuple_hints(tp: Any) -> dict[str, Any]:
     """The annotations of a named tuple's fields, each resolved by itself: one that cannot be (a name imported only for
-    type checking) is left as written, without hiding what the others say."""
+    type checking) is left as written, without hiding what the others say. Any other annotation in a child is no field."""
     try:
-        return typing.get_type_hints(tp, include_extras=True)
+        found = typing.get_type_hints(tp, include_extras=True)
     except Exception:  # noqa: BLE001  (a NameError, or whatever evaluating an annotation raises)
-        pass
-    found: dict[str, Any] = {}
-    for name, hint in cast(dict[str, Any], getattr(tp, "__annotations__", {})).items():
-        alone = type(tp.__name__, (), {"__annotations__": {name: hint}, "__module__": tp.__module__})
-        try:
-            found |= typing.get_type_hints(alone, include_extras=True)
-        except Exception:  # noqa: BLE001
-            found[name] = hint
-    return found
+        found = dict[str, Any]()
+        for owner in reversed(cast(type, tp).__mro__):
+            for name, hint in _written_annotations(owner).items():
+                alone = type(owner.__name__, (), {"__annotations__": {name: hint}, "__module__": owner.__module__})
+                try:
+                    found |= typing.get_type_hints(alone, include_extras=True)
+                except Exception:  # noqa: BLE001
+                    found[name] = hint
+    return {name: hint for name, hint in found.items() if name in tp._fields}
+
+
+def _written_annotations(cls: type) -> dict[str, Any]:
+    """The annotations in the class's own body, not resolved: a name that names nothing stays a name."""
+    if sys.version_info >= (3, 14):
+        import annotationlib
+
+        return dict(annotationlib.get_annotations(cls, format=annotationlib.Format.FORWARDREF))
+    return dict(inspect.get_annotations(cls))
 
 
 def _own_serializer(tp: Any) -> bool:

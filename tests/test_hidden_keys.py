@@ -3,16 +3,31 @@ class (17tnw2bwghf). The app is tests/apps/hidden_keys.py: every hidden value th
 
 import collections
 import json
-from collections.abc import AsyncIterator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, NamedTuple, NewType, TypedDict, TypeVar, cast
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    ClassVar,
+    Generic,
+    Literal,
+    LiteralString,
+    NamedTuple,
+    Never,
+    NewType,
+    NoReturn,
+    TypedDict,
+    TypeVar,
+    cast,
+)
 
 import pytest
 import typing_extensions
-from pydantic import BaseModel, JsonValue, PlainSerializer, RootModel, TypeAdapter
+from pydantic import BaseModel, JsonValue, PlainSerializer, PydanticUndefinedAnnotation, RootModel, TypeAdapter
 
 from bast import OffsetPage, Page, Settings
 from bast._context import context, system
@@ -328,6 +343,26 @@ def test_a_named_tuple_field_with_a_serializer_is_written_by_it() -> None:
     assert renderer_for(Upper)(Upper("ada")) == b'["ADA"]'
 
 
+type NumbersInQuotes = list["Numeric"]
+type TreeInQuotes = dict[str, "TreeInQuotes"] | None
+type Tuples[*X] = tuple[*X]
+type Calls[**P] = Callable[P, int]
+
+
+@pytest.mark.parametrize(
+    "tp",
+    [
+        Never, NoReturn, LiteralString, list[LiteralString], str | Never, Tuples[int, str], Tuples[int], Tuples, Calls[[int]],
+        NumbersInQuotes, TreeInQuotes, ListOf, Callable[[int], str], Callable[..., int],
+    ],
+    ids=str,
+)  # fmt: skip
+def test_a_form_that_holds_no_class_is_not_typed(tp: Any) -> None:
+    """Some of them Pydantic cannot build: an action that returns one starts all the same."""
+    assert not contains_object_output(tp)
+    assert renderer_for(tp) is dumps
+
+
 def test_a_form_bast_does_not_know_counts_as_typed() -> None:
     class Unheard:
         """A typing form of a later Python."""
@@ -337,5 +372,33 @@ def test_a_form_bast_does_not_know_counts_as_typed() -> None:
 
 def test_a_named_tuple_is_judged_by_the_annotations_that_can_be_read() -> None:
     assert contains_object_output(Unknowable)
+    with pytest.raises(PydanticUndefinedAnnotation):  # so the app refuses to start on it, rather than send the row raw
+        renderer_for(Unknowable)
     assert not contains_object_output(UnknowableNumbers)
     assert renderer_for(UnknowableNumbers) is dumps
+
+
+class CloakedNumbers(NamedTuple):
+    number: int
+
+
+class CloakedNumbersChild(CloakedNumbers):
+    registry: ClassVar[dict[str, "NeverDefinedAnywhere"]]  # noqa: F821  # pyright: ignore
+    spare: tuple[Plain, int]
+
+
+def test_an_annotation_in_a_child_of_a_named_tuple_is_no_field() -> None:
+    assert not contains_object_output(CloakedNumbersChild)
+    assert renderer_for(CloakedNumbersChild)(CloakedNumbersChild(1)) == b"[1]"
+
+
+class CloakedHeld(NamedTuple):
+    row: Plain
+
+
+class CloakedHeldChild(CloakedHeld):
+    registry: ClassVar[dict[str, "NeverDefinedAnywhere"]]  # noqa: F821  # pyright: ignore
+
+
+def test_a_field_a_named_tuple_inherits_is_looked_into() -> None:
+    assert contains_object_output(CloakedHeldChild)

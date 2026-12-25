@@ -9,7 +9,7 @@ from typing import Any, TypedDict, assert_type
 
 from pydantic import BaseModel
 
-from bast import Action, Context, Model, OffsetPage, Page, graphql_name
+from bast import Action, BigInt, Context, Model, OffsetPage, Page, graphql_name
 
 
 class Player(Model):
@@ -34,6 +34,14 @@ class PlayerData:
 class PlayerKeys(TypedDict):
     player_id: int
     label: str
+
+
+class IntRow(BaseModel):
+    count: int
+
+
+class BigIntRow(BaseModel):
+    count: BigInt
 
 
 async def _numbered(page: int, page_size: int) -> OffsetPage[Player]:
@@ -86,6 +94,50 @@ class RowsByCursor(Action):
     async def handle(self, ctx: Context, after: str | None = None) -> Page[PlayerRow]:
         found = await Player.query().order_by("id").paginate(first=2, after=after)
         return found.map(lambda player: PlayerRow(player_id=player.id, label=player.name.upper()))
+
+
+class WideKeys(Action):
+    """A row with a key its class does not declare."""
+
+    policy = "public"
+    mutates = False
+
+    async def handle(self, ctx: Context) -> Page[PlayerKeys]:
+        row: Any = {"player_id": 1, "label": "ADA", "undeclared": "never-sent"}
+        return Page([row], None)
+
+
+class BigCount(Action):
+    """An `int` beyond 32 bits in a row."""
+
+    policy = "public"
+    mutates = False
+    tool = True
+
+    async def handle(self, ctx: Context) -> Page[IntRow]:
+        return Page([IntRow(count=2**40)], None)
+
+
+class BigDeclaredCount(Action):
+    """The same, declared `BigInt`."""
+
+    policy = "public"
+    mutates = False
+    tool = True
+
+    async def handle(self, ctx: Context) -> Page[BigIntRow]:
+        return Page([BigIntRow(count=2**40)], None)
+
+
+class BigTotal(Action):
+    """A total beyond 32 bits."""
+
+    policy = "public"
+    mutates = False
+    tool = True
+
+    async def handle(self, ctx: Context) -> OffsetPage[IntRow]:
+        return OffsetPage([], 2**40, 1, 2, True)
 
 
 class SignWrongly(Action):

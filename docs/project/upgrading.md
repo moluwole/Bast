@@ -684,13 +684,15 @@ Testing helpers follow: `client.call(..., via="graphql")` selects a typed result
 
 **Likelihood of impact: high if an action returns `Page[Row]` or `OffsetPage[Row]`, where `Row` is a Pydantic model, a dataclass or a `TypedDict`; none otherwise.** Such a page now follows the rules of `list[Row]`. Pages of models do not change. Before, GraphQL showed the page as `JSON` and no door checked its rows. See [a page of rows](../how-to/rest-and-graphql.md#a-page-of-rows).
 
-- **GraphQL queries need a sub-selection, in camelCase.** `{ members }` becomes `{ members { items { memberId } totalCount } }`, typed `MemberRowOffsetPage` or `MemberRowPage`.
+- **GraphQL queries need a sub-selection, in camelCase.** `{ members }` becomes `{ members { items { memberId } totalCount } }`, typed `MemberRowOffsetPage`. A cursor page is `MemberRowPage`, with `nextCursor` in place of `totalCount`.
 - **A row that does not match its class is `internal_error`, and the action rolls back.** This holds on REST, GraphQL, MCP, the WebSocket, page templates and calls from code. Return instances of the row class: a `dict` for a Pydantic row, or a record where a row is declared, is refused.
 - **The page's own fields are checked too.** `items` given as a tuple, or a total given as `"9"`, is refused. Give a `list` and an `int`.
 - **A naive `datetime` is written as UTC with `Z`, and a `Decimal` never has an exponent.** Clients that parse the old spelling must accept the new one.
 - **Undeclared fields are no longer sent, and nothing warns you.** A key a `TypedDict` row does not declare, and a field a subclass of the row class adds, used to reach clients. Declare every field a client reads.
 - **Numbers in a `TypedDict` row are written by their declared type.** A `BigInt` is a string of digits, not a number, and `2` in a `float` field is `2.0`. Declare `int` to keep sending a number.
+- **An `int` beyond 32 bits fails on GraphQL.** In a row or as `totalCount`, a number over 2,147,483,647 is now `internal_error` there, and what the action wrote is already saved. Declare such a row field `BigInt`. A total that large has no fix on GraphQL: read it over REST. Other doors are not affected.
 - **The app may refuse to start.** The row class and its page now take GraphQL type names, so one that is already taken is a `ConfigurationError`: rename with `bast.graphql_name("...", page="...", offset_page="...")`. So is a row class with a serializer or a `ser_json_*` setting that applies only in JSON mode (use `when_used="always"` and the default settings), and one with an annotation Pydantic cannot resolve (import or define the type).
+- **Answers cached before the upgrade are served until they expire**, on REST, MCP and the WebSocket, with any undeclared field they hold. Clear the cache when you deploy if that matters.
 
 ### The client address: an audit column and a new `ActionCall` field
 

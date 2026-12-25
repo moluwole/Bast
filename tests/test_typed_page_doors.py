@@ -108,6 +108,26 @@ async def test_a_page_template_gets_the_rows_and_a_wrong_one_rolls_back(client: 
     assert await _count() == 1
 
 
+async def test_a_page_template_is_not_given_an_undeclared_key(client: TestClient) -> None:
+    spec = registry["wide_keys"]
+    shown = await run_action(
+        spec, {}, actor=SYSTEM, organization_id=None, via="internal", render=template_renderer_of(spec)
+    )
+    assert shown == {"items": [{"player_id": 1, "label": "ADA"}], "next_cursor": None}
+
+
+@EVERY_DOOR
+async def test_an_int_beyond_32_bits_fails_on_graphql_only(client: TestClient, via: Via) -> None:
+    declared = (await client.call("big_declared_count", {}, via=via)).ok()
+    assert int(declared["items"][0]["count"]) == 2**40
+    count = await client.call("big_count", {}, via=via)
+    total = await client.call("big_total", {}, via=via)
+    if via == "graphql":
+        assert count.failed_with("internal_error") and total.failed_with("internal_error")
+    else:
+        assert count.ok()["items"] == [{"count": 2**40}] and total.ok()["total_count"] == 2**40
+
+
 async def test_the_chosen_name_is_in_the_served_schema(client: TestClient) -> None:
     schema = client.app.graphql_schema.as_str()
     assert "): Roster\n" in schema and "type PlayerRowPage {" in schema and "type PlayerDataOffsetPage {" in schema

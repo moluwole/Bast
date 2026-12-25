@@ -535,8 +535,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 - **Breaking: a page of a result class is typed and checked** (17tnw2bwetg). An action returning `Page[Row]` or
   `OffsetPage[Row]`, where `Row` is a Pydantic model, a dataclass or a `TypedDict`, answers an object type on GraphQL
   (`<Row>Page`, `<Row>OffsetPage`) instead of `JSON`, and each row is checked and written as in `list[Row]` on every
-  door. Undeclared fields are dropped, a mismatch is `internal_error` and rolls back, and a name clash or a row class that
-  cannot be written stops the app at start. Pages of models do not change. See the
+  door. Undeclared fields are dropped, a mismatch is `internal_error` and rolls back, an `int` beyond 32 bits fails
+  on GraphQL (declare it `BigInt`; a total that large has no fix there), and a name clash or a row class that cannot be
+  written stops the app at start. Pages of models do not change. See the
   [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **Both audit logs store less personal data by default** (17tnw2bvnj4): emails under `email` and `new_email`
   masked, the caller's address cut to its network, a 365-day retention for `panther audit:prune`. See the

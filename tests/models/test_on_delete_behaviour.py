@@ -1,7 +1,7 @@
 """ON DELETE through `Model.delete()` (17tnw2bu798, gap G33), on the test database.
 
-PostgreSQL, MySQL and MariaDB run the foreign key's own action. On SQLite (whose foreign keys Bast does not
-enforce) and SQL Server (whose DDL leaves the clause out) Bast runs it in the delete's flush. On every database a
+PostgreSQL, MySQL and MariaDB run the foreign key's own action. On SQLite (whose foreign keys Bast leaves off)
+and SQL Server (whose DDL leaves the clause out) Bast runs it in the delete's flush. On every database a
 child already loaded in the session is fixed up: a set_null reference reads None, a cascaded child leaves the
 session.
 """
@@ -113,15 +113,6 @@ async def m(database: Database, models: Shapes) -> AsyncIterator[Shapes]:
             await conn.run_sync(lambda sync: registry.metadata.drop_all(sync, tables=tables))
 
 
-def _on_sqlite(database: Database) -> bool:
-    return database.engine.dialect.name == "sqlite"
-
-
-def _skip_on_sqlite(database: Database) -> None:
-    if _on_sqlite(database):
-        pytest.skip("SQLite in Bast does not enforce foreign keys")
-
-
 async def _ids(model: type[Model]) -> set[int]:
     return {record.id for record in await model.query().get()}
 
@@ -205,8 +196,7 @@ async def test_cascade_through_a_self_reference_terminates(m: Shapes) -> None:
         assert await _ids(m.Doc) == set()
 
 
-async def test_restrict_is_refused_cleanly(database: Database, m: Shapes) -> None:
-    _skip_on_sqlite(database)
+async def test_restrict_is_refused_cleanly(m: Shapes) -> None:
     async with context(actor=SYSTEM, org=None) as ctx:
         doc = m.Doc(title="a")
         ctx.session.add(doc)
@@ -221,8 +211,7 @@ async def test_restrict_is_refused_cleanly(database: Database, m: Shapes) -> Non
         assert await _ids(m.Doc) == {doc.id}
 
 
-async def test_the_default_is_refused_like_restrict(database: Database, m: Shapes) -> None:
-    _skip_on_sqlite(database)
+async def test_the_default_is_refused_like_restrict(m: Shapes) -> None:
     async with context(actor=SYSTEM, org=None) as ctx:
         doc = m.Doc(title="a")
         ctx.session.add(doc)
@@ -254,8 +243,7 @@ async def _pinned_tree(m: Shapes) -> dict[str, int]:
     return {"top": top.id, "sub": sub.id, "free": free.id, "pinned": pinned.id}
 
 
-async def test_a_refused_cascade_rolls_back_everything(database: Database, m: Shapes) -> None:
-    _skip_on_sqlite(database)
+async def test_a_refused_cascade_rolls_back_everything(m: Shapes) -> None:
     ids = await _pinned_tree(m)
     with pytest.raises(InvalidInput, match="still referenced"):
         async with context(actor=SYSTEM, org=None):
@@ -267,10 +255,9 @@ async def test_a_refused_cascade_rolls_back_everything(database: Database, m: Sh
         assert await _ids(m.Doc) == {ids["free"], ids["pinned"]}
 
 
-async def test_a_refused_cascade_caught_in_the_context_commits_nothing(database: Database, m: Shapes) -> None:
+async def test_a_refused_cascade_caught_in_the_context_commits_nothing(m: Shapes) -> None:
     """Caught, the refusal still leaves the session needing a rollback, as any refused flush does: the emulated
     statements that ran before it are neither visible nor committed."""
-    _skip_on_sqlite(database)
     ids = await _pinned_tree(m)
     with pytest.raises(PendingRollbackError):
         async with context(actor=SYSTEM, org=None):

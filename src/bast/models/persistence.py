@@ -59,7 +59,7 @@ from bast.models import registry
 from bast.models.base import Model
 from bast.models.changes import note_changes
 from bast.models.extensions import organization_column
-from bast.models.on_delete import emulate_delete_actions, fix_up_after_flush, run_delete_actions
+from bast.models.on_delete import emulate_delete_actions, fix_up_after_flush, refuse_referenced_deletes, run_delete_actions
 from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]
 from bast.models.soft_delete import is_soft_delete
 from bast.settings import get_settings
@@ -569,6 +569,7 @@ def _before_flush(session: Session, flush_context: UOWTransaction, instances: It
 
 
 event.listen(BastSession, "before_flush", _before_flush)
+event.listen(BastSession, "after_flush", refuse_referenced_deletes, insert=True)  # before any listener that records
 event.listen(BastSession, "after_flush_postexec", fix_up_after_flush)
 event.listen(Model, "before_delete", emulate_delete_actions, propagate=True)
 

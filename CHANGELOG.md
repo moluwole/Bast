@@ -355,7 +355,7 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   deleting the target does to the rows that point at it: null their reference and keep them, delete them (and on
   down), or refuse. Without it nothing changes. `set_null` on a relation that is not optional is a
   `ConfigurationError` at start-up. PostgreSQL, MySQL and MariaDB run the action through the foreign key's
-  `ON DELETE` clause; on SQLite (whose foreign keys Bast does not enforce) and SQL Server (whose key stays
+  `ON DELETE` clause; on SQLite (whose foreign keys Bast leaves off) and SQL Server (whose key stays
   `NO ACTION`) Bast runs it in the delete's flush, so the result is the same through every door. On SQL Server no
   foreign key keeps an `ON DELETE` clause, the app's own included: a cascade you write by hand is `NO ACTION`
   there, and every revision replays on a fresh database whatever the models declare today. `migration:create`
@@ -678,6 +678,14 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **SQLite refuses deleting a record other rows still point at, as the other databases do** (17tnw2buwg0). Bast leaves
+  SQLite's foreign keys off, so such a delete went through and left those rows pointing at nothing. `delete()`,
+  `force_delete()` and the generated deletes now answer "This X is still referenced by other records", and removing a
+  member "The request conflicts with existing data or contains an invalid value", when a row points at the record with
+  `on_delete="restrict"`, with no `on_delete`, or as a tenant row of the organization, seen by the caller or not. Bast
+  checks inside the delete's flush, one query per foreign key that points at the model, and the same for each model a
+  `cascade` deletes from; no other database runs one. Rows already left behind are not repaired: the upgrade guide says
+  how to find them. Raw SQL deletes, inserts and updates are still not checked on SQLite.
 - **An app starts when an action's page is all that shows a model on GraphQL** (17tnw2bwg0j). With an action returning
   `Page[Model]` or `OffsetPage[Model]`, and nothing else on GraphQL showing that model, building the schema failed with
   "Type ... must define one or more fields". Other schemas do not change.

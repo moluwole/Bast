@@ -119,6 +119,7 @@ async def test_deleting_a_membership_already_gone_is_not_found(database: Databas
         await ctx.session.execute(delete(table).where(table.c.id == membership.id))
         with pytest.raises(NotFound, match="Member not found"):
             await _delete_membership(ctx, membership)
+        await ctx.session.rollback()  # as the action's own error does; where Bast runs `on_delete`, it has failed already
 
 
 async def test_an_invitation_accepted_while_removal_cancels_it_is_kept(

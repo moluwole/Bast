@@ -165,8 +165,6 @@ async def test_a_read_only_context_refuses_before_any_action(client: TestClient)
 
 
 async def test_restrict_through_rest_is_a_clean_invalid_input(client: TestClient) -> None:
-    if client.app.database.engine.dialect.name == "sqlite":
-        pytest.skip("SQLite in Bast does not enforce foreign keys")
     acme, ada = await _caller(client)
     owner_id, _ = await _owner_with_notes(acme)
     async with context(actor=SEED, org=None):

@@ -8,11 +8,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from sqlalchemy.exc import PendingRollbackError
 
 from bast import Bast, Model, field
 from bast._context import context
 from bast.cache import cache
 from bast.database import engine as bast_db
+from bast.errors import InvalidInput
 from bast.models import registry
 from tests.conftest import ALL_FEATURES
 from tests.support.cache_app import SYSTEM, make_org, settings_for
@@ -43,6 +45,11 @@ class Shapes:
             text: str
             page: CoPage | None = field(on_delete="cascade")
 
+        class CoSlip(Model):  # points at the book with no action, so the book cannot be deleted
+            text: str
+            book: CoBook | None
+
+        self.Slip = CoSlip
         self.Author, self.Note, self.Book, self.Page, self.Line = CoAuthor, CoNote, CoBook, CoPage, CoLine
 
 
@@ -106,3 +113,19 @@ async def test_deleting_a_tenant_parent_invalidates_its_referrers_in_its_organiz
     assert await cached_in(one, "lines") is None  # the cascade's own referrers
     assert await cached_in(two, "pages") == two
     assert await cached_in(two, "lines") == two
+
+
+async def test_a_delete_refused_because_a_row_points_at_the_record_invalidates_nothing(m: Shapes) -> None:
+    one = await make_org("one")
+    async with context(actor=SYSTEM, org=one):
+        book = m.Book(title="b")
+        await book.save()
+        await m.Slip(text="s", book_id=book.id).save()
+    await remember_in(one, "books", (m.Book,))
+    with pytest.raises(PendingRollbackError):  # a caught refusal still needs the rollback
+        async with context(actor=SYSTEM, org=one) as ctx:
+            found = await m.Book.find_or_fail(book.id)
+            with pytest.raises(InvalidInput, match="still referenced"):
+                await found.delete()
+            assert ctx.invalidates == set()  # nor would a commit clear one
+    assert await cached_in(one, "books") == one

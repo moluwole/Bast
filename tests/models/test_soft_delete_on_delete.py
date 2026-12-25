@@ -193,9 +193,7 @@ async def test_force_delete_hard_deletes_a_soft_deletable_cascade_child(m: Shape
     assert await _row(m.SoftChild, child.id) is None
 
 
-async def test_force_delete_is_refused_by_a_restrict_child(database: Database, m: Shapes) -> None:
-    if database.engine.dialect.name == "sqlite":
-        pytest.skip("SQLite in Bast does not enforce foreign keys")
+async def test_force_delete_is_refused_by_a_restrict_child(m: Shapes) -> None:
     ids = await _children(m)
     with pytest.raises(InvalidInput, match="still referenced"):
         async with context(actor=SYSTEM, org=None):

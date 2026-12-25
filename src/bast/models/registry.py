@@ -25,7 +25,7 @@ from sqlalchemy.orm.relationships import RelationshipProperty
 
 from bast._redaction import forget_all
 from bast.errors import ConfigurationError, RelationNotLoaded
-from bast.models.on_delete import SQL_ON_DELETE, Referrer  # also registers the foreign key DDL hooks
+from bast.models.on_delete import SQL_ON_DELETE, Blocker, Referrer  # also registers the foreign key DDL hooks
 
 if TYPE_CHECKING:
     from bast.models.base import Model, Relation
@@ -286,8 +286,9 @@ def _check_cross_organization_cascade(
 
 
 def _index_referrers() -> None:
-    """Set every mapped model's `ModelInfo.referrers`, over all mapped models (a target configured earlier
-    gains the referrers declared since)."""
+    """Set every mapped model's `ModelInfo.referrers` and `blockers`, over all mapped models (a target configured
+    earlier gains those declared since). The blockers come from the tables' foreign keys: `organization_id` is one
+    without a relation."""
     sources = sorted((model for model in models.values() if model.__bast__.mapped), key=lambda model: model.__name__)
     found: dict[type[Model], list[Referrer]] = {}
     for model in sources:
@@ -298,8 +299,14 @@ def _index_referrers() -> None:
             found.setdefault(relation.target, []).append(
                 Referrer(model=model, column=relation.column, action=relation.on_delete)
             )
+    blockers: dict[str, list[Blocker]] = {}
+    for model in sources:
+        for key in sorted(model.__table__.foreign_key_constraints, key=lambda key: tuple(key.column_keys)):
+            if key.ondelete is None or key.ondelete.upper() in ("RESTRICT", "NO ACTION"):
+                blockers.setdefault(key.referred_table.name, []).append(Blocker(model=model, column=key.column_keys[0]))
     for model in _built:
         model.__bast__.referrers = tuple(found.get(model, ()))
+        model.__bast__.blockers = tuple(blockers.get(model.__table__.name, ()))
 
 
 def _start_over() -> None:
@@ -319,6 +326,7 @@ def _start_over() -> None:
         model.__bast__.schemas.clear()
         model.__bast__.adapters.clear()
         model.__bast__.referrers = ()
+        model.__bast__.blockers = ()
         if "__table__" in model.__dict__:
             delattr(model, "__table__")
     _built.clear()

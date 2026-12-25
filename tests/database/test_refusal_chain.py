@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
-from sqlalchemy import DateTime, event, literal, select
+from sqlalchemy import DateTime, literal, select
 from sqlalchemy.exc import DataError, IntegrityError, OperationalError
 
 from bast._context import context, current_context, system
@@ -53,9 +53,6 @@ async def test_a_refused_save_keeps_no_row_values(database: Database) -> None:
 
 
 async def test_a_refused_delete_keeps_no_row_values(database: Database) -> None:
-    if database.engine.dialect.name == "sqlite":  # SQLite checks foreign keys only when asked, per connection
-        event.listen(database.engine.sync_engine, "connect", _enforce_foreign_keys)  # this test's engine only
-        await database.engine.dispose()
     async with context(actor=SYSTEM, org=None):
         from bast.organizations import Organization
 
@@ -71,12 +68,6 @@ async def test_a_refused_delete_keeps_no_row_values(database: Database) -> None:
     assert_unchained(raised.value)
     assert_says_no_value(raised.value, SECRET_EMAIL)
     assert raised.value.database is not None and raised.value.database.error == "IntegrityError"
-
-
-def _enforce_foreign_keys(connection: Any, record: Any) -> None:
-    cursor = connection.cursor()
-    cursor.execute("PRAGMA foreign_keys = ON")
-    cursor.close()
 
 
 async def test_a_query_value_that_cannot_be_bound_is_not_kept(database: Database) -> None:

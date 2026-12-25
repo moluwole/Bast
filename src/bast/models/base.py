@@ -92,7 +92,7 @@ if TYPE_CHECKING:
     from bast.cache.declare import Cached
     from bast.search.declaration import SearchSpec
     from bast.search.results import SearchPage
-    from bast.models.on_delete import Referrer
+    from bast.models.on_delete import Blocker, Referrer
     from bast.models.query import Q, Query
 
 Operation = Literal["list", "get", "create", "update", "delete"]
@@ -170,6 +170,9 @@ class ModelInfo:
     referrers: "tuple[Referrer, ...]" = ()
     """Every mapped belongs-to with an `on_delete` action that targets this model, by model name then column, set
     by `registry.configure()`: what deleting one of its rows does to other rows (`bast.models.on_delete`)."""
+    blockers: "tuple[Blocker, ...]" = ()
+    """Every mapped model's foreign key to this model that refuses deleting a referenced row, by model name then
+    column, set by `registry.configure()`: what Bast checks on SQLite, whose foreign keys it leaves off."""
     tenant: bool = False
     """The model has an `organization_id` and is scoped to the context's organization: a model not
     declared global, in an app with the `organizations` feature."""

@@ -142,6 +142,39 @@ never set them no longer starts.
   `.env` (a fresh clone, CI) imports `app.py` as `production` and its `auth` app is refused.
 - See [In production: the sign-in protections](docs/features/auth.md#in-production-the-sign-in-protections).
 
+### On SQLite, deleting a record other rows still point at is refused
+
+**Likelihood of impact: medium** for an app that uses SQLite, in development and tests above all. None on the other
+databases, which already refuse it.
+
+Bast leaves SQLite's foreign keys off, so deleting a record that rows still pointed at used to succeed there and
+leave those rows pointing at nothing. PostgreSQL, MySQL, MariaDB and SQL Server refuse the same delete. Now SQLite does
+too: `delete()`, `force_delete()` and the generated delete on every door raise `InvalidInput`
+("This Order is still referenced by other records", a 422 on REST) when a row points at the record through a relation
+with `on_delete="restrict"` or no `on_delete`. A tenant model's row counts for its organization. So does a row the caller
+cannot see, such as another organization's or a soft-deleted one. A soft delete is not affected.
+
+- **A test or a script that now fails would have failed on your production database.** Delete the rows that point at the
+  record first, or give their relation an [`on_delete`](docs/models.md#when-the-target-is-deleted-on_delete).
+- **Rows already left pointing at nothing are not repaired.** Find them with SQLite's own check, which changes nothing:
+
+  ```bash
+  sqlite3 app.db "PRAGMA foreign_key_check;"
+  ```
+
+  Each line is a row to fix: its table, its `id`, the table it points at, and the number of the foreign key (listed by
+  `PRAGMA foreign_key_list(<table>)`). Delete the row, or point it at a record that exists.
+- **One delete PostgreSQL allows is refused on SQLite,** as on SQL Server: a `cascade` that deletes two rows, one of them
+  pointing at the other, when the one pointed at goes first. Delete the rows that point at the other first, or give
+  that relation `on_delete="cascade"` or `"set_null"`. See
+  [Who runs the action](docs/models.md#when-the-target-is-deleted-on_delete).
+- **Removing a member is refused too** (not under `DELETE_MODE=soft`, which deletes nothing), when a row of
+  yours points at the membership with `on_delete="restrict"` or no `on_delete`. The answer is the general one, "The request conflicts with existing data or contains an invalid value",
+  as on the other databases. The member keeps their access: delete that row first, or end the access with
+  `suspend_member`.
+- **Only deletes through Bast are checked.** A raw SQL delete, and a save that points at a row that does not exist, still
+  go through on SQLite.
+
 ### A blank setting means its default, and a refused setting is a `ConfigurationError` that withholds its value
 
 **Likelihood of impact: medium** for an app or test that catches the error `Settings(...)` raises, or that sets a
@@ -417,13 +450,12 @@ of these tables now selects or filters on it.
   mode. A soft-deleted user is refused everywhere an inactive one is, with the same answer, and loses every
   session and token at once, so a reset token it already holds is refused, where an inactive user's still works.
   A soft-deleted user's email address, and a soft-deleted organization's slug, stay taken until `force_delete()`.
-  On every database but SQLite, `force_delete()` of a user is refused while a refresh token, password reset, email
+  `force_delete()` of a user is refused while a refresh token, password reset, email
   verification link, role, membership, MCP token, browser session or in-app notification, or any row of your own
   that references it without an `on_delete`, still references it. `force_delete()` of an organization is refused
   while a membership, invitation, API key, MCP token, in-app notification or audit entry, or any row of your own
   that references it without an `on_delete`, still references it, and every row of your tenant models does. A
-  soft delete leaves all of these rows in place: delete them first. On SQLite, where Bast leaves foreign keys
-  off, the delete goes through and those rows are left pointing at a row that is gone.
+  soft delete leaves all of these rows in place: delete them first.
 - **The `email.verified` policy also refuses an inactive user now**, as it refuses a soft-deleted one. Before, it
   read only `email_verified`. Inactive callers were already refused before any policy ran, so only code that
   calls `bast.auth.is_verified` itself sees the change.
@@ -823,8 +855,7 @@ not see it, so allow or deny by address in action middleware. `TRUSTED_PROXY_HEA
 **Likelihood of impact: none unless you add it, or your app runs on SQL Server and has foreign keys of its own with an `ON DELETE` clause.** A belongs-to can now say what deleting its target does to the
 rows that point at it: `field(on_delete="set_null")`, `"cascade"` or `"restrict"`. See
 [When the target is deleted](docs/models.md#when-the-target-is-deleted-on_delete). Without the option nothing changes: the foreign key has no
-`ON DELETE` clause, and deleting a record that is still referenced is refused, as before (except on SQLite, where Bast does not enforce
-foreign keys).
+`ON DELETE` clause, and deleting a record that is still referenced is refused, as before (on SQLite too, [from this release](#on-sqlite-deleting-a-record-other-rows-still-point-at-is-refused)).
 
 Adding `on_delete` to a relation that already has a table is a schema change. Run `panther migration:create`: the
 migration drops the foreign key and creates it again with the clause (on SQLite, through a table rebuild). Then

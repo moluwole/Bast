@@ -1040,6 +1040,26 @@ already written are not changed.
 - The flag comes from the `drop_tables_whole` hook in `migrations/env.py`. A project made before that hook
   existed adds it as in [Migrations](docs/features/database.md#migrations) ("MySQL rollbacks of an old project").
 
+### PostgreSQL 12 to 14: rolling back a dropped unique constraint
+
+**Likelihood of impact: low**, and only on PostgreSQL 12, 13 or 14. `panther migration:rollback` failed there with
+`syntax error at or near "NULLS"` when it put back a dropped unique constraint, or a dropped table that has one. A
+migration written from now on works on every supported PostgreSQL. **Revisions already written are not changed.**
+
+- In each revision that has it, delete the argument `postgresql_nulls_not_distinct=False`. It says what PostgreSQL
+  does anyway, so the constraint is the same on every version. To list them:
+
+  ```bash
+  grep -rl "postgresql_nulls_not_distinct=False" migrations/versions
+  ```
+
+- **Keep `postgresql_nulls_not_distinct=True`.** It is a rule of your own that treats two NULLs as equal, and it
+  needs PostgreSQL 15 or later. On an older one PostgreSQL still refuses it, because without it the constraint would
+  accept rows you meant to refuse.
+- The fix comes from the `drop_tables_whole` hook in `migrations/env.py`. A project made before that hook existed
+  adds it as in [Migrations](docs/features/database.md#migrations) ("MySQL rollbacks of an old project"), or deletes the argument from
+  each new revision by hand.
+
 ## 2.0.0a1
 
 These changes are between the development snapshots of `main` and 2.0.0a1. A project started on 2.0.0a1

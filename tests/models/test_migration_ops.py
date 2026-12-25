@@ -20,7 +20,7 @@ import pytest
 from alembic.migration import MigrationContext
 from alembic.util import CommandError
 from alembic.operations import Operations, ops
-from sqlalchemy import Column, Integer, MetaData, String, Table, create_engine, text
+from sqlalchemy import Column, Integer, MetaData, String, Table, UniqueConstraint, create_engine, text
 from sqlalchemy.engine import Connection
 
 from bast import Model, field
@@ -105,6 +105,55 @@ def test_a_dropped_column_with_a_default_is_dropped_with_it_and_stays_a_drop_col
     assert first.kw == {"mysql_extra": "x", "mssql_drop_default": True}
     assert first.if_exists is True
     assert second.kw == {}
+
+
+def _unique(table: str, name: str, **options: Any) -> UniqueConstraint:
+    """A unique constraint on a table of its own, as Alembic makes one from what the database reflects."""
+    constraint = UniqueConstraint("a", name=name, **options)
+    Table(table, MetaData(), Column("id", Integer, primary_key=True), Column("a", Integer), constraint)
+    return constraint
+
+
+def _rendered_uniques(**options: Any) -> list[str]:
+    """The lines that make a unique constraint with these options, in a revision that `drop_tables_whole` has seen:
+    added to a table, added in a `ModifyTableOps`, and in a `create_table`, each in the upgrade and the downgrade."""
+    from alembic.autogenerate import render_python_code
+
+    def operations() -> list[ops.MigrateOperation]:
+        nested = ops.CreateUniqueConstraintOp.from_constraint(_unique("parts", "uq_nested", **options))
+        created = _unique("bolts", "uq_created", **options).table
+        return [
+            ops.CreateUniqueConstraintOp.from_constraint(_unique("screws", "uq_alone", **options)),
+            ops.ModifyTableOps("parts", [nested]),
+            ops.CreateTableOp.from_table(created),
+        ]
+
+    script = _script(*operations())
+    script.upgrade_ops_list[0].ops = operations()
+    drop_tables_whole(script)
+    code = [render_python_code(container) for container in (script.upgrade_ops_list[0], script.downgrade_ops_list[0])]
+    lines = [line.strip() for text_ in code for line in text_.splitlines() if "uq_" in line]
+    assert len(lines) == 6, code
+    return lines
+
+
+def test_a_plain_unique_constraint_says_nothing_about_nulls() -> None:
+    """False is what every plain unique constraint reflects as on PostgreSQL. It would render as `NULLS DISTINCT`,
+    which PostgreSQL 12 to 14 cannot parse (ticket 17tnw2buh7k). The other options stay."""
+    lines = _rendered_uniques(postgresql_nulls_not_distinct=False, postgresql_include=["id"], deferrable=True)
+    for line in lines:
+        assert "nulls_not_distinct" not in line, line
+        assert "postgresql_include=['id']" in line and "deferrable=True" in line, line
+
+
+def test_a_nulls_not_distinct_constraint_stays_one() -> None:
+    for line in _rendered_uniques(postgresql_nulls_not_distinct=True):
+        assert "postgresql_nulls_not_distinct=True" in line, line
+
+
+def test_a_unique_constraint_with_no_option_gets_none() -> None:
+    for line in _rendered_uniques():
+        assert "postgresql_" not in line, line
 
 
 def _rendered_drops(*, batch: bool) -> str:

@@ -73,7 +73,10 @@ affected, search your actions, jobs and reports for a `handle` or `query` parame
   retry, and shows in `panther jobs:failed`. Add the opt-out and deploy, then queue it again with
   `panther jobs:retry JOB_ID`.
 - **The generated `get`, `update` and `delete`** of such a model refuse another organization's row, with no opt-out.
-  Write an action of your own if some callers may reach it.
+  Write an action of your own if some callers may reach it. If the model's `get` policy lets anonymous callers in, they
+  now always get `404`, because they act in no organization: serve them a `public` action that opts out.
+- **Any field named `organization_id` counts,** whatever its type or meaning. If yours holds something else, such as
+  another system's id, rename it (the column too, with a migration).
 - **Realtime:** subscribing to such a record needs the same as `get`, and a change to another organization's row is no
   longer delivered. Before, it was only when code acting in the subscriber's own organization made the change.
 

@@ -253,6 +253,7 @@ With the `organizations` feature, a record parameter is loaded in the caller's o
 tenant model, and for a **global model whose rows each belong to an organization**: one that declares an
 `organization_id` or a belongs-to `Organization`. Bast's `Membership`, `Invitation`, `ApiKey` and `AuditEntry` are
 such models, and so is one of yours with `Meta.global_model = True` and either of the two.
+Any field named `organization_id` counts, whatever it holds.
 
 For such a model, all of these are the same `404 not_found` as an id that does not exist, on every door and in jobs:
 
@@ -290,7 +291,7 @@ class ReviewInvitation(Action):
   line: it runs in the organization of the code that starts it.
 - **It is not inherited,** unlike `policy`, `mutates` or `organization_argument`. A subclass of an action that names
   a parameter is held to the caller's organization until it sets `across_organizations` itself, and a `public` one
-  refuses to start.
+  refuses to start. Setting it on an abstract base class does nothing.
 - **It is refused where it would do nothing:** on a tenant model, whose records never load from another
   organization, and on a model that belongs to none.
 

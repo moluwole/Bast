@@ -179,7 +179,34 @@ async def test_a_refused_row_costs_and_leaves_what_an_unknown_id_does(
 
     refused = await told(named(key, town.foreign[key]))
     assert refused == await told(nothing(key))
-    assert refused[1].get(f"touch_{key}", 1) == 1  # one query for the record
+    assert refused[1][f"touch_{key}"] == 1  # one query for the record
+
+
+async def test_a_models_own_find_or_fail_still_decides_what_the_rule_lets_through(
+    town: Town, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An app's override hides more (an archived row, say). It is asked only about a row of the caller's organization, so
+    it can never tell another organization's row from an unknown id."""
+    m = app_module()
+    asked: list[int] = []
+    hidden = town.own["depot"].id
+
+    async def find_or_fail(cls: Any, id: int) -> Any:
+        asked.append(id)
+        if id == hidden:
+            raise NotFound("Archived")
+        return await cls.find(id)
+
+    monkeypatch.setattr(m.Depot, "find_or_fail", classmethod(find_or_fail))
+    async with context(actor=SYSTEM, org=None):
+        shown = m.Depot(title="shown", home_id=town.mine)
+        await shown.save()
+    archived = await town.ann.call("read_depot", {"target_id": hidden})
+    assert archived.failed_with("not_found") and archived.message == "Archived"
+    assert (await town.ann.call("read_depot", {"target_id": shown.id})).ok() == {"id": shown.id}
+    refused = await town.ann.call("read_depot", {"target_id": town.foreign["depot"].id})
+    same_refusal(refused, await town.ann.call("read_depot", {"target_id": UNKNOWN}))
+    assert asked == [hidden, shown.id]
 
 
 # --- the opt-out -------------------------------------------------------------------------------------
@@ -310,6 +337,23 @@ async def test_a_change_to_another_organizations_row_is_not_delivered(town: Town
         async with context(actor=SYSTEM, org=town.mine):
             publish_record(await m.Depot.find_or_fail(own.id), event="updated")
         assert (await socket.next_message())["data"]["id"] == own.id
+
+
+async def test_a_change_to_a_row_that_moved_to_another_organization_is_not_delivered(town: Town) -> None:
+    """The subscriber was let in while the row was their organization's: each delivery reads it again."""
+    from bast.realtime import publish_record
+
+    m = app_module()
+    own = town.own["depot"].id
+    async with town.ann.websocket() as socket:
+        assert (await socket.subscribe(f"depots.{own}"))["type"] == "subscribed"
+        async with context(actor=SYSTEM, org=None):
+            moved = await m.Depot.find_or_fail(own)
+            moved.home_id = town.theirs
+            await moved.save()
+        async with context(actor=SYSTEM, org=town.mine):
+            publish_record(await m.Depot.find_or_fail(own), event="updated")
+        await socket.no_message(wait=0.3)
 
 
 @pytest.mark.parametrize("key", ["depot", "permit"])

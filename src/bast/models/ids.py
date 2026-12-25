@@ -357,6 +357,8 @@ async def load_record(model: "type[Model]", value: Any, *, across: bool = False)
     organization and the actor's scopes; `NotFound` when there is none: an unknown id and another
     organization's are the same answer, from the same one query. A global model whose rows belong to an
     organization is held to the context's too (`_held`), unless `across` (`Action.across_organizations`)."""
+    from bast.models.base import Model
+
     public = public_id_of(model)
     query = model.where(**{public or "id": value})
     held = query if across else _held(query, model)
@@ -365,6 +367,10 @@ async def load_record(model: "type[Model]", value: Any, *, across: bool = False)
     record = await held._only()  # pyright: ignore[reportPrivateUsage]
     if record is None:
         raise NotFound(f"{model.__name__} not found")
+    if public is None and model.find_or_fail.__func__ is not Model.find_or_fail.__func__:
+        # An override may hide more. It is asked only once the row is known to be the organization's, so what it
+        # answers never tells another organization's row from an unknown id.
+        return await model.find_or_fail(value)
     return record
 
 

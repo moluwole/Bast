@@ -102,17 +102,10 @@ def test_anything_else_is_not_a_typed_page(tp: Any) -> None:
 
 
 @pytest.mark.parametrize(
-    "tp", [Page, OffsetPage, Page[int], Page[Customer], Page[dict[str, Any]]], ids=repr
+    "tp", [Page, OffsetPage, Page[int], Page[Customer], Page[dict[str, Any]], Page[Row | None], list[Page[Row]]], ids=repr
 )
 def test_a_page_that_is_not_typed_is_written_as_before(tp: Any) -> None:
     assert renderer_for(tp) is dumps
-
-
-@pytest.mark.parametrize("tp", [Page[Row | None], list[Page[Row]]], ids=repr)
-def test_a_page_of_a_result_class_in_another_form_is_written_by_its_type(tp: Any) -> None:
-    """GraphQL shows it as `JSON` (it is no `typed_page`), but a row's hidden field must not leave (17tnw2bwghf)."""
-    assert typed_page(tp) is None
-    assert isinstance(renderer_for(tp), JsonRenderer)
 
 
 # --- the body ---------------------------------------------------------------------------------------

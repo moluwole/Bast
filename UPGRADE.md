@@ -813,25 +813,28 @@ Testing helpers follow: `client.call(..., via="graphql")` selects a typed result
 
 ### A hidden key is hidden in more forms of result
 
-**Likelihood of impact: high if an action returns a Pydantic model, a dataclass or a `TypedDict` in one of the forms below; low for an app that caches action results; none otherwise.** Bast sent some keys marked `exclude=True` to clients, on every door. These results are now written by their declared type, which hides them:
+**Likelihood of impact: high if an action returns a `TypedDict` with a field marked `exclude=True` or `exclude_if`, or with a serializer, in one of the forms below; low for an app that caches action results; none otherwise.** Bast sent such a hidden key to clients, on every door. These results are now written by their declared type, which hides it:
 
-| Declared result | Example |
+| Declared result, where `Row` is a `TypedDict` with a hidden key | Example |
 |---|---|
-| A generic `TypedDict`, alone or in a list, a `dict`, a union, ... | `Row[int]`, `list[Row[int]]` |
-| A generic result class behind a `type` alias or in another generic class, and any result class behind a `NewType` | `type Card = Row[int]`, `Box[Row[int]]`, `NewType("Card", Row)` |
-| A `NamedTuple` with a field that holds a result class | `class Pair(NamedTuple): row: Row` |
-| A page of a generic class, of `Row \| None` or of lists, and a page inside another type | `Page[Row[int]]`, `list[Page[Row]]` |
+| A generic `TypedDict`, alone, in a container, a union or another generic class | `Row[int]`, `list[Row[int]]`, `Box[Row[int]]` |
+| One behind a `NewType`, or an alias made by `typing_extensions` | `NewType("Card", Row)` |
+| A field of a `NamedTuple` | `class Pair(NamedTuple): row: Row` |
+| A page of `Row \| None` or of lists, and a page inside another type | `Page[Row \| None]`, `list[Page[Row]]` |
 
-- **Some forms still send a hidden key.** Pydantic ignores the mark in them. Check your result classes against [the list](docs/limitations.md#hidden-fields).
+- **Some forms still send a hidden key,** such as `Row[int]` when `Row` has a field typed `Any`. Check your result classes against [the list](docs/limitations.md#hidden-fields).
 - **If a hidden key was sent, treat its value as seen.** Rotate a token or a password that such a result held.
-- **`exclude_if` and serializers now apply there too,** and a `SecretStr` is `**********`. It was an error before.
-- **Keys the class does not declare are no longer sent.** Declare every key a client reads.
-- **A value that does not match its declared type is `internal_error`, and a mutation saves nothing.** This includes a generic dataclass. Before, a `str` in `Row[int]` was sent and the write was kept. In a generic class, a missing key and a `None` the type does not allow are still sent as they are.
-- **The container must match too,** as it already must for a class that is not generic. A tuple returned as `list[Row[int]]`, a list returned as `tuple[Row[int], ...]` and a list returned as `Iterable[Row[int]]` are `internal_error`. Declare the type you return.
-- **Some values have another spelling.** In a generic dataclass, a `datetime` without a zone gains `Z`, and `Decimal("1E+3")` is `"1000"`.
-- **The GraphQL schema and the MCP tools do not change.**
 
-**The app may refuse to start** on one of these results if Pydantic cannot build it, such as `Row[SomePlainClass]`, `Collection[Row[int]]` or `defaultdict[str, Row[int]]`: "cannot be rendered as JSON". Declare a type Pydantic knows, such as `Sequence` or `dict`.
+In the results that change, and only there:
+
+- **`exclude_if` and serializers apply,** and a `SecretStr` is `**********`. It was an error before.
+- **Keys the class does not declare are no longer sent.** Declare every key a client reads.
+- **A value that does not match its declared type is `internal_error`, and a mutation saves nothing.** Before, a `str` in `Row[int]` was sent and the write was kept. A missing key and a `None` the type does not allow are still sent as they are.
+- **The container must match too.** A tuple returned as `list[Row[int]]`, a list returned as `tuple[Row[int], ...]` and a list returned as `Iterable[Row[int]]` are `internal_error`. Declare the type you return.
+- **A dataclass beside the hidden key has another spelling.** Its `datetime` without a zone gains `Z`, its `Decimal("1E+3")` is `"1000"`, and an `int` in its `float` field is `2`, not `2.0`.
+- **The app does not start if Pydantic cannot build the type,** such as `Row[SomePlainClass]`, `Collection[Row[int]]` or `defaultdict[str, Row[int]]`: "cannot be rendered as JSON". Declare a type Pydantic knows, such as `Sequence` or `dict`.
+
+The GraphQL schema and the MCP tools do not change.
 
 **Every cached action runs once more after you deploy,** on REST, MCP and the WebSocket. An answer cached by an older Bast may hold a hidden key, so none is read.
 

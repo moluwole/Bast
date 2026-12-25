@@ -284,7 +284,8 @@ A field of a result class is non-null unless its type says otherwise:
 - So is a field whose type allows `None` in any other way: `Any`, `object`, `int | str | None`, `Literal["a", None]`,
   a type alias of one, such as Pydantic's `JsonValue`, a `RootModel` of one, or an enum with a `None` value. It is `JSON`, not `JSON!`. A list item follows the same rule:
   `list[Any]` is `[JSON]!`. Arguments and input fields do not: there, only `X | None` is nullable.
-  A `None` the type does not allow is refused on every door, as a result that does not match its type.
+  A `None` the type does not allow is refused on every door, as a result that does not match its type. In a generic
+  class or a `NamedTuple`, it is sent as `null`.
 - A `TypedDict` key marked `NotRequired`, or any key of a `total=False` class, is nullable. A key the action
   leaves out is `null`. This holds under `from __future__ import annotations` too: Bast reads `NotRequired` and
   `Required` from the resolved annotations.

@@ -14,7 +14,7 @@ import re
 import sys
 import types
 import typing
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import dataclass, fields, is_dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -114,57 +114,119 @@ def _is_page(tp: Any) -> bool:
 
 
 def contains_object_output(tp: Any) -> bool:
-    """Whether a result declared `tp` is written by its declared type: an object output class sits in it anywhere, so a
-    field of it may be hidden, masked or typed. Plain or subscripted (`Row[int]`), in a union, in `Annotated`, in a type
-    alias or a `NewType`, in the arguments of a container or of a `Page`, or in a field of a `NamedTuple` (one with a
-    serializer of its own too).
-
-    A Bast model, a page of them and a `RootModel` are not looked into: each hides its own fields as it is dumped. A
-    typing form not known here counts as holding one: written raw, it could send a hidden key to clients."""
-    return _contains_object_output(tp, {})
+    """Whether a result declared `tp` is written by its declared type: the annotation mentions an object output class at its
+    root, in a union, in `Annotated`, in a PEP 695 type alias's value, or in the arguments of `list`, `tuple`, `dict` and
+    other generics; or a `TypedDict` that hides a key sits in it in any other form (`_hides_by_type_alone`). A `Page` and a
+    Bast model are not looked into: they render as they always have."""
+    return _contains_object_output(tp, set()) or _hides_by_type_alone(tp)
 
 
-def _contains_object_output(tp: Any, seen: dict[int, Any]) -> bool:  # noqa: C901, PLR0911  (one branch per kind of annotation)
-    if isinstance(tp, list):  # the parameters of a `Callable`
-        return any(_contains_object_output(arg, seen) for arg in cast("list[Any]", tp))
-    if tp is None or tp is Any or tp is object or tp is Ellipsis or tp in _HOLDS_NOTHING or isinstance(tp, _OPEN):
-        return False
+def _contains_object_output(tp: Any, aliases: set[int]) -> bool:
     if is_object_output(tp):
         return True
-    origin = typing.get_origin(tp)
-    if is_model_class(tp) or origin is Literal:
+    if is_model_class(tp) or _is_page(tp) or typing.get_origin(tp) is Literal:
         return False
+    if isinstance(tp, typing.TypeAliasType):
+        if id(tp) in aliases:  # a recursive alias: its value is being looked into already
+            return False
+        aliases.add(id(tp))
+        return _contains_object_output(tp.__value__, aliases)
+    if typing.get_origin(tp) is typing.Annotated:
+        return _contains_object_output(typing.get_args(tp)[0], aliases)
+    return any(_contains_object_output(arg, aliases) for arg in typing.get_args(tp))
+
+
+def _hides_by_type_alone(tp: Any) -> bool:
+    """Whether only its declared type can hide a key of a result declared `tp`. The value of a `TypedDict` is a plain dict,
+    which does not know its hidden keys; a dataclass or a model hides its own, however it is written.
+
+    False when something beside the hidden key would then show more: a loose type (`Any`), which Pydantic writes by
+    guessing, or a class one of whose children hides a field that it shows. Such a result is written as it always was."""
+    parts = list(_parts(tp, {}))
+    return any(map(_hides_a_key, parts)) and not any(_is_loose(part) or _child_hides_more(part) for part in parts)
+
+
+def _parts(tp: Any, seen: dict[int, Any]) -> Iterator[Any]:
+    """Each class and loose type in the annotation `tp`: through unions, containers, pages, type aliases, `NewType`s and the
+    fields of a `NamedTuple` or a `TypedDict`. A dataclass and a model are not looked into: they write their own fields."""
+    if isinstance(tp, typing.TypeVar):  # (not `seen`: one class's `T` may be open where another's is filled)
+        yield tp
+        return
+    if id(tp) in seen:  # a recursive type
+        return
+    seen[id(tp)] = tp  # (kept, not its id alone: resolved hints would go, and their ids be used again)
+    origin, args = typing.get_origin(tp), typing.get_args(tp)
+    named: Any = tp if origin is None else origin
+    if origin is Literal:
+        return
+    body: list[Any] = []  # what the class or alias itself says: `args` stand for the type variables in it
     if origin is Annotated:
-        return _contains_object_output(typing.get_args(tp)[0], seen)
-    if id(tp) in seen:  # a recursive type: it is being looked into already
-        return False
-    seen[id(tp)] = tp  # (kept, not its id alone: a named tuple's resolved hints would go, and their ids be used again)
-    args = typing.get_args(tp)
-    named = tp if origin is None else origin
-    if is_type_alias(named):  # `typing_extensions`' own class of alias too
+        args = (Any if any(map(_as_any, tp.__metadata__)) else args[0],)
+    elif origin is typing.Union or origin is types.UnionType:
+        if any(map(is_model_class, args)):  # Pydantic does not know a record: it guesses which of them a value is
+            yield Any
+    elif is_type_alias(named):  # `typing_extensions`' own class of alias too
         try:
-            value = named.__value__
+            body.append(named.__value__)
         except Exception:  # noqa: BLE001  (evaluated only now, it names something that does not exist)
-            value = None
-        return any(_contains_object_output(arg, seen) for arg in (value, *args))
-    if isinstance(tp, typing.NewType):
-        return _contains_object_output(tp.__supertype__, seen)
-    if is_named_tuple(named):
-        fields = named_tuple_hints(named)
-        if any(_own_serializer(hint) or _contains_object_output(hint, seen) for hint in fields.values()):
-            return True
-    elif not _is_page(tp) and is_object_output(origin):  # `Row[int]`: a generic result class, subscripted
+            yield Any
+    elif isinstance(tp, typing.NewType):
+        body.append(tp.__supertype__)
+    elif is_named_tuple(named):
+        body += named_tuple_hints(named).values()
+    elif is_object_output(named):
+        yield tp
+        if is_typeddict(named):
+            body += [item.annotation for item in object_fields(named) or []]
+    elif not args:
+        yield tp
+    for part in args:
+        yield from _parts(part, seen)
+    for part in body:
+        yield from (held for held in _parts(part, seen) if not (args and isinstance(held, typing.TypeVar)))
+
+
+def _as_any(metadata: Any) -> bool:
+    from pydantic import SerializeAsAny
+
+    return isinstance(metadata, cast(type, SerializeAsAny))
+
+
+def _is_loose(part: Any) -> bool:
+    """Whether Pydantic writes a value of `part` by guessing what it is: `Any`, `object`, a bare container or page, a name
+    in quotes or a type variable left open."""
+    if part is Any or part is object or isinstance(part, str | typing.ForwardRef | typing.TypeVar):
         return True
-    if args or origin is typing.Union or origin is types.UnionType:
-        return any(_contains_object_output(arg, seen) for arg in args)
-    return not isinstance(named, type) and not _is_page(tp)
+    if not isinstance(part, type) or is_object_output(part) or issubclass(part, str | bytes | bytearray | Enum):
+        return False
+    return issubclass(part, Collection) or _is_page(part)
 
 
-_HOLDS_NOTHING: Final = (typing.Never, typing.NoReturn, typing.LiteralString)
-"""Typing forms that are no class and hold none."""
+def _hides_a_key(part: Any) -> bool:
+    """Whether `part` is a `TypedDict` with a key that is hidden or has a serializer of its own, or whose keys cannot be read."""
+    cls = typing.get_origin(part) or part
+    if not is_typeddict(cls):
+        return False
+    fields = object_fields(cls)
+    return fields is None or any(map(_masked, fields)) or any(map(_own_serializer, typing.get_args(part)))
 
-_OPEN: Final = (str, typing.ForwardRef, typing.TypeVar, typing.TypeVarTuple, typing.ParamSpec)
-"""A name in quotes and a type variable left open: not looked into, so a hidden key behind one is sent."""
+
+def _child_hides_more(part: Any) -> bool:
+    """Whether a child of the dataclass or model `part` hides or rewrites a field that `part` shows."""
+    cls = typing.get_origin(part) or part
+    if not is_object_output(cls) or is_typeddict(cls):
+        return False
+    shown = {item.name for item in object_fields(cls) or [] if not _masked(item)}
+    children = cls.__subclasses__()
+    for child in children:
+        children += child.__subclasses__()  # (read by this same loop)
+        if serializes_itself(child) or any(item.name in shown and _masked(item) for item in object_fields(child) or []):
+            return True
+    return False
+
+
+def _masked(item: "ObjectField") -> bool:
+    return item.excluded or item.exclude_if is not None or _own_serializer(item.annotation)
 
 
 def is_type_alias(tp: Any) -> bool:

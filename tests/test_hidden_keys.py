@@ -3,7 +3,7 @@ class (17tnw2bwghf). The app is tests/apps/hidden_keys.py: every hidden value th
 
 import collections
 import json
-from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -27,11 +27,10 @@ from typing import (
 
 import pytest
 import typing_extensions
-from pydantic import BaseModel, JsonValue, PlainSerializer, PydanticUndefinedAnnotation, RootModel, TypeAdapter
+from pydantic import BaseModel, Field, JsonValue, PlainSerializer, PydanticUndefinedAnnotation, RootModel, SerializeAsAny
 
 from bast import OffsetPage, Page, Settings
 from bast._context import context, system
-from bast._lazy import is_model_class
 from bast.actions import registry
 from bast.hooks import get_hooks
 from bast.output_types import contains_object_output
@@ -151,6 +150,7 @@ def _holding_a_record() -> dict[str, Any]:
 
     class WithRecord(TypedDict, Generic[T]):
         value: T
+        token: Hidden
         customer: Customer
 
     class PairWithRecord(NamedTuple):
@@ -161,17 +161,17 @@ def _holding_a_record() -> dict[str, Any]:
         customer: Customer
 
     later = typing_extensions.TypeAliasType("later", WithRecord[int])
-    renamed: Any = NewType("renamed", WithRecord)  # pyright: ignore
+    renamed: Any = NewType("renamed", WithRecord[int])  # pyright: ignore
     now = datetime(2026, 1, 1, tzinfo=UTC)
     made: Any = {"id": 1, "name": "Ada", "email": "a@example.com", "organization_id": 1, "created_at": now, "updated_at": now}
-    row = {"value": 1, "customer": Customer(**made)}
+    row = {"value": 1, "token": "x", "customer": Customer(**made)}
     return {
         "generic": (WithRecord[int], row),
         "listed": (list[WithRecord[int]], [row]),
         "alias_later": (later, row),
         "new_type": (renamed, row),
         "named_tuple": (PairWithRecord, PairWithRecord(cast(Any, row))),
-        "record_pair": (RecordPair, RecordPair({"value": 1}, row["customer"])),
+        "record_pair": (RecordPair, RecordPair({"value": 1, "token": "x"}, row["customer"])),
         "paged": (Page[WithRecord[int]], Page([row], None)),
     }
 
@@ -229,13 +229,30 @@ async def test_a_mutation_answering_a_wrong_value_saves_nothing(client: TestClie
 # --- which types are written by their declared type -------------------------------------------------
 
 T = TypeVar("T")
+Hidden = Annotated[str, Field(exclude=True)]
 
 
 class Plain(TypedDict):
     value: int
+    token: Hidden
 
 
 class Row(TypedDict, Generic[T]):
+    value: T
+    token: Hidden
+
+
+class GuardedRow(TypedDict, Generic[T]):
+    value: T
+    maybe: Annotated[str, Field(exclude_if=bool)]
+
+
+class MaskedRow(TypedDict, Generic[T]):
+    value: T
+    name: Annotated[str, PlainSerializer(str.upper)]
+
+
+class BareRow(TypedDict, Generic[T]):
     value: T
 
 
@@ -262,10 +279,6 @@ class Numbers(NamedTuple):
     second: int
 
 
-class Upper(NamedTuple):
-    name: Annotated[str, PlainSerializer(str.upper)]
-
-
 class Rooted(RootModel[Plain]):
     pass
 
@@ -286,6 +299,7 @@ type ListOf[X] = list[X]
 type Tree = dict[str, Tree] | Row[int] | None
 type Endless = list[Endless]
 type Numeric = int | None
+type Lost = NeverDefinedAnywhere  # noqa: F821  # pyright: ignore
 LaterAlias = typing_extensions.TypeAliasType("LaterAlias", Row[int])
 LaterOf = typing_extensions.TypeAliasType("LaterOf", list[T], type_params=(T,))
 Renamed = NewType("Renamed", Plain)
@@ -293,54 +307,37 @@ RenamedList = NewType("RenamedList", list[Plain])
 Number = NewType("Number", int)
 
 TYPED: list[Any] = [
-    Plain, Row, Row[int], Row[Row[int]], Data, Data[int], Data[Row[int]], Shape[int], Shape[Row[int]],
-    Row[int] | None, Row[int] | str, Annotated[Row[int], "note"], Literal["a"] | Row[int],
-    list[Row[int]], dict[str, Row[int]], tuple[Row[int], int], tuple[Row[int], ...], set[Shape[int]],
+    Plain, Row, BareRow, Data, Shape[int], Shape[Row[int]], list[Plain], Plain | None, set[Shape[int]], list[BareRow | int],
+    Row[int], Row[Row[int]], BareRow[Row[int]], GuardedRow[int], MaskedRow[int], BareRow[Annotated[str, PlainSerializer(str.upper)]],
+    Data[Row[int]], Row[int] | None, Row[int] | str, Annotated[Row[int], "note"], Literal["a"] | Row[int], Row[int] | Data[int],
+    list[Row[int]], dict[str, Row[int]], tuple[Row[int], int], tuple[Row[int], ...],
     Sequence[Row[int]], Iterable[Row[int]], Mapping[str, Row[int]], collections.deque[Row[int]],
-    collections.OrderedDict[str, Row[int]], collections.defaultdict[str, list[Plain]], collections.abc.Set[Shape[int]],
+    collections.OrderedDict[str, Row[int]], collections.defaultdict[str, list[Plain]],
     Alias, AliasOf[int], ListOf[Plain], ListOf[Row[int]], LaterAlias, LaterOf[Plain], Tree, list[Tree],
-    Renamed, RenamedList, list[Renamed], Pair, list[Pair], Holding[Plain], Holding[Row[int]], Holding[int] | Plain,
+    Renamed, RenamedList, list[Renamed], Pair, list[Pair], Holding[Plain], Holding[Row[int]],
     Page[Plain], Page[Row[int]], Page[Plain | None], Page[list[Plain]], Page[Pair], OffsetPage[Row[int]],
     OffsetPage[Plain | None], list[Page[Plain]], dict[str, Page[Row[int]]], Page[Plain] | OffsetPage[Plain],
     list[dict[str, tuple[AliasOf[int], ...]]],
 ]  # fmt: skip
+"""What `main` wrote by its declared type before 17tnw2bwghf, and each form of a `TypedDict` that hides or masks a key."""
 UNTYPED: list[Any] = [
     Any, None, int, str, datetime, Decimal, dict, list, dict[str, Any], list[int], int | None, Literal["a", "b"],
     JsonValue, list[JsonValue], Numeric, Endless, Number, ListOf[int], LaterOf[int], tuple[int, str], Numbers, Holding,
     Holding[int], collections.namedtuple("Untyped", "a b"), Rooted, RootModel[Plain], list[Rooted],
     Customer, Customer | None, list[Customer], Page, OffsetPage, Page[int], Page[Customer], Page[dict[str, Any]],
     list[Page[Customer]], OffsetPage[Customer | None],
+    BareRow[int], list[BareRow[int]], BareRow[BareRow[int]], Page[BareRow[int] | None], Data[int], list[Data[int]],
+    NewType("Kept", Data[int]), Page[Data[int] | None], Unknowable,
+    tuple[Any, Row[int]], tuple[object, Row[int]], dict | Row[int], list[Any] | Row[int], tuple[T, Row[int]], tuple[Row[int], T], tuple[NewType("LostOne", Lost), Row[int]],
+    Customer | Row[int], tuple[SerializeAsAny[Data[int]], Row[int]],
 ]  # fmt: skip
-
-
-def _result_classes(schema: Any) -> Iterator[type]:
-    """The result classes in a Pydantic core schema, but not those a `RootModel` or a record holds: each of those is
-    dumped by itself."""
-    if isinstance(schema, Mapping):
-        node = cast(Mapping[str, Any], schema)
-        cls = node.get("cls")
-        if isinstance(cls, type) and (is_model_class(cls) or issubclass(cls, RootModel)):
-            return
-        if node.get("type") in ("typed-dict", "dataclass", "model") and cls not in (Page, OffsetPage):
-            yield cast(type, cls)
-        for key, value in node.items():
-            if key != "metadata":
-                yield from _result_classes(value)
-    elif isinstance(schema, list | tuple):
-        for item in cast(Sequence[Any], schema):
-            yield from _result_classes(item)
+"""What is written as it always was: nothing in it is hidden by its declared type alone, or something beside is loose."""
 
 
 @pytest.mark.parametrize(("tp", "typed"), [(tp, True) for tp in TYPED] + [(tp, False) for tp in UNTYPED], ids=str)
-def test_a_type_is_typed_exactly_when_pydantic_finds_a_result_class_in_it(tp: Any, typed: bool) -> None:
-    if tp is not Page and tp is not OffsetPage:  # (Pydantic has no schema for a bare one's `T`)
-        assert bool(list(_result_classes(TypeAdapter(tp).core_schema))) is typed
+def test_a_result_is_typed_only_when_its_type_alone_hides_a_key(tp: Any, typed: bool) -> None:
     assert contains_object_output(tp) is typed
     assert isinstance(renderer_for(tp), JsonRenderer) if typed else renderer_for(tp) is dumps
-
-
-def test_a_named_tuple_field_with_a_serializer_is_written_by_it() -> None:
-    assert renderer_for(Upper)(Upper("ada")) == b'["ADA"]'
 
 
 type NumbersInQuotes = list["Numeric"]
@@ -363,18 +360,9 @@ def test_a_form_that_holds_no_class_is_not_typed(tp: Any) -> None:
     assert renderer_for(tp) is dumps
 
 
-def test_a_form_bast_does_not_know_counts_as_typed() -> None:
-    class Unheard:
-        """A typing form of a later Python."""
-
-    assert contains_object_output(Unheard())
-
-
-def test_a_named_tuple_is_judged_by_the_annotations_that_can_be_read() -> None:
-    assert contains_object_output(Unknowable)
-    with pytest.raises(PydanticUndefinedAnnotation):  # so the app refuses to start on it, rather than send the row raw
-        renderer_for(Unknowable)
-    assert not contains_object_output(UnknowableNumbers)
+def test_a_name_that_names_nothing_leaves_a_named_tuple_as_it_was() -> None:
+    """Pydantic cannot build it: the app still starts, and a hidden key in it is still sent (docs/limitations.md)."""
+    assert renderer_for(Unknowable) is dumps
     assert renderer_for(UnknowableNumbers) is dumps
 
 
@@ -402,3 +390,14 @@ class CloakedHeldChild(CloakedHeld):
 
 def test_a_field_a_named_tuple_inherits_is_looked_into() -> None:
     assert contains_object_output(CloakedHeldChild)
+
+
+class UnreadableRow(TypedDict, Generic[T]):
+    value: T
+    other: "NeverDefinedAnywhere"  # noqa: F821  # pyright: ignore
+
+
+def test_a_row_whose_keys_cannot_be_read_is_refused() -> None:
+    """It may hide one: Bast does not guess that it does not."""
+    with pytest.raises(PydanticUndefinedAnnotation):
+        renderer_for(UnreadableRow[int])

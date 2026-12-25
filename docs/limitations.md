@@ -89,7 +89,7 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 ## Hidden fields
 
 **Some results still send a field marked `exclude=True` or `exclude_if`.** Pydantic ignores or loses the mark in these
-forms, and Bast does not warn you. A start-up check is planned
+forms, or Bast cannot apply it without showing something else, and Bast does not warn you. A start-up check is planned
 ([17tnw2bwgqz](https://app.clickup.com/t/17tnw2bwgqz)). In the table, `Hidden` is
 `Annotated[str, Field(exclude=True)]` and `CardRow` is a `TypedDict` with a hidden field.
 
@@ -102,13 +102,19 @@ forms, and Bast does not warn you. A start-up check is planned
 | `-> Hidden`, `-> list[Hidden]`, `RootModel[Hidden]` | A class with a hidden field |
 | A child of a filled generic dataclass, `TypedDict` or `NamedTuple`: `class CardBox(Box[CardRow])` | `Box[CardRow]` itself; or, in a dataclass or `TypedDict`, the field again in the child: `item: CardRow` (a dataclass child needs `@dataclass` too) |
 | A dataclass's child that marks a field again but has no decorator of its own, or no annotation on the field | The parent's own decorator on the child, and `token: Annotated[str, Field(exclude=True)]` |
-| A generic class returned bare, `-> Box`, or a generic alias returned bare | `Box[CardRow]` |
+| A generic class or alias used bare, as a return type or a field: `-> Box`, `box: Box`, `-> Page` | `Box[CardRow]`, `Page[CardRow]` |
+| A generic base action whose `handle` returns its own type variable (`-> T`) | `handle` again in the concrete action: `-> CardRow` |
+| A generic `TypedDict`, or a `TypedDict` in a `NamedTuple`, with a field typed `Any`, `object` or a bare `dict` | The field's types: `meta: dict[str, str \| int]`; or a Pydantic model or dataclass |
+| A hidden key beside `Any` in another form: `tuple[Any, Row[int]]`, `dict[str, Any] \| Row[int]` | No `Any` in the return type |
+| A hidden key beside a dataclass or model that has a child which hides or serializes more of its fields | The same mark on the parent's field |
+| A record in a union with a `TypedDict`: `Note \| CardRow`, `Row[int] \| Note` | A Pydantic model for the class |
+| A child class that hides a field, returned where its parent is declared: `-> Card`, returning `HiddenCard` | The child as the return type |
 | A type variable as the type of a computed field, in a generic Pydantic dataclass | The class itself: `def first(self) -> CardRow` |
 | `SerializeAsAny[CardRow]` | `CardRow` |
 | A class of your own based on a container: `class Cards(list[CardRow])` | `list[CardRow]` |
 | A `type` alias that names a class in quotes: `type Cards = list["CardRow"]` | The name without quotes |
 | A `NamedTuple` whose annotation names nothing when the app runs (a class imported under `TYPE_CHECKING`) | A normal import |
-| A union with a loose type: `JsonValue \| CardRow`, `Box[Any] \| Box[CardRow]` | The class alone |
+| A union with a loose type: `JsonValue \| CardRow`, `Any \| Card`, `Box[Any] \| Box[CardRow]` | The class alone |
 | `dict`, `Any`, and the payload of an event | A result class; leave the value out of an event |
 
 - **On GraphQL only, a standard dataclass that is a child of a Pydantic dataclass** sends a field that the child marks

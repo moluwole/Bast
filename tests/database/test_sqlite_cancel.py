@@ -4,7 +4,8 @@ A cancel closes the connection its statement ran on. SQLite keeps a closed conne
 while any cursor of it still has rows to give (`INSERT ... RETURNING`, an open SELECT), until Python frees that
 cursor. So every close ends the cursors and rolls back first (`bast.database.sqlite`).
 
-Each test uses a real file, and writes and commits from a connection of its own, with no wait. Garbage collection is
+Each test uses a real file, in the default journal mode and in WAL, and writes and commits from a connection of its
+own, with no wait. Garbage collection is
 off, so a lock is never freed by luck.
 """
 
@@ -12,6 +13,7 @@ import asyncio
 import gc
 import logging
 import sqlite3
+import sys
 import threading
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -54,9 +56,23 @@ def _no_garbage_collection() -> Iterator[None]:
         gc.enable()
 
 
+@pytest.fixture(params=["delete", "wal"])
+def journal(request: pytest.FixtureRequest) -> str:
+    """The journal mode: SQLite's default, and WAL, where readers and a writer do not block each other."""
+    return request.param
+
+
+def set_journal(file: str, journal: str) -> None:
+    """The file keeps the mode for every later connection."""
+    conn = sqlite3.connect(file)
+    assert conn.execute(f"PRAGMA journal_mode = {journal}").fetchone() == (journal,)
+    conn.close()
+
+
 @pytest.fixture
-def path(tmp_path: Path) -> str:
+def path(tmp_path: Path, journal: str) -> str:
     file = str(tmp_path / "cancel.db")
+    set_journal(file, journal)
     conn = sqlite3.connect(file)
     conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)")
     conn.executemany("INSERT INTO t (v) VALUES (?)", [(n,) for n in range(200)])
@@ -268,19 +284,47 @@ async def test_an_abandoned_connection_releases_the_lock_when_it_is_collected(pa
         assert cursor is not None
 
 
-@pytest.mark.parametrize("journal", ["delete", "wal"])
 @pytest.mark.parametrize("rows", ["INSERT INTO t (v) VALUES (1), (2) RETURNING id", "SELECT * FROM t"])
-async def test_a_connection_closed_with_rows_unread_lets_another_write(path: str, journal: str, rows: str) -> None:
+async def test_a_connection_closed_with_rows_unread_lets_another_write(path: str, rows: str) -> None:
     from bast.database.sqlite import CleanClose
 
     conn = sqlite3.connect(path, factory=CleanClose)
-    conn.execute(f"PRAGMA journal_mode = {journal}").fetchall()
     conn.execute("INSERT INTO t (v) VALUES (1)")
     cursors = [conn.execute(rows), conn.cursor().execute("SELECT * FROM t")]
     assert [len(cursor.fetchmany(1)) for cursor in cursors] == [1, 1]
     conn.close()
     assert can_write(path)
     assert len(cursors) == 2  # alive all along
+
+
+async def test_a_long_lived_connection_does_not_collect_the_cursors_it_has_finished_with(path: str) -> None:
+    async with engine_on(path) as engine, engine.connect() as conn:
+        raw: Any = (await conn.get_raw_connection()).driver_connection
+        most = 0
+        for _ in range(2000):
+            await insert(conn)
+            most = max(most, len(raw._connection._cursors))
+    assert most <= 3
+
+
+def test_cursors_freed_on_another_thread_while_the_connection_closes_do_not_stop_the_close(path: str) -> None:
+    from bast.database.sqlite import CleanClose
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        for _ in range(200):
+            conn = sqlite3.connect(path, factory=CleanClose, check_same_thread=False)
+            conn.execute("INSERT INTO t (v) VALUES (1)")
+            cursors = [conn.cursor() for _ in range(300)]
+            freeing = threading.Thread(target=cursors.clear)
+            freeing.start()
+            conn.close()
+            freeing.join()
+            assert not conn._cursors
+    finally:
+        sys.setswitchinterval(interval)
+    assert can_write(path)
 
 
 def test_every_way_to_run_a_statement_on_the_connection_works_as_sqlite3s(path: str) -> None:
@@ -319,6 +363,16 @@ async def test_the_thread_of_a_connection_never_keeps_the_process_alive(path: st
     async with engine_on(path) as engine, engine.connect() as conn:
         raw: Any = (await conn.get_raw_connection()).driver_connection
         assert raw._thread.daemon is True
+
+
+async def test_closing_a_connection_already_stopped_returns(path: str) -> None:
+    from bast.database.sqlite import connect_sqlite
+
+    conn = await connect_sqlite(path)
+    conn.stop()
+    await asyncio.wait_for(conn.close(), timeout=5)
+    assert conn.stop() is None
+    assert can_write(path)
 
 
 async def test_an_in_memory_database_works(path: str) -> None:
@@ -395,9 +449,10 @@ def _file_of(database: Database) -> str:
 
 
 async def test_a_save_cancelled_at_any_point_ends_as_a_cancellation_and_leaves_the_lock_free(
-    database: Database,
+    database: Database, journal: str
 ) -> None:
     file = _file_of(database)
+    set_journal(file, journal)
     org = await make_org("one")
 
     async def save() -> None:
@@ -422,6 +477,7 @@ async def test_a_save_cancelled_at_any_point_ends_as_a_cancellation_and_leaves_t
     assert seen["cancelled"], "no cancel landed"
 
 
+@pytest.mark.serial  # waits on a deadline
 async def test_a_deadline_that_passes_while_a_save_waits_for_the_lock_is_a_timeout(database: Database) -> None:
     file = _file_of(database)
     org = await make_org("one")
@@ -467,9 +523,10 @@ def hooked() -> Iterator[type[Any]]:
 
 
 async def test_a_save_in_a_savepoint_cancelled_at_any_point_ends_as_a_cancellation(
-    hooked: type[Any], database: Database
+    hooked: type[Any], database: Database, journal: str
 ) -> None:
     file = _file_of(database)
+    set_journal(file, journal)
     async with context(actor=SYSTEM, org=None):
         thing = hooked(name="a")
         await thing.save()
@@ -492,6 +549,7 @@ async def test_a_save_in_a_savepoint_cancelled_at_any_point_ends_as_a_cancellati
     assert seen["cancelled"], "no cancel landed"
 
 
+@pytest.mark.serial  # waits on a deadline
 @pytest.mark.parametrize("at", ["driver", "hook"])
 async def test_a_deadline_caught_inside_the_context_commits_only_when_the_connection_survived(
     hooked: type[Any], database: Database, at: str
@@ -555,7 +613,7 @@ async def test_a_failed_audit_write_never_replaces_a_cancellation(caplog: pytest
     wrote = asyncio.Event()
 
     async def save() -> None:
-        async with context(actor=SYSTEM, org=org):
+        async with context(actor=SYSTEM, org=org, label="nightly-import"):
             await Customer(name="Ada", email="ada@example.com").save()
             wrote.set()
             await asyncio.Event().wait()
@@ -567,7 +625,7 @@ async def test_a_failed_audit_write_never_replaces_a_cancellation(caplog: pytest
         with pytest.raises(asyncio.CancelledError):
             await task
     assert [r.getMessage() for r in caplog.records] == [
-        "Could not audit a cancelled context; CancelledError propagates"
+        f"Could not audit the cancelled context 'nightly-import' (organization {org}); CancelledError propagates"
     ]
 
 

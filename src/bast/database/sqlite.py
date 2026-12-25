@@ -30,33 +30,35 @@ import aiosqlite
 class CleanClose(sqlite3.Connection):
     """A sqlite3 connection that ends its open cursors and its transaction before it closes. All of it runs on the
     connection's own thread, after any statement still running there. Neither step takes a lock, so none waits for
-    another connection."""
+    another connection.
+
+    `_cursors` holds weak references, and each takes itself out when its cursor is freed, so it never grows past the
+    cursors alive. That can happen on any thread, even while `close()` runs, so `close()` walks a copy: adding,
+    discarding and copying are one step each."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        self._cursors: weakref.WeakSet[sqlite3.Cursor] = weakref.WeakSet()
+        self._cursors: set[weakref.ref[sqlite3.Cursor]] = set()
         super().__init__(*args, **kwargs)
 
     def cursor(self, *args: Any, **kwargs: Any) -> Any:
         cursor = super().cursor(*args, **kwargs)
-        self._cursors.add(cursor)
+        self._cursors.add(weakref.ref(cursor, self._cursors.discard))
         return cursor
 
-    # sqlite3's own make their cursor without calling `cursor()`. These are what its documentation says they do.
     def execute(self, *args: Any) -> Any:
+        """As sqlite3 documents it. sqlite3's own makes its cursor without calling `cursor()`; so do `executemany` and
+        `executescript`, whose cursors never have rows left to give."""
         return self.cursor().execute(*args)
-
-    def executemany(self, *args: Any) -> Any:
-        return self.cursor().executemany(*args)
-
-    def executescript(self, *args: Any) -> Any:
-        return self.cursor().executescript(*args)
 
     def close(self) -> None:
         try:
-            for cursor in list(self._cursors):
-                with suppress(sqlite3.Error):
-                    cursor.close()
-            with suppress(sqlite3.Error):  # closed already, or a rollback SQLite could not do
+            for reference in self._cursors.copy():
+                if (cursor := reference()) is not None:
+                    with suppress(sqlite3.Error):
+                        cursor.close()
+            # With no cursor open, SQLite's own close rolls back too. This says so, and covers a statement not tracked
+            # here. An error means it was closed already, or that SQLite could not roll back.
+            with suppress(sqlite3.Error):
                 self.rollback()
         finally:
             super().close()

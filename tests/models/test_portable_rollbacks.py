@@ -1114,3 +1114,51 @@ def test_dropping_a_column_on_a_shared_sequence_rolls_back_on_postgresql(
         assert "extra" in _columns(url, "users")
     finally:
         _on_database(url, _drop_everything)
+
+
+def _constraint_definitions(url: str, *names: str) -> dict[str, str]:
+    """PostgreSQL's own definition of each constraint of these names that the database has."""
+
+    def look(conn: Connection) -> dict[str, str]:
+        rows = conn.exec_driver_sql("SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint").all()
+        return {name: definition for name, definition in rows if name in names}
+
+    return _on_database(url, look)
+
+
+def test_a_dropped_unique_constraint_rolls_back_on_every_postgresql(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SQLAlchemy reads `postgresql_nulls_not_distinct=False` back from every plain unique constraint, which
+    PostgreSQL 12 to 14 cannot parse (`NULLS DISTINCT`, ticket 17tnw2buh7k). One that is NULLS NOT DISTINCT
+    (PostgreSQL 15 and later) stays so. Both on a dropped table and dropped alone."""
+    url = _test_url(tmp_path)
+    if _dialect_of(url) != "postgresql":
+        pytest.skip("NULLS [NOT] DISTINCT is PostgreSQL's")
+    _use(url, monkeypatch)
+    _write(project, config=FEATURES, models=WITHOUT_GADGETS, app=PLAIN_APP)
+    ok("migration:create", "-m", "initial")
+    ok("migration:run")
+    statements = [
+        "CREATE TABLE legacy_parts (id bigint PRIMARY KEY, a integer, b integer, CONSTRAINT uq_parts_plain UNIQUE (a))",
+        "ALTER TABLE users ADD CONSTRAINT uq_users_plain UNIQUE (id, email)",
+    ]
+    version = _on_database(url, lambda conn: conn.dialect.server_version_info)
+    assert version is not None
+    if version >= (15,):
+        statements += [
+            "ALTER TABLE legacy_parts ADD CONSTRAINT uq_parts_nulls UNIQUE NULLS NOT DISTINCT (b)",
+            "ALTER TABLE users ADD CONSTRAINT uq_users_nulls UNIQUE NULLS NOT DISTINCT (email, id)",
+        ]
+    for statement in statements:
+        _on_database(url, lambda conn, statement=statement: conn.exec_driver_sql(statement))
+    names = ("uq_parts_plain", "uq_users_plain", "uq_parts_nulls", "uq_users_nulls")
+    before = _constraint_definitions(url, *names)
+    assert len(before) == len(statements)
+
+    ok("migration:create", "-m", "drop the constraints", "--allow-drop-tables")
+    assert "postgresql_nulls_not_distinct=False" not in _revisions(project)[-1].read_text()
+    ok("migration:run")
+    assert _constraint_definitions(url, *names) == {}
+    ok("migration:rollback")
+    assert _constraint_definitions(url, *names) == before

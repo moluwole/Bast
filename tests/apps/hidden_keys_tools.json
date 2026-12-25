@@ -31,7 +31,7 @@
    "value",
    "extra"
   ],
-  "title": "RowChild",
+  "title": "CloakedRowChild",
   "type": "object"
  },
  "cached_generic_in_generic": null,
@@ -46,7 +46,7 @@
   "required": [
    "value"
   ],
-  "title": "Row",
+  "title": "CloakedRow",
   "type": "object"
  },
  "cached_keyed": null,
@@ -72,7 +72,7 @@
   "required": [
    "value"
   ],
-  "title": "Plain",
+  "title": "CloakedPlain",
   "type": "object"
  },
  "cached_sequence": null,
@@ -86,7 +86,7 @@
   "required": [
    "value"
   ],
-  "title": "Shape[int]",
+  "title": "CloakedShape[int]",
   "type": "object"
  },
  "cached_union": null,
@@ -106,7 +106,7 @@
    "value",
    "extra"
   ],
-  "title": "RowChild",
+  "title": "CloakedRowChild",
   "type": "object"
  },
  "generic_in_generic": null,
@@ -121,13 +121,13 @@
   "required": [
    "value"
   ],
-  "title": "Row",
+  "title": "CloakedRow",
   "type": "object"
  },
  "guarded_data": null,
  "guarded_keys": null,
  "guarded_pair": null,
- "keep_vault": null,
+ "keep_cloaked_vault": null,
  "keyed": null,
  "listed": null,
  "listed_pages": null,
@@ -163,10 +163,10 @@
   "required": [
    "value"
   ],
-  "title": "Plain",
+  "title": "CloakedPlain",
   "type": "object"
  },
- "save_wrong": null,
+ "save_wrong_row": null,
  "sequence": null,
  "shape": {
   "properties": {
@@ -178,7 +178,7 @@
   "required": [
    "value"
   ],
-  "title": "Shape[int]",
+  "title": "CloakedShape[int]",
   "type": "object"
  },
  "union": null

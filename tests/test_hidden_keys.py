@@ -126,7 +126,7 @@ async def test_exclude_if_a_serializer_and_a_secret_apply(client: TestClient, na
 
 
 async def test_a_template_shows_a_record_in_a_generic_row_by_its_visible_fields(client: TestClient) -> None:
-    item = (await _template("keep_vault"))["item"]
+    item = (await _template("keep_cloaked_vault"))["item"]
     assert item["title"] == "seen"
     assert "LEAK" not in repr(item) and "code" not in item
 
@@ -172,7 +172,7 @@ def test_a_template_takes_a_record_in_any_form(form: str) -> None:
 
 @EVERY_DOOR
 async def test_and_so_does_every_door(client: TestClient, via: Via) -> None:
-    item = (await client.call("keep_vault", {}, via=via)).ok()["item"]
+    item = (await client.call("keep_cloaked_vault", {}, via=via)).ok()["item"]
     assert item["title"] == "seen" and "code" not in item
 
 
@@ -200,15 +200,15 @@ async def test_a_none_the_type_allows_is_still_answered(client: TestClient, name
 
 @EVERY_DOOR
 async def test_a_mutation_answering_a_wrong_value_saves_nothing(client: TestClient, via: Via) -> None:
-    from tests.apps.hidden_keys import Vault
+    from tests.apps.hidden_keys import CloakedVault
 
     if via == "internal":  # a call from code gets the error itself
         with pytest.raises(ResultMismatch):
-            await client.call("save_wrong", {}, via=via)
+            await client.call("save_wrong_row", {}, via=via)
     else:
-        assert (await client.call("save_wrong", {}, via=via)).error == "internal_error"
+        assert (await client.call("save_wrong_row", {}, via=via)).error == "internal_error"
     async with context(actor=SYSTEM, org=None):
-        assert await Vault.query().count() == 0
+        assert await CloakedVault.query().count() == 0
 
 
 # --- which types are written by their declared type -------------------------------------------------

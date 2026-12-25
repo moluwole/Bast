@@ -10,16 +10,16 @@ from pydantic import JsonValue, create_model
 
 from bast import Action, Context, Model
 
-type MaybeOf[V] = V | None
-type AliasOf[V] = V
-type Tree = dict[str, Tree] | None
+type NullableOf[V] = V | None
+type SameOf[V] = V
+type NullableTree = dict[str, NullableTree] | None
 
 
-class Plain(TypedDict):
+class NullablePlain(TypedDict):
     value: int
 
 
-MaybeRow = typing_extensions.TypeAliasType("MaybeRow", Plain | None)
+NullableRow = typing_extensions.TypeAliasType("NullableRow", NullablePlain | None)
 
 
 class NoneNote(Model):
@@ -33,19 +33,19 @@ class NoneNote(Model):
 
 ALLOWED: dict[str, tuple[Any, Any]] = {
     "json": (JsonValue, None),
-    "maybe": (MaybeOf[int], None),
+    "maybe": (NullableOf[int], None),
     "literal": (int | Literal["a", None], None),
     "string_literal": (str | Literal[1, None], None),
     "json_items": (list[JsonValue], [None]),
-    "maybe_items": (list[MaybeOf[int]], [None]),
-    "tree": (Tree, {"a": None}),
+    "maybe_items": (list[NullableOf[int]], [None]),
+    "tree": (NullableTree, {"a": None}),
 }
 """Field types with a `None` each allows: the cases of 17tnw2bwgha."""
 
 REFUSED: dict[str, tuple[Any, Any]] = {
     "union": (int | str, None),
-    "alias": (AliasOf[int], None),
-    "alias_items": (list[AliasOf[int]], [None]),
+    "alias": (SameOf[int], None),
+    "alias_items": (list[SameOf[int]], [None]),
 }
 """Field types with a `None` none of them allows."""
 
@@ -76,11 +76,11 @@ for _name, (_tp, _value) in (ALLOWED | REFUSED).items():
         _action(f"save_{_name}_{_kind}", _cls, _held, saves=True)
 
 WHOLE: dict[str, tuple[Any, Any]] = {
-    "whole_maybe": (MaybeOf[Plain], None),
-    "whole_alias": (MaybeRow, None),
-    "whole_literal": (Plain | Literal["a", None], None),
-    "whole_json": (Plain | JsonValue, None),
-    "whole_union": (Plain | MaybeOf[int], None),
+    "whole_maybe": (NullableOf[NullablePlain], None),
+    "whole_alias": (NullableRow, None),
+    "whole_literal": (NullablePlain | Literal["a", None], None),
+    "whole_json": (NullablePlain | JsonValue, None),
+    "whole_union": (NullablePlain | NullableOf[int], None),
 }
 """Whole return types that hold a result class and allow `None`."""
 for _name, (_tp, _value) in WHOLE.items():

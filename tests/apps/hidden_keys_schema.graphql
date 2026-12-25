@@ -1,3 +1,16 @@
+type CloakedPlain {
+  value: Int!
+}
+
+type CloakedRow {
+  value: JSON
+}
+
+type CloakedRowChild {
+  value: JSON
+  extra: Int!
+}
+
 """
 The `JSON` scalar type represents JSON values as specified by [ECMA-404](https://ecma-international.org/wp-content/uploads/ECMA-404_2nd_edition_december_2017.pdf).
 """
@@ -5,25 +18,21 @@ scalar JSON @specifiedBy(url: "https://ecma-international.org/wp-content/uploads
 
 type Mutation {
   """A record in a generic row."""
-  keepVault: JSON
+  keepCloakedVault: JSON
 
   """Saves a record, then answers a value that is not what it declares."""
-  saveWrong: JSON
-}
-
-type Plain {
-  value: Int!
+  saveWrongRow: JSON
 }
 
 type Query {
   """plain."""
-  plain: Plain
+  plain: CloakedPlain
 
   """generic."""
   generic: JSON
 
   """generic_open."""
-  genericOpen: Row
+  genericOpen: CloakedRow
 
   """generic_new."""
   genericNew: JSON
@@ -32,7 +41,7 @@ type Query {
   genericLater: JSON
 
   """generic_child."""
-  genericChild: RowChild
+  genericChild: CloakedRowChild
 
   """generic_in_generic."""
   genericInGeneric: JSON
@@ -65,7 +74,7 @@ type Query {
   alias: JSON
 
   """alias_plain."""
-  aliasPlain: Plain
+  aliasPlain: CloakedPlain
 
   """alias_generic."""
   aliasGeneric: JSON
@@ -158,13 +167,13 @@ type Query {
   guardedPair: JSON
 
   """cached_plain."""
-  cachedPlain: Plain
+  cachedPlain: CloakedPlain
 
   """cached_generic."""
   cachedGeneric: JSON
 
   """cached_generic_open."""
-  cachedGenericOpen: Row
+  cachedGenericOpen: CloakedRow
 
   """cached_generic_new."""
   cachedGenericNew: JSON
@@ -173,7 +182,7 @@ type Query {
   cachedGenericLater: JSON
 
   """cached_generic_child."""
-  cachedGenericChild: RowChild
+  cachedGenericChild: CloakedRowChild
 
   """cached_generic_in_generic."""
   cachedGenericInGeneric: JSON
@@ -206,7 +215,7 @@ type Query {
   cachedAlias: JSON
 
   """cached_alias_plain."""
-  cachedAliasPlain: Plain
+  cachedAliasPlain: CloakedPlain
 
   """cached_alias_generic."""
   cachedAliasGeneric: JSON
@@ -252,13 +261,4 @@ type Query {
 
   """cached_listed_pages."""
   cachedListedPages: [JSON!]
-}
-
-type Row {
-  value: JSON
-}
-
-type RowChild {
-  value: JSON
-  extra: Int!
 }

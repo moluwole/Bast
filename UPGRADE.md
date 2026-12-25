@@ -827,10 +827,11 @@ Testing helpers follow: `client.call(..., via="graphql")` selects a typed result
 - **`exclude_if` and serializers now apply there too,** and a `SecretStr` is `**********`. It was an error before.
 - **Keys the class does not declare are no longer sent.** Declare every key a client reads.
 - **A value that does not match its declared type is `internal_error`, and a mutation saves nothing.** This includes a generic dataclass. Before, a `str` in `Row[int]` was sent and the write was kept. In a generic class, a missing key and a `None` the type does not allow are still sent as they are.
+- **The container must match too,** as it already must for a class that is not generic. A tuple returned as `list[Row[int]]`, a list returned as `tuple[Row[int], ...]` and a list returned as `Iterable[Row[int]]` are `internal_error`. Declare the type you return.
 - **Some values have another spelling.** In a generic dataclass, a `datetime` without a zone gains `Z`, and `Decimal("1E+3")` is `"1000"`.
 - **The GraphQL schema and the MCP tools do not change.**
 
-**The app may refuse to start** on one of these results if Pydantic cannot build it, such as `Row[SomePlainClass]`: "cannot be rendered as JSON". Declare a type Pydantic knows.
+**The app may refuse to start** on one of these results if Pydantic cannot build it, such as `Row[SomePlainClass]`, `Collection[Row[int]]` or `defaultdict[str, Row[int]]`: "cannot be rendered as JSON". Declare a type Pydantic knows, such as `Sequence` or `dict`.
 
 **Every cached action runs once more after you deploy,** on REST, MCP and the WebSocket. An answer cached by an older Bast may hold a hidden key, so none is read.
 

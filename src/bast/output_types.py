@@ -239,6 +239,66 @@ def object_fields(cls: Any) -> list[ObjectField] | None:
     ]
 
 
+# --- a page of a result class -----------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class TypedPage:
+    """A whole return type that is a page of a result class: `page` (`Page` or `OffsetPage`), `item` (the class of
+    its rows) and whether it is declared `| None`."""
+
+    page: type
+    item: type
+    nullable: bool
+
+
+def typed_page(tp: Any) -> TypedPage | None:
+    """The page of a result class that the whole return type `tp` is (`Page[Row]`, `OffsetPage[Row]`, or one of them
+    `| None`), through `Annotated` and plain type aliases of the page and of the row; None for anything else: a page
+    of a Bast model, of a value, of `Row | None` or of a union, a page inside a list or another class (ask of the
+    whole type only), a subclass of a page, and a page or row with a serializer of its own (`reshapes`).
+
+    Every door asks this one question, so they show the same pages as typed."""
+    found = _named_type(tp)
+    nullable = False
+    if typing.get_origin(found) in (typing.Union, types.UnionType):
+        rest = [arg for arg in typing.get_args(found) if arg is not type(None)]
+        if len(rest) != 1:
+            return None
+        nullable = True
+        found = _named_type(rest[0])
+    args = typing.get_args(found)
+    if not _is_page(found) or len(args) != 1:
+        return None
+    item = _named_type(args[0])
+    return TypedPage(cast(type, typing.get_origin(found)), item, nullable) if is_object_output(item) else None
+
+
+def _named_type(tp: Any) -> Any:
+    """What `tp` names, through `Annotated` and plain type aliases; None when a serializer of its own reshapes it, or
+    for an alias that is only itself."""
+    seen: set[int] = set()
+    while True:
+        if typing.get_origin(tp) is Annotated:
+            if any(reshapes(item) for item in tp.__metadata__):
+                return None
+            tp = typing.get_args(tp)[0]
+        elif isinstance(tp, typing.TypeAliasType):
+            if id(tp) in seen:
+                return None
+            seen.add(id(tp))
+            tp = tp.__value__
+        else:
+            return tp
+
+
+def page_fields(found: TypedPage) -> list[ObjectField]:
+    """The fields of a typed page, as `object_fields` gives a class's: `items` a list of its row class."""
+    hints = typing.get_type_hints(found.page)
+    hints["items"] = list[found.item]
+    return [ObjectField(item.name, hints[item.name], False, None) for item in fields(found.page)]
+
+
 def object_field_types(cls: Any) -> list[Any] | None:
     """The annotations of an object class's fields (`object_fields`). None for a dataclass or TypedDict whose
     annotations cannot be resolved: a caller that must be sure what it holds (the cache) then assumes the
@@ -407,7 +467,7 @@ def shape_check(output_type: Any) -> "ShapeCheck | None":
     a value Pydantic dumped without a warning: a value holding itself is refused by that dump, never reached
     here."""
     compiler = _Compiler()
-    root = compiler.compile(output_type)
+    root = compiler.root(output_type)
     if root is None:
         return None
     plans = compiler.plans
@@ -452,6 +512,15 @@ class _Compiler:
         self.plans: dict[type, _Plan] = {}
         self.aliases: set[int] = set()
         """The PEP 695 type aliases whose value is being compiled: one met again inside its own value ends there."""
+
+    def root(self, output_type: Any) -> _Node | None:
+        """The node of a whole return type. Only here is a page of a result class looked into (`typed_page`): one
+        inside another type is "not `None`", as Pydantic's dump leaves it."""
+        found = typed_page(output_type)
+        if found is None:
+            return self.compile(output_type)
+        page = self.object(found.page, page_fields(found))
+        return _OrNone(page) if found.nullable else page
 
     def compile(self, tp: Any) -> _Node | None:  # noqa: C901  (one branch per kind of annotation)
         while typing.get_origin(tp) is Annotated:
@@ -502,14 +571,15 @@ class _Compiler:
             return _NotNone(type_label(tp)) if value is None else _Values(type_label(tp), value)
         return _NotNone(type_label(tp))
 
-    def object(self, cls: type) -> _Object:
+    def object(self, cls: type, held: list[ObjectField] | None = None) -> _Object:
+        """The node of `cls`, its plan compiled from its fields (`held`, for a page: its class does not say its rows)."""
         if cls in self.plans:
             return _Object(cls)
         mapping = is_typeddict(cls)
         plan = _Plan(cls, type_label(cls), mapping)
         self.plans[cls] = plan
         required: set[str] = set()
-        for field in object_fields(cls) or ():
+        for field in held or object_fields(cls) or ():
             if field.excluded:
                 continue
             inner = self.compile(field.annotation)
@@ -885,10 +955,25 @@ def locate_mismatch(output_type: Any, value: Any) -> Any:
     whose value Pydantic refuses, found by walking the declared type, named by types and declared names only
     (Pydantic's own message quotes the value). It is the slow path: run only once a dump failed."""
     try:
-        _locate(output_type, value, set())
+        found = typed_page(output_type)
+        if found is None:
+            _locate(output_type, value, set())
+        elif value is not None or not found.nullable:
+            _locate_in_page(found, value)
     except _Refused as refused:
         return mismatch(output_type, refused.expected, refused.got, refused.path)
     return mismatch(output_type, type_label(output_type), type(value).__qualname__)
+
+
+def _locate_in_page(found: TypedPage, value: Any) -> None:
+    if not isinstance(value, found.page):
+        raise _Refused(type_label(found.page), type(value).__qualname__)
+    for field in page_fields(found):
+        try:
+            _locate(field.annotation, getattr(value, field.name), set())
+        except _Refused as refused:
+            refused.path.append(field.name)
+            raise
 
 
 def _locate(tp: Any, value: Any, seen: set[int]) -> None:  # noqa: C901  (one branch per kind of annotation)

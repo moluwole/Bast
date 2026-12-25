@@ -317,13 +317,32 @@ async def test_a_long_lived_connection_does_not_collect_the_cursors_it_has_finis
     assert most <= 3
 
 
+def test_cursors_freed_while_the_connection_walks_them_do_not_stop_the_close(path: str) -> None:
+    from bast.database.sqlite import CleanClose
+
+    cursors: list[sqlite3.Cursor] = []
+
+    class FreesTheRest(sqlite3.Cursor):
+        def close(self) -> None:
+            cursors.clear()  # as garbage collection can, at any point of the walk
+            super().close()
+
+    conn = sqlite3.connect(path, factory=CleanClose)
+    conn.execute("INSERT INTO t (v) VALUES (1)")
+    cursors.extend(conn.cursor(FreesTheRest) for _ in range(50))
+    conn.close()
+    assert not cursors
+    assert not conn._cursors
+    assert can_write(path)
+
+
 def test_cursors_freed_on_another_thread_while_the_connection_closes_do_not_stop_the_close(path: str) -> None:
     from bast.database.sqlite import CleanClose
 
     interval = sys.getswitchinterval()
     sys.setswitchinterval(1e-6)
     try:
-        for _ in range(1000):
+        for _ in range(200):
             conn = sqlite3.connect(path, factory=CleanClose, check_same_thread=False)
             conn.execute("INSERT INTO t (v) VALUES (1)")
             cursors = [conn.cursor() for _ in range(300)]

@@ -355,7 +355,7 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   deleting the target does to the rows that point at it: null their reference and keep them, delete them (and on
   down), or refuse. Without it nothing changes. `set_null` on a relation that is not optional is a
   `ConfigurationError` at start-up. PostgreSQL, MySQL and MariaDB run the action through the foreign key's
-  `ON DELETE` clause; on SQLite (whose foreign keys Bast does not enforce) and SQL Server (whose key stays
+  `ON DELETE` clause; on SQLite (whose foreign keys Bast leaves off) and SQL Server (whose key stays
   `NO ACTION`) Bast runs it in the delete's flush, so the result is the same through every door. On SQL Server no
   foreign key keeps an `ON DELETE` clause, the app's own included: a cascade you write by hand is `NO ACTION`
   there, and every revision replays on a fresh database whatever the models declare today. `migration:create`
@@ -678,6 +678,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **SQLite refuses deleting a record other rows still point at, as the other databases do** (17tnw2buwg0). Bast leaves
+  SQLite's foreign keys off, so such a delete went through and left those rows pointing at nothing. `delete()`,
+  `force_delete()`, the generated deletes and removing a member now answer "This X is still referenced by other
+  records" when a row points at the record with `on_delete="restrict"`, with no `on_delete`, or as a tenant row of the
+  organization, seen by the caller or not. Bast checks at the end of the delete's flush, one query per foreign key that
+  points at the model; no other database runs one. Rows already left behind are not repaired: the upgrade guide says how
+  to find them. Raw SQL deletes, inserts and updates are still not checked on SQLite.
 - **A result that may be `None` is nullable on GraphQL** (17tnw2bwg0v). A field or list item typed `Any`, `object`, a union
   of several types with `None`, a `Literal` with `None`, or an alias of one (`JsonValue`) was `JSON!`, and a `None` in it
   was `internal_error`. It is now `JSON`. Arguments and input fields are unchanged. Clients with generated types must

@@ -4,20 +4,26 @@ The belongs-to's foreign key carries the clause (`registry.configure`, with `SQL
 database cannot hold it, the DDL leaves it out. SQL Server refuses two SET NULL or CASCADE keys from one table
 to the same table, and any self-reference with one (error 1785), and has no RESTRICT: there no foreign key gets
 an ON DELETE, the app's own included. Oracle has no RESTRICT: it is left out of every key.
-On those, and on SQLite (whose foreign keys Bast does not enforce), Bast runs the action itself when a model is
+On those, and on SQLite (whose foreign keys Bast leaves off), Bast runs the action itself when a model is
 deleted (`EMULATED_ON_DELETE`), from `ModelInfo.referrers`: every belongs-to with an action that targets it.
 
-Three steps, all in the flush:
+Four steps, all in the flush:
 
 - `run_delete_actions`, at the end of `persistence._before_flush` (once every check passed), records the plan:
-  the deleted rows of the models that have referrers. It changes nothing.
+  the deleted rows of the models that have referrers (on SQLite, blockers too). It changes nothing.
 - On `EMULATED_ON_DELETE` dialects `emulate_delete_actions`, each Bast model's `before_delete`, runs the action just before the model's DELETE,
   with plain table statements on the flush's own connection (no ORM, no scoped query, so no flush recursion
   and no organization filter, as the database's own action): set_null nulls the column, cascade deletes the
   children after acting on their own referrers, restrict does nothing (SQL Server's NO ACTION refuses the
-  parent's DELETE; SQLite enforces nothing). Ids go in chunks within the dialect's bind-parameter budget. A
+  parent's DELETE; for SQLite, the next step). Ids go in chunks within the dialect's bind-parameter budget. A
   refused statement is a refused statement of the flush itself: the flush rolls the transaction back and the
   session must be rolled back before reuse.
+- On `UNENFORCED_FOREIGN_KEYS` dialects (SQLite) `refuse_referenced_deletes` (`after_flush`) refuses the flush when a
+  row still points at a deleted one through a foreign key with no ON DELETE or RESTRICT (`ModelInfo.blockers`:
+  belongs-tos and `organization_id`). At the end, not before each DELETE: what the same flush deleted or moved is no
+  longer in the way, so nothing has to be left out of the query. The rows an emulated cascade deletes are checked
+  right after their DELETE instead, as SQL Server does, so the two give the same answer when one cascaded row points
+  at another.
 - `fix_up_after_flush` (`after_flush_postexec`), once the flush succeeded, fixes up the instances in the
   session, new ones included: a set_null child whose reference is a deleted row reads None (as committed state,
   no I/O), and a cascaded child leaves the session. It reaches what the emulation deleted, and recursively what
@@ -30,7 +36,6 @@ database's own action.
 """
 
 import copy
-import sqlite3
 from collections.abc import AsyncGenerator, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -119,6 +124,8 @@ class _Plan:
 
     chunk: int
     visited: set[tuple[str, Any]]
+    roots: "dict[type[Model], list[Any]]"  # the rows the flush itself deletes
+    checked: bool  # the foreign keys refuse nothing, so Bast does (`UNENFORCED_FOREIGN_KEYS`)
     deleted: "dict[type[Model], set[Any]]"  # every row deleted: the flush's own, then the emulated cascade's
     pending: "dict[type[Model], list[Any]]" = field(default_factory=dict["type[Model]", list[Any]])
 
@@ -153,6 +160,8 @@ def run_delete_actions(session: Session) -> None:
     session.info[_PLAN_KEY] = _Plan(
         chunk=_chunk_size(dialect),
         visited=visited,
+        roots=dict(roots),
+        checked=checked,
         deleted={model: set(ids) for model, ids in roots.items()},
         pending=roots if dialect in EMULATED_ON_DELETE else {},
     )
@@ -204,6 +213,8 @@ def _emulate(plan: _Plan, connection: Connection, model: "type[Model]", ids: lis
         _emulate(plan, connection, child, fresh)
         for chunk in _chunks(fresh, plan.chunk):
             connection.execute(delete(table).where(table.c.id.in_(chunk)))
+        if plan.checked:  # here, where SQL Server's NO ACTION checks: a row the cascade has yet to reach refuses it
+            _refuse_if_referenced(connection, child, fresh, plan.chunk)
 
 
 @asynccontextmanager
@@ -222,11 +233,13 @@ async def delete_actions(session: "AsyncSession", model: "type[Model]", ids: lis
     plan = _Plan(
         chunk=_chunk_size(dialect),
         visited={(model.__table__.name, ident) for ident in ids},
+        roots={model: ids},
+        checked=dialect in UNENFORCED_FOREIGN_KEYS,
         deleted={model: set(ids)},
     )
     await session.run_sync(lambda sync: _emulate(plan, sync.connection(), model, ids))
     yield
-    if dialect in UNENFORCED_FOREIGN_KEYS:
+    if plan.checked:
         await session.run_sync(lambda sync: _refuse_referenced(plan, sync.connection()))
 
 
@@ -243,17 +256,16 @@ def _chunks(ids: list[Any], size: int) -> Iterator[list[Any]]:
 
 def refuse_referenced_deletes(session: Session, flush_context: UOWTransaction) -> None:
     """At the end of a flush on `UNENFORCED_FOREIGN_KEYS`, still inside its transaction: refuse it when a row points
-    at one it deleted. Every row the same flush deleted or moved is already gone or moved, so none of those counts.
+    at a record it deleted (a row an emulated cascade deleted was checked then, `_emulate`). Every row the same flush deleted or moved is already gone or moved, so none of those counts.
     The first `after_flush` listener, so a refused flush records nothing (no event, change-log entry or cache tag)."""
     plan: _Plan | None = session.info.get(_PLAN_KEY)
-    if plan is None or session.connection().dialect.name not in UNENFORCED_FOREIGN_KEYS:
-        return
-    _refuse_referenced(plan, session.connection())
+    if plan is not None and plan.checked:
+        _refuse_referenced(plan, session.connection())
 
 
 def _refuse_referenced(plan: _Plan, connection: Connection) -> None:
-    for model, ids in plan.deleted.items():
-        _refuse_if_referenced(connection, model, list(ids), plan.chunk)
+    for model, ids in plan.roots.items():
+        _refuse_if_referenced(connection, model, ids, plan.chunk)
 
 
 def _refuse_if_referenced(connection: Connection, model: "type[Model]", ids: list[Any], chunk: int) -> None:
@@ -268,6 +280,8 @@ def _refuse_if_referenced(connection: Connection, model: "type[Model]", ids: lis
         for some in _chunks(ids, chunk):
             query = select(literal(1)).select_from(table).where(table.c[blocker.column].in_(some)).limit(1)
             if connection.execute(query).first() is not None:
+                import sqlite3  # here: only an app on SQLite needs it
+
                 refusal = sqlite3.IntegrityError("FOREIGN KEY constraint failed")
                 refusal.sqlite_errorcode = sqlite3.SQLITE_CONSTRAINT_FOREIGNKEY
                 refusal.sqlite_errorname = "SQLITE_CONSTRAINT_FOREIGNKEY"

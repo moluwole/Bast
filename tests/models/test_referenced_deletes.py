@@ -74,6 +74,22 @@ class Shapes:
             class Meta:
                 global_model = True
 
+        class RdAtlas(Model):  # cascades from the shelf too, and points at a bin: deleted before the bins, by name
+            name: str
+            shelf: RdShelf | None = field(on_delete="cascade")
+            bin: RdBin | None
+
+            class Meta:
+                global_model = True
+
+        class RdClip(Model):  # the same, deleted after the bins
+            name: str
+            shelf: RdShelf | None = field(on_delete="cascade")
+            bin: RdBin | None = field(on_delete="restrict")
+
+            class Meta:
+                global_model = True
+
         class RdNode(Model):
             name: str
             parent: "RdNode | None"
@@ -84,8 +100,8 @@ class Shapes:
 
         registry.configure(features=ALL)
         self.Shelf, self.Book, self.Card, self.Loan = RdShelf, RdBook, RdCard, RdLoan
-        self.Bin, self.Tag, self.Node = RdBin, RdTag, RdNode
-        self.all: list[type[Model]] = [RdShelf, RdBook, RdCard, RdLoan, RdBin, RdTag, RdNode]
+        self.Bin, self.Tag, self.Node, self.Atlas, self.Clip = RdBin, RdTag, RdNode, RdAtlas, RdClip
+        self.all: list[type[Model]] = [RdShelf, RdBook, RdCard, RdLoan, RdBin, RdTag, RdNode, RdAtlas, RdClip]
 
 
 @pytest.fixture
@@ -154,7 +170,7 @@ async def test_many_records_deleted_in_one_flush_are_refused_when_one_is_referen
 async def test_many_unreferenced_records_are_checked_together(
     database: Database, m: Shapes, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """One query per foreign key that points at the model and chunk of ids on SQLite, none anywhere else."""
+    """One query per foreign key that points at the model (three) and chunk of ids (three) on SQLite, none anywhere else."""
     monkeypatch.setattr(on_delete, "_CHUNK", 2)
     await _saved(*[m.Bin(name=str(n)) for n in range(5)])
     async with context(actor=SYSTEM, org=None) as ctx:
@@ -163,7 +179,7 @@ async def test_many_unreferenced_records_are_checked_together(
         with _statements(database) as seen:
             await ctx.session.flush()
     checks = [statement for statement in seen if statement.lstrip().upper().startswith("SELECT")]
-    assert len(checks) == (3 if database.engine.dialect.name == "sqlite" else 0), seen
+    assert len(checks) == (9 if database.engine.dialect.name == "sqlite" else 0), seen
     assert await _ids(m.Bin) == set()
 
 
@@ -199,6 +215,35 @@ async def test_a_row_that_points_at_a_cascaded_child_refuses_the_whole_delete(m:
     with pytest.raises(InvalidInput, match=REFUSED.format("RdShelf")):
         await _delete(m.Shelf, shelf.id)
     assert (await _ids(m.Shelf), await _ids(m.Bin)) == ({shelf.id}, {box.id})
+
+
+async def _two_paths(m: Shapes, second: type[Model]) -> int:
+    """A shelf whose delete cascades to a bin and to a `second` row, which also points at the bin."""
+    shelf = m.Shelf(name="s")
+    await _saved(shelf)
+    box = m.Bin(name="b", shelf_id=shelf.id)
+    await _saved(box)
+    await _saved(second(name="x", shelf_id=shelf.id, bin_id=box.id))
+    return shelf.id
+
+
+async def test_a_cascade_that_reaches_the_referring_row_first_goes_through(m: Shapes) -> None:
+    await _delete(m.Shelf, await _two_paths(m, m.Atlas))
+    assert (await _ids(m.Shelf), await _ids(m.Bin), await _ids(m.Atlas)) == (set(), set(), set())
+
+
+async def test_a_cascade_that_reaches_the_referenced_row_first_is_refused_except_on_postgresql(
+    database: Database, m: Shapes
+) -> None:
+    """SQLite answers as SQL Server does, where Bast cascades in the same order; PostgreSQL checks at the end."""
+    shelf_id = await _two_paths(m, m.Clip)
+    if database.engine.dialect.name == "postgresql":
+        await _delete(m.Shelf, shelf_id)
+        assert await _ids(m.Shelf) == set()
+        return
+    with pytest.raises(InvalidInput, match=REFUSED.format("RdShelf")):
+        await _delete(m.Shelf, shelf_id)
+    assert (await _ids(m.Shelf), len(await _ids(m.Bin)), len(await _ids(m.Clip))) == ({shelf_id}, 1, 1)
 
 
 async def test_a_child_deleted_in_the_same_flush_does_not_block(m: Shapes) -> None:

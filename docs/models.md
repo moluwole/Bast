@@ -1073,20 +1073,30 @@ global model's delete policy is a permission over other organizations' rows too,
 nothing of it.
 
 **Who runs the action.** Through Bast (`record.delete()` and the generated delete on every door) the result is
-the same on every database. Who does the work differs:
+the same on every database, but for the two shapes below. Who does the work differs:
 
 | Database | Runs the action | The foreign key in the schema |
 |---|---|---|
 | PostgreSQL, MySQL, MariaDB | The database | `ON DELETE SET NULL`, `CASCADE` or `RESTRICT` |
-| SQLite | Bast, in the delete's flush | The clause is stored, but does nothing: Bast does not turn on SQLite's foreign keys |
+| SQLite | Bast, in the delete's flush, refusals included | The clause is stored, but does nothing: Bast does not turn on SQLite's foreign keys |
 | SQL Server | Bast, in the delete's flush | `NO ACTION`, with no clause, on every foreign key. SQL Server refuses two `SET NULL` or `CASCADE` keys from one table to the same table, and a self-reference with one |
 | Oracle (best effort) | The database | `RESTRICT` is left out: Oracle has no such clause, and its default refuses the same way |
 
 What that means for you:
 
-- **SQLite refuses nothing.** It does not enforce foreign keys in Bast, so `restrict` and the default let the
-  delete through and leave the reference pointing at a row that is gone, as before. `set_null` and `cascade`
-  work, because Bast runs them. Test a refusal on another database.
+- **On SQLite, Bast refuses the delete itself.** At the end of the delete's flush it looks for a row that still
+  points at a deleted one, through a relation with `restrict` or no `on_delete`, or a tenant model's
+  `organization_id`: one query per such foreign key (per 1,000 deleted rows), and none for a model nothing points at.
+  If it finds one, the whole flush is undone. Only deletes through Bast are checked: a raw SQL delete, and a save
+  that points at a row that does not exist, still go through on SQLite.
+- **Two shapes under a `cascade` differ by database.**
+    - *Two cascaded rows, one pointing at the other.* Deleting a project deletes its lists and its cards, and a card
+      also points at a list with `restrict` or no `on_delete`. PostgreSQL deletes them all. The others refuse when the
+      list goes before the card. On SQLite and SQL Server that follows the models' names, in alphabetical order; on
+      MySQL and MariaDB the database decides. To get one answer everywhere, give the card's relation to its list
+      `on_delete="cascade"` or `"set_null"`.
+    - *A cascaded row that points at itself* with `restrict` or no `on_delete`. PostgreSQL, SQL Server and SQLite delete
+      it. MySQL and MariaDB refuse.
 - **A raw SQL delete on SQL Server is refused** while rows point at the target. Only Bast's own delete runs the
   action there, and the key is `NO ACTION`. On PostgreSQL, MySQL and MariaDB the database runs the action for
   raw SQL too.
@@ -1102,11 +1112,11 @@ What that means for you:
   and MariaDB, where the database runs the action, Bast reaches only the direct children and the descendants
   it finds through instances in the session: a loaded grandchild under a child that is not loaded keeps its
   old state until it is read again. On SQLite and SQL Server Bast reaches every row the action changed.
-- **Bast's own statement-level deletes do not run the action.** Revoking an API key and removing a membership
-  delete with a statement, not through a model's `delete()`. So an `on_delete` that points at Bast's own models
-  is the database's alone: on PostgreSQL, MySQL and MariaDB it runs, on SQLite nothing happens, and on SQL
-  Server the delete is refused. Toward Bast's models, use `"set_null"` or the default, and test on the database
-  you deploy to.
+- **Some of Bast's own deletes do not run the action.** Revoking an API key, and clearing out expired tokens,
+  browser sessions and old log entries, delete with a statement, not through a model's `delete()`. So an
+  `on_delete` that points at those models is the database's alone: on PostgreSQL, MySQL and MariaDB it runs, on
+  SQLite nothing happens and nothing is refused, and on SQL Server the delete is refused. Test it on the database
+  you deploy to. Removing a member is not one of them: it runs the action, and is refused, on every database.
 
 **Changing `on_delete` later** is a schema change: run `panther migration:create` and `panther migration:run`.
 The migration drops the foreign key and creates it again with the new clause (on SQLite, through a table

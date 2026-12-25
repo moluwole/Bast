@@ -101,6 +101,8 @@ class CacheRuntime:
         self._digest_key = digest_key
         self._flights: dict[tuple[str, str], asyncio.Future[tuple[bytes | None, Any]]] = {}
         self._last_logged: dict[tuple[str, str], float] = {}
+        self._not_stored: set[str] = set()
+        """Actions whose last result was not stored (see `remember`)."""
 
     def __repr__(self) -> str:
         return f"CacheRuntime(default={self.default!r}, stores={list(self.stores)!r})"
@@ -270,16 +272,20 @@ class CacheRuntime:
             out.append(value)
         return out
 
+    def fits(self, payload: bytes) -> bool:
+        """Whether `payload` is within the size cap (logged when it is not)."""
+        if len(payload) <= self.max_value_bytes:
+            return True
+        logger.warning(
+            "A cache value of %d bytes was not cached: CACHE_MAX_VALUE_BYTES is %d", len(payload), self.max_value_bytes
+        )
+        return False
+
     async def write(
         self, where: Where, key: str, payload: bytes, tag_keys: Sequence[str], tokens: Sequence[bytes], ttl: float
     ) -> bool:
         """Store the entry; False when its payload is over the size cap (logged) instead."""
-        if len(payload) > self.max_value_bytes:
-            logger.warning(
-                "A cache value of %d bytes was not cached: CACHE_MAX_VALUE_BYTES is %d",
-                len(payload),
-                self.max_value_bytes,
-            )
+        if not self.fits(payload):
             return False
         await where.store.set(key, self.encode(tag_keys, tokens, payload), ttl=ttl)
         return True
@@ -321,6 +327,8 @@ class CacheRuntime:
         ttl: float,
         produce: Callable[[], Awaitable[tuple[bytes | None, _T]]],
         decode: Callable[[bytes], _T],
+        *,
+        action: str | None = None,
     ) -> _T:
         """The entry's value, or `produce()`'s (payload, value), stored (a payload None: returned, not stored).
         An entry `decode` refuses is a miss (logged), never an error. One coroutine per process computes a
@@ -329,7 +337,11 @@ class CacheRuntime:
         lock lapses (then compute it themselves).
 
         A waiter gets the value computed for the one it waited on, possibly started just before a write it
-        has itself seen committed; that value is returned, never stored over a newer one."""
+        has itself seen committed; that value is returned, never stored over a newer one.
+
+        `action` names the action the entry belongs to. While its last result was not stored (refused, or over the size
+        cap), its calls wait for nobody: there is likely no entry to wait for, and waiting would run identical calls
+        one after the other. Each still tries to store, and one stored result puts the action back to normal."""
         try:
             payload, known = await self.read(where, key, tag_keys)
         except StoreUnavailable as exc:
@@ -340,6 +352,9 @@ class CacheRuntime:
                 return decode(payload)
             except Exception as exc:
                 self.unreadable(where.store_name, exc)
+
+        if action in self._not_stored:
+            return (await self._compute(where, key, tag_keys, known, ttl, produce, decode, action, alone=True))[1]
 
         flight_key = (where.store_name, key)
         while (flight := self._flights.get(flight_key)) is not None:
@@ -358,7 +373,7 @@ class CacheRuntime:
         future: asyncio.Future[tuple[bytes | None, Any]] = asyncio.get_running_loop().create_future()
         self._flights[flight_key] = future
         try:
-            shared, value = await self._compute(where, key, tag_keys, known, ttl, produce, decode)
+            shared, value = await self._compute(where, key, tag_keys, known, ttl, produce, decode, action)
         except BaseException as exc:
             future.set_exception(exc if isinstance(exc, Exception) else _LeaderGone())
             future.exception()  # retrieved: nobody may be waiting
@@ -379,8 +394,12 @@ class CacheRuntime:
         ttl: float,
         produce: Callable[[], Awaitable[tuple[bytes | None, _T]]],
         decode: Callable[[bytes], _T],
+        action: str | None,
+        *,
+        alone: bool = False,
     ) -> tuple[bytes | None, _T]:
-        """(payload for the waiters to decode, value): computed here, or found once another process stored it."""
+        """(payload for the waiters to decode, value): computed here, or found once another process stored it.
+        `alone` takes no lock and waits for no other process."""
         try:
             # Read before computing: a write committed while this computes bumps a token, and the entry
             # stored below, stamped with the old one, is already a miss.
@@ -393,7 +412,7 @@ class CacheRuntime:
         lock_key = f"l:{key}"
         owner = secrets.token_hex(8).encode()
         locked = False
-        if not isinstance(where.store, MemoryStore):  # one process: the flight above is enough
+        if not alone and not isinstance(where.store, MemoryStore):  # one process: the flight above is enough
             try:
                 locked = await where.store.add(lock_key, owner, ttl=self.lock_timeout) is None
                 if not locked:
@@ -407,11 +426,13 @@ class CacheRuntime:
                 self.unavailable(where.store_name, exc)
         try:
             payload, value = await produce()
-            if payload is not None:
-                try:
-                    await self.write(where, key, payload, tag_keys, tokens, ttl)
-                except StoreUnavailable as exc:
-                    self.unavailable(where.store_name, exc)
+            try:
+                stored = payload is not None and await self.write(where, key, payload, tag_keys, tokens, ttl)
+            except StoreUnavailable as exc:  # says nothing about the action's results
+                self.unavailable(where.store_name, exc)
+            else:
+                if action is not None:
+                    (self._not_stored.discard if stored else self._not_stored.add)(action)
             return payload, value
         finally:
             if locked:

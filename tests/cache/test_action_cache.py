@@ -321,12 +321,12 @@ async def test_a_typed_result_that_does_not_match_is_refused_and_never_stored(sh
     assert not any(b"undeclared-never-stored" in value for value in _stored_values())
 
 
-async def test_a_typed_result_is_stored_in_its_declared_shape(shop: ModuleType):
+async def test_a_result_wider_than_its_declared_type_is_never_stored(shop: ModuleType):
+    """A subclass's JSON is the declared class's: a hit would give another class back (17tnw2bwg0h)."""
     results = await _run_twice(shop, "wider_result")
-    assert shop.CALLS["wider"] == 1
-    assert isinstance(results[1], shop.Totals) and results[1].count == 2
-    values = _stored_values()
-    assert values and not any(b"extra-never-stored" in value or b"internal_note" in value for value in values)
+    assert shop.CALLS["wider"] == 2
+    assert [type(result) for result in results] == [shop.WiderTotals] * 2
+    assert not any(b"extra-never-stored" in value or b"internal_note" in value for value in _stored_values())
 
 
 async def test_a_result_that_cannot_be_read_back_is_computed_not_failed(shop: ModuleType):
@@ -338,60 +338,13 @@ async def test_a_typed_result_whose_json_cannot_be_read_back_runs_uncached(
     shop: ModuleType, caplog: pytest.LogCaptureFixture
 ):
     """A TypedDict with a required key excluded from its dump (Cody L1): its stored JSON could never validate back,
-    so it would never hit and log on every call. Decided once per spec, it runs uncached, and nothing is stored."""
+    so it is never stored: it runs every time."""
     with caplog.at_level(logging.WARNING, logger="bast.cache"):
         results = await _run_twice(shop, "hidden_key_result")
     assert results == [{"count": 3, "token": "tok-excluded"}] * 2
     assert shop.CALLS["hidden_key"] == 2
     assert not any("could not be read back" in record.getMessage() for record in caplog.records), caplog.text
     assert not any(b"tok-excluded" in value or b'"count":3' in value for value in _stored_values())
-
-
-def test_reads_back_is_false_only_for_a_required_field_left_out() -> None:
-    import dataclasses
-    from typing import Annotated, NotRequired, TypedDict
-
-    from pydantic import BaseModel, Field
-
-    from bast import Action, Context
-    from bast.actions import spec_for
-    from bast.cache.actions import reads_back
-
-    class Required(TypedDict):
-        token: Annotated[str, Field(exclude=True)]
-
-    class Optional(TypedDict):
-        token: NotRequired[Annotated[str, Field(exclude=True)]]
-
-    @dataclasses.dataclass
-    class NoDefault:
-        token: Annotated[str, Field(exclude=True)]
-
-    @dataclasses.dataclass
-    class WithDefault:
-        token: str = Field(default="x", exclude=True)
-
-    class ModelRequired(BaseModel):
-        token: str = Field(exclude=True)
-
-    class ModelDefault(BaseModel):
-        token: str = Field(default="x", exclude=True)
-
-    class Holder(BaseModel):
-        inner: list[Required | None]
-
-    def spec(returns: Any) -> Any:
-        async def handle(self: Action, ctx: Context) -> Any:
-            return None
-
-        handle.__annotations__ = {"ctx": Context, "return": returns}
-        return spec_for(type(f"Read{returns.__name__}", (Action,), {"__doc__": "x.", "policy": "public", "mutates": False, "handle": handle}))
-
-    for returns, expected in (
-        (Required, False), (Optional, True), (NoDefault, False), (WithDefault, True), (ModelRequired, False),
-        (ModelDefault, True), (Holder, False),
-    ):
-        assert reads_back(spec(returns)) is expected, returns
 
 
 async def test_a_naive_datetime_is_the_same_on_a_hit_as_on_a_miss(shop: ModuleType, caplog: pytest.LogCaptureFixture):

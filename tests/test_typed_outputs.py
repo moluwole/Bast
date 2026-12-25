@@ -466,7 +466,7 @@ async def test_rest_refuses_a_leaf_of_the_wrong_type(tmp_path: Path) -> None:
 
 
 def test_an_unresolvable_object_class_is_taken_to_hold_records_and_secrets() -> None:
-    from bast.cache.actions import _mentions_records, _mentions_secrets  # pyright: ignore[reportPrivateUsage]
+    from bast.cache.actions import _mentions_records, _secret_in  # pyright: ignore[reportPrivateUsage]
     from bast.output_types import object_field_types
 
     @dataclass
@@ -479,7 +479,7 @@ def test_an_unresolvable_object_class_is_taken_to_hold_records_and_secrets() -> 
     for cls in (Dangling, Keys):
         assert object_field_types(cls) is None
         assert _mentions_records(cls, set())  # never cached in the value form: it fails closed
-        assert _mentions_secrets(cls, set())
+        assert _secret_in(cls, "the result", set()) == cls.__name__
         assert _mentions_records(list[cls] | None, set())
 
 

@@ -285,25 +285,58 @@ without anything more: `orders` is a default tag.
 What is cached is what the door would have returned, so a hit and a miss look the same.
 
 - **REST and MCP** (`json` form): the rendered body. A hit sends the same bytes.
-- **GraphQL and `run_action` from code** (`value` form): the result, when it holds no records. It is stored
-  as JSON and validated back into the action's return type. **A typed result keeps its type**: a `Decimal` is
-  still a `Decimal`, and a pydantic model is still that model. A result typed `Any` or `dict` comes back as
-  its JSON form.
+- **GraphQL and `run_action` from code** (`exact` form): the result, when it holds no records. A typed result (a
+  Pydantic model, a dataclass, a `NamedTuple` or a `TypedDict`, generic ones included, also in a list) is stored as JSON only if that JSON reads back
+  identical to it ([below](#results-that-cannot-be-stored-exactly)), so a hit is the same value of the same class. A
+  result typed `Any` or `dict` comes back as its JSON form: a tuple as a list, a `Decimal` as a string.
 - **A record result in GraphQL runs uncached.** GraphQL builds a record's related fields from the live record,
   so a result typed with a Model or a `Page` is not cached there: the action just runs. The same action is
   cached on REST.
-- **A result typed to hold a secret runs uncached** in GraphQL and from code: its JSON form masks the secret,
-  so a hit could not give it back. Bast sees a `SecretStr` or `SecretBytes` in the return type and in the
-  fields of pydantic models inside it, not in dataclasses, `TypedDict`s or a `dict[str, Any]`: type such a
-  result with a pydantic model, or leave the action uncached. Any other result the cache cannot hold is
-  answered uncached, with one warning. In that case, callers waiting on the same computation in the same
-  process share the one result object, so do not change it in place.
-- **A result whose JSON could never read back as the return type** (a required field excluded from the dump,
-  with `Field(exclude=True)` or `exclude_if`, at any depth, or a model that forbids extra fields and has a
-  computed field) runs uncached on GraphQL and from code: it is never stored. Give the excluded field a default
-  (or make the key `NotRequired`) to cache it.
 - **Any other entry that does not read back as the return type** is a miss, logged at most once a minute: the
   action runs, never fails.
+
+### Results that cannot be stored exactly
+
+On GraphQL and for calls from code, Bast reads the JSON of a typed result back before storing it, without letting any
+default fill a gap, and compares the two exactly. If they differ in any way, the result is not stored: the action runs
+on every call, and every call gets the real result. REST and MCP cache the same action as usual.
+
+These are never stored there:
+
+- a row with a hidden field (`exclude=True`, or an `exclude_if` that left it out), **even one holding its default**: the
+  JSON does not hold the value, and a default may change;
+- a row with a secret, a private attribute, or a serializer that masks or leaves out a value;
+- a row whose alias or validator makes its JSON read back as something else;
+- a row that is a subclass of the declared class;
+- a value of a type Bast cannot compare: a datetime in a named time zone (use UTC), your own subclass of `str`, a `deque`
+  inside a row;
+- a `TypedDict` whose keys were put in another order than the class declares them: build it in that order;
+- a value of another type than its field declares: an `int` in a dataclass's `float` field.
+
+The same check covers any other return type with a validator of its own, such as `Annotated[int, AfterValidator(...)]`.
+A `cached_property` is worked out again on the row read back and compared, so it must give the same value each time, of a type Bast can compare.
+
+The `bast.cache` logger says so once per action and process, at WARNING, naming the class, the field and the reason, never
+a value:
+
+```text
+Action members.list: its result cannot be cached for GraphQL or calls from code, so it runs every time:
+MemberRow.restricted cannot be read back from its JSON (missing)
+```
+
+To cache such an action there, return a class that holds only what clients may see. If you do not need it cached there,
+nothing is wrong, but each call still tries: take `cached` off an action no REST or MCP client calls. Once a result was
+not stored, identical calls of that action no longer wait for each other; they do again after one is stored.
+
+Two things can still differ on a hit:
+
+- **Which fields were set.** Pydantic remembers the fields given explicitly (`model_fields_set`), and its JSON does not.
+  On a hit every field counts as set, so `model_dump(exclude_unset=True)` may return more.
+- **Your own code that reads something that changes.** A validator, a serializer or a `__post_init__` that uses the time
+  or a setting may answer differently later. Give the same result for the same input.
+
+When a result is not stored, callers already waiting on the same computation in the same process share the one result
+object, so do not change it in place.
 
 ## HTTP caching
 
@@ -448,7 +481,8 @@ To test with a store that is the default in `config/cache.py`, override `bast_se
   that organization.
 - **Values are JSON.** A value comes back in its JSON form, not as the Python object you stored (except an
   action result, which is validated back into its return type).
-- **GraphQL results that hold records run uncached.**
+- **GraphQL results that hold records run uncached**, and so does a typed result that
+  [cannot be stored exactly](#results-that-cannot-be-stored-exactly), there and from code.
 - **The memory store is one process.** Redis is the store for anything that runs more than once.
 - **A Redis outage is a miss, and skipped invalidations last until the TTL.**
 - **Bast has tested a single Redis or Valkey server.** It has not been tested on Redis Cluster.
@@ -463,6 +497,7 @@ To test with a store that is the default in `config/cache.py`, override `bast_se
 | `'cache' needs REDIS_URL (or CACHE_STORE=memory)` | Set `REDIS_URL`, or use the memory store for development |
 | `CACHE_STORE=<name> names no store in config/cache.py` | Set `CACHE_STORE` to a name in `stores` |
 | `MissingContextError` from `cache` | Use the cache inside an action, a job or a `bast.context(...)` block, or use `across_organizations()` |
+| `its result cannot be cached for GraphQL or calls from code` (a warning) | [Results that cannot be stored exactly](#results-that-cannot-be-stored-exactly) |
 | `The cache needs the 'cache' feature` | Add `cache` to `features` |
 | `only an action that does not write may be cached` | Set `mutates = False`, or drop `cached` |
 | `tags must be a tuple or list of tags, not a string` | Write `tags=("orders",)` |

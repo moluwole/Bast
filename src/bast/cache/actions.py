@@ -50,7 +50,7 @@ from bast._lazy import is_model_class
 from bast.actions import ActionSpec
 from bast.cache.api import encode_value
 from bast.cache.runtime import CacheRuntime, Where
-from bast.output_types import is_object_output, object_field_types, object_fields
+from bast.output_types import is_object_output, object_field_types, object_fields, typed_page
 from bast.serialization import JsonRenderer, dumps, renderer_of, to_jsonable
 
 type Produce = Callable[[], Awaitable[Any]]
@@ -117,11 +117,13 @@ def input_digest_source(validated: BaseModel) -> str:
 
 
 def holds_records(spec: ActionSpec) -> bool:
-    """Whether the action's return type mentions a Model or a Page (computed once per spec)."""
+    """Whether the action's return type mentions a Model or a Page (computed once per spec). A page of a result class
+    (`typed_page`) holds what its rows hold; any other page, records."""
     known = _holds_records.get(id(spec))
     if known is not None and known[0] is spec:
         return known[1]
-    found = _mentions_records(spec.output_type, set())
+    page = typed_page(spec.output_type)
+    found = _mentions_records(spec.output_type if page is None else page.item, set())
     _holds_records[id(spec)] = (spec, found)
     return found
 
@@ -238,7 +240,8 @@ def _mentions_records(tp: Any, seen: set[int]) -> bool:
 
 
 _PAGES: Final = frozenset({"Page", "OffsetPage"})
-"""The page classes of `bast.models.query`: a result typed with one holds records."""
+"""The page classes of `bast.models.query`: a result typed with one holds records, unless it is a page of a
+result class (`holds_records`)."""
 FORM_JSON: Final = "json"
 FORM_VALUE: Final = "value"
 

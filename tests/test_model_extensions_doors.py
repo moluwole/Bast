@@ -287,6 +287,28 @@ async def test_removing_or_suspending_a_member_takes_their_links(client: TestCli
         assert linked == (None if action == "remove_member" else membership.id), action
 
 
+async def test_removing_a_member_a_row_still_points_at_is_refused(client: TestClient) -> None:
+    """Bast's own DELETE statement of the membership, refused on every database as `delete()` is (17tnw2buwg0): the
+    link another row has to it is not emptied either."""
+    app = _app()
+    owner, member, org_id = await _owner_and_member(client, "badge")
+    membership = await _stored_membership(member.id, org_id)
+    async with context(actor=SYSTEM, org=org_id):
+        zone = app.XaZone(name="Dock")
+        await zone.save()
+        link = app.XaMembershipZone(membership_id=membership.id, zone_id=zone.id)
+        await link.save()
+        await app.XaMembershipBadge(membership_id=membership.id).save()
+
+    refused = await client.as_user(owner).call("remove_member", {"user_id": member.id}, via="rest")
+
+    refused.assert_error("validation_error")
+    assert refused.message == "The request conflicts with existing data or contains an invalid value"
+    async with context(actor=SYSTEM, org=org_id):
+        assert await Membership.where(id=membership.id).first() is not None
+        assert (await app.XaMembershipZone.find_or_fail(link.id)).membership_id == membership.id
+
+
 async def test_list_members_shape_unchanged(client: TestClient) -> None:
     owner, member, _ = await _owner_and_member(client, "list")
     for via in _doors(client, "list_members"):

@@ -30,12 +30,14 @@ database's own action.
 """
 
 import copy
+import sqlite3
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
 
-from sqlalchemy import Connection, ForeignKeyConstraint, delete, select, update
+from sqlalchemy import Connection, ForeignKeyConstraint, delete, literal, select, update
 from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import InstanceState, Session, UOWTransaction, object_session
 from sqlalchemy.orm.attributes import set_committed_value
@@ -53,6 +55,9 @@ SQL_ON_DELETE: Final[dict[str, str]] = {"set_null": "SET NULL", "cascade": "CASC
 EMULATED_ON_DELETE: Final = frozenset({"sqlite", "mssql"})
 """The dialects on which the database does not run the action, so Bast runs it in the delete's flush."""
 
+UNENFORCED_FOREIGN_KEYS: Final = frozenset({"sqlite"})
+"""The dialects whose foreign keys refuse nothing in Bast, so Bast refuses a referenced delete itself."""
+
 
 @dataclass(frozen=True)
 class Referrer:
@@ -61,6 +66,15 @@ class Referrer:
     model: "type[Model]"
     column: str
     action: OnDelete
+
+
+@dataclass(frozen=True)
+class Blocker:
+    """A foreign key that refuses deleting the row it points at while a row holds it (no ON DELETE, NO ACTION or
+    RESTRICT): `model.<column>` references it. A belongs-to, or a tenant model's `organization_id`."""
+
+    model: "type[Model]"
+    column: str
 
 
 def _without_on_delete(element: ForeignKeyConstraint, compiler: Any, **kw: Any) -> str:
@@ -115,10 +129,14 @@ def run_delete_actions(session: Session) -> None:
     session.info.pop(_PLAN_KEY, None)  # left by a flush that failed
     if not session.deleted:
         return
+    from bast.database.dialect import dialect_name
     from bast.models.base import Model
+    from bast.models.persistence import bind_parameter_budget  # lazy: persistence imports the registry
 
     roots: dict[type[Model], list[Any]] = {}
     visited: set[tuple[str, Any]] = set()
+    dialect = dialect_name(session)
+    checked = dialect in UNENFORCED_FOREIGN_KEYS
     for obj in session.deleted:
         if not isinstance(obj, Model):
             continue
@@ -127,14 +145,11 @@ def run_delete_actions(session: Session) -> None:
             continue
         ident = state.key[1][0]
         visited.add((type(obj).__table__.name, ident))
-        if type(obj).__bast__.referrers:
+        info = type(obj).__bast__
+        if info.referrers or (checked and info.blockers):
             roots.setdefault(type(obj), []).append(ident)
     if not roots:
         return
-    from bast.database.dialect import dialect_name
-    from bast.models.persistence import bind_parameter_budget  # lazy: persistence imports the registry
-
-    dialect = dialect_name(session)
     session.info[_PLAN_KEY] = _Plan(
         chunk=max(1, min(_CHUNK, bind_parameter_budget(dialect))),
         visited=visited,
@@ -219,6 +234,35 @@ async def run_actions_before_delete(session: "AsyncSession", model: "type[Model]
 def _chunks(ids: list[Any], size: int) -> Iterator[list[Any]]:
     for start in range(0, len(ids), size):
         yield ids[start : start + size]
+
+
+def refuse_referenced_deletes(session: Session, flush_context: UOWTransaction) -> None:
+    """At the end of a flush on `UNENFORCED_FOREIGN_KEYS`, still inside its transaction: refuse it when a row points
+    at one it deleted. Every row the same flush deleted or moved is already gone or moved, so none of those counts.
+    The first `after_flush` listener, so a refused flush records nothing (no event, change-log entry or cache tag)."""
+    plan: _Plan | None = session.info.get(_PLAN_KEY)
+    if plan is None or session.connection().dialect.name not in UNENFORCED_FOREIGN_KEYS:
+        return
+    for model, ids in plan.deleted.items():
+        _refuse_if_referenced(session.connection(), model, list(ids), plan.chunk)
+
+
+def _refuse_if_referenced(connection: Connection, model: "type[Model]", ids: list[Any], chunk: int) -> None:
+    """Raise what SQLite raises with its foreign keys on when a row points at one of `model`'s deleted rows `ids`
+    through a key that refuses that (`ModelInfo.blockers`): one query per key and chunk, up to the first row found.
+    Plain table reads: a row the caller may not see (another organization's, a soft-deleted one) counts, and the
+    error names no table and no row."""
+    for blocker in model.__bast__.blockers:
+        if not blocker.model.__bast__.mapped:
+            continue  # a model forgotten since the last `configure()`
+        table = blocker.model.__table__
+        for some in _chunks(ids, chunk):
+            query = select(literal(1)).select_from(table).where(table.c[blocker.column].in_(some)).limit(1)
+            if connection.execute(query).first() is not None:
+                refusal = sqlite3.IntegrityError("FOREIGN KEY constraint failed")
+                refusal.sqlite_errorcode = sqlite3.SQLITE_CONSTRAINT_FOREIGNKEY
+                refusal.sqlite_errorname = "SQLITE_CONSTRAINT_FOREIGNKEY"
+                raise IntegrityError(None, None, refusal)
 
 
 def fix_up_after_flush(session: Session, flush_context: UOWTransaction) -> None:

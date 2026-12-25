@@ -8,6 +8,7 @@
 - `XaMembershipZone` and `XaInvitationZone`, the documented many-to-many pattern: tenant models linking a
   membership, or an invitation, and a tenant `XaZone`, each with a unique pair; a link is emptied when its membership or
   invitation is deleted (`on_delete="set_null"`).
+- `XaMembershipBadge`, a tenant model that refuses its membership's delete (`on_delete="restrict"`).
 - `XaBranch` (a global model of one organization through `home: Organization`) with its tenant link
   `XaBranchZone`, `XaTemplate` (a global model whose `organization_id` may be NULL) with its tenant link
   `XaTemplateUse`, and `XaInvitationLog` (a global model linking to an invitation), for the same-organization
@@ -70,6 +71,15 @@ class XaMembershipZone(Model):
     class Meta:
         requires = ("organizations",)  # Membership's feature: the app is also built without it
         indexes = [Index("membership_id", "zone_id", unique=True)]
+
+
+class XaMembershipBadge(Model):
+    """A row that keeps its membership from being deleted (17tnw2buwg0)."""
+
+    membership: Membership = field(on_delete="restrict")
+
+    class Meta:
+        requires = ("organizations",)
 
 
 class XaInvitationZone(Model):

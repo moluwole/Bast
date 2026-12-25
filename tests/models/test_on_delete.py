@@ -16,11 +16,13 @@ from sqlalchemy.dialects import mssql, mysql, oracle, postgresql
 from sqlalchemy.schema import AddConstraint, CreateTable
 
 from bast import HasMany, Model, field
+from bast.auth import User
 from bast.database import Database
 from bast.errors import ConfigurationError
 from bast.models import registry
 from bast.models.migrate import read_sql_server_no_action
-from bast.models.on_delete import Referrer
+from bast.models.on_delete import Blocker, Referrer
+from bast.organizations import Organization
 from tests.conftest import ALL_FEATURES
 
 pytestmark = pytest.mark.filterwarnings("ignore:This declarative base already contains a class")
@@ -283,6 +285,69 @@ def test_a_relation_whose_feature_is_off_is_not_a_referrer() -> None:
     try:
         assert OdShelf.__bast__.referrers == ()
         assert "shelf_id" not in OdBook.__table__.c
+    finally:
+        registry.configure(features=ALL)
+
+
+def _blockers(model: type[Model]) -> set[tuple[str, str]]:
+    return {(blocker.model.__name__, blocker.column) for blocker in model.__bast__.blockers}
+
+
+def test_blockers_are_the_foreign_keys_that_refuse_the_targets_delete() -> None:
+    """The default and `restrict`; not set_null or cascade, which act instead."""
+
+    class BlkShelf(Model):
+        title: str
+
+        class Meta:
+            global_model = True
+
+    class BlkBook(Model):
+        shelf: BlkShelf | None
+        kept_on: BlkShelf | None = field(on_delete="restrict")
+        seen_on: BlkShelf | None = field(on_delete="set_null")
+        filed_on: BlkShelf | None = field(on_delete="cascade")
+
+        class Meta:
+            global_model = True
+
+    registry.configure(features=ALL)
+    assert BlkShelf.__bast__.blockers == (Blocker(BlkBook, "kept_on_id"), Blocker(BlkBook, "shelf_id"))
+    assert BlkBook.__bast__.blockers == ()
+
+
+def test_a_tenant_models_organization_id_blocks_its_organization() -> None:
+    """`organization_id` is a plain foreign key, not a relation: the referrers never list it."""
+
+    class BlkLedger(Model):
+        title: str
+
+    registry.configure(features=ALL)
+    assert ("BlkLedger", "organization_id") in _blockers(Organization)
+    assert ("Membership", "user_id") in _blockers(User)
+
+
+def test_a_target_configured_earlier_gets_its_blockers_and_starting_over_forgets_them() -> None:
+    class BlkShelf(Model):
+        title: str
+
+        class Meta:
+            global_model = True
+
+    registry.configure(features=ALL)
+    assert BlkShelf.__bast__.blockers == ()
+
+    class BlkBook(Model):  # pyright: ignore[reportUnusedClass]
+        shelf: BlkShelf | None = field(requires="audit")
+
+        class Meta:
+            global_model = True
+
+    registry.configure(features=ALL)
+    assert _blockers(BlkShelf) == {("BlkBook", "shelf_id")}
+    registry.configure(features=ALL - {"audit"})
+    try:
+        assert BlkShelf.__bast__.blockers == ()
     finally:
         registry.configure(features=ALL)
 

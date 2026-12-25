@@ -357,8 +357,12 @@ async def load_record(model: "type[Model]", value: Any, *, across: bool = False)
     organization and the actor's scopes; `NotFound` when there is none: an unknown id and another
     organization's are the same answer, from the same one query. A global model whose rows belong to an
     organization is held to the context's too (`_held`), unless `across` (`Action.across_organizations`)."""
-    query = model.where(**{public_id_of(model) or "id": value})
-    record = await (query if across else _held(query, model))._only()  # pyright: ignore[reportPrivateUsage]
+    public = public_id_of(model)
+    query = model.where(**{public or "id": value})
+    held = query if across else _held(query, model)
+    if public is None and held is query:
+        return await model.find_or_fail(value)  # not the query: a model may override it
+    record = await held._only()  # pyright: ignore[reportPrivateUsage]
     if record is None:
         raise NotFound(f"{model.__name__} not found")
     return record

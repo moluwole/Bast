@@ -106,6 +106,8 @@ class ActionSpec:
     organization_argument: str | None = None
     """The input field that names the organization the action runs in (see `Action.organization_argument`);
     None: the organization header does."""
+    across_organizations: tuple[str, ...] = ()
+    """The record parameters loaded from any organization (see `Action.across_organizations`)."""
     switch: str | None = None
     """The switch name (`auth_actions` or `organization_actions`) that turns this built-in off (Bast's own actions
     only); None: not switchable."""
@@ -126,7 +128,8 @@ class Action:
     `async def handle(self, ctx: Context, ...) -> T`.
 
     Record parameters (typed as a Model, or `Model | None`) are loaded within the current
-    organization before anything else; another organization's id is NotFound. The `policy` is
+    organization before anything else; another organization's id is NotFound, unless the parameter
+    is named in `across_organizations`. The `policy` is
     checked against the **first** record parameter's record only (None when it is optional and
     absent). Additional record parameters are org-scoped but NOT policy-checked: authorise them
     inside `handle()` (for example `await policies.check("customers.edit", ctx.actor, customer)`).
@@ -173,6 +176,12 @@ class Action:
     is not a member of, or that does not exist, is the same `NotFound`. With public ids (`public_ids`) a client
     names the organization by its public id (an integer is refused), and `handle` still gets its primary key.
     Inherited: set it on an abstract base class to make every tenant action of an app take it."""
+    across_organizations: ClassVar[tuple[str, ...]] = ()
+    """The record parameters that may be any organization's, by name (e.g. `("invitation",)`), for a global model
+    whose rows belong to an organization (`Membership`, `Invitation`, one of yours with an `organization_id` or a
+    belongs-to `Organization`). Such a record is otherwise loaded in the caller's organization only, as a tenant
+    model's is. The action then says itself who may reach the record: the policy sees the first one only. Needed by
+    a public action, which runs in no organization. Not inherited."""
     name: ClassVar[str | None] = None
     crud_op: ClassVar[CrudOp | None] = None
     resource: ClassVar[type[Model] | None] = None
@@ -230,7 +239,8 @@ class ExtraInput(BaseModel):
 _SEALED: Final = (
     "handle", "__init__", "__new__", "__getattribute__", "__getattr__", "__setattr__", "__delattr__",
     "policy", "mutates", "audit_reads", "path", "internal", "requires", "excluded_by", "tool", "tool_description",
-    "rate_limits", "cached", "invalidates", "graphql_name", "organization_argument", "name", "crud_op", "resource",
+    "rate_limits", "cached", "invalidates", "graphql_name", "organization_argument", "across_organizations", "name",
+    "crud_op", "resource",
 )  # fmt: skip
 """What an override can never replace (besides every `__bast_*__` name): `handle`, the instance machinery the
 pipeline relies on, and every attribute the spec is read from. Checked across the whole MRO (`inspect.getattr_static`),
@@ -546,6 +556,7 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
         invalidates=_invalidates(cls, label),
         cached=_cached(cls, label, policy, resource, record_params, bool(cls.mutates), upload_params),
         organization_argument=organization_argument,
+        across_organizations=_across_organizations(cls, label, record_params),
         switch=_switch(cls, label),
         takes_decimal=_holds_decimal(input_model.__pydantic_core_schema__),
     )
@@ -597,6 +608,20 @@ def _organization_argument(
     if policy == "public":
         raise ConfigurationError(f"{where}: a public action runs in no organization, so it cannot take one")
     return declared
+
+
+def _across_organizations(cls: type[Action], label: str, records: dict[str, type[Model]]) -> tuple[str, ...]:
+    """`across_organizations` as the class itself sets it (like `tool`): not inherited, so a subclass reaches other
+    organizations' records only when it says so too."""
+    declared: object = cls.__dict__.get("across_organizations", ())
+    where = f"Action {label}: across_organizations"
+    if not isinstance(declared, tuple) or not all(isinstance(each, str) for each in cast(tuple[object, ...], declared)):
+        raise ConfigurationError(f"{where} must be a tuple of record parameter names, got {declared!r}")
+    names = cast(tuple[str, ...], declared)
+    for each in names:
+        if each not in records:
+            raise ConfigurationError(f"{where}: {label}.handle has no record parameter {each!r}")
+    return names
 
 
 def _cached(

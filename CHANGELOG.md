@@ -14,6 +14,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **`Action.across_organizations`** (17tnw2bvq8r) names the record parameters that may be any organization's, for a
+  global model whose rows belong to one. See
+  [Records that belong to an organization](https://bast.readthedocs.io/en/latest/actions/#records-that-belong-to-an-organization).
 - **A page of your own rows: `page.map(fn)`** (17tnw2bwetg). `Page` and `OffsetPage` turn into a page of `fn(item)` for
   each item, with the same cursor, or total and page fields. `fn` is a plain function; an async one is a `TypeError`.
   `Page[Row]` and `OffsetPage[Row]` now pass a type checker. See
@@ -766,6 +769,14 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Security
 
+- **Breaking: a record parameter of a global model whose rows belong to an organization is held to the caller's**
+  (17tnw2bvq8r), as a tenant model's is and as the documentation said: `Membership`, `Invitation`, `ApiKey`, an app's
+  global model with an `organization_id` or a belongs-to `Organization`. Another organization's row, a row of no
+  organization, and any row in a call with no organization are the `not_found` of an unknown id, on every door, in jobs,
+  in the generated `get`, `update` and `delete`, and for realtime subscriptions to a record. Realtime also no longer
+  delivers a change to another organization's row; before, it did only when code acting in the subscriber's own
+  organization made the change. An action opts a parameter out with `across_organizations`; a `public` action that takes such a record without it stops the app at start. See the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **Input validation and GraphQL value errors no longer repeat the value the caller sent** (17tnw2bu3tv). A password, token or email sent in the
   wrong field, or of the wrong type, no longer comes back in the error, where client error reporting, proxies and
   browser consoles keep it. GraphQL: a variable, a variable's default or a literal the schema refuses is

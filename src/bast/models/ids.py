@@ -29,6 +29,7 @@ from bast.models.fields import UUID_TEXT_LENGTH, as_uuid
 
 if TYPE_CHECKING:
     from bast.models.base import Model
+    from bast.models.query import Query
 
 REFERENCE_PREFIX: Final = "_bast_public_"
 """The mapped attribute holding a `<name>_id` column's target public id is `_bast_public_<name>_id`."""
@@ -351,24 +352,52 @@ def parse_path_id(model: "type[Model]", text: str) -> Any:
         raise NotFound() from None
 
 
-async def load_record(model: "type[Model]", value: Any) -> "Model":
+async def load_record(model: "type[Model]", value: Any, *, across: bool = False) -> "Model":
     """The record of `model` that a validated id (`record_ref`'s value) names, in the current context's
     organization and the actor's scopes; `NotFound` when there is none: an unknown id and another
-    organization's are the same answer."""
+    organization's are the same answer, from the same one query. A global model whose rows belong to an
+    organization is held to the context's too (`_held`), unless `across` (`Action.across_organizations`)."""
+    from bast.models.base import Model
+
     public = public_id_of(model)
-    if public is None:
-        return await model.find_or_fail(value)
-    record = await model.where(**{public: value})._only()  # pyright: ignore[reportPrivateUsage]
+    query = model.where(**{public or "id": value})
+    held = query if across else _held(query, model)
+    if public is None and held is query:
+        return await model.find_or_fail(value)  # not the query: a model may override it
+    record = await held._only()  # pyright: ignore[reportPrivateUsage]
     if record is None:
         raise NotFound(f"{model.__name__} not found")
+    if public is None and getattr(model.find_or_fail, "__func__", None) is not Model.find_or_fail.__func__:
+        # An override may hide more. It is asked only once the row is known to be the organization's, so what it
+        # answers never tells another organization's row from an unknown id.
+        return await model.find_or_fail(value)
     return record
 
 
+def _held(query: "Query[Model]", model: "type[Model]") -> "Query[Model]":
+    """`query`, held to the context's organization when `model` is global but each of its rows belongs to one
+    (`organization_column`): a tenant model's own filter does that, and a query of such a model has none. A row of
+    no organization (NULL) matches in none, and with no organization in the context nothing does, as for a tenant
+    model. Unchanged for every other model, and without the `organizations` feature."""
+    from bast._context import current_context
+    from bast.hooks import get_hooks
+    from bast.models.extensions import organization_column
+
+    if model.__bast__.tenant or "organizations" not in get_hooks().features:
+        return query
+    column = organization_column(model)
+    if column is None:
+        return query
+    organization = current_context().organization_id
+    # Never `column = None`: that would read as IS NULL, and match the rows of no organization.
+    return query.where(id__in=[]) if organization is None else query.where(**{column: organization})
+
+
 async def find_by_key(model: "type[Model]", key: int) -> "Model | None":
-    """The record of `model` with the primary key `key`, in the current context's organization and the
+    """The record of `model` with the primary key `key`, in the current context's organization (`_held`) and the
     actor's scopes, or None. Only for a key Bast holds itself (a broker message, a subscription that resolved
     the client's id when it subscribed): never a value a client sent, which `load_record` reads."""
-    return await model.where(id=key).first()
+    return await _held(model.where(id=key), model).first()
 
 
 async def find_by_public_id(model: "type[Model]", value: Any) -> "Model | None":

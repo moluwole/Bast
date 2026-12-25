@@ -48,6 +48,45 @@ entries become prunable, but **nothing is deleted on its own**: they stay until 
 - See [Personal data](docs/features/audit.md#personal-data) and
   [Retention and pruning](docs/features/audit.md#retention-and-pruning).
 
+### An action's record of another organization is refused for global models too
+
+**Likelihood of impact: medium** for an app with `organizations` whose actions or jobs take a record parameter of a
+global model whose rows belong to an organization: `Membership`, `Invitation`, `ApiKey`, `AuditEntry`, or a model of
+yours with `Meta.global_model = True` and an `organization_id` or a belongs-to `Organization`. None for any other app.
+
+The documentation said that another organization's id is a `404` for every record parameter, but for these models Bast
+loaded the row. It is now the same `404 not_found` as an unknown id, on every door and in jobs. To find what is
+affected, search your actions, jobs and reports for a `handle` or `query` parameter typed as such a model.
+
+- **An action that means to reach other organizations** (a support tool, "leave this organization" from a list of
+  the caller's memberships) names the parameter: `across_organizations = ("membership",)`. It must then check for
+  itself who may see the record.
+- **A `public` action with such a parameter refuses to start** until it does the same, because a public action runs in
+  no organization. The error names the action, the parameter and the line to add. An invitation landing page is the
+  usual case.
+- **A row whose organization is `NULL` is refused too.** If your app keeps rows that every organization shares, opt
+  the parameter out and check `organization_id` in `handle`.
+- **Code that runs an action or a job in no organization** (a script, `dispatch()` outside a context, a schedule entry
+  with no `organization`) gets `NotFound` for such a parameter. Run it in the record's organization, or opt out.
+- **Jobs already queued** when you deploy are checked when they run. One that names another organization's row, or
+  that was queued in no organization, does not run its `handle`: it is parked as `failed` with `NotFound`, without a
+  retry, and shows in `panther jobs:failed`. Add the opt-out and deploy, then queue it again with
+  `panther jobs:retry JOB_ID`.
+- **The generated `get`, `update` and `delete`** of such a model refuse another organization's row, with no opt-out.
+  Write an action of your own if some callers may reach it. If the model's `get` policy lets anonymous callers in, they
+  now always get `404`, because they act in no organization: serve them a `public` action that opts out.
+- **Any field named `organization_id` counts,** whatever its type or meaning. If yours holds something else, such as
+  another system's id, rename it (the column too, with a migration). Until then its records are refused: `404`, or
+  `422` for a type that is not a number or text, such as a UUID.
+- **A model of this kind that overrides `find_or_fail`:** Bast asks the override only about a row it already found in the
+  caller's organization. The override can hide more rows, but no longer reach more, such as soft-deleted ones.
+- **Realtime:** subscribing to such a record needs the same as `get`, and a change to another organization's row is no
+  longer delivered. Before, it was only when code acting in the subscriber's own organization made the change.
+
+Your own queries (`Membership.find(...)`, `Membership.where(...)`) and the generated `list` have not changed: they get
+no organization filter on a global model. A parameter typed `User` or `Organization` still loads any row. See
+[Records that belong to an organization](docs/actions.md#records-that-belong-to-an-organization).
+
 ### Error messages never repeat the caller's value
 
 **Likelihood of impact: low**, for a client or test that matches the text of a GraphQL `bad_request` about a value,

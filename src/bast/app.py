@@ -487,6 +487,10 @@ class Bast:
         for spec in runnable:  # a forward reference that never resolves: refused now, not a 500 on every call
             ensure_input_complete(spec)
             renderer_of(spec)  # a return type Pydantic cannot serialize: refused now, naming the action
+        if "organizations" in self.features:
+            from bast.organizations.across import check_across_organizations
+
+            check_across_organizations(runnable)
         policies.ensure_registered(spec.policy for spec in runnable)
         self.specs = served(runnable)  # `runnable` is chosen for the features (and `REGISTER_ORGANIZATION`) already
         if "auth" in self.features:  # after `specs`: a protection is required only for what the app serves

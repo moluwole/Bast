@@ -46,7 +46,7 @@ def test_an_override_replaces_the_builtin_under_its_name() -> None:
     assert actions.displaced["invite_member"] is builtin
     for attribute in (
         "name", "switch", "policy", "path", "requires", "excluded_by", "graphql_name", "mutates", "audit_reads",
-        "rate_limits", "organization_argument", "description", "internal", "tool",
+        "rate_limits", "organization_argument", "across_organizations", "description", "internal", "tool",
     ):
         assert getattr(spec, attribute) == getattr(builtin, attribute), attribute
     assert spec.input_model.model_fields.keys() == builtin.input_model.model_fields.keys()

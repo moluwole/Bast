@@ -212,8 +212,9 @@ async def _flush_with_hook(ctx: Context, obj: Model, hook: Any) -> None:
     except BaseException as exc:
         # A database error, raised as one or turned into a Bast error by a `save()` inside the hook (whose failed
         # flush deactivated the savepoint), fails the context as a whole, as on a save without a hook.
-        # A vanished row (StaleDataError) too: there is nothing to read `obj` back from.
-        refused = isinstance(exc, (DBAPIError, StaleDataError)) or not nested.is_active
+        # A vanished row (StaleDataError) too: there is nothing to read `obj` back from. So does a cancellation inside
+        # the driver, which closed the connection: reading `obj` back would fail and replace it (17tnw2btraz).
+        refused = isinstance(exc, (DBAPIError, StaleDataError)) or not nested.is_active or connection.invalidated
         await nested.rollback()  # expunges what the hook added, expires what was written inside the savepoint
         undo_buffers()
         if refused:

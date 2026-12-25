@@ -760,8 +760,8 @@ async def _put_back_busy_timeout(connection: Any, waited: int, *, failing: bool)
     """Restore the connection's busy timeout after a `nowait` lock, so the pool never hands out a connection that
     never waits. A connection already invalidated (cancelled mid-statement) is thrown away with its setting; one
     whose timeout cannot be put back is invalidated. When the lock itself failed (`failing`), a database error of the
-    restore never replaces the lock's error; a cancellation, of the lock or of the restore, is always raised. (What
-    the context does next, such as its failure audit write, is not this function's: see 17tnw2btraz.)"""
+    restore never replaces the lock's error; a cancellation, of the lock or of the restore, is always raised. (The
+    context's failure audit write, next, does not replace a cancellation either: `DatabaseSessions.scope`.)"""
     if connection.invalidated:
         return
     try:

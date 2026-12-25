@@ -17,7 +17,7 @@ What is cached is what the door gets, so a hit and a miss answer alike:
   action's declared return type on a hit, so the caller gets the same value cached or not (a `Decimal` stays a
   `Decimal`, a naive datetime naive, a model stays that model; a
   result typed `Any` or `dict` comes back as its JSON). GraphQL builds a record's relation fields from the
-  live record, so a result typed with a Model, a Page or an OffsetPage is not cached there, nor one whose object classes
+  live record, so a result typed with a Model, or a page of anything but object classes, is not cached there, nor one whose object classes
   (Pydantic models, dataclasses, TypedDicts) hold one anywhere in their fields: the action simply runs.
 
 The input digest covers every input field as it was given, a secret's clear value and a field excluded from

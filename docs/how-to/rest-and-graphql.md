@@ -319,6 +319,46 @@ type Treenode {
 A value that holds itself (`node.children = [node]`) is refused, see [the value must match its
 type](#the-value-must-match-its-declared-type).
 
+### A page of rows
+
+`Page[Row]` and `OffsetPage[Row]`, where `Row` is a Pydantic model, a dataclass or a `TypedDict`, are typed too. Make
+one from a page of records with [`page.map`](../models.md#a-page-of-your-own-rows-map):
+
+<!-- skip: next "shown, not run" -->
+```python
+class MemberRow(BaseModel):
+    member_id: int
+    team: str
+
+
+class ListMembers(Action):
+    """Members with their team."""
+
+    policy = "members.list"
+    mutates = False
+
+    async def handle(self, ctx: Context, page: int = 1) -> OffsetPage[MemberRow]:
+        ...
+```
+
+```graphql
+type MemberRowOffsetPage {
+  items: [MemberRow!]!
+  totalCount: Int!
+  page: Int!
+  pageSize: Int!
+  hasNextPage: Boolean!
+}
+```
+
+`Page[MemberRow]` is `MemberRowPage { items nextCursor }`. REST, MCP and the WebSocket send the same body as for a
+page of records, and each row is checked and written as in `list[MemberRow]`. The page's own fields are checked too:
+`items` must be a `list`.
+
+This holds when the page is the action's whole result, or that `| None`. A page inside a list or another result
+class is `JSON`, and so is a page of plain values, of `Row | None` or of a union. If GraphQL cannot follow the row
+class ([what stays `JSON`](#what-stays-json)), the page is typed and its `items` are `[JSON!]!`.
+
 ### Naming a type
 
 `bast.graphql_name` is a class decorator. It renames the type, not the class:
@@ -337,8 +377,20 @@ The name is not inherited: a subclass is named after itself unless it is decorat
 valid GraphQL name (letters, digits and underscores, not starting with a digit nor with `__`):
 `graphql_name("bad-name")` is a `ConfigurationError`.
 
+A result class names its pages too. Each name is optional, and none is inherited:
+
+<!-- skip: next "shown, not run" -->
+```python
+@bast.graphql_name("Member", page="MemberFeed", offset_page="MemberList")
+class MemberRow(BaseModel):
+    ...
+```
+
+Without them the pages are named after the row's type: `MemberPage` and `MemberOffsetPage`. The names are for result
+classes: `page=` or `offset_page=` on a Bast model or an enum is a `ConfigurationError`.
+
 Two types with one name are a `ConfigurationError` when the app starts. That covers two classes with the
-same name, a class and a model, a class and a generated name such as `OrderPage` or `NewNoteInput`, and a
+same name, a class and a model, a class and a generated name such as `OrderPage`, `MemberRowPage` or `NewNoteInput`, and a
 reserved name such as `Query`. Rename one with `bast.graphql_name`.
 
 ### What stays `JSON`
@@ -401,7 +453,7 @@ has one, naming the action and the class:
 
 MCP does the same, and tells the client the shape. A tool whose action returns an object class declares an
 `outputSchema`, the JSON Schema of that class, and every result carries `structuredContent` with the same
-JSON as the text item. This holds when the return type is one object class. A tool that returns `X | None`,
+JSON as the text item. This holds when the return type is one object class or a page of one. A tool that returns `X | None`,
 `list[X]`, a model, a `dict` or a scalar declares no output schema and sends text only. See [MCP](../features/mcp.md#what-a-tool-returns).
 
 ### Known gaps

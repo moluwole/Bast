@@ -14,6 +14,12 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **A page of your own rows: `page.map(fn)`** (17tnw2bwetg). `Page` and `OffsetPage` turn into a page of `fn(item)` for
+  each item, with the same cursor, or total and page fields. `fn` is a plain function; an async one is a `TypeError`.
+  `Page[Row]` and `OffsetPage[Row]` now pass a type checker. See
+  [A page of your own rows](https://bast.readthedocs.io/en/latest/models/#a-page-of-your-own-rows-map).
+- **A result class names the GraphQL types of its pages** (17tnw2bwetg):
+  `bast.graphql_name("Member", page="MemberFeed", offset_page="MemberList")`. Each name is optional.
 - **A string that is GraphQL `ID`: `bast.Id`** (17tnw2bvrcq). An action parameter, a result, a field of an input or
   result class (also in `list[Id]`), or a model field typed `Id` or `Id | None` is `ID` on GraphQL instead of `String`.
   It is a `str` in Python, and REST, MCP and the WebSocket treat it as one; a model's column is a `str`'s, so there is
@@ -526,6 +532,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
+- **Breaking: a page of a result class is typed and checked** (17tnw2bwetg). An action returning `Page[Row]` or
+  `OffsetPage[Row]`, where `Row` is a Pydantic model, a dataclass or a `TypedDict`, answers an object type on GraphQL
+  (`<Row>Page`, `<Row>OffsetPage`) instead of `JSON`, and each row is checked and written as in `list[Row]` on every
+  door. Undeclared fields are dropped, a mismatch is `internal_error` and rolls back, a name clash or a row class that
+  cannot be written stops the app at start, a cached one is also cached on GraphQL and for calls from code, and an MCP
+  tool declares an output schema. Pages of models do not change. See the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **Both audit logs store less personal data by default** (17tnw2bvnj4): emails under `email` and `new_email`
   masked, the caller's address cut to its network, a 365-day retention for `panther audit:prune`. See the
   [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md) to keep the old behaviour.

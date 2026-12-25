@@ -1247,6 +1247,38 @@ A model has one mode, never both. A field named `page` or `page_size` on an offs
 `ConfigurationError`, as `first` and `after` are on a cursor model. An action of your own can return an
 `OffsetPage[Note]` too, and every door shows it the same way.
 
+#### A page of your own rows: `map`
+
+A list screen often shows something other than the records: a few fields, a name from another table, a computed
+value. `map` turns a page of records into a page of your own rows, and keeps the total and the page fields (or the
+cursor):
+
+<!-- skip: next "inside an action: needs a built app and the notes database" -->
+```python
+class NoteRow(BaseModel):
+    note_id: int
+    title: str
+    author: str
+
+
+class ListNotes(Action):
+    """Notes with the names of their authors."""
+
+    policy = "notes.list"
+    mutates = False
+
+    async def handle(self, ctx: Context, page: int = 1) -> OffsetPage[NoteRow]:
+        found = await Note.query().order_by("-updated_at").page(page, 25)
+        users = await User.where(id__in=[note.author_id for note in found.items]).get()   # one query for the page
+        names = {user.id: user.name for user in users}
+        return found.map(lambda note: NoteRow(note_id=note.id, title=note.title, author=names[note.author_id]))
+```
+
+`map` calls the function once per item, in order, and returns a new page. The function is a plain one, so load what
+the rows need first, in one query, as above: an `async def` function is a `TypeError`. `Page`, the cursor page, has
+the same `map`. Every door shows and checks the rows by their class: see
+[a page of rows](how-to/rest-and-graphql.md#a-page-of-rows).
+
 **Which to choose.** A numbered page costs more the deeper it is: the database reads and discards every row before
 the offset, and the count reads every matching row. Rows added or removed while someone pages shift the pages,
 so a row can be shown twice or missed. A cursor page has neither cost nor shift. Use numbered pages for bounded

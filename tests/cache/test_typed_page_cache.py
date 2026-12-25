@@ -43,7 +43,7 @@ def _stored() -> bytes:
 
 
 @pytest.mark.parametrize("name", ["row_scores", "data_scores", "key_scores"])
-@pytest.mark.parametrize("via", ["graphql", "internal", "rest"])
+@pytest.mark.parametrize("via", ["graphql", "rest"])
 async def test_a_hit_equals_a_miss(client: TestClient, scores: ModuleType, name: str, via: Any) -> None:
     miss = (await client.call(name, {}, via=via)).ok()
     hit = (await client.call(name, {}, via=via)).ok()

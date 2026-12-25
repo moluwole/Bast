@@ -1,0 +1,264 @@
+"""
+The `JSON` scalar type represents JSON values as specified by [ECMA-404](https://ecma-international.org/wp-content/uploads/ECMA-404_2nd_edition_december_2017.pdf).
+"""
+scalar JSON @specifiedBy(url: "https://ecma-international.org/wp-content/uploads/ECMA-404_2nd_edition_december_2017.pdf")
+
+type Mutation {
+  """A record in a generic row."""
+  keepVault: JSON
+
+  """Saves a record, then answers a value that is not what it declares."""
+  saveWrong: JSON
+}
+
+type Plain {
+  value: Int!
+}
+
+type Query {
+  """plain."""
+  plain: Plain
+
+  """generic."""
+  generic: JSON
+
+  """generic_open."""
+  genericOpen: Row
+
+  """generic_new."""
+  genericNew: JSON
+
+  """generic_later."""
+  genericLater: JSON
+
+  """generic_child."""
+  genericChild: RowChild
+
+  """generic_in_generic."""
+  genericInGeneric: JSON
+
+  """listed."""
+  listed: [JSON!]
+
+  """keyed."""
+  keyed: JSON
+
+  """paired."""
+  paired: JSON
+
+  """sequence."""
+  sequence: JSON
+
+  """mapping."""
+  mapping: JSON
+
+  """optional."""
+  optional: JSON
+
+  """union."""
+  union: JSON
+
+  """annotated."""
+  annotated: JSON
+
+  """alias."""
+  alias: JSON
+
+  """alias_plain."""
+  aliasPlain: Plain
+
+  """alias_generic."""
+  aliasGeneric: JSON
+
+  """alias_list."""
+  aliasList: JSON
+
+  """alias_inside."""
+  aliasInside: JSON
+
+  """alias_later."""
+  aliasLater: JSON
+
+  """new_type."""
+  newType: JSON
+
+  """data."""
+  data: JSON
+
+  """boxed."""
+  boxed: JSON
+
+  """shape."""
+  shape: JSON
+
+  """named_tuple."""
+  namedTuple: JSON
+
+  """named_tuple_generic."""
+  namedTupleGeneric: JSON
+
+  """paged."""
+  paged: JSON
+
+  """paged_optional."""
+  pagedOptional: JSON
+
+  """paged_lists."""
+  pagedLists: JSON
+
+  """numbered."""
+  numbered: JSON
+
+  """listed_pages."""
+  listedPages: [JSON!]
+
+  """none_optional."""
+  noneOptional: JSON
+
+  """none_alias."""
+  noneAlias: JSON
+
+  """none_alias_plain."""
+  noneAliasPlain: JSON
+
+  """none_alias_later."""
+  noneAliasLater: JSON
+
+  """none_json."""
+  noneJson: JSON
+
+  """none_literal."""
+  noneLiteral: JSON
+
+  """none_alias_in_union."""
+  noneAliasInUnion: JSON
+
+  """none_listed."""
+  noneListed: [JSON]
+
+  """none_listed_later."""
+  noneListedLater: [JSON]
+
+  """none_listed_json."""
+  noneListedJson: [JSON]
+
+  """none_keyed."""
+  noneKeyed: JSON
+
+  """none_keyed_json."""
+  noneKeyedJson: JSON
+
+  """guarded_keys."""
+  guardedKeys: JSON
+
+  """guarded_data."""
+  guardedData: JSON
+
+  """guarded_pair."""
+  guardedPair: JSON
+
+  """cached_plain."""
+  cachedPlain: Plain
+
+  """cached_generic."""
+  cachedGeneric: JSON
+
+  """cached_generic_open."""
+  cachedGenericOpen: Row
+
+  """cached_generic_new."""
+  cachedGenericNew: JSON
+
+  """cached_generic_later."""
+  cachedGenericLater: JSON
+
+  """cached_generic_child."""
+  cachedGenericChild: RowChild
+
+  """cached_generic_in_generic."""
+  cachedGenericInGeneric: JSON
+
+  """cached_listed."""
+  cachedListed: [JSON!]
+
+  """cached_keyed."""
+  cachedKeyed: JSON
+
+  """cached_paired."""
+  cachedPaired: JSON
+
+  """cached_sequence."""
+  cachedSequence: JSON
+
+  """cached_mapping."""
+  cachedMapping: JSON
+
+  """cached_optional."""
+  cachedOptional: JSON
+
+  """cached_union."""
+  cachedUnion: JSON
+
+  """cached_annotated."""
+  cachedAnnotated: JSON
+
+  """cached_alias."""
+  cachedAlias: JSON
+
+  """cached_alias_plain."""
+  cachedAliasPlain: Plain
+
+  """cached_alias_generic."""
+  cachedAliasGeneric: JSON
+
+  """cached_alias_list."""
+  cachedAliasList: JSON
+
+  """cached_alias_inside."""
+  cachedAliasInside: JSON
+
+  """cached_alias_later."""
+  cachedAliasLater: JSON
+
+  """cached_new_type."""
+  cachedNewType: JSON
+
+  """cached_data."""
+  cachedData: JSON
+
+  """cached_boxed."""
+  cachedBoxed: JSON
+
+  """cached_shape."""
+  cachedShape: JSON
+
+  """cached_named_tuple."""
+  cachedNamedTuple: JSON
+
+  """cached_named_tuple_generic."""
+  cachedNamedTupleGeneric: JSON
+
+  """cached_paged."""
+  cachedPaged: JSON
+
+  """cached_paged_optional."""
+  cachedPagedOptional: JSON
+
+  """cached_paged_lists."""
+  cachedPagedLists: JSON
+
+  """cached_numbered."""
+  cachedNumbered: JSON
+
+  """cached_listed_pages."""
+  cachedListedPages: [JSON!]
+}
+
+type Row {
+  value: JSON
+}
+
+type RowChild {
+  value: JSON
+  extra: Int!
+}

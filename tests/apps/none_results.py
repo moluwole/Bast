@@ -9,7 +9,6 @@ import typing_extensions
 from pydantic import JsonValue, create_model
 
 from bast import Action, Context, Model
-from bast._naming import snake_case
 
 type MaybeOf[V] = V | None
 type AliasOf[V] = V
@@ -68,9 +67,7 @@ def _action(name: str, returns: Any, value: Any, saves: bool = False) -> None:
 
     handle.__annotations__ = {"ctx": Context, "return": returns}
     body = {"__doc__": f"{name}.", "__module__": __name__, "policy": "public", "mutates": saves, "handle": handle}
-    cls = type(name.title().replace("_", ""), (Action,), body)
-    assert snake_case(cls.__name__) == name
-    globals()[cls.__name__] = cls
+    type(name.title().replace("_", ""), (Action,), body)  # declaring it registers it
 
 
 for _name, (_tp, _value) in (ALLOWED | REFUSED).items():

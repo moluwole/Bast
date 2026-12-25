@@ -1,0 +1,185 @@
+{
+ "alias": null,
+ "alias_generic": null,
+ "alias_inside": null,
+ "alias_later": null,
+ "alias_list": null,
+ "alias_plain": null,
+ "annotated": null,
+ "boxed": null,
+ "cached_alias": null,
+ "cached_alias_generic": null,
+ "cached_alias_inside": null,
+ "cached_alias_later": null,
+ "cached_alias_list": null,
+ "cached_alias_plain": null,
+ "cached_annotated": null,
+ "cached_boxed": null,
+ "cached_data": null,
+ "cached_generic": null,
+ "cached_generic_child": {
+  "properties": {
+   "extra": {
+    "title": "Extra",
+    "type": "integer"
+   },
+   "value": {
+    "title": "Value"
+   }
+  },
+  "required": [
+   "value",
+   "extra"
+  ],
+  "title": "RowChild",
+  "type": "object"
+ },
+ "cached_generic_in_generic": null,
+ "cached_generic_later": null,
+ "cached_generic_new": null,
+ "cached_generic_open": {
+  "properties": {
+   "value": {
+    "title": "Value"
+   }
+  },
+  "required": [
+   "value"
+  ],
+  "title": "Row",
+  "type": "object"
+ },
+ "cached_keyed": null,
+ "cached_listed": null,
+ "cached_listed_pages": null,
+ "cached_mapping": null,
+ "cached_named_tuple": null,
+ "cached_named_tuple_generic": null,
+ "cached_new_type": null,
+ "cached_numbered": null,
+ "cached_optional": null,
+ "cached_paged": null,
+ "cached_paged_lists": null,
+ "cached_paged_optional": null,
+ "cached_paired": null,
+ "cached_plain": {
+  "properties": {
+   "value": {
+    "title": "Value",
+    "type": "integer"
+   }
+  },
+  "required": [
+   "value"
+  ],
+  "title": "Plain",
+  "type": "object"
+ },
+ "cached_sequence": null,
+ "cached_shape": {
+  "properties": {
+   "value": {
+    "title": "Value",
+    "type": "integer"
+   }
+  },
+  "required": [
+   "value"
+  ],
+  "title": "Shape[int]",
+  "type": "object"
+ },
+ "cached_union": null,
+ "data": null,
+ "generic": null,
+ "generic_child": {
+  "properties": {
+   "extra": {
+    "title": "Extra",
+    "type": "integer"
+   },
+   "value": {
+    "title": "Value"
+   }
+  },
+  "required": [
+   "value",
+   "extra"
+  ],
+  "title": "RowChild",
+  "type": "object"
+ },
+ "generic_in_generic": null,
+ "generic_later": null,
+ "generic_new": null,
+ "generic_open": {
+  "properties": {
+   "value": {
+    "title": "Value"
+   }
+  },
+  "required": [
+   "value"
+  ],
+  "title": "Row",
+  "type": "object"
+ },
+ "guarded_data": null,
+ "guarded_keys": null,
+ "guarded_pair": null,
+ "keep_vault": null,
+ "keyed": null,
+ "listed": null,
+ "listed_pages": null,
+ "mapping": null,
+ "named_tuple": null,
+ "named_tuple_generic": null,
+ "new_type": null,
+ "none_alias": null,
+ "none_alias_in_union": null,
+ "none_alias_later": null,
+ "none_alias_plain": null,
+ "none_json": null,
+ "none_keyed": null,
+ "none_keyed_json": null,
+ "none_listed": null,
+ "none_listed_json": null,
+ "none_listed_later": null,
+ "none_literal": null,
+ "none_optional": null,
+ "numbered": null,
+ "optional": null,
+ "paged": null,
+ "paged_lists": null,
+ "paged_optional": null,
+ "paired": null,
+ "plain": {
+  "properties": {
+   "value": {
+    "title": "Value",
+    "type": "integer"
+   }
+  },
+  "required": [
+   "value"
+  ],
+  "title": "Plain",
+  "type": "object"
+ },
+ "save_wrong": null,
+ "sequence": null,
+ "shape": {
+  "properties": {
+   "value": {
+    "title": "Value",
+    "type": "integer"
+   }
+  },
+  "required": [
+   "value"
+  ],
+  "title": "Shape[int]",
+  "type": "object"
+ },
+ "union": null
+}

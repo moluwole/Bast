@@ -112,25 +112,81 @@ def _is_page(tp: Any) -> bool:
 
 
 def contains_object_output(tp: Any) -> bool:
-    """Whether the annotation `tp` mentions an object output class anywhere: at its root, in a union, in
-    `Annotated`, in a PEP 695 type alias's value, or in the arguments of `list`, `tuple`, `dict` and other
-    generics. A `Page` and a Bast model are not looked into: they render as they always have."""
-    return _contains_object_output(tp, set())
+    """Whether a result declared `tp` is written by its declared type: an object output class sits in it anywhere, so a
+    field of it may be hidden, masked or typed. Plain or subscripted (`Row[int]`), in a union, in `Annotated`, in a type
+    alias or a `NewType`, in the arguments of a container or of a `Page`, or in a field of a `NamedTuple` (one with a
+    serializer of its own too).
+
+    A Bast model, a page of them and a `RootModel` are not looked into: each hides its own fields as it is dumped. A
+    typing form not known here counts as holding one: written raw, it could send a hidden key to clients."""
+    return _contains_object_output(tp, {})
 
 
-def _contains_object_output(tp: Any, aliases: set[int]) -> bool:
+def _contains_object_output(tp: Any, seen: dict[int, Any]) -> bool:  # noqa: C901, PLR0911  (one branch per kind of annotation)
+    if tp is None or tp is Any or tp is object or tp is Ellipsis or isinstance(tp, str | typing.ForwardRef | typing.TypeVar):
+        return False
     if is_object_output(tp):
         return True
-    if is_model_class(tp) or _is_page(tp) or typing.get_origin(tp) is Literal:
+    origin = typing.get_origin(tp)
+    if is_model_class(tp) or origin is Literal:
         return False
-    if isinstance(tp, typing.TypeAliasType):
-        if id(tp) in aliases:  # a recursive alias: its value is being looked into already
-            return False
-        aliases.add(id(tp))
-        return _contains_object_output(tp.__value__, aliases)
-    if typing.get_origin(tp) is typing.Annotated:
-        return _contains_object_output(typing.get_args(tp)[0], aliases)
-    return any(_contains_object_output(arg, aliases) for arg in typing.get_args(tp))
+    if origin is Annotated:
+        return _contains_object_output(typing.get_args(tp)[0], seen)
+    if id(tp) in seen:  # a recursive type: it is being looked into already
+        return False
+    seen[id(tp)] = tp  # (kept, not its id alone: a named tuple's resolved hints would go, and their ids be used again)
+    args = typing.get_args(tp)
+    named = tp if origin is None else origin
+    if is_type_alias(named):  # `typing_extensions`' own class of alias too
+        try:
+            value = named.__value__
+        except Exception:  # noqa: BLE001  (evaluated only now, it names something that does not exist)
+            value = None
+        return any(_contains_object_output(arg, seen) for arg in (value, *args))
+    if isinstance(tp, typing.NewType):
+        return _contains_object_output(tp.__supertype__, seen)
+    if is_named_tuple(named):
+        fields = named_tuple_hints(named)
+        if any(_own_serializer(hint) or _contains_object_output(hint, seen) for hint in fields.values()):
+            return True
+    elif not _is_page(tp) and is_object_output(origin):  # `Row[int]`: a generic result class, subscripted
+        return True
+    if args or origin is typing.Union or origin is types.UnionType:
+        return any(_contains_object_output(arg, seen) for arg in args)
+    return not isinstance(named, type) and not _is_page(tp)
+
+
+def is_type_alias(tp: Any) -> bool:
+    """Whether `tp` is a type alias (`type X = ...`), made by `typing` or by `typing_extensions` (`JsonValue`): two
+    classes, on Pythons before 3.14."""
+    from typing_extensions import TypeAliasType  # lazy: comes with Pydantic, which the kernel imports on use
+
+    return isinstance(tp, typing.TypeAliasType | TypeAliasType)
+
+
+def is_named_tuple(tp: Any) -> bool:
+    return isinstance(tp, type) and hasattr(tp, "_fields") and issubclass(tp, tuple)
+
+
+def named_tuple_hints(tp: Any) -> dict[str, Any]:
+    """The annotations of a named tuple's fields, each resolved by itself: one that cannot be (a name imported only for
+    type checking) is left as written, without hiding what the others say."""
+    try:
+        return typing.get_type_hints(tp, include_extras=True)
+    except Exception:  # noqa: BLE001  (a NameError, or whatever evaluating an annotation raises)
+        pass
+    found: dict[str, Any] = {}
+    for name, hint in cast(dict[str, Any], getattr(tp, "__annotations__", {})).items():
+        alone = type(tp.__name__, (), {"__annotations__": {name: hint}, "__module__": tp.__module__})
+        try:
+            found |= typing.get_type_hints(alone, include_extras=True)
+        except Exception:  # noqa: BLE001
+            found[name] = hint
+    return found
+
+
+def _own_serializer(tp: Any) -> bool:
+    return typing.get_origin(tp) is Annotated and any(reshapes(item) for item in tp.__metadata__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1206,10 +1262,19 @@ def _holds(tp: Any, seen: set[int]) -> bool:  # noqa: C901  (one branch per kind
     if tp in _CONTAINERS or tp is typing.Union:
         return True  # unparameterized: holds anything
     origin = typing.get_origin(tp)
-    if isinstance(origin, typing.TypeAliasType):
-        return True  # a generic type alias, subscripted: as a plain one, assumed to hold one
+    named = tp if origin is None else origin
+    if is_type_alias(named) or (origin is not None and is_object_output(origin)):
+        return True  # as a plain type alias, and a generic result class subscripted: assumed to hold one
     if origin is Literal:
         return False
+    if isinstance(tp, typing.NewType):
+        return _holds(tp.__supertype__, seen)
+    if is_named_tuple(named):
+        if id(named) in seen:
+            return False
+        seen.add(id(named))
+        hints = named_tuple_hints(named).values()
+        return any(_holds(hint, seen) for hint in [*hints, *typing.get_args(tp)])
     if isinstance(tp, type) and is_object_output(tp):
         if id(tp) in seen:
             return False

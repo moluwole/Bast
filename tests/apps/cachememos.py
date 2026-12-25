@@ -226,7 +226,7 @@ class WiderTotals(Totals):
 
 
 class WiderResult(Action):
-    """Declared `-> Totals`, returns a subclass with an extra field: only the declared fields are stored."""
+    """Declared `-> Totals`, returns a subclass with an extra field: its JSON would not give the subclass back, so it is not stored."""
 
     policy = "memos.stats"
     mutates = False

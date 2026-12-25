@@ -691,6 +691,15 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `handle`), and computed fields run inside the action. A `null` variable in an `@skip` or `@include` of a mutation's
   selection is now `bad_request` before the action runs. A relation still loads after the commit and fails alone.
   Queries and the other doors are unchanged. See the upgrade guide.
+- **A cached typed result gives the same answer on every call, on GraphQL and from code** (17tnw2bwg0h). It was
+  stored as JSON and read back unchecked, so a row with an alias, a hidden field, a validator or a masking serializer
+  could come back with another value until the `ttl` ended. A result is now stored only when its JSON reads back
+  identical to it, with no default filling a gap; any other runs every time there, with one warning per action
+  that names the field. A row with a hidden field is never cached there. REST and MCP do not change. See
+  [Results that cannot be stored exactly](https://bast.readthedocs.io/en/latest/features/cache/#results-that-cannot-be-stored-exactly)
+  and the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
+- **A `Decimal` in a cached `dict` or `Any` result is spelled the same on every GraphQL call** (17tnw2bwg0h): the second
+  call answered `"0E-8"` where the first answered `"0.00000000"`.
 - **The rollback of a dropped table or column works on every database** (17tnw2bv8eh). `migration:create` wrote
   the downgrade that puts a dropped table or column back with the types the database it ran on reads back
   (`sa.DATETIME()`, `sa.INTEGER()`, a public id as a 36-character string, an unnamed primary key), so a revision

@@ -1269,9 +1269,12 @@ class ListNotes(Action):
 
     async def handle(self, ctx: Context, page: int = 1) -> OffsetPage[NoteRow]:
         found = await Note.query().order_by("-updated_at").page(page, 25)
-        users = await User.where(id__in=[note.author_id for note in found.items]).get()   # one query for the page
-        names = {user.id: user.name for user in users}
-        return found.map(lambda note: NoteRow(note_id=note.id, title=note.title, author=names[note.author_id]))
+        author_ids = [int(note.author_id) for note in found.items if note.author_id]
+        users = await User.where(id__in=author_ids).get()   # one query for the whole page
+        names = {str(user.id): user.name for user in users}
+        return found.map(
+            lambda note: NoteRow(note_id=note.id, title=note.title, author=names.get(note.author_id or "", "unknown"))
+        )
 ```
 
 `map` calls the function once per item, in order, and returns a new page. The function is a plain one, so load what

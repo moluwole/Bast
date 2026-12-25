@@ -86,11 +86,12 @@ BEST_OF: Final = 10
 """Timed subscribes per document. The best is kept: a busy machine slows a run, not the cost."""
 
 
+@pytest.mark.serial  # measures loop time: run it with the CPU to itself
 @pytest.mark.parametrize("kind", sorted(TAILS))
 @pytest.mark.parametrize("fill", ["\n", "\r", "\r\n"], ids=["LF", "CR", "CRLF"])
 async def test_the_costliest_documents_take_little_loop_time(served: AppFactory, fill: str, kind: str) -> None:
     """Refused, or (`\\r\\n`, under the cap at 8 KiB) parsed: far under 50 ms of the loop thread's CPU time, the best
-    of `BEST_OF`. Both take about 2 ms on a laptop, where CI takes some four times as long."""
+    of `BEST_OF`. About 0.3 ms and 2 ms on a laptop, where CI takes some four times as long."""
     query, best = filled(fill, TAILS[kind]), float("inf")
     async with served() as client, acked(client) as ws:
         for number in range(BEST_OF):

@@ -359,7 +359,8 @@ size, and one comment or string is one token however long, so `GRAPHQL_MAX_DOCUM
 64 KiB of text in a block string is answered in about 5 ms. Line breaks cost more, because graphql-core builds a block
 string a line at a time: 64 KiB of them took about 12 ms. `GRAPHQL_MAX_DOCUMENT_LINES` keeps such a document near
 the cost of text. It is checked by each door, after its cap on bytes, by counting the breaks as graphql-core does;
-a document over either cap is never parsed. The limit is on the document, not on `variables`: a long text sent as a
+a document over either cap is never parsed. Escapes in a quoted string (`"\n\n"`, on one line) cost about as much as
+line breaks did, and only the cap on bytes bounds them. The limit is on the document, not on `variables`: a long text sent as a
 variable is not counted. A subscription sent over HTTP is refused after one
 parse, before validation. Validation reports at most 100 errors, and each is located in the document by bisecting
 a table of its line breaks rather than by scanning it from the start (for an error at several nodes, such as a

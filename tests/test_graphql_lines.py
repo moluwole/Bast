@@ -185,6 +185,7 @@ BEST_OF: Final = 10
 AT_THE_CAP: Final = {f"{name}, at the cap": filled(fill, VALID, lines=CAP_LINES) for name, fill in BREAKS.items()}
 
 
+@pytest.mark.serial  # measures loop time: run it with the CPU to itself
 @pytest.mark.parametrize("name", sorted(LINE_HEAVY | AT_THE_CAP))
 async def test_the_costliest_documents_take_little_loop_time(http: httpx.AsyncClient, name: str) -> None:
     """Refused, or let through with as many lines as the cap allows: in either case far under 50 ms, the best of

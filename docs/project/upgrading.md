@@ -1030,9 +1030,9 @@ migration written from now on works on every supported PostgreSQL. **Revisions a
 - In each revision that has it, delete the argument `postgresql_nulls_not_distinct=False`. It says what PostgreSQL
   does anyway, so the constraint is the same on every version. To list them:
 
-  ```bash
-  grep -rl "postgresql_nulls_not_distinct=False" migrations/versions
-  ```
+    ```bash
+    grep -rl "postgresql_nulls_not_distinct=False" migrations/versions
+    ```
 
 - **Keep `postgresql_nulls_not_distinct=True`.** It is a rule of your own that treats two NULLs as equal, and it
   needs PostgreSQL 15 or later. On an older one PostgreSQL still refuses it, because without it the constraint would

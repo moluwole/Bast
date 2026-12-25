@@ -11,6 +11,7 @@ import json
 import sys
 import time
 import timeit
+import warnings
 from collections.abc import Callable, Iterator
 from types import SimpleNamespace
 from typing import Any, Final
@@ -72,6 +73,7 @@ def _report_ratios(record_property: Callable[[str, object], None]) -> Iterator[N
 def _report(ratios: list[float], bound: float) -> str:
     line = f"cost ratio {', '.join(f'{r:.2f}' for r in ratios)} (bound {bound})"
     print(line)
+    warnings.warn(line, stacklevel=1)  # TEMPORARY: CI prints a passing test's ratio only so
     if _record:
         _record[-1]("cost_ratios", ", ".join(f"{r:.3f}" for r in ratios))
         _record[-1]("cost_bound", bound)

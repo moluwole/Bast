@@ -5,7 +5,7 @@ import pytest
 
 from bast import Model
 from bast._context import context, system
-from bast.errors import ConfigurationError
+from bast.errors import ConfigurationError, InvalidInput
 from bast.organizations import Organization
 from tests.subscriptions.conftest import RecordingBroker
 
@@ -85,6 +85,23 @@ async def test_delete_publishes_deleted(capture: RecordingBroker) -> None:
     assert capture.changes == [
         {"kind": "graphql", "organization": org, "key": "model/notes/deleted", "model": "notes", "id": note_id}
     ]
+
+
+async def test_a_delete_refused_because_a_row_points_at_the_record_publishes_nothing(capture: RecordingBroker) -> None:
+    from tests.apps.subscriptioncapture import NoteHold
+
+    note_cls, _, _ = _models()
+    org = await _org("acme")
+    async with context(actor=system("t"), org=org, label="t"):
+        note = note_cls(text="a")
+        await note.save()
+        await NoteHold(note_id=note.id).save()
+    capture.messages.clear()
+    with pytest.raises(InvalidInput, match="still referenced"):
+        async with context(actor=system("t"), org=org, label="t"):
+            await note_cls(text="also undone").save()
+            await (await note_cls.find(note.id)).delete()
+    assert capture.changes == []
 
 
 async def test_a_model_without_subscriptions_publishes_nothing(capture: RecordingBroker) -> None:

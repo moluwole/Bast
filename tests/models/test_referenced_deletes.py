@@ -4,7 +4,7 @@ PostgreSQL, MySQL, MariaDB and SQL Server refuse it through the foreign key. On 
 off, Bast looks for those rows at the end of the delete's flush and refuses the same way.
 """
 
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Generator, Iterator
 from contextlib import contextmanager
 from typing import Any
 
@@ -122,7 +122,7 @@ async def _ids(model: type[Model], org: int | None = None) -> set[int]:
 
 
 @contextmanager
-def _statements(database: Database) -> Iterator[list[str]]:
+def _statements(database: Database) -> Generator[list[str]]:
     seen: list[str] = []
 
     def record(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
@@ -253,18 +253,20 @@ async def test_a_cascaded_row_that_points_at_itself_is_deleted_except_on_mysql_a
         assert await _ids(m.Node) == set()
 
 
-async def test_a_refused_delete_saves_nothing_else_of_its_flush(m: Shapes) -> None:
-    """Nor does it leave a change-log entry, of the delete or of the new record."""
+async def test_a_refused_delete_saves_nothing_else_of_its_flush(database: Database, m: Shapes) -> None:
+    """Nor does it write a change-log entry, of the delete or of the new record: it is refused before that."""
     shelf = m.Shelf(name="s")
     await _saved(shelf)
     await _saved(m.Book(title="b", shelf_id=shelf.id))
     async with context(actor=SYSTEM, org=None):
         before = len(await ChangeEntry.query().get())
-    with pytest.raises(InvalidInput, match=REFUSED.format("RdShelf")):
+    with _statements(database) as seen, pytest.raises(InvalidInput, match=REFUSED.format("RdShelf")):
         async with context(actor=SYSTEM, org=None) as ctx:
             found = await m.Shelf.find_or_fail(shelf.id)
             ctx.session.add(m.Shelf(name="new"))
             await found.delete()
+    written = [statement for statement in seen if statement.lstrip().upper().startswith("INSERT")]
+    assert len(written) == 1 and m.Shelf.__table__.name in written[0], written  # the new record, undone with the rest
     assert await _ids(m.Shelf) == {shelf.id}
     async with context(actor=SYSTEM, org=None):
         assert len(await ChangeEntry.query().get()) == before

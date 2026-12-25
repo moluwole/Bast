@@ -31,7 +31,8 @@ database's own action.
 
 import copy
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import AsyncGenerator, Iterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
 
@@ -131,7 +132,6 @@ def run_delete_actions(session: Session) -> None:
         return
     from bast.database.dialect import dialect_name
     from bast.models.base import Model
-    from bast.models.persistence import bind_parameter_budget  # lazy: persistence imports the registry
 
     roots: dict[type[Model], list[Any]] = {}
     visited: set[tuple[str, Any]] = set()
@@ -151,7 +151,7 @@ def run_delete_actions(session: Session) -> None:
     if not roots:
         return
     session.info[_PLAN_KEY] = _Plan(
-        chunk=max(1, min(_CHUNK, bind_parameter_budget(dialect))),
+        chunk=_chunk_size(dialect),
         visited=visited,
         deleted={model: set(ids) for model, ids in roots.items()},
         pending=roots if dialect in EMULATED_ON_DELETE else {},
@@ -206,29 +206,34 @@ def _emulate(plan: _Plan, connection: Connection, model: "type[Model]", ids: lis
             connection.execute(delete(table).where(table.c.id.in_(chunk)))
 
 
-async def run_actions_before_delete(session: "AsyncSession", model: "type[Model]", ids: list[Any]) -> None:
-    """Before a plain DELETE statement of `model`'s rows `ids` (one that is no flush: the organization actions'
-    cleanup of a removed member's membership and invitations), run its referrers' `on_delete` actions where the
-    database does not (`EMULATED_ON_DELETE`), as a flush would, on the session's connection. Elsewhere the
-    database runs them with the DELETE. Instances already in the session are not fixed up."""
-    if not ids or not model.__bast__.referrers:
-        return
+@asynccontextmanager
+async def delete_actions(session: "AsyncSession", model: "type[Model]", ids: list[Any]) -> AsyncGenerator[None]:
+    """Around a plain DELETE statement of `model`'s rows `ids` (one that is no flush: the organization actions'
+    cleanup of a removed member's membership), do what a flush would: before the block, run its referrers'
+    `on_delete` actions where the database does not (`EMULATED_ON_DELETE`); after it, refuse rows that still point at
+    a deleted one where the foreign keys do not (`UNENFORCED_FOREIGN_KEYS`). A block that raises (its row was
+    already gone) is not checked. Instances already in the session are not fixed up."""
     from bast.database.dialect import dialect_name
-    from bast.models.persistence import bind_parameter_budget  # lazy: persistence imports the registry
 
     dialect = dialect_name(session)
-    if dialect not in EMULATED_ON_DELETE:
+    if not ids or dialect not in EMULATED_ON_DELETE:
+        yield
         return
     plan = _Plan(
-        chunk=max(1, min(_CHUNK, bind_parameter_budget(dialect))),
+        chunk=_chunk_size(dialect),
         visited={(model.__table__.name, ident) for ident in ids},
         deleted={model: set(ids)},
     )
+    await session.run_sync(lambda sync: _emulate(plan, sync.connection(), model, ids))
+    yield
+    if dialect in UNENFORCED_FOREIGN_KEYS:
+        await session.run_sync(lambda sync: _refuse_referenced(plan, sync.connection()))
 
-    def run(sync_session: Session) -> None:
-        _emulate(plan, sync_session.connection(), model, ids)
 
-    await session.run_sync(run)
+def _chunk_size(dialect: str) -> int:
+    from bast.models.persistence import bind_parameter_budget  # lazy: persistence imports the registry
+
+    return max(1, min(_CHUNK, bind_parameter_budget(dialect)))
 
 
 def _chunks(ids: list[Any], size: int) -> Iterator[list[Any]]:
@@ -243,8 +248,12 @@ def refuse_referenced_deletes(session: Session, flush_context: UOWTransaction) -
     plan: _Plan | None = session.info.get(_PLAN_KEY)
     if plan is None or session.connection().dialect.name not in UNENFORCED_FOREIGN_KEYS:
         return
+    _refuse_referenced(plan, session.connection())
+
+
+def _refuse_referenced(plan: _Plan, connection: Connection) -> None:
     for model, ids in plan.deleted.items():
-        _refuse_if_referenced(session.connection(), model, list(ids), plan.chunk)
+        _refuse_if_referenced(connection, model, list(ids), plan.chunk)
 
 
 def _refuse_if_referenced(connection: Connection, model: "type[Model]", ids: list[Any], chunk: int) -> None:

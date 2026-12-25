@@ -319,7 +319,7 @@ def test_blockers_are_the_foreign_keys_that_refuse_the_targets_delete() -> None:
 def test_a_tenant_models_organization_id_blocks_its_organization() -> None:
     """`organization_id` is a plain foreign key, not a relation: the referrers never list it."""
 
-    class BlkLedger(Model):
+    class BlkLedger(Model):  # pyright: ignore[reportUnusedClass]
         title: str
 
     registry.configure(features=ALL)

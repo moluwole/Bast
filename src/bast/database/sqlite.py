@@ -45,10 +45,13 @@ class CleanClose(sqlite3.Connection):
         self._cursors.add(weakref.ref(cursor, self._cursors.discard))
         return cursor
 
+    # As sqlite3 documents them: its own make their cursor without calling `cursor()`. `executescript` does too, but
+    # its cursor never has rows left to give.
     def execute(self, *args: Any) -> Any:
-        """As sqlite3 documents it. sqlite3's own makes its cursor without calling `cursor()`; so do `executemany` and
-        `executescript`, whose cursors never have rows left to give."""
         return self.cursor().execute(*args)
+
+    def executemany(self, *args: Any) -> Any:
+        return self.cursor().executemany(*args)
 
     def close(self) -> None:
         try:

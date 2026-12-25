@@ -197,10 +197,11 @@ cancellation goes on to the caller. An audit entry that cannot be written at tha
 replace the `CancelledError`. A job's time limit reaches the audit step as a `TimeoutError`, an ordinary error: there,
 an audit entry that cannot be written still fails the job with the audit's own error.
 
-- **On SQLite**, the caller gets the cancellation only once the statement running has ended, since nothing interrupts
-  it. A wait for the write lock ends within the busy timeout (`DATABASE_LOCK_TIMEOUT`, or 5 seconds); a slow query
-  runs to its end. A context or action that had written then writes its failure audit entry, which can wait for the
-  lock as long again; if it cannot be written, it is logged.
+- **On SQLite**, nothing interrupts the statement running, so the caller gets the cancellation once it has ended. A
+  wait for the write lock ends within the busy timeout (`DATABASE_LOCK_TIMEOUT`, or 5 seconds); a slow query runs to
+  its end. A second cancellation returns at once, and the connection closes when the statement ends. A context that
+  had written, or an audited action, then writes its failure audit entry, which can wait for the lock as long again;
+  if it cannot be written, it is logged.
 - **During the commit**, the database may have stored the change already. The caller still gets the
   cancellation, the action is audited as `failed` with `CancelledError`, and its events are not dispatched. Do not
   take a cancellation as proof that nothing was saved: make work that you retry safe to run twice.

@@ -297,6 +297,16 @@ async def test_a_connection_closed_with_rows_unread_lets_another_write(path: str
     assert len(cursors) == 2  # alive all along
 
 
+def test_a_connection_closed_after_an_executemany_with_rows_unread_lets_another_write(path: str) -> None:
+    from bast.database.sqlite import CleanClose
+
+    conn = sqlite3.connect(path, factory=CleanClose)
+    cursor = conn.executemany("INSERT INTO t (v) VALUES (?), (5) RETURNING id", [(0,)])
+    conn.close()
+    assert can_write(path)
+    assert cursor is not None  # alive all along
+
+
 async def test_a_long_lived_connection_does_not_collect_the_cursors_it_has_finished_with(path: str) -> None:
     async with engine_on(path) as engine, engine.connect() as conn:
         raw: Any = (await conn.get_raw_connection()).driver_connection

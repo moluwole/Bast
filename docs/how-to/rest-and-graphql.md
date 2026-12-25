@@ -281,6 +281,9 @@ type Summary {
 A field of a result class is non-null unless its type says otherwise:
 
 - `project: Project | None` is nullable. `errors: list[UserError]` is `[UserError!]!`.
+- So is a field whose type allows `None` in any other way: `Any`, `object`, `int | str | None`, `Literal["a", None]`,
+  or a type alias of one, such as Pydantic's `JsonValue`. It is `JSON`, not `JSON!`. A list item follows the same rule:
+  `list[Any]` is `[JSON]!`. Arguments and input fields do not: there, only `X | None` is nullable.
 - A `TypedDict` key marked `NotRequired`, or any key of a `total=False` class, is nullable. A key the action
   leaves out is `null`. This holds under `from __future__ import annotations` too: Bast reads `NotRequired` and
   `Required` from the resolved annotations.
@@ -475,12 +478,15 @@ A field the client did not select is not checked. The answer shows each record a
 REST's does, so a change an event handler makes to the returned object is not in it.
 
 A client chooses what it selects, so it also chooses whether such a value is met. If an action must record something
-whatever the client does (a failed attempt, a quota), return values GraphQL can always send: declare an `int` that can
-grow `BigInt`.
+whatever the client does (a failed attempt, a quota), return only values GraphQL can send:
+
+- no `int` past 32 bits in an `Int` field: if a number can grow past that, declare it `BigInt`;
+- no `NaN` or infinity in a `float` or a `Decimal`: return `None` in a field declared `float | None` instead.
 
 A variable used in an `@skip` or `@include` of a mutation's selection must not be `null`. Such a mutation is refused
 with `bad_request` ("Variable '$yes': must not be null") before its action runs, even if the part it guards would have
-been empty. Other mutations in the request still run.
+been empty. Other mutations in the request still run. (On the mutation itself, as in `pay @include(if: $yes)`, GraphQL
+refuses the whole request, and none of it runs.)
 
 **Relations are the exception.** A relation field loads after the commit, so a value in it that GraphQL cannot send
 is `null` with an error while the mutation stays saved. A query has nothing to undo: its failing field is `null` and

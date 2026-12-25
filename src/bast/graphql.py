@@ -35,8 +35,9 @@ per class however many actions use it (`UserError` -> `UserError`, `list[P]` -> 
 taken as an input is `UserErrorInput` there). Its fields are camelCase: a model's fields (not
 `exclude=True`) and computed fields, a dataclass's fields, a TypedDict's keys; each field's
 metadata holds the key REST renders under `OUTPUT_KEY`. A field is non-null unless its type is
-optional or the key `NotRequired` (or `total=False`): `errors: list[UserError]` is `[UserError!]!`.
-A nested Bast model is its usual object type (its public `ID`, its relations loaded with the
+optional, allows `None` in any other way (`Any`, `int | str | None`: `_may_be_null`) or the key `NotRequired` (or
+`total=False`), and so is a list item (`list[Any]` is `[JSON]`); an argument is only for `X | None`: `errors:
+list[UserError]` is `[UserError!]!`. A nested Bast model is its usual object type (its public `ID`, its relations loaded with the
 caller's policies, as at the top level); a nested object class its type; recursive classes are
 fine. The value is presented from the declared type (`_Builder.output_type`): each object as a
 plain namespace (a TypedDict's `dict` read with `.get`, a missing key null; anything else with `getattr`),
@@ -173,8 +174,9 @@ from typing import (
     NewType,
     NoReturn,
     Optional,
-    Union,
     TypeAliasType,
+    TypeVar,
+    Union,
     cast,
     get_args,
     get_origin,
@@ -636,10 +638,45 @@ def _output_alias(tp: Any) -> Any:
     return tp
 
 
+def _may_be_null(tp: Any, given: Mapping[Any, Any] | None = None, seen: frozenset[int] = frozenset()) -> bool:
+    """Whether a result of the type `tp` may be `null`: it allows `None` anywhere but inside a container (`Any`,
+    `object`, a union or a `Literal` with `None`, a type alias of one, such as `JsonValue`, an unbound type variable),
+    or Bast writes one of its values as `null` (a `RootModel` of such a type, an enum with a `None` member). `given`
+    is what a generic alias's type variables stand for; `seen` holds the aliases being read, for one naming itself."""
+    tp = bare(tp)
+    if tp is None or tp is type(None) or tp is Any or tp is object:
+        return True
+    if isinstance(tp, TypeVar):
+        if given is not None and tp in given:
+            return _may_be_null(given[tp], None, seen)
+        limits = tp.__constraints__ or ((tp.__bound__,) if tp.__bound__ is not None else ())
+        return not limits or any(_may_be_null(limit, None, seen) for limit in limits)
+    origin = get_origin(tp)
+    args = get_args(tp)
+    if origin is Union or origin is types.UnionType:
+        return any(_may_be_null(arg, given, seen) for arg in args)
+    if origin is Literal:
+        return None in args
+    alias: Any = tp if origin is None else origin
+    if hasattr(alias, "__value__"):  # a type alias, `typing_extensions`' own class of it (`JsonValue`) included
+        if id(alias) in seen:
+            return False
+        passed = [given.get(arg, arg) if given and isinstance(arg, TypeVar) else arg for arg in args]
+        return _may_be_null(alias.__value__, dict(zip(alias.__type_params__, passed, strict=False)), seen | {id(alias)})
+    if not isinstance(tp, type):
+        return False
+    if issubclass(tp, enum.Enum):
+        return any(member.value is None for member in tp)
+    from pydantic import RootModel
+
+    return issubclass(tp, RootModel) and _may_be_null(cast(Any, tp).model_fields["root"].annotation, None, seen)
+
+
 def _unwrap_output_optional(tp: Any) -> tuple[Any, bool]:
-    """`_unwrap_optional` for an output annotation, through plain type aliases (`_output_alias`)."""
+    """`_unwrap_optional` for an output annotation, through plain type aliases (`_output_alias`): also nullable when its
+    type allows `None` in any other way (`_may_be_null`), so that a `None` there is an answer, never an error."""
     inner, nullable = _unwrap_optional(_output_alias(tp))
-    return _output_alias(inner), nullable
+    return _output_alias(inner), nullable or _may_be_null(tp)
 
 
 def _string_enum(tp: Any) -> bool:
@@ -653,9 +690,13 @@ def _string_enum(tp: Any) -> bool:
     )
 
 
-def _value_type(tp: Any, enum_type: "Callable[[type[enum.Enum]], Any] | None" = None) -> Any:
+def _value_type(
+    tp: Any, enum_type: "Callable[[type[enum.Enum]], Any] | None" = None, *, result: bool = False
+) -> Any:
     """The GraphQL type (as a Strawberry annotation) of a non-model value; JSON when nothing fits. `enum_type` (the
-    schema builder's `_Builder.enum_type`) types an enum of strings (`_string_enum`); without it one is `JSON`."""
+    schema builder's `_Builder.enum_type`) types an enum of strings (`_string_enum`); without it one is `JSON`.
+    A `result`'s list items are nullable whenever their type allows `None` (`_may_be_null`), an argument's only when
+    it is `X | None`."""
     marker = api_marker(tp)
     if marker is not None and marker.kind == "bigint":
         return BigIntScalar
@@ -683,7 +724,8 @@ def _value_type(tp: Any, enum_type: "Callable[[type[enum.Enum]], Any] | None" = 
         args = get_args(tp)
         if len(args) == 1:
             inner, nullable = _unwrap_optional(args[0])
-            item = _value_type(inner, enum_type)
+            item = _value_type(inner, enum_type, result=result)
+            nullable = nullable or (result and _may_be_null(args[0]))
             return list[Optional[item]] if nullable else list[item]  # noqa: UP045
     return JSON
 
@@ -2847,7 +2889,7 @@ class _Builder:
         """(GraphQL type, presenter) of a non-optional output annotation: an object output class is its
         object type, a Bast model its object type (presented as a `_Row` with the caller, so its public
         ids and relations work as at the top level), a `list` a list, anything else `_value_type`,
-        presented in REST's JSON spelling (`_leaf`). A plain type alias is typed as its value (`_output_alias`)."""
+        presented in REST's JSON spelling (`_leaf`). A list item that may be `None` is nullable. A plain type alias is typed as its value (`_output_alias`)."""
         bare = _output_alias(tp)
         if is_model_class(bare):
             return self.object_class(bare), _row_presenter(bare)
@@ -2886,8 +2928,8 @@ class _Builder:
             graphql_type, present = self.output_type(tp)
             return _nullable(graphql_type, nullable), _Output("typed", present)
         if _bigint_in_json(tp):  # `BigInt | str`, `dict[str, BigInt]`: REST's values, each BigInt its string
-            return _nullable(_value_type(tp), nullable), _Output("typed", _declared_values(tp))
-        return _nullable(_value_type(tp, self.enum_type), nullable), _Output("value")
+            return _nullable(_value_type(tp, result=True), nullable), _Output("typed", _declared_values(tp))
+        return _nullable(_value_type(tp, self.enum_type, result=True), nullable), _Output("value")
 
     def finish_types(self) -> None:
         """Give every object and page class its fields, then hand them to Strawberry."""

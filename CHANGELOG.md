@@ -678,6 +678,10 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **A result that may be `None` is nullable on GraphQL** (17tnw2bwg0v). A field or list item typed `Any`, `object`, a union
+  of several types with `None`, a `Literal` with `None`, or an alias of one (`JsonValue`) was `JSON!`, and a `None` in it
+  was `internal_error`. It is now `JSON`. Arguments and input fields are unchanged. Clients with generated types must
+  generate them again. See the upgrade guide.
 - **A GraphQL mutation whose result cannot be sent saves nothing** (17tnw2bwg0v). GraphQL built a mutation's answer after
   the commit, so a result it could not send (an `int` past 32 bits in an `Int` field, a `None` where the type has no
   null, a `NaN`) was `internal_error` with the write saved, and a retry wrote twice. What the client selected is now

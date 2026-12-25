@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 from decimal import Decimal
-from typing import Any, TypedDict
+from typing import Any, Literal, TypedDict
 from uuid import UUID
 
 from pydantic import BaseModel, computed_field
@@ -228,6 +228,58 @@ class TryPin(Action):
             return Tried(ok=True)
         await _save()
         return Tried(ok=False, error=Wrong(code="wrong_pin"))
+
+
+class Checked(BaseModel):
+    ok: bool
+    data: Any = None
+
+
+class CheckPin(Action):
+    """As `TryPin`, with the reason or the secret in a field of any type: `None` for a wrong PIN."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, pin: str) -> Checked:
+        if pin == "right":
+            return Checked(ok=True, data="secret")
+        await _save()
+        return Checked(ok=False)
+
+
+class Empty(BaseModel):
+    """`None` wherever its types allow it."""
+
+    anything: Any = None
+    either: int | str | None = None
+    one_of: Literal["a", None] = None
+    things: list[Any] = [None, 1]
+    eithers: list[int | str | None] = [None, "a"]
+
+    @computed_field
+    @property
+    def computed(self) -> Any:
+        return None
+
+
+class AnswersEmpty(Action):
+    """Save a bill, then answer every `None` a result type may hold."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context) -> Empty:
+        await _save()
+        return Empty()
+
+
+class AnswersNoneItems(Action):
+    """Save a bill, then answer a list of anything holding `None`."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context) -> list[Any]:
+        await _save()
+        return [None, 1]
 
 
 class AnswersNothing(Action):

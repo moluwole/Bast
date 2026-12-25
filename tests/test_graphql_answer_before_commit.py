@@ -284,6 +284,13 @@ async def test_a_client_cannot_undo_a_recorded_attempt(client: TestClient, selec
     assert await saved() == 0
 
 
+async def test_a_null_variable_in_the_second_selection_of_one_mutation_is_refused(client: TestClient) -> None:
+    once, twice = 'tryPin(pin: "wrong") { ok }', 'tryPin(pin: "wrong") { error { code @include(if: $yes) } }'
+    body = await client.graphql(f"mutation Try($yes: Boolean = true) {{ {once} {twice} }}", {"yes": None})
+    assert only_error(body)["message"] == NULL_VARIABLE
+    assert sys.modules[MODULE].pins == []
+
+
 async def test_a_null_variable_in_a_relations_selection_is_refused_too(client: TestClient) -> None:
     document = "mutation Run($yes: Boolean = true) { paidBill { number payer { visits @include(if: $yes) } } }"
     body = await client.graphql(document, {"yes": None})
@@ -320,6 +327,22 @@ async def test_a_directive_variable_with_a_value_or_its_default_is_accepted(
     assert body == {"data": {"fine": shown}}
 
 
+async def test_a_null_the_result_type_allows_does_not_undo_a_recorded_attempt(client: TestClient) -> None:
+    """`data: Any = None` is `JSON`, not `JSON!`: `None` in it is an answer, not a value GraphQL cannot send."""
+    body = await client.graphql('mutation { checkPin(pin: "wrong") { ok data } }')
+    assert body == {"data": {"checkPin": {"ok": False, "data": None}}}
+    assert await saved() == 1
+
+
+async def test_every_null_a_result_type_allows_is_answered(client: TestClient) -> None:
+    body = await client.graphql(
+        "mutation { answersEmpty { anything either oneOf things eithers computed } answersNoneItems }"
+    )
+    empty = {"anything": None, "either": None, "oneOf": None, "things": [None, 1], "eithers": [None, "a"], "computed": None}
+    assert body == {"data": {"answersEmpty": empty, "answersNoneItems": [None, 1]}}
+    assert await saved() == 2
+
+
 # --- unchanged ------------------------------------------------------------------------------------
 
 
@@ -341,6 +364,12 @@ async def test_a_relation_is_loaded_after_the_commit_and_fails_alone(client: Tes
     assert body["data"] == {"paidBill": {"number": 1, "payer": None}}
     assert only_error(body)["path"] == ["paidBill", "payer", "visits"]
     assert await saved() == 1
+
+
+async def test_a_null_directive_variable_in_a_query_is_answered_as_before(client: TestClient) -> None:
+    body = await client.graphql("query Read($yes: Boolean = true) { readBig { label @include(if: $yes) } }", {"yes": None})
+    assert body["data"] == {"readBig": None}
+    assert only_error(body)["extensions"] == {"code": "internal_error"}
 
 
 async def test_a_read_only_action_still_answers_the_rest_of_the_object(client: TestClient) -> None:

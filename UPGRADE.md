@@ -153,6 +153,28 @@ variable to an empty value on purpose.
   and write an `@` in a path or an option value (`unix:///run/redis@1.sock`, `?client_name=app@web1`) as `%40`.
 - See [How settings are loaded](docs/reference/settings.md#how-settings-are-loaded).
 
+### A GraphQL result that may be `None` is nullable in the schema
+
+**Likelihood of impact: medium** for an app with generated GraphQL client types and a result typed `Any`, or a union of
+several types with `None`. No impact otherwise.
+
+A field of a result class was nullable in GraphQL only when its type was one type `| None`. Any other type that allows
+`None` was `JSON!`, so a `None` the action was free to return was answered `internal_error`. These are now nullable:
+
+| In a result | Before | Now |
+|---|---|---|
+| `data: Any`, `data: object` | `JSON!` | `JSON` |
+| `value: int \| str \| None` | `JSON!` | `JSON` |
+| `kind: Literal["a", None]` | `JSON!` | `JSON` |
+| `raw: JsonValue`, or any type alias, `RootModel` or enum that may be `None` | `JSON!` | `JSON` |
+| `rows: list[Any]`, or a list of any type above | `[JSON!]!` | `[JSON]!` |
+
+Values are sent as before, and queries need no change. Arguments and input fields keep their types.
+
+- **If you generate client types,** run the generator again. These fields and list items may now be `null`: handle that
+  where your client's type checker asks.
+- **If a value is never `None`,** say so in the type (`int | str`, not `Any`), and the field stays non-null.
+
 ### A GraphQL mutation whose result cannot be sent saves nothing
 
 **Likelihood of impact: low.** It matters to an app whose mutation returns a value GraphQL cannot send, or whose event
@@ -170,12 +192,12 @@ mutation is rolled back. There is no setting for the old behaviour. What clients
 - **The answer shows each record as it is just before the commit.** Values the database or a model hook fills in when
   the record is written are still in it. A change an **event handler** makes to the object the action returned no
   longer is, because handlers run after the commit. Make that change in the action's `handle`.
-- **A `null` variable in `@skip` or `@include` refuses the mutation** with `bad_request` ("Variable '$yes': must not be
+- **A `null` variable in an `@skip` or `@include` of a mutation's selection refuses it** with `bad_request` ("Variable '$yes': must not be
   null") before its action runs. GraphQL lets a client send `null` for `$yes: Boolean = true`; before, the mutation was
   saved, and it succeeded if the part the directive guards was empty. Send `true` or `false`, or leave the variable out
   to use its default.
 - **Computed fields and properties of a result run inside the action**, before the commit, instead of after it. One
-  that raises now undoes the write.
+  that raises undoes the write (for a Pydantic result it already did).
 
 A relation field still loads after the commit: if it fails, it alone is `null` and the mutation stays saved. Queries,
 and every other door, are unchanged. See

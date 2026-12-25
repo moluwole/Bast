@@ -331,13 +331,6 @@ def test_an_apps_own_error_type_is_not_logged() -> None:
     assert "tok-secret" not in said and "custom error" in said
 
 
-def test_an_attribute_the_class_does_not_declare_is_not_named() -> None:
-    before, after = Card(1), Card(1)
-    setattr(before, "typed\nby a user", 1)
-    said = difference(before, after)
-    assert said == "Card holds an attribute it does not declare"
-
-
 class Memo(BaseModel):
     id: int
 
@@ -364,18 +357,51 @@ def test_a_cached_property_is_worked_out_again_and_compared(made: Any) -> None:
     assert refusal(kind, made) == f"{kind.__name__}.double does not read back from its JSON as it was"
 
 
-class Rec(TypedDict):
-    when: date
-    kids: "list[Rec]"
+def test_keys_in_another_order_are_a_difference_that_says_so() -> None:
+    said = difference(Row(id=1, note={"a": 1, "b": 2}), Row(id=1, note={"b": 2, "a": 1}))
+    assert said == "Row.note holds a dict whose keys read back in another order than it was built in"
 
 
-def test_a_typed_dict_is_read_back_in_the_order_it_was_built() -> None:
-    held: Any = [{"kids": [{"kids": [], "when": date(2026, 1, 1)}], "when": date(2026, 1, 2)}]
-    adapter = TypeAdapter(list[Rec])
-    payload = adapter.dump_json(held)
-    reader = ExactReader(adapter)
-    assert reader.refusal(payload, held) is None
-    assert [list(item) for item in reader.read(payload)] == [["kids", "when"]]
+def test_a_canary_needs_every_kind_of_class_to_leave_its_defaults_out(
+    fresh_canary: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A model that refuses a missing value says nothing of a dataclass that fills it."""
+    real = exact._without_defaults  # pyright: ignore[reportPrivateUsage]
+
+    schema: Any = getattr(exact, "_Canary").__pydantic_core_schema__  # noqa: B009
+    fields = {name: dict(field) for name, field in schema["schema"]["fields"].items()}
+    fields["inner"] = real(fields["inner"])
+    changed = {**schema, "schema": {**schema["schema"], "fields": fields}}
+    monkeypatch.setattr(exact, "_without_defaults", lambda _: changed)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    assert not exact.defaults_stay_out()
+
+
+@pytest.mark.parametrize("name", ["double", "typed\nby a user"])
+def test_an_undeclared_attribute_is_compared_but_never_named(name: str) -> None:
+    before, after = Card(1), Card(1)
+    setattr(before, name, 1)
+    assert difference(before, after) == "Card holds an attribute it does not declare, which its JSON does not"
+    setattr(after, name, 1)
+    assert difference(before, after) is None
+    setattr(after, name, 2)
+    said = difference(before, after)
+    assert said is not None and name not in said and "Card" in said
+
+
+def test_names_users_choose_are_not_kept() -> None:
+    held = [value for value in vars(exact).values() if hasattr(value, "cache_info")]
+    before = [value.cache_info().currsize for value in held]
+    for number in range(50):
+        card = Card(1)
+        setattr(card, f"user{number}", 1)
+        difference(card, card)
+    assert sum(value.cache_info().currsize for value in held) <= sum(before) + 3
+
+
+def test_a_defaultdict_is_compared_with_what_it_fills_gaps_with() -> None:
+    assert difference(defaultdict(int, a=1), defaultdict(int, a=1)) is None
+    assert difference(defaultdict(int, a=1), defaultdict(float, a=1)) is not None
+    assert difference(defaultdict(int, a=1), defaultdict(int, a=2)) is not None
 
 
 def test_a_class_that_reads_back_as_another_is_named() -> None:

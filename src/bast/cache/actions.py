@@ -288,8 +288,8 @@ async def run_cached(
             except Exception as exc:  # noqa: BLE001  (not its declared type, text that is not UTF-8, the app's own code)
                 _say_uncacheable(spec, f"JSON cannot hold it ({type(exc).__name__})")
                 return None, result
-            if len(payload) > runtime.max_value_bytes:  # `remember` refuses it and says so: not worth comparing
-                return payload, result
+            if not runtime.fits(payload):  # not worth comparing, so not given to the callers waiting on this one either
+                return None, result
             refused = reader.refusal(payload, result)
             if refused is not None:
                 _say_uncacheable(spec, refused)

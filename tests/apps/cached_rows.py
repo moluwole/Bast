@@ -5,16 +5,16 @@ import asyncio
 import dataclasses
 import functools
 import uuid
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import Enum
 from typing import Annotated, Any, NamedTuple, TypedDict
 
 from pydantic import (
     AfterValidator, BaseModel, ByteSize, ConfigDict, Field, PlainSerializer, PrivateAttr, RootModel, Secret, SecretStr,
-    SerializeAsAny, computed_field, field_serializer, field_validator, model_serializer,
+    SerializeAsAny, computed_field, field_serializer, field_validator, model_serializer, with_config,
 )  # fmt: skip
 
 from bast import Action, BigInt, Context
@@ -29,8 +29,8 @@ DriverUUID: type[uuid.UUID] = _DriverUUID
 CALLS: Counter[str] = Counter()
 SECRET = "tok-secret-never-cached"
 CARD = "4111111111111234"
-GATES: dict[str, asyncio.Barrier] = {}
-"""Set one for a case: each of its calls then waits there until enough of them are running at once."""
+GATES: dict[str, Any] = {}
+"""Set one for a case (an `asyncio.Barrier`, say): each of its calls then awaits its `wait()`."""
 
 
 class AliasRow(BaseModel):
@@ -265,6 +265,36 @@ class Keys(TypedDict):
     name: str
 
 
+@with_config(ConfigDict(strict=True))
+class StrictKeys(TypedDict):
+    on: date
+
+
+class OnKeys(TypedDict):
+    on: date
+
+
+class TextKeys(TypedDict):
+    on: str
+
+
+@dataclasses.dataclass
+class DerivedRow:
+    id: int
+
+    def __post_init__(self) -> None:
+        self.double = self.id * 2
+
+
+class SecretNamedRow(BaseModel):
+    id: int
+    token: SecretStr
+
+
+class StampedItem(NamedTuple):
+    id: Annotated[int, PlainSerializer(lambda value: value + 1, return_type=int)]
+
+
 class Narrow(BaseModel):
     id: int
 
@@ -366,6 +396,14 @@ INEXACT: dict[str, Case] = {
     "as_any": Case(
         AnyHolderRow, lambda: AnyHolderRow(id=1, held=WiderTag(name="a")), lambda row: row.held.extra, 7, "AnyHolderRow.held"
     ),
+    "swapped_keys": Case(
+        list[Keys], lambda: [{"name": "a", "id": 1}], lambda rows: list(rows[0]), ["name", "id"], "another order",
+    ),
+    "secret_named": Case(
+        list[SecretNamedRow], lambda: [SecretNamedRow(id=1, token=SecretStr(SECRET))],
+        lambda rows: rows[0].token.get_secret_value(), SECRET, "SecretNamedRow.token may hold a secret",
+    ),
+    "stamped_item": Case(StampedItem, lambda: StampedItem(1), lambda held: held.id, 1, "the result"),
     "secret_field": Case(
         SecretFieldRow, lambda: SecretFieldRow(id=1, held=Secret(SECRET)), lambda row: row.held.get_secret_value(), SECRET,
         "SecretFieldRow.held",
@@ -387,7 +425,10 @@ EXACT: dict[str, Case] = {
     "driver_uuid": Case(list[DriverRow], lambda: [DriverRow(ref=DriverUUID(str(REF)))], lambda rows: rows[0].ref, REF),
     "deferred": Case(DeferredRow, lambda: DeferredRow(id=1), lambda row: row.id, 1),
     "sized": Case(SizedRow, lambda: SizedRow(size=ByteSize(5)), lambda row: row.size, 5),
-    "keys": Case(list[Keys], lambda: [{"name": "a", "id": 1}], lambda rows: list(rows[0].items()), [("name", "a"), ("id", 1)]),
+    "strict_keys": Case(StrictKeys, lambda: {"on": date(2026, 1, 1)}, lambda held: held["on"], date(2026, 1, 1)),
+    "either_keys": Case(list[OnKeys | TextKeys], lambda: [{"on": date(2026, 1, 1)}], lambda rows: rows[0]["on"], date(2026, 1, 1)),
+    "derived": Case(DerivedRow, lambda: DerivedRow(2), lambda row: getattr(row, "double"), 4),  # noqa: B009
+    "counts": Case(defaultdict[str, int], lambda: defaultdict(int, a=1), lambda held: (held["a"], held["b"]), (1, 0)),
     "narrow": Case(list[Wide | Narrow], lambda: [Narrow(id=1)], lambda rows: rows, [Narrow(id=1)]),
     "typed_decimals": Case(list[Decimal], lambda: [Decimal("1E+3")], lambda held: held[0].as_tuple(), Decimal("1E+3").as_tuple()),
 }

@@ -272,16 +272,20 @@ class CacheRuntime:
             out.append(value)
         return out
 
+    def fits(self, payload: bytes) -> bool:
+        """Whether `payload` is within the size cap (logged when it is not)."""
+        if len(payload) <= self.max_value_bytes:
+            return True
+        logger.warning(
+            "A cache value of %d bytes was not cached: CACHE_MAX_VALUE_BYTES is %d", len(payload), self.max_value_bytes
+        )
+        return False
+
     async def write(
         self, where: Where, key: str, payload: bytes, tag_keys: Sequence[str], tokens: Sequence[bytes], ttl: float
     ) -> bool:
         """Store the entry; False when its payload is over the size cap (logged) instead."""
-        if len(payload) > self.max_value_bytes:
-            logger.warning(
-                "A cache value of %d bytes was not cached: CACHE_MAX_VALUE_BYTES is %d",
-                len(payload),
-                self.max_value_bytes,
-            )
+        if not self.fits(payload):
             return False
         await where.store.set(key, self.encode(tag_keys, tokens, payload), ttl=ttl)
         return True

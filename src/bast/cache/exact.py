@@ -19,7 +19,7 @@ import math
 import struct
 import types
 import uuid
-from collections.abc import Callable
+from collections import defaultdict
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
@@ -86,8 +86,10 @@ def _same(before: Any, after: Any, where: str) -> None:
         if same:
             for one, other in zip(before, after, strict=True):
                 _same(one, other, where)
-    elif kind is dict:
-        same = len(before) == len(after)
+    elif kind is dict or kind is defaultdict:
+        same = len(before) == len(after) and (kind is dict or before.default_factory is after.default_factory)
+        if same and list(before) != list(after) and before.keys() == after.keys():  # a TypedDict reads back as declared
+            raise _Differs(f"{where} holds a dict whose keys read back in another order than it was built in")
         if same:
             for (key, one), (other_key, other) in zip(before.items(), after.items(), strict=True):
                 _same(key, other_key, where)
@@ -145,11 +147,13 @@ def _same_object(before: Any, after: Any, slots: tuple[tuple[str, Any], ...]) ->
     for field in held.keys() | read.keys():
         if field == _MADE_AS:
             continue
-        memo = _is_memo(kind, field)
-        if not memo and field not in _declared(kind):  # its name may be a user's text
-            raise _Differs(f"{name} holds an attribute it does not declare")
-        if memo and field in held:  # worked out when first read, the dump included: worked out again here
+        if field in _memos(kind) and field in held:  # worked out when first read, the dump included: worked out again here
             _same(held[field], getattr(after, field), f"{name}.{field}")
+            continue
+        if field not in _declared(kind):  # set in `__post_init__`, say; its name may also be a user's text
+            if field not in held or field not in read:
+                raise _Differs(f"{name} holds an attribute it does not declare, which its JSON does not")
+            _same(held[field], read[field], f"an attribute {name} does not declare")
             continue
         if field not in held or field not in read:
             raise _Differs(f"{name}.{field} does not read back from its JSON as it was")
@@ -172,9 +176,10 @@ def _declared(kind: type[Any]) -> Any:
 
 
 @cache
-def _is_memo(kind: type[Any], name: str) -> bool:
-    """Whether the class declares `name` as a `cached_property`."""
-    return isinstance(inspect.getattr_static(kind, name, None), cached_property)
+def _memos(kind: type[Any]) -> frozenset[str]:
+    """The names a class declares as a `cached_property` (kept per class: an instance may hold any name at all)."""
+    names = {name for cls in kind.__mro__ for name in vars(cls)}
+    return frozenset(name for name in names if isinstance(inspect.getattr_static(kind, name, None), cached_property))
 
 
 @cache
@@ -212,27 +217,14 @@ _NOT_SCHEMA: Final = frozenset({"cls", "metadata", "expected", "members", "seria
 have a field of any of these names."""
 
 
-def _in_order(value: Any, read: Callable[[Any], Any]) -> Any:
-    """A TypedDict's keys in the order the JSON has them, the order it was built in: Pydantic gives the declared one."""
-    made = read(value)
-    if type(value) is dict and made.keys() == value.keys():  # pyright: ignore[reportUnknownMemberType]
-        return {key: made[key] for key in cast(dict[str, Any], value)}
-    return made
-
-
 def _without_defaults(node: Any) -> Any:
-    """A Pydantic core schema with every default taken out (a missing value is refused, or stays missing) and each
-    TypedDict's keys kept in order."""
+    """A Pydantic core schema with every default taken out : a missing value is refused, or stays missing."""
     if type(node) is dict:
         held = cast(dict[str, Any], node)
         if held.get("type") == "default" and "schema" in held:
             return _without_defaults(held["schema"])
         skipped: frozenset[str] = _NOT_SCHEMA if isinstance(held.get("type"), str) else frozenset()
-        kept = {key: value if key in skipped else _without_defaults(value) for key, value in held.items()}
-        if held.get("type") != "typed-dict":
-            return kept
-        ref = {"ref": kept.pop("ref")} if "ref" in kept else {}
-        return {"type": "function-wrap", "function": {"type": "no-info", "function": _in_order}, "schema": kept, **ref}
+        return {key: value if key in skipped else _without_defaults(value) for key, value in held.items()}
     if type(node) is list:
         return [_without_defaults(item) for item in cast(list[Any], node)]
     if type(node) is tuple:

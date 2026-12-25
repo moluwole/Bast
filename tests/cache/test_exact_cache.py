@@ -5,6 +5,7 @@ import asyncio
 import logging
 import sys
 from collections.abc import AsyncIterator
+from decimal import Decimal
 from pathlib import Path
 from types import ModuleType
 from typing import Any, cast
@@ -46,6 +47,13 @@ def rows(client: TestClient) -> ModuleType:
 
 async def from_code(name: str) -> Any:
     return await run_action(registry[f"show_{name}"], {}, actor=system("test"), organization_id=None, via="internal")
+
+
+class Slow:
+    """A gate that lets each call through after a moment, so identical ones are seen waiting for it."""
+
+    async def wait(self) -> None:
+        await asyncio.sleep(0.02)
 
 
 def entries() -> dict[str, tuple[bytes, Any]]:
@@ -142,6 +150,31 @@ async def test_an_oversized_result_is_not_compared_first(
     monkeypatch.setattr(exact.ExactReader, "refusal", compared)
     assert [await from_code("card") for _ in range(2)] == [rows.EXACT["card"].expected] * 2
     assert rows.CALLS["card"] == 2 and not results()
+
+
+@pytest.mark.parametrize("name", ["validator", "excluded", "masked"])
+async def test_callers_waiting_on_an_oversized_result_get_the_same_one(
+    rows: ModuleType, name: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    runtime = get_hooks().cache
+    assert runtime is not None
+    monkeypatch.setattr(runtime, "max_value_bytes", 1)
+    rows.GATES[name] = Slow()
+    case = rows.INEXACT[name]
+    with caplog.at_level(logging.WARNING, logger="bast.cache"):
+        answers = await asyncio.gather(*(from_code(name) for _ in range(3)))
+    assert [case.seen(answer) for answer in answers] == [case.expected] * 3
+    assert rows.CALLS[name] == 1
+    assert ["CACHE_MAX_VALUE_BYTES" in record.getMessage() for record in caplog.records] == [True]
+
+
+async def test_an_untyped_result_whose_own_code_fails_on_reading_back_is_answered(rows: ModuleType) -> None:
+    def broken(_: object) -> Any:
+        raise KeyError("no")
+
+    adapter = cast(Any, type("Adapter", (), {"validate_json": staticmethod(broken)}))
+    payload = cached_actions._untyped_payload(adapter, {"tax": Decimal("1E+3")})  # pyright: ignore[reportPrivateUsage]
+    assert payload == b'{"tax":"1E+3"}'
 
 
 async def test_two_identical_calls_of_an_uncacheable_untyped_action_overlap(rows: ModuleType) -> None:

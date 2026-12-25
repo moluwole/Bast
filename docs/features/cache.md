@@ -310,10 +310,11 @@ These are never stored there:
 - a row that is a subclass of the declared class;
 - a value of a type Bast cannot compare: a datetime in a named time zone (use UTC), your own subclass of `str`, a `deque`
   inside a row;
+- a `TypedDict` whose keys were put in another order than the class declares them: build it in that order;
 - a value of another type than its field declares: an `int` in a dataclass's `float` field.
 
 The same check covers any other return type with a validator of its own, such as `Annotated[int, AfterValidator(...)]`.
-A `cached_property` is worked out again on the row read back and compared, so it must give the same value each time.
+A `cached_property` is worked out again on the row read back and compared, so it must give the same value each time, of a type Bast can compare.
 
 The `bast.cache` logger says so once per action and process, at WARNING, naming the class, the field and the reason, never
 a value:

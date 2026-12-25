@@ -290,8 +290,8 @@ What is cached is what the door would have returned, so a hit and a miss look th
   still a `Decimal`, and a pydantic model is still that model. A result typed `Any` or `dict` comes back as
   its JSON form.
 - **A record result in GraphQL runs uncached.** GraphQL builds a record's related fields from the live record,
-  so a result typed with a Model, or a page of one, is not cached there: the action just runs. The same action is
-  cached on REST. A page of a result class (`OffsetPage[MemberRow]`) is cached there, unless a row can hold a record.
+  so a result typed with a Model or a `Page` is not cached there: the action just runs. The same action is
+  cached on REST.
 - **A result typed to hold a secret runs uncached** in GraphQL and from code: its JSON form masks the secret,
   so a hit could not give it back. Bast sees a `SecretStr` or `SecretBytes` in the return type and in the
   fields of pydantic models inside it, not in dataclasses, `TypedDict`s or a `dict[str, Any]`: type such a
@@ -302,9 +302,6 @@ What is cached is what the door would have returned, so a hit and a miss look th
   with `Field(exclude=True)` or `exclude_if`, at any depth, or a model that forbids extra fields and has a
   computed field) runs uncached on GraphQL and from code: it is never stored. Give the excluded field a default
   (or make the key `NotRequired`) to cache it.
-- **A page of rows that the store could not give back whole** runs uncached there too: a row with any field left out
-  of the dump (`exclude=True` or `exclude_if`, even with a default), a dataclass `field(init=False)`, a
-  `SerializeAsAny` or a Pydantic `Secret`, at any depth. A hit would hold the default or the mask in its place.
 - **Any other entry that does not read back as the return type** is a miss, logged at most once a minute: the
   action runs, never fails.
 

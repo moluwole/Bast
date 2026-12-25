@@ -17,7 +17,7 @@ What is cached is what the door gets, so a hit and a miss answer alike:
   action's declared return type on a hit, so the caller gets the same value cached or not (a `Decimal` stays a
   `Decimal`, a naive datetime naive, a model stays that model; a
   result typed `Any` or `dict` comes back as its JSON). GraphQL builds a record's relation fields from the
-  live record, so a result typed with a Model, or a page of anything but object classes, is not cached there, nor one whose object classes
+  live record, so a result typed with a Model, a Page or an OffsetPage is not cached there, nor one whose object classes
   (Pydantic models, dataclasses, TypedDicts) hold one anywhere in their fields: the action simply runs.
 
 The input digest covers every input field as it was given, a secret's clear value and a field excluded from
@@ -42,7 +42,7 @@ from decimal import Decimal
 from enum import Enum
 from typing import Any, Final, cast
 
-from pydantic import BaseModel, Secret, SecretBytes, SecretStr, SerializeAsAny, TypeAdapter
+from pydantic import BaseModel, SecretBytes, SecretStr, TypeAdapter
 
 from bast import _json
 from bast._context import Context
@@ -50,7 +50,7 @@ from bast._lazy import is_model_class
 from bast.actions import ActionSpec
 from bast.cache.api import encode_value
 from bast.cache.runtime import CacheRuntime, Where
-from bast.output_types import is_object_output, object_field_types, object_fields, typed_page
+from bast.output_types import is_object_output, object_field_types, object_fields
 from bast.serialization import JsonRenderer, dumps, renderer_of, to_jsonable
 
 type Produce = Callable[[], Awaitable[Any]]
@@ -117,13 +117,11 @@ def input_digest_source(validated: BaseModel) -> str:
 
 
 def holds_records(spec: ActionSpec) -> bool:
-    """Whether the action's return type mentions a Model or a Page (computed once per spec). A page of a result class
-    (`typed_page`) holds what its rows hold; any other page, records."""
+    """Whether the action's return type mentions a Model or a Page (computed once per spec)."""
     known = _holds_records.get(id(spec))
     if known is not None and known[0] is spec:
         return known[1]
-    page = typed_page(spec.output_type)
-    found = _mentions_records(spec.output_type if page is None else page.item, set())
+    found = _mentions_records(spec.output_type, set())
     _holds_records[id(spec)] = (spec, found)
     return found
 
@@ -144,12 +142,11 @@ def reads_back(spec: ActionSpec) -> bool:
     spec), so a `value` entry can ever be a hit. It cannot when a required field is left out of every dump
     (`exclude=True`) or of some (`exclude_if`), at any depth, or when a model that forbids extra fields dumps a
     computed field: such an action runs uncached in the `value` form, rather than missing (and logging) on every
-    call. A page of a result class must also be given back whole (`_whole`)."""
+    call."""
     known = _reads_back.get(id(spec))
     if known is not None and known[0] is spec:
         return known[1]
-    page = typed_page(spec.output_type)
-    found = _readable(spec.output_type, set()) and (page is None or _whole(page.item, set()))
+    found = _readable(spec.output_type, set())
     _reads_back[id(spec)] = (spec, found)
     return found
 
@@ -176,41 +173,6 @@ def _readable(tp: Any, seen: set[int]) -> bool:  # noqa: C901  (one branch per k
     if issubclass(tp, BaseModel) and tp.model_config.get("extra") == "forbid" and tp.model_computed_fields:
         return False
     return True
-
-
-def _whole(tp: Any, seen: set[int]) -> bool:
-    """Whether the JSON of a page's rows holds all of each row, so a hit is the row that was stored: no field is left out
-    of the dump (`exclude=True`, `exclude_if`), set after `__init__` (a dataclass's `field(init=False)`), dumped by its
-    value's own class (`SerializeAsAny`) or masked (`Secret`), at any depth. Read back, such a field would be its default
-    or its mask, and nothing would say so. Asked of pages only: a list of rows is 17tnw2bwg0h."""
-    if typing.get_origin(tp) is typing.Annotated:
-        held, *metadata = typing.get_args(tp)
-        return not any(isinstance(entry, _AS_ANY) for entry in metadata) and _whole(held, seen)
-    if id(tp) in seen:
-        return True
-    seen.add(id(tp))
-    origin = typing.get_origin(tp)
-    if isinstance(tp, typing.TypeAliasType):
-        return _whole(tp.__value__, seen)
-    if isinstance(origin, typing.TypeAliasType) and not _whole(origin.__value__, seen):
-        return False
-    if any(isinstance(cls, type) and issubclass(cls, Secret) for cls in (tp, origin)):
-        return False
-    if not (isinstance(tp, type) and is_object_output(tp)):
-        return all(_whole(arg, seen) for arg in typing.get_args(tp))
-    plain = cast(Any, tp)
-    if dataclasses.is_dataclass(plain) and not all(item.init for item in dataclasses.fields(plain)):
-        return False
-    return all(
-        not field.excluded
-        and field.exclude_if is None
-        and not any(isinstance(entry, _AS_ANY) for entry in cast(list[Any], getattr(field.info, "metadata", None) or []))
-        and _whole(field.annotation, seen)
-        for field in object_fields(tp) or []
-    )
-
-
-_AS_ANY: Final = cast(type, SerializeAsAny)
 
 
 def _required_fields(cls: type) -> set[str]:
@@ -276,8 +238,7 @@ def _mentions_records(tp: Any, seen: set[int]) -> bool:
 
 
 _PAGES: Final = frozenset({"Page", "OffsetPage"})
-"""The page classes of `bast.models.query`: a result typed with one holds records, unless it is a page of a
-result class (`holds_records`)."""
+"""The page classes of `bast.models.query`: a result typed with one holds records."""
 FORM_JSON: Final = "json"
 FORM_VALUE: Final = "value"
 

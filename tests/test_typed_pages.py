@@ -9,7 +9,7 @@ from decimal import Decimal
 from typing import Annotated, Any, TypedDict
 
 import pytest
-from pydantic import BaseModel, PlainSerializer
+from pydantic import BaseModel, PlainSerializer, computed_field
 
 from bast import BigInt, ConfigurationError, OffsetPage, Page
 from bast.actions import spec_for
@@ -207,3 +207,17 @@ def test_a_row_class_that_cannot_be_written_is_refused_naming_the_action(row: An
     spec = spec_for(action("ShowRows", OffsetPage[row]))
     with pytest.raises(ConfigurationError, match=r"ShowRows \(show_rows\)"):
         renderer_of(spec)
+
+
+class Faulty(BaseModel):
+    id: int
+
+    @computed_field
+    @property
+    def broken(self) -> int:
+        raise AttributeError("the app's own")
+
+
+def test_an_attribute_error_of_the_apps_own_is_not_called_a_mismatch() -> None:
+    with pytest.raises(AttributeError, match="the app's own"):
+        JsonRenderer(Page[Faulty])(Page([Faulty(id=1)], None))

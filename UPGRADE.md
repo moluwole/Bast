@@ -679,8 +679,6 @@ Testing helpers follow: `client.call(..., via="graphql")` selects a typed result
 - **Undeclared fields are no longer sent, and nothing warns you.** A key a `TypedDict` row does not declare, and a field a subclass of the row class adds, used to reach clients. Declare every field a client reads.
 - **Numbers in a `TypedDict` row are written by their declared type.** A `BigInt` is a string of digits, not a number, and `2` in a `float` field is `2.0`. Declare `int` to keep sending a number.
 - **The app may refuse to start.** The row class and its page now take GraphQL type names, so one that is already taken is a `ConfigurationError`: rename with `bast.graphql_name("...", page="...", offset_page="...")`. So is a row class with a serializer or a `ser_json_*` setting that applies only in JSON mode (use `when_used="always"` and the default settings), and one with an annotation Pydantic cannot resolve (import or define the type).
-- **A cached action returning such a page is now cached on GraphQL and for calls from code**, as it was on REST, so an answer there can be as old as the `ttl`. Shorten the `ttl`, add `tags`, or remove `cached` if that is too old. A page whose rows can hold a record, a secret or a value left out of the answer (`exclude=True`, `exclude_if`) still runs every time.
-- **An MCP tool returning such a page declares an `outputSchema`** and sends `structuredContent`. The schema shows the row class's docstring, field descriptions and defaults to clients. Clients that keep a copy of `tools/list` should read it again.
 
 ### The client address: an audit column and a new `ActionCall` field
 

@@ -1,10 +1,10 @@
 """A page of a result class on every door (17tnw2bwetg): the same data on REST, GraphQL, the MCP tool door, the WebSocket,
 from code and in a page template, and a wrong row refused with the write rolled back (tests/apps/typed_page_doors.py)."""
 
-import logging
+import json
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -113,56 +113,14 @@ async def test_the_chosen_name_is_in_the_served_schema(client: TestClient) -> No
     assert "): Roster\n" in schema and "type PlayerRowPage {" in schema and "type PlayerDataOffsetPage {" in schema
 
 
-# --- the MCP definitions ----------------------------------------------------------------------------
-
-
-async def test_a_tool_returning_a_page_of_rows_declares_its_schema(client: TestClient) -> None:
-    ids = await _players("ada")
-    async with mcp_client(client.app) as mcp:
-        tools = {tool.name: tool for tool in (await mcp.list_tools()).tools}
-        for name, keys in (
-            ("rows", ["items", "total_count", "page", "page_size", "has_next_page"]),
-            ("datas", ["items", "total_count", "page", "page_size", "has_next_page"]),
-            ("keys", ["items", "total_count", "page", "page_size", "has_next_page"]),
-            ("rows_by_cursor", ["items", "next_cursor"]),
-        ):
-            schema = tools[name].output_schema
-            assert schema is not None and schema["type"] == "object" and "$ref" not in schema
-            assert list(schema["properties"]) == keys == schema["required"]
-            assert "Query" not in schema["description"]  # for the client, not the Python class's docstring
-            result = await mcp.call_tool(name, {})  # the SDK client checks the content against the schema
-            assert result.is_error is not True
-            assert result.structured_content is not None
-            assert result.structured_content["items"] == [{"player_id": ids[0], "label": "ADA"}]
-
-
-async def test_rows_that_hold_a_record_fit_their_schema(client: TestClient) -> None:
+async def test_a_tool_returning_a_page_declares_no_output_schema(client: TestClient) -> None:
+    """Its answer is text, as before 17tnw2bwetg, until a schema always fits the answer (17tnw2bwg0u)."""
     [ada] = await _players("ada")
     async with mcp_client(client.app) as mcp:
         tools = {tool.name: tool for tool in (await mcp.list_tools()).tools}
-        assert tools["holdings"].output_schema is not None
-        content = (await mcp.call_tool("holdings", {})).structured_content
-    assert content is not None
-    [row] = content["items"]
-    assert row["player"]["id"] == ada and row["others"] == [row["player"]] and row["score"] == str(2**60)
-
-
-async def test_other_pages_declare_no_schema_and_send_no_structured_content(client: TestClient) -> None:
-    async with mcp_client(client.app) as mcp:
-        tools = {tool.name: tool for tool in (await mcp.list_tools()).tools}
-        for name in ("maybe_rows", "opaques", "records"):
+        for name in ("rows", "datas", "keys", "rows_by_cursor", "maybe_rows", "records"):
             assert tools[name].output_schema is None, name
             result = await mcp.call_tool(name, {})
             assert result.is_error is not True and result.structured_content is None, name
-
-
-async def test_a_row_class_with_no_json_schema_is_logged_once_at_start(
-    tmp_path: Path, settings: Settings, fresh_process: None, caplog: pytest.LogCaptureFixture
-) -> None:
-    with caplog.at_level(logging.WARNING, logger="bast.mcp"):
-        async with built_app("tests.apps.typed_page_doors", ("database", "mcp", "realtime"), tmp_path, settings) as built:
-            async with TestClient(built) as c:
-                for _ in range(2):
-                    assert (await c.call("opaques", {}, via="tool")).ok()["items"] == [{"player_id": 1, "opaque": None}]
-    [message] = [record.getMessage() for record in caplog.records if record.name == "bast.mcp"]
-    assert "'opaques'" in message and "OpaqueRow" in message and "output schema" in message
+        [text] = (await mcp.call_tool("rows", {})).content
+    assert json.loads(cast(Any, text).text)["items"] == [{"player_id": ada, "label": "ADA"}]

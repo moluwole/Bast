@@ -458,8 +458,8 @@ has one, naming the action and the class:
 
 MCP does the same, and tells the client the shape. A tool whose action returns an object class declares an
 `outputSchema`, the JSON Schema of that class, and every result carries `structuredContent` with the same
-JSON as the text item. This holds when the return type is one object class or a page of one. A tool that returns `X | None`,
-`list[X]`, a model, a `dict` or a scalar declares no output schema and sends text only. See [MCP](../features/mcp.md#what-a-tool-returns).
+JSON as the text item. This holds when the return type is one object class. A tool that returns `X | None`,
+`list[X]`, a page, a model, a `dict` or a scalar declares no output schema and sends text only. See [MCP](../features/mcp.md#what-a-tool-returns).
 
 ### Known gaps
 

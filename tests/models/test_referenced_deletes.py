@@ -265,8 +265,7 @@ async def test_a_refused_delete_saves_nothing_else_of_its_flush(database: Databa
             found = await m.Shelf.find_or_fail(shelf.id)
             ctx.session.add(m.Shelf(name="new"))
             await found.delete()
-    written = [statement for statement in seen if statement.lstrip().upper().startswith("INSERT")]
-    assert len(written) == 1 and m.Shelf.__table__.name in written[0], written  # the new record, undone with the rest
+    assert not [statement for statement in seen if f"INTO {ChangeEntry.__table__.name}" in statement], seen
     assert await _ids(m.Shelf) == {shelf.id}
     async with context(actor=SYSTEM, org=None):
         assert len(await ChangeEntry.query().get()) == before

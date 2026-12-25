@@ -681,6 +681,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **An app starts when an action's page is all that shows a model on GraphQL** (17tnw2bwg0j). With an action returning
+  `Page[Model]` or `OffsetPage[Model]`, and nothing else on GraphQL showing that model, building the schema failed with
+  "Type ... must define one or more fields". Other schemas do not change.
 - **A result that may be `None` is nullable on GraphQL** (17tnw2bwg0v). A field or list item typed `Any`, `object`, a union
   of several types with `None`, a `Literal` with `None`, or an alias of one (`JsonValue`) was `JSON!`, and a `None` in it
   was `internal_error`. It is now `JSON`. Arguments and input fields are unchanged. Clients with generated types must
@@ -743,6 +746,11 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   writes `op.drop_column(..., mssql_drop_default=True)` for such a column, in every app's migrations, so the
   constraint is dropped first; the other databases ignore the flag. It comes from the `drop_tables_whole` hook in
   `migrations/env.py`. Revisions already written are unchanged.
+- **Rolling back a dropped unique constraint works on PostgreSQL 12 to 14** (17tnw2buh7k). The rollback of a dropped
+  unique constraint, or of a dropped table that has one, said `UNIQUE NULLS DISTINCT`, which PostgreSQL before 15
+  refuses as a syntax error. `panther migration:create` now leaves out `postgresql_nulls_not_distinct=False`, which is
+  the default; a `NULLS NOT DISTINCT` constraint is kept. It comes from the `drop_tables_whole` hook in
+  `migrations/env.py`. Revisions already written are unchanged: see the upgrade guide.
 - **A slowdown on organization-scoped requests**: the organization step's membership query is built once. Each
   organization-scoped request built and hashed that statement anew, about 75 microseconds of Python a request;
   it is now built once per configuration and run with the request's user and organization as bound values.

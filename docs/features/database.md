@@ -438,6 +438,10 @@ the flag. This comes from the `drop_tables_whole` hook in `migrations/env.py`: a
 has it, and an older project adds it as shown under "MySQL rollbacks of an old project" below.
 Revisions already written are not changed.
 
+On PostgreSQL, a revision that puts back a dropped unique constraint, or a dropped table that has one, says nothing
+about NULLs unless the constraint is `NULLS NOT DISTINCT`, which it keeps. That constraint needs PostgreSQL 15 or
+later; every other one rolls back on PostgreSQL 12 too. This comes from the same `drop_tables_whole` hook.
+
 **A database made before this release.** None of this is automatic, and `migration:create` writes nothing
 for it:
 

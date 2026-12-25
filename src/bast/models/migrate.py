@@ -246,7 +246,8 @@ def drop_tables_whole(script: Any) -> None:
     - `check_public_id_repeats`: a check for public ids held by more than one row, before a public id's key across
       the whole table is added;
     - `check_email_lower`: a check for emails that are not lower-case, before `ck_users_email_lower` is added;
-    - `_drop_column_defaults`: a dropped column that has a database default is dropped with it on SQL Server.
+    - `_drop_column_defaults`: a dropped column that has a database default is dropped with it on SQL Server;
+    - `drop_default_nulls_distinct`: no `NULLS DISTINCT`, which PostgreSQL 12 to 14 cannot parse.
     """
     for container in (*script.upgrade_ops_list, *script.downgrade_ops_list):
         container.ops = _without_index_drops_of_dropped_tables(container.ops)
@@ -254,6 +255,36 @@ def drop_tables_whole(script: Any) -> None:
     key_app_wide_ai_limits(script)
     check_public_id_repeats(script)
     check_email_lower(script)
+    drop_default_nulls_distinct(script)
+
+
+_NULLS_NOT_DISTINCT: Final = "postgresql_nulls_not_distinct"
+
+
+def drop_default_nulls_distinct(script: Any) -> None:
+    """Remove `postgresql_nulls_not_distinct=False` from every unique constraint a revision makes, alone or in a
+    `create_table`.
+
+    SQLAlchemy reads the option back from PostgreSQL for every unique constraint, False included, so the downgrade
+    that puts a dropped constraint or table back would say `UNIQUE NULLS DISTINCT`. That is the default on every
+    version, and a syntax error before PostgreSQL 15 (ticket 17tnw2buh7k). True stays: without it the constraint
+    would be a looser one. `script` is the `MigrationScript` Alembic hands `process_revision_directives`; it is
+    changed in place."""
+    for container in (*script.upgrade_ops_list, *script.downgrade_ops_list):
+        for options in _unique_constraint_options(container.ops):
+            if options.get(_NULLS_NOT_DISTINCT) is False:
+                del options[_NULLS_NOT_DISTINCT]
+
+
+def _unique_constraint_options(operations: list[Any]) -> Iterator[Any]:
+    """The database options of each unique constraint `operations` make, as a mapping to change in place."""
+    for op in operations:
+        if isinstance(op, alembic_ops.CreateUniqueConstraintOp):
+            yield op.kw
+        elif isinstance(op, alembic_ops.CreateTableOp):
+            yield from (item.dialect_kwargs for item in op.columns if isinstance(item, UniqueConstraint))
+        elif isinstance(op, alembic_ops.OpContainer):
+            yield from _unique_constraint_options(op.ops)
 
 
 def unfilled_columns(directives: list[Any]) -> list[str]:

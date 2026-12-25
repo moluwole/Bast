@@ -13,9 +13,9 @@ same send queue, limits, authentication, actor count, expiry and re-checks as /r
    `{"actor": {"type", "id"}, "organization": n}`. A second `connection_init`: 4429.
 3. Then `subscribe`, `complete`, `ping` and `pong`; anything else, or a malformed message, closes 4400.
    `subscribe` with the id of a subscription still running closes 4409; faster than the realtime door's subscribe
-   token bucket allows, with a document (`query`) over `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` UTF-8 bytes, or
-   over `GRAPHQL_MAX_SUBSCRIPTIONS`, it is answered `error` (code `rate_limited` / `bad_request`); an oversized
-   document is refused before it is parsed or validated (both run on the event loop), and still spends a
+   token bucket allows, with a document (`query`) over `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` UTF-8 bytes or
+   `GRAPHQL_MAX_DOCUMENT_LINES` lines, or over `GRAPHQL_MAX_SUBSCRIPTIONS`, it is answered `error` (code
+   `rate_limited` / `bad_request`); a document over either cap is refused before it is parsed or validated (both run on the event loop), and still spends a
    subscribe token. Each subscription is a task iterating `schema.subscribe(...)` (`bast._graphql_subscriptions`):
    a document the schema refuses (syntax, its shape, validation, depth, not a subscription) is answered `error`
    with its errors, the shape (`GRAPHQL_MAX_TOKENS`, `GRAPHQL_MAX_SELECTIONS`, `GRAPHQL_MAX_OVERLAPS`) checked
@@ -294,6 +294,8 @@ class GraphQLConnection(BaseConnection):
             self._refuse(CloseCode.TOO_MANY_CONNECTIONS, "bad_request", "Too many initialisation requests")
 
     def _subscribe(self, request: _Subscribe) -> None:
+        from bast._graphql_shape import lines_error
+
         id = request.id
         if id in self.streams:
             self._refuse(CloseCode.DUPLICATE_ID, "bad_request", f"Subscriber for {id} already exists")
@@ -303,6 +305,10 @@ class GraphQLConnection(BaseConnection):
         cap = self._settings.graphql_max_subscription_document_bytes
         if len(request.query.encode()) > cap:  # before it is parsed and validated
             self.send(_refusal(id, "bad_request", f"A subscription document may be at most {cap} bytes"))
+            return
+        error = lines_error(request.query, self._settings.graphql_max_document_lines)
+        if error is not None:  # likewise
+            self.send(_refusal(id, "bad_request", error))
             return
         limit = self._settings.graphql_max_subscriptions
         if len(self.streams) >= limit:

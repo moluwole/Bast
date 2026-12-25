@@ -13,7 +13,9 @@ selection, fit in 8 KiB and hold the loop for a large part of a second. So, befo
   measure). A refused document is not validated.
 
 (HTTP also caps the document's size, `GRAPHQL_MAX_DOCUMENT_BYTES`, before it is parsed: a comment or a string is
-one token however long, and whitespace is none. The WebSocket has its own, `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES`.)
+one token however long, and whitespace is none. The WebSocket has its own, `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES`.
+Each door then caps the document's lines, `GRAPHQL_MAX_DOCUMENT_LINES`, with `lines_error`: graphql-core reads and
+dedents a block string a line at a time. A document over either cap never reaches the schema.)
 
 Counting follows what validation reads. Selections are fields, fragment spreads and inline fragments, in every
 operation and every fragment definition, with each fragment counted again wherever it is spread (so a fragment
@@ -160,6 +162,18 @@ def validate_document(
     )
 
 
+def line_count(document: str) -> int:
+    """How many lines graphql-core reads `document` as, without parsing it: `\\n`, `\\r` and `\\r\\n` each end one,
+    inside a block string or not, and no other character does. (Three scans in C.)"""
+    return document.count("\n") + document.count("\r") - document.count("\r\n") + 1
+
+
+def lines_error(document: str, cap: int) -> str | None:
+    """Why a document of more than `cap` lines (`GRAPHQL_MAX_DOCUMENT_LINES`) is refused, or None: each door asks
+    before it hands the document to the schema, after its cap on the document's bytes."""
+    return f"A GraphQL document may have at most {cap} lines" if line_count(document) > cap else None
+
+
 class IndexedSource(Source):
     """A `Source` that finds an error's line by bisecting a table of where each line ends, built on its first error.
 
@@ -276,4 +290,4 @@ class ShapeLimiter(SchemaExtension):
         yield
 
 
-__all__ = ["ShapeLimiter", "shape_error"]
+__all__ = ["ShapeLimiter", "line_count", "lines_error", "shape_error"]

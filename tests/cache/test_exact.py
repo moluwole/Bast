@@ -178,6 +178,22 @@ class OptionalKeys(TypedDict):
     level: NotRequired[int]
 
 
+class NamedLikeASchema(BaseModel):
+    """Fields named as the keys of a Pydantic core schema."""
+
+    type: int = Field(default=1, exclude=True)
+    metadata: int = 1
+    cls: int = 1
+
+
+class HiddenMetadata(BaseModel):
+    metadata: int = Field(default=1, exclude=True)
+
+
+class HiddenMembers(TypedDict):
+    members: Annotated[int, Field(default=1, exclude=True)]
+
+
 class Holder(BaseModel):
     model: HiddenModel | None = None
     card: HiddenCard | None = None
@@ -195,6 +211,7 @@ def refusal(tp: Any, value: Any) -> str | None:
         (list[HiddenModel], [HiddenModel(id=1)]), (list[HiddenCard], [HiddenCard(1)]), (AliasCard, AliasCard(1)),
         (LateCard[int], LateCard(1)), (list[HiddenKeys], [{"id": 1, "level": 5}]), (Holder, Holder(model=HiddenModel(id=1))),
         (Holder, Holder(card=HiddenCard(1))), (Holder, Holder(keys=[{"id": 1, "level": 5}])),
+        (NamedLikeASchema, NamedLikeASchema()), (HiddenMetadata, HiddenMetadata()), (HiddenMembers, {"members": 1}),
     ],
 )
 def test_a_value_only_a_default_gives_back_is_refused_even_when_it_matches(tp: Any, value: Any) -> None:

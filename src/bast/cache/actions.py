@@ -40,6 +40,7 @@ from enum import Enum
 from typing import Any, Final
 
 from pydantic import BaseModel, SecretBytes, SecretStr, TypeAdapter
+from pydantic_core import PydanticSerializationError
 
 from bast import _json
 from bast._context import Context
@@ -268,7 +269,11 @@ async def run_cached(
             # Pydantic's JSON of the declared type, not the doors' bytes: it is never sent, only read back, and a naive
             # datetime stays naive in it (the doors write it with `Z`). It holds what the doors send and nothing else,
             # so never a hidden value.
-            payload = adapter.dump_json(result, warnings="error")
+            try:
+                payload = adapter.dump_json(result, warnings="error")
+            except PydanticSerializationError as exc:  # text that is not UTF-8: no door could send it, code can take it
+                _say_uncacheable(spec, f"JSON cannot hold it ({type(exc).__name__})")
+                return None, result
             refused = reader.refusal(payload, result)
             if refused is not None:
                 _say_uncacheable(spec, refused)

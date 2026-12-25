@@ -104,6 +104,16 @@ async def test_one_warning_says_why_and_never_a_value(
     assert rows.SECRET not in said and rows.CARD not in said and "investigation" not in said
 
 
+async def test_a_result_json_cannot_hold_is_answered_and_not_stored(
+    rows: ModuleType, caplog: pytest.LogCaptureFixture
+) -> None:
+    case = rows.NO_DOOR["not_utf8"]
+    with caplog.at_level(logging.WARNING, logger="bast.cache"):
+        assert [case.seen(await from_code("not_utf8")) for _ in range(2)] == [case.expected] * 2
+    assert rows.CALLS["not_utf8"] == 2 and not results()
+    assert [case.names in record.getMessage() for record in caplog.records] == [True]
+
+
 async def test_two_identical_calls_of_an_uncacheable_action_overlap(rows: ModuleType) -> None:
     await from_code("excluded")
     rows.GATES["excluded"] = asyncio.Barrier(2)  # neither call ends unless both are running

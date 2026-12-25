@@ -170,7 +170,8 @@ def _state_of(kind: type[Any]) -> tuple[tuple[str, Any], ...] | None:
 
 
 _NOT_SCHEMA: Final = frozenset({"cls", "metadata", "expected", "members", "serialization"})
-"""Keys of a Pydantic core schema that hold no schema to validate with."""
+"""Keys of a schema node (it has a `type`) that hold no schema to validate with. A mapping of fields has none, and may
+have a field of any of these names."""
 
 
 def _without_defaults(node: Any) -> Any:
@@ -179,7 +180,8 @@ def _without_defaults(node: Any) -> Any:
         held = cast(dict[str, Any], node)
         if held.get("type") == "default" and "schema" in held:
             return _without_defaults(held["schema"])
-        return {key: value if key in _NOT_SCHEMA else _without_defaults(value) for key, value in held.items()}
+        skipped: frozenset[str] = _NOT_SCHEMA if isinstance(held.get("type"), str) else frozenset()
+        return {key: value if key in skipped else _without_defaults(value) for key, value in held.items()}
     if type(node) is list:
         return [_without_defaults(item) for item in cast(list[Any], node)]
     if type(node) is tuple:

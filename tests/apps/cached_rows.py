@@ -130,6 +130,11 @@ class WiderRow(ExcludedRow):
     extra: int = 7
 
 
+class TextRow(BaseModel):
+    id: int
+    text: str
+
+
 class Color(Enum):
     RED = "red"
 
@@ -238,6 +243,12 @@ EXACT: dict[str, Case] = {
 }
 
 
+NO_DOOR: dict[str, Case] = {
+    "not_utf8": Case(TextRow, lambda: TextRow(id=1, text="\ud800"), lambda row: row.text, "\ud800", "JSON cannot hold it"),
+}
+"""A result only code can take: no door can send it."""
+
+
 def _declare(name: str, case: Case) -> None:
     async def handle(self: Action, ctx: Context) -> Any:
         CALLS[name] += 1
@@ -255,5 +266,5 @@ def _declare(name: str, case: Case) -> None:
     globals()[f"Show{title}"] = type(f"Show{title}", (Action,), body)
 
 
-for _name, _case in (INEXACT | EXACT).items():
+for _name, _case in (INEXACT | EXACT | NO_DOOR).items():
     _declare(_name, _case)

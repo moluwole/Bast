@@ -87,7 +87,7 @@ affected, search your actions, jobs and reports for a `handle` or `query` parame
 - **The generated `get`, `update` and `delete`** of such a model refuse another organization's row, with no opt-out.
   Write an action of your own if some callers may reach it.
 - **Realtime:** subscribing to such a record needs the same as `get`, and a change to another organization's row is no
-  longer delivered.
+  longer delivered. Before, it was only when code acting in the subscriber's own organization made the change.
 
 Your own queries (`Membership.find(...)`, `Membership.where(...)`) and the generated `list` have not changed: they get
 no organization filter on a global model. A parameter typed `User` or `Organization` still loads any row. See

@@ -757,8 +757,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   (17tnw2bvq8r), as a tenant model's is and as the documentation said: `Membership`, `Invitation`, `ApiKey`, an app's
   global model with an `organization_id` or a belongs-to `Organization`. Another organization's row, a row of no
   organization, and any row in a call with no organization are the `not_found` of an unknown id, on every door, in jobs,
-  in the generated `get`, `update` and `delete`, and for realtime subscriptions to a record. An action opts a parameter
-  out with `across_organizations`; a `public` action that takes such a record without it stops the app at start. See the
+  in the generated `get`, `update` and `delete`, and for realtime subscriptions to a record. Realtime also no longer
+  delivers a change to another organization's row; before, it did only when code acting in the subscriber's own
+  organization made the change. An action opts a parameter out with `across_organizations`; a `public` action that takes such a record without it stops the app at start. See the
   [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **Input validation and GraphQL value errors no longer repeat the value the caller sent** (17tnw2bu3tv). A password, token or email sent in the
   wrong field, or of the wrong type, no longer comes back in the error, where client error reporting, proxies and

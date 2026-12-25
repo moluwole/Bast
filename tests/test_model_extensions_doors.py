@@ -7,6 +7,7 @@ Membership show the extension fields (never a hidden one) through REST, GraphQL,
 door and internal calls. The built-in outputs keep their fixed shape.
 """
 
+import asyncio
 import datetime
 import importlib
 import sys
@@ -17,6 +18,7 @@ from types import ModuleType
 from typing import Any
 
 import pytest
+from sqlalchemy import delete
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 import bast.mcp.tokens  # noqa: F401  # McpToken registered at collection, as in the full suite (see the report)
@@ -25,6 +27,7 @@ from bast._context import context, system
 from bast.auth.models import User
 from bast.database import engine as bast_db
 from bast.errors import InvalidInput, PolicyDenied
+from bast.models.on_delete import EMULATED_ON_DELETE, delete_actions
 from bast.organizations.actions import RemoveMember
 from bast.organizations.models import Invitation, Membership, Organization
 from bast.testing import TestClient, doors_for
@@ -328,6 +331,32 @@ async def test_a_caught_refusal_to_remove_a_member_commits_nothing(client: TestC
         async with context(actor=SYSTEM, org=org_id) as ctx:
             with pytest.raises(IntegrityError):
                 await RemoveMember().handle(ctx, member.id)
+
+    async with context(actor=SYSTEM, org=org_id):
+        assert await Membership.where(id=membership.id).first() is not None
+        assert (await app.XaMembershipZone.find_or_fail(link.id)).membership_id == membership.id
+
+
+async def test_a_cancelled_removal_of_a_member_commits_nothing(client: TestClient) -> None:
+    """A timeout between the membership's DELETE and Bast's check, caught by the caller, keeps nothing either."""
+    app = _app()
+    _, member, org_id = await _owner_and_member(client, "cancelled")
+    membership = await _stored_membership(member.id, org_id)
+    async with context(actor=SYSTEM, org=org_id):
+        zone = app.XaZone(name="Dock")
+        await zone.save()
+        link = app.XaMembershipZone(membership_id=membership.id, zone_id=zone.id)
+        await link.save()
+
+    table = Membership.__table__
+    with suppress(SQLAlchemyError):  # the failed transaction may refuse the commit too
+        async with context(actor=SYSTEM, org=org_id) as ctx:
+            with pytest.raises(asyncio.CancelledError):
+                async with delete_actions(ctx.session, Membership, [membership.id]):
+                    await ctx.session.execute(delete(table).where(table.c.id == membership.id))
+                    raise asyncio.CancelledError
+            if ctx.session.get_bind().dialect.name not in EMULATED_ON_DELETE:
+                await ctx.session.rollback()  # there the database runs the actions with the DELETE: the caller's to undo
 
     async with context(actor=SYSTEM, org=org_id):
         assert await Membership.where(id=membership.id).first() is not None

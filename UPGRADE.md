@@ -129,8 +129,8 @@ cannot see, such as another organization's or a soft-deleted one. A soft delete 
   pointing at the other, when the one pointed at goes first. Delete the rows that point at the other first, or give
   that relation `on_delete="cascade"` or `"set_null"`. See
   [Who runs the action](docs/models.md#when-the-target-is-deleted-on_delete).
-- **Removing a member is refused too,** when a row of yours points at the membership with `on_delete="restrict"` or no
-  `on_delete`. The answer is the general one, "The request conflicts with existing data or contains an invalid value",
+- **Removing a member is refused too** (not under `DELETE_MODE=soft`, which deletes nothing), when a row of
+  yours points at the membership with `on_delete="restrict"` or no `on_delete`. The answer is the general one, "The request conflicts with existing data or contains an invalid value",
   as on the other databases. The member keeps their access: delete that row first, or end the access with
   `suspend_member`.
 - **Only deletes through Bast are checked.** A raw SQL delete, and a save that points at a row that does not exist, still

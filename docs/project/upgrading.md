@@ -136,7 +136,7 @@ cannot see, such as another organization's or a soft-deleted one. A soft delete 
     ```
 
     Each line is a row to fix: its table, its `id`, the table it points at, and the number of the foreign key (listed by
-  `PRAGMA foreign_key_list(<table>)`). Delete the row, or point it at a record that exists.
+    `PRAGMA foreign_key_list(<table>)`). Delete the row, or point it at a record that exists.
 - **One delete PostgreSQL allows is refused on SQLite,** as on SQL Server: a `cascade` that deletes two rows, one of them
   pointing at the other, when the one pointed at goes first. Delete the rows that point at the other first, or give
   that relation `on_delete="cascade"` or `"set_null"`. See

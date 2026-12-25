@@ -246,9 +246,10 @@ A field of a result class was nullable in GraphQL only when its type was one typ
 
 Values are sent as before, and queries need no change. Arguments and input fields keep their types.
 
-Bast's own check of a result still refuses a `None` in a few of these, on REST too, whatever the client selects: a field
-typed `JsonValue`, a generic alias (`type Maybe[V] = V | None`), or a union whose only `None` is inside a `Literal`
-(`int | Literal["a", None]`). Add `| None` to the field (`JsonValue | None`) and it is answered.
+Bast's own check of a result now follows the same rule, on every door. It used to refuse a `None` in a field typed
+`JsonValue`, a generic alias (`type Maybe[V] = V | None`), or a union whose only `None` is inside a `Literal`
+(`int | Literal["a", None]`), so REST answered 500 for it. It is now `null`. If you added `| None` to such a field to
+avoid the error, you can remove it. A `None` the type does not allow is still refused.
 
 - **If you generate client types,** run the generator again. These fields and list items may now be `null`: handle that
   where your client's type checker asks.

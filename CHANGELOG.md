@@ -696,6 +696,10 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   of several types with `None`, a `Literal` with `None`, or an alias of one (`JsonValue`) was `JSON!`, and a `None` in it
   was `internal_error`. It is now `JSON`. Arguments and input fields are unchanged. Clients with generated types must
   generate them again. See the upgrade guide.
+- **A `None` a result's type allows is answered, however the type says so** (17tnw2bwgha). A result class's field or list
+  item typed `JsonValue`, a generic alias (`type Maybe[V] = V | None`) or `int | Literal["a", None]` failed every call
+  that held `None`: 500 on REST, `internal_error` on the other doors, and nothing saved. It is now `null`. A `None` the
+  type does not allow is still refused.
 - **A GraphQL mutation whose result cannot be sent saves nothing** (17tnw2bwg0v). GraphQL built a mutation's answer after
   the commit, so a result it could not send (an `int` past 32 bits in an `Int` field, a `None` where the type has no
   null, a `NaN`) was `internal_error` with the write saved, and a retry wrote twice. What the client selected is now

@@ -8,18 +8,25 @@ This module imports no engine: it is the kernel's view of object outputs.
 """
 
 import keyword
+import logging
 import re
 import types
 import typing
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields, is_dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import Enum
-from typing import Annotated, Any, Final, Literal, cast
+from functools import partial
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, cast
 
 from bast._lazy import is_model_class, offset_page_class, page_class
 from bast.errors import ConfigurationError
+
+if TYPE_CHECKING:
+    from pydantic import BaseModel
+
+logger = logging.getLogger(__name__)
 
 _GRAPHQL_NAME: Final = re.compile(r"[_A-Za-z][_0-9A-Za-z]*")
 
@@ -548,7 +555,7 @@ class _Compiler:
                     return inner
                 return None if inner is None or isinstance(inner, _NotNone) else _OrNone(inner)
 
-            return None if nullable or Any in rest else _NotNone(type_label(tp))
+            return None if may_be_null(tp, written=False) else _NotNone(type_label(tp))
         if origin is Literal:
             values = tuple(arg for arg in args if arg is not None)
             check = _OneOf(values, type_label(tp))
@@ -569,7 +576,8 @@ class _Compiler:
         if origin is dict and len(args) == 2:
             value = self.compile(args[1])
             return _NotNone(type_label(tp)) if value is None else _Values(type_label(tp), value)
-        return _NotNone(type_label(tp))
+        # Anything else, a generic alias or `typing_extensions`' own alias (`JsonValue`) too: checked for `None` only.
+        return None if may_be_null(tp, written=False) else _NotNone(type_label(tp))
 
     def object(self, cls: type, held: list[ObjectField] | None = None) -> _Object:
         """The node of `cls`, its plan compiled from its fields (`held`, for a page: its class does not say its rows)."""
@@ -606,6 +614,72 @@ def bare(tp: Any) -> Any:
     while typing.get_origin(tp) is Annotated:
         tp = typing.get_args(tp)[0]
     return tp
+
+
+type _Given = Mapping[Any, Callable[[], bool]]
+"""What each type variable of a generic alias stands for, as whether it may be `null` (`may_be_null`)."""
+_NOTHING_GIVEN: Final[_Given] = {}
+
+
+def may_be_null(tp: Any, *, written: bool = True, given: _Given = _NOTHING_GIVEN, seen: frozenset[int] = frozenset()) -> bool:
+    """Whether a result of the type `tp` may be `null`: it allows `None` anywhere but inside a container (`Any`,
+    `object`, a union or a `Literal` with `None`, a type alias of one, such as `JsonValue`, an unbound type variable),
+    or, unless `written` is False, Bast writes one of its values as `null` (a `RootModel` of such a type, an enum with a
+    `None` member): there `None` itself is no value of the type. The GraphQL schema asks the first, the result check
+    (`_Compiler`) the second. A type that cannot be read (a name still written as a string) may be. `given` is what the
+    type variables of the generic alias being read stand for; `seen` holds the aliases and `RootModel`s being read, for
+    one naming itself."""
+    tp = bare(tp)
+    if tp is None or tp is type(None) or tp is Any or tp is object or isinstance(tp, str | typing.ForwardRef):
+        return True
+    if isinstance(tp, typing.TypeVar):
+        if tp in given:
+            return given[tp]()
+        limits = tp.__constraints__ or ((tp.__bound__,) if tp.__bound__ is not None else ())
+        return not limits or any(may_be_null(limit, written=written) for limit in limits)
+    origin = typing.get_origin(tp)
+    args = typing.get_args(tp)
+    if origin is typing.Union or origin is types.UnionType:
+        return any(may_be_null(arg, written=written, given=given, seen=seen) for arg in args)
+    if origin is Literal:
+        return None in args
+    alias: Any = tp if origin is None else origin
+    inside = seen | {id(alias)}
+    try:  # a type alias: read so, `typing_extensions`' own class of it (`JsonValue`) counts too
+        value = getattr(alias, "__value__", alias)
+    except Exception:  # noqa: BLE001  (evaluated only now, it names something that does not exist)
+        return True
+    if value is not alias:
+        if id(alias) in seen:
+            return False
+        # Each argument is read as the place that passes it reads it, not as the alias's own body.
+        names = zip(alias.__type_params__, args, strict=False)
+        passed = {name: partial(may_be_null, arg, written=written, given=given, seen=seen) for name, arg in names}
+        return may_be_null(value, written=written, given=passed, seen=inside)
+    if not written or not isinstance(tp, type):
+        return False
+    if issubclass(tp, Enum):
+        return any(member.value is None for member in tp)
+    from pydantic import RootModel
+
+    if not issubclass(tp, RootModel) or id(alias) in seen:
+        return False
+    model = cast(Any, tp)
+    resolve_references(model)
+    return may_be_null(model.model_fields["root"].annotation, seen=inside)
+
+
+def resolve_references(model: "type[BaseModel]") -> None:
+    """Rebuild an incomplete `model` against its module and the namespace it was defined in; one that cannot be is left as it is."""
+    if model.__pydantic_complete__:
+        return
+    try:
+        # `_types_namespace` is private, but the only way to rebuild without Pydantic adding
+        # the calling frame's locals (this function's) to the names it resolves. Should a
+        # release drop it, the call raises and the fields stay `JSON`: never retried without it.
+        model.model_rebuild(raise_errors=False, _types_namespace={})
+    except Exception:  # noqa: BLE001  (any error evaluating an annotation: e.g. `NotGeneric[int]`)
+        logger.debug("Could not resolve the forward references of %s", model.__qualname__, exc_info=True)
 
 
 # --- the plan as a generated checker -------------------------------------------------------------------

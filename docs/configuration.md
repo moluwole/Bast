@@ -292,6 +292,7 @@ On by default. See [Refuse cross-site requests (CSRF)](how-to/csrf.md).
 | `GRAPHQL_MAX_DEPTH` | `10` | Deepest selection nesting a GraphQL query may have |
 | `GRAPHQL_MAX_ROOT_FIELDS` | `20` | Most root fields (aliases and root fragments included) in one GraphQL operation |
 | `GRAPHQL_MAX_DOCUMENT_BYTES` | `65536` | Largest GraphQL document (UTF-8 bytes of the `query` string) one HTTP request may carry; over it is refused before parsing (`bad_request`) |
+| `GRAPHQL_MAX_DOCUMENT_LINES` | `5000` | Most lines in one GraphQL document, on HTTP and the WebSocket; over it is refused before parsing (`bad_request`) |
 | `GRAPHQL_MAX_TOKENS` | `1000` | Most tokens in one GraphQL document, on HTTP and the WebSocket; parsing stops at the first one over (`bad_request`) |
 | `GRAPHQL_MAX_SELECTIONS` | `600` | Most selections (fields, fragment spreads, inline fragments) in one GraphQL document once its fragments are expanded, each operation and fragment definition counting four more; over it is refused before validation (`bad_request`) |
 | `GRAPHQL_MAX_OVERLAPS` | `1000` | Most pairs of overlapping selections (two fields with one response name, two fragment spreads, or a field and a fragment spread, at one place) in one GraphQL document; over it is refused before validation (`bad_request`) |

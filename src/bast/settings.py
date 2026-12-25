@@ -457,6 +457,11 @@ class Settings(BaseSettings):
     (`GRAPHQL_MAX_DOCUMENT_BYTES`, 64 KiB): a larger one is answered `bad_request` before it is parsed, which runs
     on the event loop and reads comments and strings, not just tokens. WebSocket subscribes have their own cap,
     `graphql_max_subscription_document_bytes`. Variables travel beside the document and are not counted."""
+    graphql_max_document_lines: int = Field(default=5000, ge=1)
+    """Most lines in one GraphQL document (`GRAPHQL_MAX_DOCUMENT_LINES`), on HTTP and in a WebSocket `subscribe`: one
+    of more is answered `bad_request` before it is parsed. graphql-core reads a block string a line at a time on the
+    event loop, so line breaks cost more than text of the same size. `\\n`, `\\r` and `\\r\\n` each end a line, wherever
+    they are. It follows the cap on bytes; a value above that cap refuses nothing more."""
     graphql_max_tokens: int = Field(default=1000, ge=1)
     """Most tokens (names, punctuation, values, comments) in one GraphQL document (`GRAPHQL_MAX_TOKENS`): the
     parser stops at the first one over and the request is answered `bad_request`. A string or a comment is one

@@ -796,6 +796,10 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   does not take, or a key of a mapping it takes, is named (in a GraphQL message or a `details` path) only when it is
   a GraphQL-style name of at most 64 characters, and so is a repeated query parameter or multipart part. Codes, statuses and the `details` shape are unchanged. See the
   [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
+- **A GraphQL document of more than `GRAPHQL_MAX_DOCUMENT_LINES` lines (5000) is refused before it is parsed**
+  (17tnw2bt9tb), with `bad_request`, on `POST /graphql` and for a WebSocket `subscribe`. 64 KiB of line breaks in a
+  block string took more than twice the event-loop time of 64 KiB of text, and needed no sign-in. A long text sent as
+  a variable is not counted. See the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **A new password holding a control character or a lone surrogate is refused** (17tnw2bv697). Register, reset
   password, change password, accepting an invitation as a new account and `check_new_password` accepted NUL and the
   other control characters, and a lone surrogate passed to `check_new_password` ended in a `500` from the hasher.

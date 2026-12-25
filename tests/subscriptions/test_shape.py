@@ -82,9 +82,10 @@ async def test_documents_at_the_bounds_are_validated_quickly(served: AppFactory,
 
 
 async def test_a_document_of_many_errors_is_validated_quickly(served: AppFactory, validations: Validations) -> None:
-    """Up to 100 errors, each located in the document: newlines are not tokens, so an 8 KiB document has 6500 lines."""
+    """Up to 100 errors, each located in the document: newlines are not tokens, so an 8 KiB document has 6500 lines
+    (over the default `GRAPHQL_MAX_DOCUMENT_LINES`, raised here to show the locating itself is quick)."""
     padded = "subscription { noteCreated { " + "\n" * 6500 + " ".join(f"n{i}" for i in range(110)) + " } }"
-    async with served() as client, acked(client) as ws:
+    async with served(graphql_max_document_lines=8192) as client, acked(client) as ws:
         for id in ("a", "b", "c"):  # the best of three
             await subscribe(ws, id, padded)
             answer = await ws.receive_json()
@@ -100,7 +101,7 @@ async def test_a_document_of_errors_at_two_nodes_is_validated_quickly(
     """A name defined twice is an error at both definitions: graphql-core's `get_locations` places it. The
     subscription is named: a document of several operations without `operationName` is refused unvalidated."""
     padded = "\n" * 6000 + " ".join("subscription Q { noteCreated { id } }" for _ in range(50))
-    async with served() as client, acked(client) as ws:
+    async with served(graphql_max_document_lines=8192) as client, acked(client) as ws:
         for id in ("a", "b", "c"):  # the best of three
             await ws.send_json({"id": id, "type": "subscribe", "payload": {"query": padded, "operationName": "Q"}})
             answer = await ws.receive_json()

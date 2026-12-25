@@ -86,6 +86,36 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   not name them. A key past 2,147,483,647 cannot be sent or read over GraphQL. With
   [public ids](models.md#public-ids) on, they are `ID`. Typing keys without a public id is planned.
 
+## Hidden fields
+
+**Some results still send a field marked `exclude=True` or `exclude_if`.** Pydantic ignores or loses the mark in these
+forms, and Bast does not warn you. A start-up check is planned
+([17tnw2bwgqz](https://app.clickup.com/t/17tnw2bwgqz)). In the table, `Hidden` is
+`Annotated[str, Field(exclude=True)]` and `CardRow` is a `TypedDict` with a hidden field.
+
+| Still sends the hidden value | Write instead |
+|---|---|
+| A mark inside another type: `Hidden \| None`, `dict[str, Hidden]`, a `type` alias or a `NewType` of `Hidden` | The mark around the whole type: `Annotated[str \| None, Field(exclude=True)]` |
+| `Row[Hidden]`, where `Row` is a generic `TypedDict` or dataclass | The mark on the field in `Row` |
+| A marked field of a `NamedTuple` | A dataclass, a `TypedDict` or a Pydantic model |
+| A computed field that returns `Hidden` | A plain property, which is not sent |
+| `-> Hidden`, `-> list[Hidden]`, `RootModel[Hidden]` | A class with a hidden field |
+| A child of a filled generic dataclass, `TypedDict` or `NamedTuple`: `class CardBox(Box[CardRow])` | `Box[CardRow]` itself; or, in a dataclass or `TypedDict`, the field again in the child: `item: CardRow` (a dataclass child needs `@dataclass` too) |
+| A dataclass's child that marks a field again but has no decorator of its own, or no annotation on the field | The parent's own decorator on the child, and `token: Annotated[str, Field(exclude=True)]` |
+| A generic class returned bare, `-> Box`, or a generic alias returned bare | `Box[CardRow]` |
+| A type variable as the type of a computed field, in a generic Pydantic dataclass | The class itself: `def first(self) -> CardRow` |
+| `SerializeAsAny[CardRow]` | `CardRow` |
+| A class of your own based on a container: `class Cards(list[CardRow])` | `list[CardRow]` |
+| A `type` alias that names a class in quotes: `type Cards = list["CardRow"]` | The name without quotes |
+| A `NamedTuple` whose annotation names nothing when the app runs (a class imported under `TYPE_CHECKING`) | A normal import |
+| A union with a loose type: `JsonValue \| CardRow`, `Box[Any] \| Box[CardRow]` | The class alone |
+| `dict`, `Any`, and the payload of an event | A result class; leave the value out of an event |
+
+- **On GraphQL only, a standard dataclass that is a child of a Pydantic dataclass** sends a field that the child marks
+  ([17tnw2bwgqy](https://app.clickup.com/t/17tnw2bwgqy)). Decorate both with `@pydantic.dataclasses.dataclass`.
+- **Your own serializer writes what it likes.** With a `model_serializer`, or a serializer on a field that holds the
+  class, leave the value out yourself.
+
 ## Realtime
 
 - **`REALTIME_BROKER=memory` reaches one process only.** A push made in one process is never seen by the

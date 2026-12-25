@@ -821,7 +821,30 @@ Testing helpers follow: `client.call(..., via="graphql")` selects a typed result
 - **Numbers in a `TypedDict` row are written by their declared type.** A `BigInt` is a string of digits, not a number, and `2` in a `float` field is `2.0`. Declare `int` to keep sending a number.
 - **An `int` beyond 32 bits fails on GraphQL.** In a row or as `totalCount`, a number over 2,147,483,647 is now `internal_error` there, and what the action wrote is already saved. Declare such a row field `BigInt`. A total that large has no fix on GraphQL: read it over REST. Other doors are not affected.
 - **The app may refuse to start.** The row class and its page now take GraphQL type names, so one that is already taken is a `ConfigurationError`: rename with `bast.graphql_name("...", page="...", offset_page="...")`. So is a row class with a serializer or a `ser_json_*` setting that applies only in JSON mode (use `when_used="always"` and the default settings), and one with an annotation Pydantic cannot resolve (import or define the type).
-- **Answers cached before the upgrade are served until they expire**, on REST, MCP and the WebSocket, with any undeclared field they hold. Clear the cache when you deploy if that matters.
+- **Answers cached before the upgrade are not read:** each cached action runs once more after you deploy.
+
+### A hidden key is hidden in more forms of result
+
+**Likelihood of impact: high if an action returns a Pydantic model, a dataclass or a `TypedDict` in one of the forms below; low for an app that caches action results; none otherwise.** Bast sent some keys marked `exclude=True` to clients, on every door. These results are now written by their declared type, which hides them:
+
+| Declared result | Example |
+|---|---|
+| A generic `TypedDict`, alone or in a list, a `dict`, a union, ... | `Row[int]`, `list[Row[int]]` |
+| A generic result class behind a `type` alias or in another generic class, and any result class behind a `NewType` | `type Card = Row[int]`, `Box[Row[int]]`, `NewType("Card", Row)` |
+| A `NamedTuple` with a field that holds a result class | `class Pair(NamedTuple): row: Row` |
+| A page of a generic class, of `Row \| None` or of lists, and a page inside another type | `Page[Row[int]]`, `list[Page[Row]]` |
+
+- **Some forms still send a hidden key.** Pydantic ignores the mark in them. Check your result classes against [the list](../limitations.md#hidden-fields).
+- **If a hidden key was sent, treat its value as seen.** Rotate a token or a password that such a result held.
+- **`exclude_if` and serializers now apply there too,** and a `SecretStr` is `**********`. It was an error before.
+- **Keys the class does not declare are no longer sent.** Declare every key a client reads.
+- **A value that does not match its declared type is `internal_error`, and a mutation saves nothing.** This includes a generic dataclass. Before, a `str` in `Row[int]` was sent and the write was kept. In a generic class, a missing key and a `None` the type does not allow are still sent as they are.
+- **Some values have another spelling.** In a generic dataclass, a `datetime` without a zone gains `Z`, and `Decimal("1E+3")` is `"1000"`.
+- **The GraphQL schema and the MCP tools do not change.**
+
+**The app may refuse to start** on one of these results if Pydantic cannot build it, such as `Row[SomePlainClass]`: "cannot be rendered as JSON". Declare a type Pydantic knows.
+
+**Every cached action runs once more after you deploy,** on REST, MCP and the WebSocket. An answer cached by an older Bast may hold a hidden key, so none is read.
 
 ### Cached results that cannot be stored exactly run every time on GraphQL and from code
 

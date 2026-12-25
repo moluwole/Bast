@@ -773,6 +773,15 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Security
 
+- **A key marked `exclude=True` is hidden in more forms of return type** (17tnw2bwghf). It was sent on every door, and
+  cached, when the class was a generic `TypedDict` (`Row[int]`), or a generic class behind an alias or in another
+  generic class, or sat behind a `NewType`, in a `NamedTuple`, or in a page of any of these, of `Row | None` or inside
+  another type.
+  Each is now written by its declared type, so `exclude_if` and serializers apply too, undeclared keys are dropped, and a
+  value of the wrong type is `internal_error` with nothing saved. The GraphQL schema and the MCP tools do not change.
+  Answers cached before are not read, so each cached action runs once more after the deploy. Some forms still send a
+  hidden key: see [the limitations](https://github.com/moluwole/Bast/blob/main/docs/limitations.md#hidden-fields) and the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **Breaking: a record parameter of a global model whose rows belong to an organization is held to the caller's**
   (17tnw2bvq8r), as a tenant model's is and as the documentation said: `Membership`, `Invitation`, `ApiKey`, an app's
   global model with an `organization_id` or a belongs-to `Organization`. Another organization's row, a row of no

@@ -236,7 +236,7 @@ problem does not roll back: the action succeeded, so whatever it wrote is kept.
   actions use it. The class docstring is the type's description.
 - **A field is camelCase.** The fields of a model and its computed fields, every field of a dataclass and every
   key of a `TypedDict` are fields of the type, except a field marked `exclude=True` (`Field(exclude=True)`,
-  as a default or in `Annotated`), which REST never sends either.
+  as a default or in `Annotated`), which REST leaves out too. See [hide a field](#hide-a-field).
 - **`list[X]` is a list.** `errors: list[UserError]` is `[UserError!]!`.
 - **The class can be the whole result,** or sit behind `| None` or in a `list[...]`. Behind `| None` the
   action may answer `null`.
@@ -367,6 +367,30 @@ subclass (`class IntBox(Box[int])`) and return a page of that.
 
 GraphQL's `Int` is 32 bits, so a `total_count` or an `int` in a row beyond that fails on GraphQL only. In a mutation
 [nothing is saved then](#when-graphql-cannot-send-a-mutations-result). Declare such a row field `BigInt`.
+
+### Hide a field
+
+Mark the whole field with `exclude=True`, in the class that declares it:
+
+```python
+from typing import Annotated, TypedDict
+
+from pydantic import Field
+
+
+class CardRow(TypedDict):
+    label: str
+    token: Annotated[str | None, Field(exclude=True)]
+```
+
+REST, GraphQL, MCP, the WebSocket and page templates then leave `token` out. The class can be a Pydantic model, a
+dataclass or a `TypedDict`. It can be generic, in a list, in a page or behind a type alias.
+
+`Field(exclude_if=...)` hides the field only when the function you give says so of its value.
+
+**Put the mark around the whole type.** Pydantic ignores it anywhere else and the value is sent, with no error: with
+`Hidden = Annotated[str, Field(exclude=True)]`, `token: Hidden | None` sends the token. See
+[the forms that still send a hidden field](../limitations.md#hidden-fields).
 
 ### Naming a type
 

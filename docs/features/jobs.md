@@ -196,6 +196,7 @@ left the organization, the job does not run.
 | it raises an error (a timeout too) | `retrying`, then `failed` once the retries are used | yes, with backoff |
 | its policy refuses the actor, or the actor is gone | `denied` | no |
 | its inputs no longer validate, or a record it names is gone | `failed` | no |
+| it catches a [database refusal](../reference/errors.md#after-a-refusal-the-context-is-finished) and goes on | `retrying`, then `failed` (`TransactionRolledBack`); nothing it did is stored | yes, with backoff |
 | it hits a configuration error (for example a job that is `mutates = False` writes), or the actor cannot be looked up in this app | `failed` (`ConfigurationError`) | no: retrying cannot fix configuration |
 | a feature it `requires` is off in the worker's app | `failed` (`ConfigurationError`), never run; audited as the system actor `jobs` | no: retrying cannot fix configuration |
 | its signature is missing or wrong | `failed` (`EnvelopeRejected`) | no, and it is never run |

@@ -29,7 +29,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, Decimal
 from typing import Any, Final, Literal, Protocol
 
-from bast._context import Actor, Context, current_context, open_context, system
+from bast._context import OWN_SAVEPOINT_KEY, Actor, Context, current_context, open_context, system
 from bast.errors import AiLimitReached, AiUnavailable, BastError, ConfigurationError, InvalidInput, MissingContextError
 
 logger = logging.getLogger(__name__)
@@ -405,7 +405,11 @@ async def _check_savepoint(ctx: Context) -> AsyncGenerator[None]:
     connection = await session.connection()
     await connection.run_sync(lambda c: c.dialect.do_savepoint(c, CHECK_SAVEPOINT))
     try:
-        yield
+        session.info[OWN_SAVEPOINT_KEY] = True  # a statement refused here is undone here, not the context's end
+        try:
+            yield
+        finally:
+            del session.info[OWN_SAVEPOINT_KEY]
     except BaseException:
         try:
             await connection.run_sync(lambda c: c.dialect.do_rollback_to_savepoint(c, CHECK_SAVEPOINT))

@@ -22,7 +22,7 @@ from bast.actions import spec_for
 from bast.auth import User
 from bast.auth.actions import EMAIL_TAKEN, Register
 from bast.database import Database
-from bast.errors import InvalidInput, NotFound
+from bast.errors import InvalidInput, NotFound, TransactionRolledBack
 from bast.models import registry
 from bast.models.soft_delete import is_soft_delete
 from bast.organizations import Membership, Organization
@@ -362,7 +362,7 @@ async def test_a_refused_row_fails_the_context_as_a_whole_with_or_without_a_hook
         thing = model(code="a")
         await thing.save()
         thing_id = thing.id
-    with pytest.raises(sa.exc.PendingRollbackError):
+    with pytest.raises(TransactionRolledBack):
         async with context(actor=SYSTEM, org=None):
             await model(code="before").save()
             try:
@@ -385,7 +385,7 @@ async def test_a_flip_of_a_vanished_row_is_not_found_and_fails_the_context(
     flag had to be read first (set on an expired attribute) or not (the UPDATE matches nothing)."""
     model, _, _ = failing
     thing_id = await _failing_world(model)
-    with pytest.raises(sa.exc.PendingRollbackError):
+    with pytest.raises(TransactionRolledBack):
         async with context(actor=SYSTEM, org=None) as ctx:
             thing = await model.find_or_fail(thing_id)
             table = model.__table__

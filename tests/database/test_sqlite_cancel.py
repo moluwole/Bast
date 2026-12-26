@@ -25,7 +25,6 @@ from typing import Any
 import aiosqlite
 import pytest
 from sqlalchemy import event, text
-from sqlalchemy.exc import PendingRollbackError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from sqlalchemy.pool import NullPool
 
@@ -33,7 +32,7 @@ from bast import SoftDelete, field, hooks
 from bast._context import Context, context, system
 from bast.database import Database
 from bast.database.engine import create_engine
-from bast.errors import InvalidInput
+from bast.errors import InvalidInput, TransactionRolledBack
 from bast.models import registry
 from tests.conftest import ALL_FEATURES
 from tests.models.test_query_lock import make_org
@@ -613,7 +612,7 @@ async def test_a_deadline_caught_inside_the_context_commits_only_when_the_connec
                 pass
 
     if at == "driver":
-        with pytest.raises(PendingRollbackError):
+        with pytest.raises(TransactionRolledBack):
             await flip_and_go_on()
     else:
         await flip_and_go_on()

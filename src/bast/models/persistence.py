@@ -47,6 +47,7 @@ from bast._missing_organization import refuse
 from bast.database.dialect import dialect_name
 from bast.database.engine import BastSession
 from bast.database.refusal import is_constraint_refusal, is_refused_value, refused_input, refused_write, refusal_of
+from bast.database.rolled_back import fail_transaction
 from bast.database.session import SESSION_CONTEXT_KEY
 from bast.errors import (
     BastError,
@@ -176,7 +177,7 @@ async def _flush_with_hook(ctx: Context, obj: Model, hook: Any) -> None:
     - The events the hook emitted and the realtime changes recorded inside the savepoint go or stay with it
       (`_buffer_marks`): after a failed hook none of them is delivered, even when the caller commits.
     - A database error inside the savepoint (a refused row, a deadlock) fails the context as a whole, exactly as
-      one in a save without a hook does (`_fail_transaction`); only a Bast error the hook raises leaves the context
+      one in a save without a hook does (`fail_transaction`); only a Bast error the hook raises leaves the context
       usable."""
     session = ctx.session
     state: InstanceState[Any] = sa_inspect(obj)
@@ -224,7 +225,7 @@ async def _flush_with_hook(ctx: Context, obj: Model, hook: Any) -> None:
         await nested.rollback()  # expunges what the hook added, expires what was written inside the savepoint
         undo_buffers()
         if refused:
-            await session.run_sync(_fail_transaction, exc)
+            await session.run_sync(fail_transaction, exc)
         else:
             with session.no_autoflush:
                 await session.refresh(obj)
@@ -255,20 +256,6 @@ def _buffer_marks(ctx: Context) -> Callable[[], None]:
     return undo
 
 
-def _fail_transaction(session: Session, error: BaseException) -> None:
-    """Roll the session's transaction back and leave it failed by `error`, as SQLAlchemy does when a flush outside a
-    savepoint fails: every later use of the session, its commit included, raises PendingRollbackError until it is
-    rolled back. A database error inside the hook's savepoint (a refused row, a deadlock) would otherwise roll back
-    only the savepoint, and a caller that caught it could go on writing and commit. Uses `Session._autobegin_t`,
-    `SessionTransaction._begin` and `rollback(_capture_exception=True)`, SQLAlchemy's own flush-failure path (private
-    API, pinned by tests/test_builtin_soft_delete.py)."""
-    transaction = session._autobegin_t()._begin()  # pyright: ignore[reportPrivateUsage]
-    try:
-        raise error
-    except BaseException:
-        transaction.rollback(_capture_exception=True)
-
-
 async def _load_unsaved_originals(
     session: AsyncSession, obj: Model, state: InstanceState[Any], columns: set[str]
 ) -> None:
@@ -288,7 +275,7 @@ async def _load_unsaved_originals(
     saved = result.one_or_none()
     if saved is None:  # deleted since it was loaded: NotFound and a failed context, as for an UPDATE matching nothing
         gone = StaleDataError(f"The {type(obj).__name__} row being saved no longer exists")
-        await session.run_sync(_fail_transaction, gone)
+        await session.run_sync(fail_transaction, gone)
         raise gone
     for key, value in zip(unknown, saved, strict=True):
         current = state.dict.get(key)

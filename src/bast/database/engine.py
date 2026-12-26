@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from bast._dialects import MYSQL_FAMILY
 from bast.database.dialect import _lock_timeout_statements, _require_server_settings  # pyright: ignore[reportPrivateUsage]
+from bast.database.rolled_back import guarded
 from bast.errors import ConfigurationError
 from bast.settings import Settings, get_settings
 
@@ -404,7 +405,16 @@ class _LockTimeout:
 
 
 class BastSession(Session):
-    """The session class behind every Bast session; tenancy checks listen on its flushes."""
+    """The session class behind every Bast session; tenancy checks listen on its flushes. Once the database has refused
+    a statement, using it raises `TransactionRolledBack` (`bast.database.rolled_back`)."""
+
+    execute = guarded(Session.execute)
+    scalar = guarded(Session.scalar)
+    scalars = guarded(Session.scalars)
+    connection = guarded(Session.connection)
+    flush = guarded(Session.flush)
+    commit = guarded(Session.commit)
+    begin_nested = guarded(Session.begin_nested)
 
 
 class Database:

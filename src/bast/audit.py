@@ -17,6 +17,7 @@ from uuid import UUID
 
 from bast.errors import AUDITED_NAME_LENGTH
 from bast._context import Actor, current_context
+from bast._missing_organization import refuse
 from bast._redaction import REDACTED as REDACTED  # the one marker, defined in `bast._redaction`
 from bast._redaction import SENSITIVE_NAME, redact_personal, stored_address
 from bast.database.session import write_session
@@ -69,9 +70,12 @@ class AuditEntry(Model):
 
     @classmethod
     def for_current_org(cls) -> Query[Self]:
-        """Entries of the current context's organization; with no organization, no entries at all."""
-        org = current_context().organization_id
+        """Entries of the current context's organization; with no organization, no entries at all (a door's call is
+        refused: `organization_required`)."""
+        ctx = current_context()
+        org = ctx.organization_id
         if org is None:
+            refuse(ctx)
             return cls.query().where(id__in=[])
         return cls.query().where(organization_id=org)
 

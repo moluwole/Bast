@@ -113,14 +113,14 @@ curl -s localhost:8000/api/notes "${AUTH[@]}" | jq -c '.items | map({id, title, 
 [{"id":1,"title":"Plan the week","organization_id":1},{"id":2,"title":"Groceries","organization_id":1},{"id":3,"title":"Two","organization_id":1},{"id":4,"title":"Three","organization_id":1},{"id":5,"title":"Four","organization_id":1}]
 ```
 
-A call without the header acts in no organization, and sees nothing of any organization:
+A call without the header is refused, because notes now belong to an organization:
 
 ```sh
 curl -s -w ' [%{http_code}]\n' localhost:8000/api/notes -H "Authorization: Bearer $TOKEN"
 ```
 
 ```text
-{"items":[],"next_cursor":null} [200]
+{"error":{"code":"organization_required","message":"This action needs an organization: send the X-Organization header","details":null}} [403]
 ```
 
 Name an organization you do not belong to, and the call is refused before anything runs:

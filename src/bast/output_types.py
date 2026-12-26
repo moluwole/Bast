@@ -7,9 +7,11 @@ GraphQL door gives it a named object type.
 This module imports no engine: it is the kernel's view of object outputs.
 """
 
+import inspect
 import keyword
 import logging
 import re
+import sys
 import types
 import typing
 from collections.abc import Callable, Mapping
@@ -318,6 +320,33 @@ def _field_info(annotation: Any, default: Any) -> Any:
     return FieldInfo.from_annotated_attribute(annotation, default if isinstance(default, FieldInfo) else PydanticUndefined)
 
 
+def _is_type(value: Any) -> bool:
+    return isinstance(value, type) or typing.get_origin(value) is not None
+
+
+def _dataclass_types(cls: type) -> dict[str, Any]:
+    """The type of each field of the dataclass `cls`, as Pydantic reads it: the one its field holds, in the names of the
+    nearest dataclass that annotates it. `get_type_hints(cls)` gives the nearest annotation, which may be of a class that
+    adds no field (a mix-in or a child with no decorator) or of a field that another parent replaced."""
+    left = {item.name: item.type for item in fields(cast(Any, cls))}
+    found: dict[str, Any] = {}
+    for base in cls.__mro__:
+        if not is_dataclass(cast(Any, base)):
+            continue
+        own = {name: left.pop(name) for name in inspect.get_annotations(base) if name in left}
+        if own:
+            # A stand-in class, so that `get_type_hints` reads these types and not the annotations of `base`.
+            holder = type(base.__name__, (), {"__annotations__": own, "__module__": base.__module__})
+            names = {**vars(base), **{param.__name__: param for param in getattr(base, "__type_params__", ())}}
+            module = getattr(sys.modules.get(base.__module__), "__dict__", {})
+            # The names of the class body win, as for Pydantic, but not a field's default that is no type: a field may be
+            # named as its type (`date: "date | None" = None`).
+            defaults = {item.name for item in fields(base)}
+            body = {name: value for name, value in names.items() if name not in defaults or _is_type(value)}
+            found |= typing.get_type_hints(holder, names, {**module, **body}, include_extras=True)
+    return {**left, **found}
+
+
 def object_fields(cls: Any) -> list[ObjectField] | None:
     """The fields of an object output class, as Pydantic dumps them (excluded ones included: see
     `ObjectField.excluded`): a Pydantic model's fields then its computed fields, a dataclass's fields, a
@@ -330,18 +359,23 @@ def object_fields(cls: Any) -> list[ObjectField] | None:
         computed = cls.model_computed_fields.items()
         return found + [ObjectField(name, info.return_type, False, info, computed=True) for name, info in computed]
     plain = cast(type, cls)
+    a_dataclass = is_dataclass(cast(Any, cls))
     try:
         hints = typing.get_type_hints(plain, include_extras=True)
+        if a_dataclass:
+            hints = _dataclass_types(plain)
     except Exception:  # noqa: BLE001  (a forward reference that names nothing, an annotation that is not a type)
         return None
-    if is_dataclass(plain):
-        known = cast(dict[str, Any], getattr(plain, "__pydantic_fields__", None) or {})  # a Pydantic dataclass's own
+    if a_dataclass:
+        # A Pydantic dataclass's own. A standard child has none: `getattr` would find its parent's, which does not say what
+        # the child marks.
+        known = cast(dict[str, Any], vars(plain).get("__pydantic_fields__") or {})
         return [
-            ObjectField(item.name, hints.get(item.name, item.type), False,
-                        known.get(item.name) or _field_info(hints.get(item.name, item.type), item.default))
-            for item in fields(plain)
+            ObjectField(item.name, hints[item.name], False,
+                        known.get(item.name) or _field_info(hints[item.name], item.default))
+            for item in fields(cast(Any, plain))
         ]
-    required = typeddict_required_keys(cast(type, plain), hints)
+    required = typeddict_required_keys(plain, hints)
     return [
         ObjectField(name, strip_qualifiers(annotation), name not in required, _field_info(strip_qualifiers(annotation), None))
         for name, annotation in hints.items()

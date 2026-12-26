@@ -42,7 +42,8 @@ from sqlalchemy.orm.exc import StaleDataError
 from sqlalchemy.sql import visitors
 from sqlalchemy.sql.elements import BindParameter, ColumnClause
 
-from bast._context import Context, current_context
+from bast._context import Context, current_context, current_context_or_none
+from bast._missing_organization import refuse
 from bast.database.dialect import dialect_name
 from bast.database.engine import BastSession
 from bast.database.refusal import is_constraint_refusal, is_refused_value, refused_input, refused_write, refusal_of
@@ -408,6 +409,13 @@ async def set_deleted(obj: Model, deleted: bool) -> None:
     await save(obj)  # a refused save puts the flag back (`_undo_save`)
 
 
+def _refuse_unlinked(target: type[Model]) -> None:
+    """A door's call that names no organization is refused a relation to `target`'s records even where the row points
+    at none: whether it does is not told."""
+    if target.__bast__.tenant and (ctx := current_context_or_none()) is not None:
+        refuse(ctx)
+
+
 async def related(obj: Model, name: str) -> Any:
     """Load a relation through the scoped query API.
 
@@ -424,11 +432,13 @@ async def related(obj: Model, name: str) -> Any:
         assert relation.column is not None
         target_id = getattr(obj, relation.column)
         if target_id is None:
+            _refuse_unlinked(target)
             return None
         return await target.find(target_id)
     assert relation.remote_column is not None
     own_id = getattr(obj, "id", None)
     if own_id is None:
+        _refuse_unlinked(target)
         return []
     cap = get_settings().max_page_size
     return await target.query().where(**{relation.remote_column: own_id}).order_by("id").limit(cap).get()
@@ -456,6 +466,8 @@ async def load_related(records: Sequence[Model], name: str) -> list[Any]:
         raise InvalidInput(f"{model.__name__} has no relation {name!r}", details={name: FieldError(code="unknown_relation", message="Unknown relation")})
     ctx = current_context()
     target = _target(relation.target)
+    if target.__bast__.tenant and ctx.organization_id is None:
+        refuse(ctx)  # before looking at the keys: whether a row points at a record is not told
     if relation.kind == "belongs_to":
         assert relation.column is not None
         keys = [getattr(record, relation.column) for record in records]
@@ -708,6 +720,7 @@ def _check_organization(ctx: Context | None, obj: Model, state: InstanceState[An
         raise MissingContextError(f"Writing a {name} needs a Bast context")
     org = ctx.organization_id
     if org is None:
+        refuse(ctx)
         raise PolicyDenied(f"A {name} belongs to an organization, and this context has none")
     current = state.dict.get("organization_id")
     if state.key is None:
@@ -822,6 +835,7 @@ def _check_reference(
     if ctx is None:
         raise MissingContextError(f"Writing {where} needs a Bast context")
     if ctx.organization_id is None:
+        refuse(ctx)
         raise PolicyDenied(f"{where}: a reference to a {target.__name__} requires an organization context")
     with session.no_autoflush:
         found = session.scalar(_reference_lookup(target, target_id, scope, ctx.organization_id))
@@ -860,6 +874,7 @@ async def check_reference(ctx: Context, model: type[Model], column: str, relatio
     if isinstance(target_id, bool) or not isinstance(target_id, int) or not -(2**63) <= target_id < 2**63:
         raise missing
     if ctx.organization_id is None:
+        refuse(ctx)
         raise PolicyDenied(f"{model.__name__}.{column}: a reference to a {target.__name__} requires an organization context")
     found = await _execute(ctx.session, _reference_lookup(target, target_id, scope, ctx.organization_id))
     if found.scalar() is None:

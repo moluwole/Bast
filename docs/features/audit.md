@@ -36,7 +36,8 @@ id  organization_id  actor_type  actor_id  action                 via   outcome 
 
 Read entries from code with the `AuditEntry` model. It is a global model, so `for_current_org()` is
 the helper that confines a query to the context's organization (with no organization it returns no
-entries at all):
+entries at all, and a request is refused with
+[`organization_required`](organizations.md#a-call-that-names-no-organization)):
 
 ```python
 # report.py

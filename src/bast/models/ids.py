@@ -380,6 +380,7 @@ def _held(query: "Query[Model]", model: "type[Model]") -> "Query[Model]":
     no organization (NULL) matches in none, and with no organization in the context nothing does, as for a tenant
     model. Unchanged for every other model, and without the `organizations` feature."""
     from bast._context import current_context
+    from bast._missing_organization import refuse
     from bast.hooks import get_hooks
     from bast.models.extensions import organization_column
 
@@ -388,7 +389,10 @@ def _held(query: "Query[Model]", model: "type[Model]") -> "Query[Model]":
     column = organization_column(model)
     if column is None:
         return query
-    organization = current_context().organization_id
+    ctx = current_context()
+    organization = ctx.organization_id
+    if organization is None and ctx.missing_organization is not None:
+        refuse(ctx)
     # Never `column = None`: that would read as IS NULL, and match the rows of no organization.
     return query.where(id__in=[]) if organization is None else query.where(**{column: organization})
 

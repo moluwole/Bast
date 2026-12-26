@@ -132,6 +132,8 @@ def signed_in_requests(tokens: dict[str, str], organization: int | None) -> list
             Request("owner approves", "POST", approve.format(4), 403, headers("owner")),
             Request("anonymous in an organization", "GET", "/api/orders", 401, {"X-Organization": "1"}),
             Request("signed in, no organization", "GET", "/api/orders", 403, {"Authorization": f"Bearer {tokens['manager']}"}),
+            Request("signed in, no organization, approves", "POST", approve.format(BIG_ORDER), 403, headers("manager", None)),
+            Request("anonymous approves", "POST", approve.format(BIG_ORDER), 401),
             Request("bad organization header", "GET", "/api/orders", 422, headers("manager", None) | {"X-Organization": "abc"}),
         ]
     return requests
@@ -402,7 +404,7 @@ async def test_rung_six_job_refused_when_the_manager_changed(
 async def test_rung_five_writes_audit_rows_and_events(rung: int, ladder: Ladder) -> None:
     out = await ladder.run(ladder.bast)
     assert [order_id for order_id, _ in out.orders] == [1, BIG_ORDER]
-    assert Counter(row[1] for row in out.audit) == {"succeeded": 2, "denied": 5}
+    assert Counter(row[1] for row in out.audit) == {"succeeded": 2, "denied": 6}
     assert out.events == (2, [1, BIG_ORDER])
     assert out.audit[0] == (
         "approve_order", "succeeded", None, "user", str(common.MANAGER_ID), "rest", 1, common.LIST_ORG, {"order_id": 1}

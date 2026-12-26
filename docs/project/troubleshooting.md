@@ -207,7 +207,13 @@ Configure logging to see these lines: [Observability](../deployment/observabilit
 ## Storage fails closed without an organization
 
 With `organizations` on, files belong to one organization. A request that names none cannot use a
-disk, and the action fails with a 403:
+disk, and the action fails with a 403 (`organization_required`):
+
+```text
+This action needs an organization: send the X-Organization header
+```
+
+A public action, or one with `needs_organization = False`, is not told to send one. It fails with a 403 (`forbidden`):
 
 ```text
 This needs an organization: files belong to one, and this request names none

@@ -233,6 +233,7 @@ async def _run(job: dict[str, Any]) -> list[str]:
     from bast.testing.database import check_safe_to_empty, create_tables, drop_tables
     from pydantic import SecretStr
     from sqlalchemy import event
+    from sqlalchemy.exc import CompileError, ProgrammingError
 
     check_safe_to_empty(job["url"])  # first: the search tables are dropped before drop_tables makes its own check
     problems: list[str] = []
@@ -323,9 +324,14 @@ async def _run(job: dict[str, Any]) -> list[str]:
                     await clear(engine)
                     await create_tables(engine)
                     problems.append(f"{where}: works on {database}, shown only on {example['only']}")
-                except ConfigurationError:
+                except (ConfigurationError, CompileError):
                     pass
+                except ProgrammingError:
+                    # MariaDB: Bast sends the index as it is, and the database refuses the SQL.
+                    if database != "mariadb":
+                        raise
                 finally:
+                    await clear(engine)
                     await engine.dispose()
                 continue
             sent: list[str] = []

@@ -1101,10 +1101,11 @@ Indexes over several fields, only some rows, or lower case: a list of `Index(*fi
 - For a relation, name its column: `"notebook_id"`.
 - `Lower("title")` ignores upper and lower case. PostgreSQL, SQLite and MySQL have it.
 - `where` is SQL that picks the rows to index: one text for every database, or a dict by database. With `unique=True`, only
-  those rows must differ. PostgreSQL, SQLite and SQL Server have it.
+  those rows must differ. PostgreSQL, SQLite and SQL Server have it. MySQL and MariaDB index every row instead, and
+  cannot have it with `unique=True`.
 - In an app with organizations, Bast puts `organization_id` first.
 
-On a database without the form, creating the table or the migration stops with a `ConfigurationError`. See
+On a database that cannot have the index, `panther migration:run` stops and names the reason. See
 [Indexes, checks and triggers](../features/database.md#indexes-checks-and-triggers).
 
 This model uses both forms, so it works on PostgreSQL and SQLite only:
@@ -1168,7 +1169,8 @@ InvalidInput: This Note conflicts with existing data or is missing a required va
 ### `Meta.triggers`
 
 SQL the database runs by itself when a row changes: a list of `Trigger(name, create=..., drop=...)`. Give the SQL for each
-database you use: on one you leave out, creating the table or the migration stops with a `ConfigurationError`. A migration creates it once: to change it later, give it a new name, and drop the old one yourself.
+database you use: on one you leave out, `panther migration:run` stops and names the trigger. A migration creates it once:
+to change it later, give it a new name, and drop the old one yourself.
 This one refuses every update of a saved row. It does not stop a delete:
 
 ```python title="Model"

@@ -312,6 +312,10 @@ up.
 result, the client sees it. The same goes for a [page cursor](long-lists.md) sorted by a hidden field: the cursor holds the
 value.
 
+A result class of your own has its own way to hide a field: see
+[Hide a field](../how-to/rest-and-graphql.md#hide-a-field), and [the results that still send
+it](../limitations.md#hidden-fields).
+
 ## What is checked, and when
 
 A field's rules are not checked everywhere:

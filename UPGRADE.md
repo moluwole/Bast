@@ -246,9 +246,10 @@ A field of a result class was nullable in GraphQL only when its type was one typ
 
 Values are sent as before, and queries need no change. Arguments and input fields keep their types.
 
-Bast's own check of a result still refuses a `None` in a few of these, on REST too, whatever the client selects: a field
-typed `JsonValue`, a generic alias (`type Maybe[V] = V | None`), or a union whose only `None` is inside a `Literal`
-(`int | Literal["a", None]`). Add `| None` to the field (`JsonValue | None`) and it is answered.
+Bast's own check of a result now follows the same rule, on every door. It used to refuse a `None` in a field typed
+`JsonValue`, a generic alias (`type Maybe[V] = V | None`), or a union whose only `None` is inside a `Literal`
+(`int | Literal["a", None]`), so REST answered 500 for it. It is now `null`. If you added `| None` to such a field to
+avoid the error, you can remove it. A `None` the type does not allow is still refused.
 
 - **If you generate client types,** run the generator again. These fields and list items may now be `null`: handle that
   where your client's type checker asks.
@@ -808,7 +809,34 @@ Testing helpers follow: `client.call(..., via="graphql")` selects a typed result
 - **Numbers in a `TypedDict` row are written by their declared type.** A `BigInt` is a string of digits, not a number, and `2` in a `float` field is `2.0`. Declare `int` to keep sending a number.
 - **An `int` beyond 32 bits fails on GraphQL.** In a row or as `totalCount`, a number over 2,147,483,647 is now `internal_error` there, and what the action wrote is already saved. Declare such a row field `BigInt`. A total that large has no fix on GraphQL: read it over REST. Other doors are not affected.
 - **The app may refuse to start.** The row class and its page now take GraphQL type names, so one that is already taken is a `ConfigurationError`: rename with `bast.graphql_name("...", page="...", offset_page="...")`. So is a row class with a serializer or a `ser_json_*` setting that applies only in JSON mode (use `when_used="always"` and the default settings), and one with an annotation Pydantic cannot resolve (import or define the type).
-- **Answers cached before the upgrade are served until they expire**, on REST, MCP and the WebSocket, with any undeclared field they hold. Clear the cache when you deploy if that matters.
+- **Answers cached before the upgrade are not read:** each cached action runs once more after you deploy.
+
+### A hidden key is hidden in more forms of result
+
+**Likelihood of impact: high if an action returns a `TypedDict` with a field marked `exclude=True` or `exclude_if` in one of the forms below; low for an app that caches action results; none otherwise.** Bast sent such a hidden key to clients, on every door. These results are now written by their declared type, which hides it:
+
+| Declared result, where `Row` is a `TypedDict` with a hidden key | Example |
+|---|---|
+| A generic `TypedDict`, alone, in a `list`, `tuple`, `dict` or `Mapping`, or in a union | `Row[int]`, `list[Row[int]]`, `Row[int] \| None` |
+| A `type` alias of one, or an alias made by `typing_extensions` | `type Card = Row[int]` |
+| A `NewType` | `NewType("Card", Row)` |
+| A field of a `NamedTuple` | `class Pair(NamedTuple): row: Row` |
+| A page of a generic one, of `Row \| None` or of lists, and a page inside another type | `Page[Row[int]]`, `Page[Row \| None]`, `list[Page[Row]]` |
+
+- **This holds only when everything else in the result is a plain value** (text, a number, a date, a UUID) or one of these forms. With an `Any`, a `Literal`, an enum, a dataclass, a model or a record in it, the key may still be sent. Check your result classes against [the list](docs/limitations.md#hidden-fields).
+- **If a hidden key was sent, treat its value as seen.** Rotate a token or a password that such a result held.
+
+In the results that change, and only there:
+
+- **Keys the class does not declare are no longer sent.** Declare every key a client reads.
+- **A value that does not match its declared type is `internal_error`, and a mutation saves nothing.** Before, a `str` in `Row[int]` was sent and the write was kept. A missing key and a `None` the type does not allow are still sent as they are.
+- **A union is stricter,** except one with only `None`. In `Row[int] | Other[str]`, a missing key is `internal_error`. An `int` is not a `float` there either: the value `3` in `Row[float | str]` or `Row[float] | Other[str]` is refused. Return `3.0`.
+- **The container must match too.** A tuple returned as `list[Row[int]]` and a list returned as `tuple[Row[int], ...]` are `internal_error`. Declare the type you return.
+- **The app does not start if Pydantic cannot build the type.** The error names the action and says "cannot be rendered as JSON". One cause is a generic `TypedDict` with a look-ahead in `Field(pattern=r"^(?=.*\d).+$")`, which Pydantic's default pattern engine does not support.
+
+The GraphQL schema and the MCP tools do not change.
+
+**Every cached action runs once more after you deploy,** on REST, MCP and the WebSocket. An answer cached by an older Bast may hold a hidden key, so none is read.
 
 ### Cached results that cannot be stored exactly run every time on GraphQL and from code
 

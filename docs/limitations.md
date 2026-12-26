@@ -86,6 +86,56 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   not name them. A key past 2,147,483,647 cannot be sent or read over GraphQL. With
   [public ids](models.md#public-ids) on, they are `ID`. Typing keys without a public id is planned.
 
+## Hidden fields
+
+**Some results still send a field marked `exclude=True` or `exclude_if`.** Pydantic ignores or loses the mark in these
+forms, or Bast cannot apply it without showing something else, and Bast does not warn you. A start-up check is planned
+([17tnw2bwgqz](https://app.clickup.com/t/17tnw2bwgqz)). In the table, `Hidden` is
+`Annotated[str, Field(exclude=True)]`, `CardRow` is a `TypedDict` with a hidden field, `Row` is a generic one, and `Box` is
+a generic dataclass.
+
+| Still sends the hidden value | Write instead |
+|---|---|
+| A mark inside another type: `Hidden \| None`, `dict[str, Hidden]`, a `type` alias or a `NewType` of `Hidden` | The mark around the whole type: `Annotated[str \| None, Field(exclude=True)]` |
+| `Row[Hidden]`, where `Row` is a generic `TypedDict` or dataclass | The mark on the field in `Row` |
+| A marked field of a `NamedTuple` | A dataclass, a `TypedDict` or a Pydantic model |
+| A computed field that returns `Hidden` | A plain property, which is not sent |
+| `-> Hidden`, `-> list[Hidden]`, `RootModel[Hidden]` | A class with a hidden field |
+| A child of a filled generic dataclass, `TypedDict` or `NamedTuple`: `class CardBox(Box[CardRow])` | `Box[CardRow]` itself; or, in a dataclass or `TypedDict`, the field again in the child: `item: CardRow` (a dataclass child needs `@dataclass` too) |
+| A dataclass's child that marks a field again but has no decorator of its own, or no annotation on the field | The parent's own decorator on the child, and `token: Annotated[str, Field(exclude=True)]` |
+| A generic class or alias used bare, as a return type or a field: `-> Box`, `box: Box`, `-> Page` | `Box[CardRow]`, `Page[CardRow]` |
+| A generic base action whose `handle` returns its own type variable (`-> T`) | `handle` again in the concrete action: `-> CardRow` |
+| A generic `TypedDict` with anything but [plain types](#what-hides-the-key-of-a-generic-typeddict) in it or beside it: `Row[Any]`, `Row[Color]`, `Box[Row[int]]`, `Sequence[Row[int]]` | A Pydantic model in place of the `TypedDict`; or a `TypedDict` that is not generic |
+| A `TypedDict` in a `NamedTuple`, behind a `NewType` or an alias made by `typing_extensions`, or in a page of `CardRow \| None` or of lists, with anything but plain types in it or beside it | A Pydantic model in place of the `TypedDict` |
+| A `TypedDict` in any form of the two rows above, with a key that a serializer masks | A Pydantic model |
+| A generic dataclass with a hidden field, inside another generic dataclass: `Box[Data[int]]` | A Pydantic model for the inner class |
+| A record or a `BigInt` in a union with a `TypedDict` or a standard dataclass: `Note \| CardRow`, `BigInt \| Card` | A Pydantic model for the class |
+| A child class that hides a field, returned where its parent is declared: `-> Card`, returning `HiddenCard` | The child as the return type |
+| A type variable as the type of a computed field, in a generic Pydantic dataclass | The class itself: `def first(self) -> CardRow` |
+| `SerializeAsAny[CardRow]` | `CardRow` |
+| A class of your own based on a container: `class Cards(list[CardRow])` | `list[CardRow]` |
+| A `type` alias that names a class in quotes: `type Cards = list["CardRow"]` | The name without quotes |
+| A `NamedTuple` whose annotation names nothing when the app runs (a class imported under `TYPE_CHECKING`) | A normal import |
+| A union with a loose type: `JsonValue \| CardRow`, `Any \| Card`, `Box[Any] \| Box[CardRow]` | The class alone |
+| `dict`, `Any`, and the payload of an event | A result class; leave the value out of an event |
+
+- **On GraphQL only, a standard dataclass that is a child of a Pydantic dataclass** sends a field that the child marks
+  ([17tnw2bwgqy](https://app.clickup.com/t/17tnw2bwgqy)). Decorate both with `@pydantic.dataclasses.dataclass`.
+- **Your own serializer writes what it likes.** With a `model_serializer`, or a serializer on a field that holds the
+  class, leave the value out yourself.
+
+### What hides the key of a generic `TypedDict`
+
+The value of a `TypedDict` is a plain dict, so only the declared type can hide its key. When a hidden key sits in one that is
+generic, or is behind a `NewType` or an alias made by `typing_extensions`, in a `NamedTuple` or in such a page, Bast is sure
+to write the result by its type only if every part of it is one of these. Otherwise it could show what another class hides:
+
+- `str`, `int`, `float`, `bool`, `bytes`, `None`, `date`, `datetime`, `time`, `timedelta`, `Decimal` and `UUID`, but not a
+  subclass of one;
+- `list`, `tuple`, `dict`, `Mapping`, a union, a `Page` or an `OffsetPage`, each with its types given;
+- a `type` alias, a `NewType`, a `NamedTuple` or another `TypedDict` made of these, with no settings or methods for
+  Pydantic, and not a generic child of a filled one (`class Wide(Row[int], Generic[T])`). `Annotated` may add a `Field(...)`, a limit from `annotated_types` or a text.
+
 ## Realtime
 
 - **`REALTIME_BROKER=memory` reaches one process only.** A push made in one process is never seen by the

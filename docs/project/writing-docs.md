@@ -24,6 +24,7 @@ The top-level sections of the nav:
 |---|---|
 | Get started | What Bast is, installation, the quickstart, concepts. |
 | Tutorial | One growing app, in order. Each page starts where the last stopped. |
+| Models and data | The ORM guide: models, fields, queries and relations, in reading order, and two reference pages. Its examples have [a shape of their own](#examples-in-the-orm-guide). |
 | Features | One page per feature (`database`, `auth`, `organizations`, `audit`, events, `jobs`, scheduling, `mail`, `storage`). What it does, how to turn it on, its settings and limits. |
 | Panther CLI | Every command, and the CLI's errors. |
 | How-to guides | Single tasks. |
@@ -147,6 +148,17 @@ collapsible `???`), content tabs (`=== "REST"` and `=== "GraphQL"`, or per-OS), 
 `mermaid`), definition lists, footnotes and key caps (`++ctrl+c++`). Use REST and GraphQL tabs where
 showing both doors helps. Draw a diagram only where it explains something, and make every box and
 arrow match the code.
+
+### Examples in the ORM guide
+
+An example in `docs/orm/` shows the model, the rows in its table, the query and the response, each in plain sight. The
+titles are what the test reads: `tests/docs/orm_examples.py` says how to write each one, and
+`tests/docs/test_orm_guide.py` runs them and compares every value.
+
+- Declare the model again in each section, with only the fields it needs, so a section can be read on its own.
+- Write the query as the bare call, with no `async with` and no `print`.
+- A new field option, `Meta` option, lookup or query method needs an entry in `docs/orm/reference-fields.md` or
+  `docs/orm/reference-queries.md`. `tests/docs/test_orm_reference.py` fails until it has one.
 
 ### Include real code, not copies
 

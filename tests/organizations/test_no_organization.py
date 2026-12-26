@@ -66,13 +66,15 @@ def app_module() -> Any:
 @asynccontextmanager
 async def search_tables(built: Bast) -> AsyncIterator[None]:
     engine = built.database.engine
-    async with engine.begin() as conn:
+    async with engine.connect() as conn:  # not begin(): on SQL Server both calls end the connection's transaction
         await create_search_tables(conn, "english")
+        await conn.commit()
     try:
         yield
     finally:
-        async with engine.begin() as conn:
+        async with engine.connect() as conn:
             await drop_search_tables(conn)
+            await conn.commit()
 
 
 @asynccontextmanager

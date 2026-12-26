@@ -431,8 +431,9 @@ applies: a table it leaves out gets nothing.
 422 `validation_error`), like a unique field's. MySQL and MariaDB report a broken check as an error of another
 kind (3819, 4025); Bast reads it the same way. A trigger's own refusal is the database's error: on
 PostgreSQL raise it with `ERRCODE = 'restrict_violation'` (and on SQLite with `RAISE(ABORT, ...)`) to make it
-`InvalidInput` too. On MySQL and MariaDB, `SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO = 1451` does the same; any other
-`SIGNAL`, and SQL Server's `THROW`, come back as `internal_error`. See the example in
+`InvalidInput` too. On MySQL and MariaDB, a `SIGNAL` with the error number of a broken constraint does the same, such as
+`SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO = 1451`. A `SIGNAL` without one, and SQL Server's `THROW`, come back as
+`internal_error`. See the example in
 [`Meta.triggers`](../orm/reference-fields.md#metatriggers).
 
 **Built-in models.** Bast's own models declare their composite keys, indexes and column defaults with

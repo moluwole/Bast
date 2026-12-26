@@ -8,7 +8,8 @@ On a page, an example is a run of titled blocks:
 - ```python title="Query"```: the bare call. `<!-- statements: 1 -->` above it is how many statements it sends;
   `<!-- statements: 1; mysql 2 -->` when a database differs.
 - `<!-- only: postgresql sqlite -->` above a Model: on every other database its table must be refused.
-- `<!-- on: mssql ProgrammingError -->` above a Response: the error on that database instead. The page must say so too.
+- `<!-- on: mssql ProgrammingError: a part of its text -->` above a Response: the error on that database instead.
+- A reader never sees these notes, and no test reads the text around them: say the same in the text.
 - ```python title="Response"```: the query's value; ```text title="Response"``` is the error it raises, as
   `ErrorClass: message`. A record shows every field it declares. A `...` string stands for any string.
 - "Rows in `Note` now:" and a table: what is in the table after the query.
@@ -96,6 +97,25 @@ def _note(notes: str, name: str) -> str | None:
     return found[1] if found else None
 
 
+DATABASES = {"sqlite", "postgresql", "mysql", "mariadb", "mssql"}
+NOTES = {"Model": {"features", "only"}, "Query": {"statements"}, "Response": {"on"}}
+
+
+def _check_notes(notes: str, title: str | None, line: int) -> None:
+    """`BadPage` for a note that would check nothing: above the wrong block, or naming no database Bast knows."""
+    for name, value in re.findall(r"<!-- (\w+): (.*?) -->", notes):
+        if name not in NOTES.get(title or "", set()):
+            raise BadPage(f"line {line}: a {name!r} note above {title!r}")
+        named = {
+            "only": value.split(),
+            "statements": [other.split()[0] for other in value.split(";")[1:]],
+            "on": value.split()[:1],
+        }.get(name, [])
+        for database in named:
+            if database not in DATABASES:
+                raise BadPage(f"line {line}: the {name!r} note names {database!r}, not one of {sorted(DATABASES)}")
+
+
 def _table(text: str) -> list[dict[str, str]]:
     head, _, *rows = [[cell.strip().strip("`") for cell in row.strip().strip("|").split("|")] for row in text.splitlines()]
     return [dict(zip(head, row, strict=True)) for row in rows]
@@ -110,6 +130,7 @@ def parse(text: str) -> PageExamples:
     for found in BLOCK.finditer(text):
         line = text.count("\n", 0, found.start()) + 1 + (found["notes"] or "").count("\n")
         title, body = found["title"], found["body"]
+        _check_notes(found["notes"] or "", title, line)
         last = page.examples[-1] if page.examples else None
         if found["model"]:
             rows = (found["model"], _table(found["table"]))
@@ -381,8 +402,10 @@ async def _run(job: dict[str, Any]) -> list[str]:
                     except (SyntaxError, ValueError):
                         want = query["response"]
                     if (query["otherwise"] or "").split(" ")[0] == database:
-                        want = query["otherwise"].split(" ")[1]  # the class alone: the text is the driver's
-                        got = got.split(":")[0] if isinstance(got, str) else got
+                        # The class, and a part of the text: the rest is the driver's.
+                        kind, _, part = query["otherwise"].partition(" ")[2].partition(": ")
+                        same = isinstance(got, str) and got.split(":")[0] == kind and part in got
+                        want = got if same else query["otherwise"].partition(" ")[2]
                     if got != want:
                         problems.append(f"{at}: got {got!r}\n  shown {want!r}")
                     if query["statements"] is not None and counted != _counted_on(query["statements"], database):

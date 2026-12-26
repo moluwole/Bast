@@ -284,7 +284,7 @@ AttributeError: 'Query' object has no attribute 'delete'
 | `Note(...)`, setting a field | 0 |
 | `save()` of a new or changed record | 1 |
 | `save()` with nothing changed | 0 |
-| `update(...)` on a query | 1, for any number of records |
+| `update(...)` on a query | 1, or 2 on MySQL and MariaDB, for any number of records |
 | `delete()` | 1, plus the checks and changes for [records that point at it](relations.md#delete-a-record-others-point-at) |
 
 ## Next

@@ -1105,8 +1105,12 @@ Indexes over several fields, only some rows, or lower case: a list of `Index(*fi
   cannot have it with `unique=True`.
 - In an app with organizations, Bast puts `organization_id` first.
 
-On a database that cannot have the index, `panther migration:run` stops and names the reason. See
-[Indexes, checks and triggers](../features/database.md#indexes-checks-and-triggers).
+On a database that cannot have the index, `panther migration:run` stops and names the reason. Then:
+
+- without `Lower`, index the field itself, or keep a lower-case copy of the text in a field of its own;
+- without `where` on a unique index, leave `where` out so that every row must differ, or check the rule in your action.
+
+See [Indexes, checks and triggers](../features/database.md#indexes-checks-and-triggers).
 
 This model uses both forms, so it works on PostgreSQL and SQLite only:
 
@@ -1222,7 +1226,7 @@ entry.memo = "Closed"
 await entry.save()
 ```
 
-<!-- on: mssql ProgrammingError -->
+<!-- on: mssql ProgrammingError: entries never change -->
 ```text title="Response"
 InvalidInput: This Entry conflicts with existing data or is missing a required value
 ```
@@ -1230,6 +1234,9 @@ InvalidInput: This Entry conflicts with existing data or is missing a required v
 A trigger's error becomes `InvalidInput` when it has the code of a broken constraint, as `restrict_violation` and `1451` do
 here. SQL Server lets a trigger raise only codes of your own, so there you get SQLAlchemy's `ProgrammingError`, and a
 client gets a `500`.
+
+On MySQL and MariaDB with binary logging on, which is MySQL's default, creating a trigger needs the server setting
+`log_bin_trust_function_creators=1`, or a migration user with `SUPER`.
 
 ### `Meta.external`
 

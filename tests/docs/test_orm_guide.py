@@ -316,6 +316,35 @@ def test_a_difference_between_databases_is_held_to_the_page(tmp_path: Path) -> N
     assert "shown 'NotFound'" in problem
     assert problems_of(parse(GOOD.replace(response, f"<!-- on: {other} NotFound -->\n{response}")), tmp_path) == []
 
+    failing = """<!-- on: HERE NotFound: Note TEXT -->
+```text title="Response"
+Another: error
+```"""
+    page = GOOD[: GOOD.index('```python title="Query"')] + '```python title="Query"\nawait Note.find_or_fail(99)\n```\n\n' + failing
+    page = page.replace("HERE", here)
+    assert problems_of(parse(page.replace("TEXT", "not found")), tmp_path) == []
+    assert "Note is gone" in problems_of(parse(page.replace("TEXT", "is gone")), tmp_path)[0]
+
+
+@pytest.mark.parametrize(
+    ("block", "note"),
+    [
+        ("Response", "<!-- statements: 1 -->"),
+        ("Query", "<!-- on: mssql ProgrammingError -->"),
+        ("Response", "<!-- only: sqlite -->"),
+        ("Query", "<!-- statements: 1; mysq 2 -->"),
+        ("Response", "<!-- on: msql ProgrammingError -->"),
+        ("Model", "<!-- only: postgres -->"),
+    ],
+)
+def test_a_note_that_would_check_nothing_is_refused(block: str, note: str) -> None:
+    """A note above the wrong block, or with a mistyped database."""
+    fence = f'```python title="{block}"'
+    page = GOOD.replace("<!-- statements: 1 -->\n", "")
+    assert fence in page
+    with pytest.raises(BadPage, match="note"):
+        parse(page.replace(fence, f"{note}\n{fence}", 1))
+
 
 def test_the_runner_leaves_a_database_that_is_not_for_tests_alone(tmp_path: Path) -> None:
     """The search tables too: they are dropped before the model tables, whose own check would come too late."""

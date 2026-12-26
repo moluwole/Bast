@@ -304,7 +304,7 @@ class StockLevel(Model):
   `validation_error` whose detail under the field has one of Pydantic's codes:
   `decimal_max_places` (`"1.23456"` for `qty`: "Decimal input should have no more than 4 decimal places"),
   `decimal_whole_digits` (`"1000"` for `tax_rate`, which holds 3 whole digits) or `decimal_max_digits`. Trailing
-  zeros do not count: `"1.23450"` fits 4 places. A bulk [`update()`](../models.md#updating-many-rows-at-once-update) refuses such a
+  zeros do not count: `"1.23450"` fits 4 places. A bulk [`update()`](bulk-and-locks.md#change-every-match) refuses such a
   value too, and so does [`save()`](../models.md#what-save-checks), with the same codes. A list filter takes any
   decimal, since comparing with more places (`>= 9.995`)
   is meaningful.

@@ -110,7 +110,8 @@ await Project(name="Launch").save()
 PolicyDenied: A Project belongs to an organization, and this context has none
 ```
 
-In a script that works on every organization, open one context for each.
+In a script that works on every organization, open one context for each. An action with `policy = "public"` has no
+organization either, not even for a user who is signed in.
 
 ### Models that every organization shares
 

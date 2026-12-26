@@ -131,7 +131,8 @@ InvalidInput: This Product conflicts with existing data or is missing a required
 
 ## Add fields to `User`
 
-`User` is Bast's own model, so you cannot edit or inherit it. Declare your fields in an abstract model:
+`User` is Bast's own model, so you cannot edit or inherit it. Declare your fields in an abstract model, for example in
+`models/accounts.py`:
 
 <!-- features: auth -->
 <!-- extend: User=AccountFields -->
@@ -147,7 +148,8 @@ class AccountFields(Model, abstract=True):
 
 Then do two things:
 
-1. In `app.py`, import both classes and hand them to your app: `Bast(..., model_extensions={User: AccountFields})`.
+1. In `app.py`, import both classes (`from bast.auth.models import User` and `from models.accounts import
+   AccountFields`), and hand them to your app: `Bast(..., model_extensions={User: AccountFields})`.
 2. Make and run a migration, as for any new field.
 
 The fields are now fields of `User`.
@@ -218,9 +220,9 @@ await organization.save()
 Organization(id=1, name="Acme", seats=10)
 ```
 
-`ctx` is the context your action gets. These four models are shared by all organizations, and **Bast does not filter
-their queries**. Always name the organization, as here, or as in
-`Membership.where(organization_id=ctx.organization_id)`.
+`ctx` is the context your action gets. It has no organization when the action's policy is `public`. These four models
+are shared by all organizations, and **Bast does not filter their queries**. Always name the organization, as here, or
+as in `Membership.where(organization_id=ctx.organization_id)`.
 
 ## Link a member to some of an organization's records
 
@@ -395,8 +397,8 @@ More rules for the fields you add to Bast's models:
 
 `panther migration:create` writes the new columns. For a `bool`, an `int`, a `Literal` or a `str` with a `max_length`,
 the default of an extension field also goes into the migration, so users who are already there get it. For any other
-type, such as a `Decimal` or a date, use `| None`, or fill the rows as in [Add a field that must have a
-value](migrations.md#add-a-field-that-must-have-a-value). The command warns you when that is needed.
+type, such as a `Decimal` or a date, use `| None`, or fill the rows as in [When one value will not
+do](migrations.md#when-one-value-will-not-do). The command warns you when that is needed.
 
 If you take a field away, the next migration drops its column and all its values.
 

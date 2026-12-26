@@ -82,8 +82,11 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-```text title="Output"
+```sh
+python add_notes.py
 ```
+
+It prints nothing.
 
 !!! warning "Never change a migration that has run elsewhere"
     A database remembers which migrations it has had, not what was in them. If you change one after your server or a
@@ -141,7 +144,60 @@ Say in the migration what they get. Find the new column in `upgrade()` and add a
 panther migration:run
 ```
 
-For a number or a text, write the value in quotes: `server_default="0"`.
+For a number, or a `str` with a `max_length`, write the value in quotes: `server_default="0"`.
+
+### When one value will not do
+
+A `server_default` gives every row the same value, and MySQL refuses one for a `str` with no `max_length`. Then take
+three steps in the migration: add the column without a value, fill it, and only then require it. Say each note gets a
+body, which starts as a copy of its title:
+
+```python title="models/notes.py"
+from bast import Model, field
+
+
+class Note(Model):
+    title: str = field(max_length=200)
+    color: str | None = field(default=None, max_length=20)
+    done: bool = False
+    body: str = ""
+```
+
+```sh
+panther migration:create -m "body"
+```
+
+```text title="Output"
+WARNING: existing rows need a value for column notes.body: give it a database default or fill it in the revision
+```
+
+**1.** In the line that adds the column, let it be empty for now:
+
+```diff
+- nullable=False
++ nullable=True
+```
+
+**2 and 3.** Fill it and require it, at the end of `upgrade()`. Copy the column's type from the line Bast wrote, all
+of it. A shorter one can change how your database compares text:
+
+```python title="migrations/versions/..._body.py, at the end of upgrade()"
+    op.execute("UPDATE notes SET body = title")
+    body = (
+        sa.Text()
+        .with_variant(mysql.TEXT(charset="utf8mb4", collation="utf8mb4_bin"), "mysql", "mariadb")
+        .with_variant(sa.NVARCHAR(collation="Latin1_General_100_CS_AS_SC"), "mssql")
+    )
+    with op.batch_alter_table("notes") as notes:
+        notes.alter_column("body", existing_type=body, nullable=False)
+```
+
+```sh
+panther migration:run
+```
+
+For a `UUID` that must differ in each row, see
+[public ids for an existing table](../project/upgrading.md#public-ids-for-an-existing-table).
 
 ## Rename a field without losing its data
 
@@ -155,6 +211,7 @@ class Note(Model):
     name: str = field(max_length=200)
     color: str | None = field(default=None, max_length=20)
     done: bool = False
+    body: str = ""
 ```
 
 ```sh
@@ -163,9 +220,12 @@ panther migration:create -m "rename title"
 
 ```text title="Output"
 WARNING: this migration drops data: column notes.title
+Review it before running `panther migration:run`.
+WARNING: existing rows need a value for column notes.name: give it a database default or fill it in the revision
 ```
 
-**Do not run it like this:** it would delete every title. Replace both functions in the file, and rename the column:
+**Do not run it like this:** it would delete every title. The edit below settles both warnings. Replace both functions
+in the file, and rename the column:
 
 <!-- only: sqlite postgresql mysql mariadb -->
 ```python title="migrations/versions/..._rename_title.py"
@@ -219,6 +279,7 @@ class Note(Model):
     name: str = field(max_length=200)
     color: str | None = field(default=None, max_length=20)
     done: bool = False
+    body: str = ""
 
     class Meta:
         indexes = [Index("color")]
@@ -250,6 +311,7 @@ class Note(Model):
     name: str = field(max_length=200)
     color: str | None = field(default=None, max_length=20)
     done: bool = False
+    body: str = ""
     priority: int | None = None
 
     class Meta:
@@ -261,15 +323,10 @@ class Note(Model):
 panther migration:create -m "priority"
 ```
 
-```python title="migrations/versions/..._priority.py"
-def upgrade() -> None:
-    op.add_column("notes", sa.Column("priority", sa.BigInteger(), nullable=True))
+Leave what Bast wrote as it is, however long, and add one line:
+
+```python title="migrations/versions/..._priority.py, at the end of upgrade()"
     op.execute("UPDATE notes SET priority = 0 WHERE done = '1'")
-
-
-def downgrade() -> None:
-    with op.batch_alter_table("notes") as notes:
-        notes.drop_column("priority")
 ```
 
 ```sh
@@ -306,6 +363,7 @@ class Note(Model):
     name: str = field(max_length=200)
     color: str | None = field(default=None, max_length=20)
     done: bool = False
+    body: str = ""
     priority: int | None = None
     due: date | None = None
 
@@ -318,15 +376,10 @@ class Note(Model):
 panther migration:create -m "due"
 ```
 
-```python title="migrations/versions/..._due.py"
-def upgrade() -> None:
-    op.add_column("notes", sa.Column("due", sa.Date(), nullable=True))
+The line you add has the mistake:
+
+```python title="migrations/versions/..._due.py, at the end of upgrade()"
     op.execute("UPDATE notes SET due = '2027-01-01' WHERE nmae = 'Holiday ideas'")
-
-
-def downgrade() -> None:
-    with op.batch_alter_table("notes") as notes:
-        notes.drop_column("due")
 ```
 
 ```sh
@@ -352,9 +405,9 @@ Error: Migration failed: ...nmae...
 you only correct the mistake, the next run stops at the first step, with `Duplicate column name 'due'` (`duplicate
 column name: due` on SQLite). So:
 
-**1. Find what was kept.** Read `upgrade()` from the top. Every change to a table above the step that failed is there.
-Here that is one step, the new column. Changes to rows made by the failed run are not kept, unless a change to a table
-came after them.
+**1. Find what was kept.** Look at the table itself, and compare it with `upgrade()`. Here the new column is there. On
+MySQL and MariaDB, every change to a table above the failed step is kept. On SQLite, those after the first change to
+rows are undone.
 
 **2. Take it back**, in the tool you use to talk to your database. For more than one step, begin with the last:
 
@@ -403,8 +456,9 @@ Your models and queries are the same on each. These are the differences you may 
 
 - **Develop on the database you deploy to**, at least before a release. SQLite forgives things that the others refuse.
   [Testing models](testing.md#run-the-tests-on-your-real-database) shows how to run your tests on it.
-- A migration written on one database also runs on the others, as long as you add no SQL of your own that only one of
-  them knows.
+- A migration written on one database also runs on the others, unless you add SQL that only one of them knows. There are
+  two exceptions. A changed [`on_delete`](reference-fields.md#on_delete) is left out when you write the migration on SQL
+  Server. And undoing the removal of an index or a check works only on the kind of database you wrote it on.
 - [Databases](../features/database.md) has the address to use for each, the versions, and every difference.
 
 ## The commands

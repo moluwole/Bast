@@ -61,7 +61,8 @@ The last line loads Bast's test tools. The lines above it make sure that a test 
 
 ## The first test
 
-Ask for `bast_app`. It gives the test a new app and empty tables. Then open a context and use your models as you would
+Ask for `bast_app`, by naming it as a parameter of the test. It gives the test a new app and empty tables. (pytest calls
+such a parameter a **fixture**.) Then open a context and use your models as you would
 in a script:
 
 ```python title="tests/test_notes.py"
@@ -196,8 +197,8 @@ can save a record.
 
 ## Test that organizations stay apart
 
-If your app has the [`organizations`](../features/organizations.md) feature, this is the test to have. Turn the
-feature on:
+If your app has the [`organizations`](../features/organizations.md) feature, this is the test to have. It needs
+one more install, `pip install "bast[auth]"`. Turn the feature on:
 
 ```python title="app.py"
 from bast import Bast, Settings
@@ -242,8 +243,37 @@ python -m pytest tests/test_isolation.py
 ...1 passed in ...
 ```
 
-The tests above this one now need an organization too: `org=acme` for each `create()`, and `org=acme.id` for each
-context.
+The tests above this one now need an organization too. Ask for `client` in place of `bast_app`, make an organization,
+and name it each time. The first test becomes:
+
+```python title="tests/test_notes.py"
+import bast
+from bast.testing import TestClient
+
+from models.notes import Note, Notebook
+
+
+async def test_a_note_starts_unpinned(client: TestClient) -> None:
+    acme = await client.orgs.create("Acme")
+    async with bast.context(actor=bast.system("test"), org=acme.id):
+        home = Notebook(name="Home")
+        await home.save()
+        await Note(notebook=home, title="Groceries").save()
+
+    async with bast.context(actor=bast.system("test"), org=acme.id):
+        note = await Note.where(title="Groceries").first_or_fail()
+        assert note.pinned is False
+```
+
+```sh
+python -m pytest tests/test_notes.py
+```
+
+```text title="Output"
+...1 passed in ...
+```
+
+A factory takes it as `NoteFactory.create(org=acme)`.
 
 A [scope](hidden-rows.md#records-a-user-may-not-see) applies to users, not to the system. To test one, open the
 context as a user: `bast.context(actor=bast.Actor(type="user", id="1"), org=None)`. To test who may call an action,

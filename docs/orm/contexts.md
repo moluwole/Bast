@@ -104,7 +104,7 @@ pinned = await Note.where(pinned=True).count()
 1
 ```
 
-Those are three statements: read the note, write the change, count.
+Those are three **statements** (messages to the database): read the note, write the change, count.
 
 "Written" is not yet "stored for others". Nobody else sees your changes until the context ends without an error.
 
@@ -219,6 +219,11 @@ PendingRollbackError: This Session's transaction has been rolled back due to a p
 So let the error end the context. In an action, do not catch it. In a script, put the `try` [around the whole
 context](first-models.md#catch-an-error), and open a new one to go on.
 
+!!! warning "Never catch a refused `update()` inside the context"
+    After the database refuses [`update()`](bulk-and-locks.md#change-every-match), only PostgreSQL finishes the
+    context. The others would store the rest of your work. Let the error end the context, and everything is undone on
+    each of them.
+
 To tell the two refusals apart in code, look at `error.database`. It is `None` when `save()` refused the value, and
 set when the database did.
 
@@ -299,9 +304,10 @@ Rows in `Price` now:
   ctx`.
 - The inner context does not see changes that the outer one has not stored yet.
 - It uses a second connection to the database while it is open, so do not do this in a loop.
-- Do it **before** you change anything in the outer context. SQLite allows one writer at a time, so there the inner
-  one would wait for the outer one, and fail with `database is locked`. On every database, the same happens if both
-  change the same record.
+- Do it **before** you change anything in the outer context. If both change the same record, the inner one waits for the
+  outer one, which waits for the inner one. It ends when the lock wait does, and on PostgreSQL and SQL Server that is
+  never unless you set `DATABASE_LOCK_TIMEOUT`. On SQLite this happens with any two changes, and ends in `database is
+  locked`.
 
 Bast has no way to undo only a part of one context.
 
@@ -377,7 +383,7 @@ work that must not be lost, such as an email, use a [background job](../how-to/b
 | Error | What happened | The context | A client gets |
 |---|---|---|---|
 | `InvalidInput`, `error.database` is `None` | A value was refused before it was written | still works, but see [the exception](#a-wrong-value) | `422` |
-| `InvalidInput`, `error.database` is set | The database refused a change: a duplicate, a missing record | is finished | `422` |
+| `InvalidInput`, `error.database` is set | The database refused a change: a duplicate, a missing record | is finished; after `update()`, [end it yourself](#a-refusal-by-the-database) | `422` |
 | `NotFound` | No such record, or the user may not see it | still works | `404` |
 | `PolicyDenied` | The record belongs to another organization, or the context has none | still works | `403` |
 | `Busy` | Somebody else held a lock for too long | is finished | `503`, try again |

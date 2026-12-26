@@ -45,9 +45,16 @@ Rows in `Product` now:
   not see, are left alone.
 - `updated_at` moves to now on each of them.
 - You do not call `save()`. A record you had already loaded shows the new values too.
-- However many match, it is one statement. On MySQL and MariaDB it is two: Bast reads the ids first.
+- However many match, it is one **statement**: one message to the database. On MySQL and MariaDB it is two: Bast reads
+  the ids first.
 
-To change every record of the table, start with `Product.query()`.
+To change every record of your organization, start with `Product.query()`.
+
+!!! warning "Shared models have no organization filter"
+    `User`, `Organization` and your own models with `global_model = True` belong to nobody in particular. An
+    `update()` on one reaches the rows of every organization, so name the ones you mean:
+    `Organization.where(id=ctx.organization_id)`. See [Models that every organization
+    shares](hidden-rows.md#models-that-every-organization-shares).
 
 ## Change a record only if nobody else has
 
@@ -130,8 +137,8 @@ Rows in `Product` now:
 - Everyone who changes the value this way must lock it. A plain `find()` and `save()` elsewhere still overwrites it.
 - In an action, the action must be allowed to write: leave out `mutates = False`.
 
-`find()` takes no lock. Use `where(id=...)`, as here. If you had loaded the record before, the locked read brings it up to
-date.
+`find()` takes no lock. Use `where(id=...)`, as here. If you had loaded the record before, the locked read brings it
+up to date.
 
 ## When someone else has the lock
 
@@ -188,7 +195,8 @@ SQLite locks the whole database, never one row, so it has no free row to give. T
 
 !!! note "In a script, `Busy` is another error"
     Bast turns a lock wait into `Busy` when it answers an action. In a context you open yourself with `bast.context`,
-    you get the error of the database driver, such as `sqlalchemy.exc.OperationalError`.
+    you get the error of the database driver (the package that talks to your database), such as
+    `sqlalchemy.exc.OperationalError`.
 
 ## Keep a limit
 
@@ -227,6 +235,8 @@ InvalidInput: Your organization already has two notebooks
 ```
 
 - `ctx` is what Bast gives your action's `handle`. Take the organization from it, never from what the client sent.
+- The action's `policy` must ask for a signed-in user, such as `policy = "authenticated"`. With `policy = "public"`
+  there is no organization, and this answers `Organization not found`.
 - Lock the notebooks too, and count the list. On MySQL and MariaDB, a plain `count()` after waiting for a lock can
   miss a notebook that was just added.
 - `key_share=True` is a lighter lock. On PostgreSQL and SQL Server, others can still add records that point at the

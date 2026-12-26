@@ -30,8 +30,9 @@ Blocks titled with a file name are one small project per page: every file is wri
 tables, and each script's Output and each Request's Answer must be what the page shows. In a project:
 
 - An Output under a ```sh``` block is the lines its last command prints, among others; an Error is the same for a
-  command that must fail. `...` in a line stands for any text. The commands run are `panther migration:` and `python -m pytest`.
+  command that must fail. `...` in a line stands for any text. The commands run are `panther migration:` and `python`.
 - `migrations/versions/..._color.py` is the migration made with that message: the block replaces its functions.
+- `migrations/versions/..._color.py, at the end of upgrade()` adds the block's lines there.
 - ```diff``` changes one line, or a part of one, of the newest migration.
 - ```sql``` is one statement, run on the project's database.
 - `<!-- only: mysql mariadb -->` above any of these: a step for a reader on those databases.
@@ -156,6 +157,10 @@ def parse(text: str) -> PageExamples:
     page = PageExamples([], {}, [], {}, [])
     for missed in MISSED.finditer(text):
         raise BadPage(f"line {text.count(chr(10), 0, missed.start()) + 1}: not tested: {missed[0].strip()!r}")
+    blocks = {found.start("model") for found in BLOCK.finditer(text) if found["model"]}
+    for rows in re.finditer(r"^Rows in `(?=\w)", text, re.MULTILINE):
+        if rows.end() not in blocks:
+            raise BadPage(f"line {text.count(chr(10), 0, rows.start()) + 1}: not tested: rows that are not `Rows in `X`:` or `now:`")
     script = request = None
     command = False
     for found in BLOCK.finditer(text):
@@ -210,6 +215,9 @@ def parse(text: str) -> PageExamples:
             request = None
         elif title in ("Signature", "Django"):  # nothing of Bast to run
             continue
+        elif title and title.endswith(".py, at the end of upgrade()"):
+            command = False
+            page.steps.append(("append", title.partition(",")[0], body))
         elif title and re.search(r"\.(py|ini)$", title):
             command = False
             if "/..." not in title:
@@ -219,10 +227,11 @@ def parse(text: str) -> PageExamples:
                 script = title
         elif found["lang"] == "sh":
             for line_ in body.splitlines():
-                for kind, start in (("panther", "panther "), ("pytest", "python -m pytest")):
-                    if line_.startswith(start) and (kind == "pytest" or line_.startswith("panther migration:")):
+                for kind, start in (("panther", "panther "), ("pytest", "python -m pytest"), ("python", "python ")):
+                    if line_.startswith(start) and (kind != "panther" or line_.startswith("panther migration:")):
                         page.steps.append((kind, line_.removeprefix(start).strip(), ""))
                         command = True
+                        break
         elif found["lang"] == "diff":
             changed = re.fullmatch(r"- (.+)\n\+ (.+)\n", body)
             if changed is None:
@@ -501,7 +510,7 @@ async def _run(job: dict[str, Any]) -> list[str]:
                     at = f"line {query['line']}"
                     if dirty:
                         await fill()
-                    dirty = bool(re.search(r"\.(save|delete|update|restore|soft_delete|force_delete)\(", query["source"]))
+                    dirty = bool(re.search(r"\.(save|delete|update|restore|soft_delete|force_delete)\(|^\s*\w+\.\w+ [-+*]?= ", query["source"], re.MULTILINE))
                     sent.clear()
                     scope = dict(names)
                     try:
@@ -527,7 +536,7 @@ async def _run(job: dict[str, Any]) -> list[str]:
                         want = got if same else query["otherwise"].partition(" ")[2]
                     if isinstance(want, str) and want.endswith("...") and isinstance(got, str) and got.startswith(want[:-3]):
                         want = got
-                    if got != want:
+                    if _exact(got) != _exact(want):
                         problems.append(f"{at}: got {got!r}\n  shown {want!r}")
                     if query["statements"] is not None and counted != _counted_on(query["statements"], database):
                         problems.append(f"{at}: {counted} statements, shown {_counted_on(query['statements'], database)}")
@@ -546,6 +555,18 @@ async def _run(job: dict[str, Any]) -> list[str]:
                 await clear(engine)
                 await engine.dispose()
     return problems
+
+
+def _exact(value: Any) -> Any:
+    """`value`, where `True` is not `1` and `False` is not `0`, which Python calls equal."""
+    if isinstance(value, bool):
+        return ("bool", value)
+    if isinstance(value, dict):
+        return {key: _exact(item) for key, item in cast("dict[Any, Any]", value).items()}
+    if isinstance(value, (list, tuple)):
+        items = cast("list[Any]", value)
+        return type(items)(_exact(item) for item in items)
+    return value
 
 
 def job(examples: list[Example], url: str) -> str:

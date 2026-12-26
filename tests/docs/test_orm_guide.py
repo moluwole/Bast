@@ -223,8 +223,8 @@ PAGE_URL = "sqlite+aiosqlite:///notes.db"
 
 
 def _command(kind: str, arguments: str, folder: Path) -> tuple[int, str]:
-    """`panther ...` or `python -m pytest ...`: its exit code, and all it printed."""
-    command = ["-c", PANTHER] if kind == "panther" else ["-m", "pytest", "-p", "no:cacheprovider"]
+    """`panther ...`, `python -m pytest ...` or `python file.py`: its exit code, and all it printed."""
+    command = {"panther": ["-c", PANTHER], "pytest": ["-m", "pytest", "-p", "no:cacheprovider"], "python": []}[kind]
     kept = ("PATH", "HOME", "TMPDIR", "SYSTEMROOT", "BAST_TEST_DATABASE_URL", "TEST_DATABASE_URL")
     # No `.pyc`: a file edited twice in one second, to the same size, would run as it was before.
     env = {name: value for name, value in os.environ.items() if name in kept} | {"PYTHONDONTWRITEBYTECODE": "1"}
@@ -264,6 +264,11 @@ def run_project(page: PageExamples, folder: Path) -> None:
                 [revision] = folder.glob(what.replace("...", "*"))
                 written = revision.read_text(encoding="utf-8")
                 revision.write_text(written[: written.index("def upgrade()")] + shown, encoding="utf-8")
+            elif kind == "append":
+                [revision] = folder.glob(what.replace("...", "*"))
+                before, down, after = revision.read_text(encoding="utf-8").partition("\n\ndef downgrade()")
+                assert down, f"no downgrade() in {what}"
+                revision.write_text(before.rstrip() + "\n" + shown + down + after, encoding="utf-8")
             elif kind == "file":
                 file = folder / what
                 file.parent.mkdir(parents=True, exist_ok=True)
@@ -275,7 +280,7 @@ def run_project(page: PageExamples, folder: Path) -> None:
                 revision.write_text(written.replace(what, shown), encoding="utf-8")
             elif kind == "sql":
                 _child(["-c", SQL, url if database != "sqlite" else PAGE_URL, what], folder)
-            elif kind in ("panther", "pytest"):
+            elif kind in ("panther", "pytest", "python"):
                 done = _command(kind, what, folder)
             elif kind == "output":
                 assert _child([what], folder) == shown
@@ -605,3 +610,34 @@ def test_the_runner_leaves_a_database_that_is_not_for_tests_alone(tmp_path: Path
     with closing(sqlite3.connect(database)) as connection:
         kept = connection.execute("SELECT name FROM sqlite_master WHERE name = 'search_entries'").fetchall()
     assert kept == [("search_entries",)]
+
+
+def test_a_query_that_writes_by_assignment_does_not_reach_the_next_one(tmp_path: Path) -> None:
+    """Each query starts from the rows the page shows, also when the one before changed a record with no `save()`."""
+    change = GOOD.replace("notes = await Note.query().get()", 'note = await Note.find_or_fail(1)\nnote.title = "Changed"\ntitle = str(note.title)')
+    change = change.replace("<!-- statements: 1 -->\n", "").replace('[Note(id=1, title="Groceries")]', '"Changed"')
+    query = GOOD[GOOD.index("<!-- statements: 1 -->") :]
+    assert problems_of(parse(change + query), tmp_path) == []
+
+
+def test_rows_the_checker_would_miss_are_refused() -> None:
+    with pytest.raises(BadPage, match="not tested"):
+        parse(GOOD + "\nRows in `Note` afterwards:\n\n| id | title |\n|---|---|\n| 1 | Wrong |\n")
+
+
+def test_true_is_not_one(tmp_path: Path) -> None:
+    query = "count = await Note.query().count()"
+    assert problems_of(_page(HELD, TWO.replace("| 2 | Holiday |\n", ""), query, "1"), tmp_path) == []
+    assert "shown True" in problems_of(_page(HELD, TWO.replace("| 2 | Holiday |\n", ""), query, "True"), tmp_path)[0]
+
+
+def test_a_block_can_add_lines_to_a_migration_and_a_script_can_be_run(tmp_path: Path) -> None:
+    page = parse(
+        '```python title="migrations/versions/..._x.py, at the end of upgrade()"\n    two()\n```\n\n'
+        '```python title="hello.py"\nprint("hello")\n```\n\n```sh\npython hello.py\n```\n\n```text title="Output"\nhello\n```\n'
+    )
+    revision = tmp_path / "migrations" / "versions" / "1_x.py"
+    revision.parent.mkdir(parents=True)
+    revision.write_text("def upgrade():\n    one()\n\n\ndef downgrade():\n    pass\n", encoding="utf-8")
+    run_project(page, tmp_path)
+    assert revision.read_text(encoding="utf-8") == "def upgrade():\n    one()\n    two()\n\n\ndef downgrade():\n    pass\n"

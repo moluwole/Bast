@@ -201,7 +201,7 @@ Put `await` in front of each Bast call here that ends in `get()`, `first()`, `co
 | `Q(a=1) \| Q(b=2)` | the same, with `from bast import Q` |
 | `__gt`, `__gte`, `__lt`, `__lte`, `__in`, `__isnull` | the same |
 | `__icontains` | `__contains`: it ignores upper and lower case |
-| `aggregate(Sum("price"))` | `aggregate(total=Sum("price"))` |
+| `aggregate(Sum("price"))` | the same, with a name: `aggregate(total=Sum("price"))`, and `from bast.models.aggregate import Sum` |
 | `values("status").annotate(n=Count("id"))` | [`aggregate(by=...)`](totals.md#one-total-per-group) |
 | `select_for_update()` | [`for_update()`](bulk-and-locks.md#take-turns-with-a-lock) |
 
@@ -215,7 +215,7 @@ Put `await` in front of each Bast call here that ends in `get()`, `first()`, `co
 | `transaction.atomic()` | the context |
 | `transaction.on_commit(send)` | [`ctx.emit(...)`](contexts.md#do-something-after-the-work-is-stored) |
 | `makemigrations`, `migrate` | `panther migration:create`, `panther migration:run` |
-| `TestCase` | the [`bast_app` fixture](testing.md#the-first-test) |
+| `TestCase` | a test that asks for [`bast_app`](testing.md#the-first-test) |
 
 !!! warning "Set a field on a loaded record, and it is stored"
     In Django a change is lost if you do not call `save()`. In Bast a change to a record you loaded is written when

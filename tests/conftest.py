@@ -1,3 +1,4 @@
+import gc
 import os
 import sys
 from collections.abc import AsyncIterator, Iterator
@@ -117,6 +118,14 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     if dropped := [item for item in items if shard_of(item.nodeid, count) != index]:
         config.hook.pytest_deselected(items=dropped)
     items[:] = kept
+
+
+def pytest_collection_finish(session: pytest.Session) -> None:
+    """Take everything loaded by now (every test module, Bast and its dependencies) out of the garbage collector's
+    scans: it lives to the end of the run, so walking it over and over is wasted work. The collector stays on for
+    what the tests make. In an xdist worker too: each collects for itself."""
+    gc.collect()  # first, so that no garbage is kept
+    gc.freeze()
 
 
 def _worker_redis(url: str, number: int) -> str:

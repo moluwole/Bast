@@ -325,7 +325,7 @@ MySQL's `only_full_group_by` mode satisfied on every database.
   [`UPGRADE.md`](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#sqlite-no-longer-hands-out-a-deleted-rows-id-again).
 - **SQLite keeps a decimal as a float.** It has no exact `NUMERIC` column, so a `Decimal` field is exact there
   only up to about 15 significant digits; the other supported databases store every digit the field declares.
-  See [Decimal digits and places](../models.md#decimal-digits-and-places) (ticket 17tnw2bvrbh).
+  See [Decimal digits and places](../orm/reference-fields.md#decimal) (ticket 17tnw2bvrbh).
 - **CockroachDB (best-effort)** can end a transaction with a serialization error (SQLSTATE `40001`)
   that the client is expected to retry. Bast does not retry it for you: the request fails, so retry it
   from the client. Jobs go through the usual job retries.

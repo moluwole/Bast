@@ -191,7 +191,7 @@ Int"), though REST and the other doors return it. There are two ways round it:
 
 With the GraphQL door on, a model field declared plain `int`, such as `amount_minor: int` above, is named in
 a start-up warning until you declare it `BigInt`, or `Annotated[int, Int32]` to keep it `Int`. See
-[Numbers](../models.md#numbers-bigint-int32-and-asstring).
+[Numbers](../orm/reference-fields.md#bigint).
 
 ## A currency that is not in the table
 

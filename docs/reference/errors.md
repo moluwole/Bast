@@ -408,7 +408,7 @@ from field path to a list of entries, each a stable `code` and a readable `messa
   refusals it is one of the [detail codes](#detail-codes) below. A `ValueError` raised in your validator is
   `value_error` (an `AssertionError`, `assertion_error`); to give it a code of your own, raise Pydantic's
   `PydanticCustomError("out_of_stock", "Not enough stock")` instead, and its type is the code. A model's
-  `Decimal` field answers a value that does not fit its [digits and places](../models.md#decimal-digits-and-places)
+  `Decimal` field answers a value that does not fit its [digits and places](../orm/reference-fields.md#decimal)
   with Pydantic's `decimal_max_places`, `decimal_whole_digits` or `decimal_max_digits`, on every door.
 - **The message** is for people, in the order found; a field can have several entries (each password policy
   rule that fails, say). It is Pydantic's (without its `Value error, ` prefix) or your own, and can change

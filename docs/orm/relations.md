@@ -1,0 +1,498 @@
+# Relations
+
+After this page you can link models together, load what a record links to without a query per row, and choose what
+happens to linked records when one is deleted.
+
+## Link one model to another
+
+Give a field another model as its type. Each note belongs to one notebook:
+
+```python title="Model"
+from bast import Model, field
+
+
+class Notebook(Model):
+    name: str = field(max_length=100)
+
+
+class Note(Model):
+    notebook: Notebook
+    title: str = field(max_length=200)
+```
+
+Rows in `Notebook`:
+
+| id | name |
+|---|---|
+| 1 | Home |
+| 2 | Work |
+
+Rows in `Note`:
+
+| id | notebook_id | title |
+|---|---|---|
+| 1 | 1 | Groceries |
+| 2 | 2 | Plan the week |
+| 3 | 1 | Call the bank |
+
+The table has a `notebook_id` column, with an index. Set the relation with a record, or set the column with an id:
+
+```python title="Query"
+work = await Notebook.find_or_fail(2)
+note = Note(notebook=work, title="Write the report")
+await note.save()
+```
+
+```python title="Response"
+Note(id=4, notebook_id=2, title="Write the report")
+```
+
+```python title="Query"
+note = Note(notebook_id=2, title="Write the report")
+await note.save()
+```
+
+```python title="Response"
+Note(id=4, notebook_id=2, title="Write the report")
+```
+
+### Load the record it links to
+
+A query for notes does not load their notebooks. Ask for one with `related()`:
+
+<!-- statements: 2 -->
+```python title="Query"
+note = await Note.find_or_fail(1)
+notebook = await note.related("notebook")
+```
+
+```python title="Response"
+Notebook(id=1, name="Home")
+```
+
+Reading `note.notebook` without loading it is an error, so a query never runs without you asking:
+
+```python title="Query"
+note = await Note.find_or_fail(1)
+notebook = note.notebook
+```
+
+```text title="Response"
+RelationNotLoaded: Note.notebook is not loaded; relations load explicitly with `await obj.related("notebook")`
+```
+
+`related()` returns the record. It does not fill in `note.notebook`, so keep what it returns.
+
+When you need only the id, use `note.notebook_id`. It is already there and costs nothing.
+
+### Load them for a whole list
+
+`related()` runs one query each time you call it. In a loop over 100 notes, that is 100 queries. Collect the ids and
+ask once instead:
+
+<!-- statements: 2 -->
+```python title="Query"
+notes = await Note.query().get()
+notebooks = await Notebook.where(id__in=[note.notebook_id for note in notes]).get()
+names = {notebook.id: notebook.name for notebook in notebooks}
+result = [(note.title, names[note.notebook_id]) for note in notes]
+```
+
+```python title="Response"
+[("Groceries", "Home"), ("Plan the week", "Work"), ("Call the bank", "Home")]
+```
+
+It is two statements for three notes, and still two for a thousand. GraphQL does this for you when a client asks for
+`notes { notebook { name } }`.
+
+## The other side: `HasMany`
+
+To go from a notebook to its notes, declare a `HasMany`. It adds no column. Bast finds the field on `Note` that points
+back, so there must be exactly one:
+
+```python title="Model"
+from bast import HasMany, Model, field
+
+
+class Notebook(Model):
+    name: str = field(max_length=100)
+    notes: HasMany["Note"]
+
+
+class Note(Model):
+    notebook: Notebook
+    title: str = field(max_length=200)
+```
+
+Rows in `Notebook`:
+
+| id | name |
+|---|---|
+| 1 | Home |
+
+Rows in `Note`:
+
+| id | notebook_id | title |
+|---|---|---|
+| 1 | 1 | Groceries |
+| 2 | 1 | Call the bank |
+
+`"Note"` is in quotes because the class is declared further down.
+
+<!-- statements: 2 -->
+```python title="Query"
+home = await Notebook.find_or_fail(1)
+notes = await home.related("notes")
+```
+
+```python title="Response"
+[
+    Note(id=1, notebook_id=1, title="Groceries"),
+    Note(id=2, notebook_id=1, title="Call the bank"),
+]
+```
+
+!!! warning "`related()` gives at most 100 records of a list"
+    It stops at `MAX_PAGE_SIZE` (100) and does not say that there are more. When there can be more, or when you want to
+    filter or sort, use a query: `Note.where(notebook_id=home.id)`, with [`paginate()`](long-lists.md) for a long list.
+
+## A link that may be empty
+
+Add `| None`. This note may be in no notebook:
+
+```python title="Model"
+from bast import Model, field
+
+
+class Notebook(Model):
+    name: str = field(max_length=100)
+
+
+class Note(Model):
+    notebook: Notebook | None
+    title: str = field(max_length=200)
+```
+
+Rows in `Notebook`:
+
+| id | name |
+|---|---|
+| 1 | Home |
+
+Rows in `Note`:
+
+| id | notebook_id | title |
+|---|---|---|
+| 1 | 1 | Groceries |
+| 2 | None | Holiday ideas |
+
+```python title="Query"
+notes = await Note.where(notebook_id=None).get()
+```
+
+```python title="Response"
+[
+    Note(id=2, notebook_id=None, title="Holiday ideas"),
+]
+```
+
+`related("notebook")` returns `None` for this note.
+
+## A link to the same model
+
+Write the class's own name in quotes. A notebook can be inside another:
+
+```python title="Model"
+from bast import HasMany, Model, field
+
+
+class Notebook(Model):
+    name: str = field(max_length=100)
+    parent: "Notebook | None"
+    children: HasMany["Notebook"]
+```
+
+Rows in `Notebook`:
+
+| id | name | parent_id |
+|---|---|---|
+| 1 | Home | None |
+| 2 | Recipes | 1 |
+| 3 | Repairs | 1 |
+
+```python title="Query"
+home = await Notebook.find_or_fail(1)
+inside = await home.related("children")
+```
+
+```python title="Response"
+[
+    Notebook(id=2, name="Recipes", parent_id=1),
+    Notebook(id=3, name="Repairs", parent_id=1),
+]
+```
+
+## Many to many
+
+A note can have many tags, and a tag many notes. Bast has no special field for this. Declare a third model that links
+the two:
+
+```python title="Model"
+from bast import Index, Model, field
+
+
+class Note(Model):
+    title: str = field(max_length=200)
+
+
+class Tag(Model):
+    name: str = field(max_length=50, unique=True)
+
+
+class NoteTag(Model):
+    note: Note = field(on_delete="cascade")
+    tag: Tag = field(on_delete="cascade")
+
+    class Meta:
+        indexes = [Index("note_id", "tag_id", unique=True)]
+```
+
+Rows in `Note`:
+
+| id | title |
+|---|---|
+| 1 | Groceries |
+| 2 | Holiday ideas |
+| 3 | Call the bank |
+
+Rows in `Tag`:
+
+| id | name |
+|---|---|
+| 1 | urgent |
+| 2 | family |
+
+Rows in `NoteTag`:
+
+| id | note_id | tag_id |
+|---|---|---|
+| 1 | 1 | 2 |
+| 2 | 2 | 2 |
+| 3 | 3 | 1 |
+
+The index stops the same tag from being put on a note twice, and `on_delete="cascade"` removes the link when the note or
+the tag is deleted. To add a tag, save a link:
+
+```python title="Query"
+link = NoteTag(note_id=1, tag_id=1)
+await link.save()
+```
+
+```python title="Response"
+NoteTag(id=4, note_id=1, tag_id=1)
+```
+
+To find the notes with a tag, read the links, then the notes:
+
+<!-- statements: 3 -->
+```python title="Query"
+tag = await Tag.where(name="family").first_or_fail()
+links = await NoteTag.where(tag_id=tag.id).get()
+notes = await Note.where(id__in=[link.note_id for link in links]).get()
+```
+
+```python title="Response"
+[
+    Note(id=1, title="Groceries"),
+    Note(id=2, title="Holiday ideas"),
+]
+```
+
+## Delete a record others point at
+
+By default, Bast refuses to delete a record while others point at it:
+
+```python title="Model"
+from bast import Model, field
+
+
+class Notebook(Model):
+    name: str = field(max_length=100)
+
+
+class Note(Model):
+    notebook: Notebook
+    title: str = field(max_length=200)
+```
+
+Rows in `Notebook`:
+
+| id | name |
+|---|---|
+| 1 | Home |
+
+Rows in `Note`:
+
+| id | notebook_id | title |
+|---|---|---|
+| 1 | 1 | Groceries |
+
+```python title="Query"
+home = await Notebook.find_or_fail(1)
+await home.delete()
+```
+
+```text title="Response"
+InvalidInput: This Notebook is still referenced by other records
+```
+
+Choose something else with `on_delete` on the field that points:
+
+| `on_delete=` | When the notebook is deleted |
+|---|---|
+| not set, or `"restrict"` | Refused while a note is in it |
+| `"cascade"` | Its notes are deleted too |
+| `"set_null"` | Its notes stay, with no notebook. The link must allow `None` |
+
+### Delete them too: `"cascade"`
+
+```python title="Model"
+from bast import Model, field
+
+
+class Notebook(Model):
+    name: str = field(max_length=100)
+
+
+class Note(Model):
+    notebook: Notebook = field(on_delete="cascade")
+    title: str = field(max_length=200)
+```
+
+Rows in `Notebook`:
+
+| id | name |
+|---|---|
+| 1 | Home |
+| 2 | Work |
+
+Rows in `Note`:
+
+| id | notebook_id | title |
+|---|---|---|
+| 1 | 1 | Groceries |
+| 2 | 2 | Plan the week |
+
+```python title="Query"
+home = await Notebook.find_or_fail(1)
+await home.delete()
+```
+
+```python title="Response"
+None
+```
+
+Rows in `Note` now:
+
+| id | notebook_id | title |
+|---|---|---|
+| 2 | 2 | Plan the week |
+
+### Keep them: `"set_null"`
+
+```python title="Model"
+from bast import Model, field
+
+
+class Notebook(Model):
+    name: str = field(max_length=100)
+
+
+class Note(Model):
+    notebook: Notebook | None = field(on_delete="set_null")
+    title: str = field(max_length=200)
+```
+
+Rows in `Notebook`:
+
+| id | name |
+|---|---|
+| 1 | Home |
+
+Rows in `Note`:
+
+| id | notebook_id | title |
+|---|---|---|
+| 1 | 1 | Groceries |
+
+```python title="Query"
+home = await Notebook.find_or_fail(1)
+await home.delete()
+```
+
+```python title="Response"
+None
+```
+
+Rows in `Note` now:
+
+| id | notebook_id | title |
+|---|---|---|
+| 1 | None | Groceries |
+
+The records changed this way get no audit entry and send no event. Only the one you deleted does. When that matters,
+load them and change each one yourself before you delete.
+
+[`on_delete` in detail](reference-fields.md#on_delete) has the rest: what each database does, organizations, and changing
+it later.
+
+## Common mistakes
+
+**`"set_null"` on a link that must have a value.** Add `| None`:
+
+```python title="Model"
+from bast import Model, field
+
+
+class Notebook(Model):
+    name: str = field(max_length=100)
+
+
+class Note(Model):
+    notebook: Notebook = field(on_delete="set_null")
+```
+
+```text title="Error"
+ConfigurationError: Note.notebook: on_delete='set_null' needs an optional belongs-to, which the reference can be cleared to: annotate it `Notebook | None`
+```
+
+**A `HasMany` with nothing pointing back.** The other model needs one field with this model as its type:
+
+```python title="Model"
+from bast import HasMany, Model, field
+
+
+class Notebook(Model):
+    notes: HasMany["Note"]
+
+
+class Note(Model):
+    title: str = field(max_length=200)
+```
+
+```text title="Error"
+ConfigurationError: Notebook.notes: HasMany['Note'] needs exactly one belongs-to Notebook on Note (found none)
+```
+
+With two fields that point back, Bast cannot choose either. Leave the `HasMany` out, and use a query on the column you
+mean.
+
+**Filtering through a relation.** `Note.where(notebook__name="Home")` is an error. Find the notebook first, as in
+[Filter by a relation](queries.md#filter-by-a-relation).
+
+## Next
+
+- [Reference: queries and records](reference-queries.md): every method in one place.
+- [Linking to an organization's records](../models.md#linking-to-an-organizations-records): when the app has
+  organizations.
+- [Soft delete](../how-to/soft-delete-and-stamps.md): hide records instead of deleting them.

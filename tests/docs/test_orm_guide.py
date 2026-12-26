@@ -1,0 +1,243 @@
+"""The ORM guide (docs/orm/): every example gives what the page shows, and old links to docs/models.md still work.
+
+How an example is written and run is in tests/docs/orm_examples.py. The examples run on SQLite, or on the database
+`BAST_TEST_DATABASE_URL` or `TEST_DATABASE_URL` names.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+
+from bast.testing.database import test_database_url as _database_url
+from tests.docs.orm_examples import BadPage, PageExamples, job, parse
+
+REPO = Path(__file__).resolve().parents[2]
+GUIDE = REPO / "docs" / "orm"
+CHILD = Path(__file__).with_name("orm_examples.py")
+PAGES = (
+    "index.md",
+    "first-models.md",
+    "fields.md",
+    "table-settings.md",
+    "saving.md",
+    "queries.md",
+    "long-lists.md",
+    "totals.md",
+    "relations.md",
+    "reference-fields.md",
+    "reference-queries.md",
+)
+"""Part 1 of the guide. A new page is added here, so a page cannot go untested."""
+
+MODELS_HEADINGS = (
+    "Generating a model",
+    "Defining a model",
+    "Field types",
+    "Identifiers: `Id`",
+    "Numbers: `BigInt`, `Int32` and `AsString`",
+    "Decimal digits and places",
+    "Field options",
+    "Names you cannot use",
+    "Table names and `class Meta`",
+    "Sharing fields: abstract models",
+    "The rules",
+    "`Meta` on an abstract model",
+    "Relations on a base",
+    "Public ids",
+    "Adding fields to Bast's own models",
+    "Rules for extension fields",
+    "Defaults and migrations",
+    "Reading the fields",
+    "Linking to an organization's records",
+    "Exposing a model over the API",
+    "Relations",
+    "When the target is deleted: `on_delete`",
+    "Querying and saving",
+    "OR: `bast.Q`",
+    "Numbered pages: `page()` and `Meta.pagination`",
+    "A page of your own rows: `map`",
+    "Updating many rows at once: `update()`",
+    "Locking rows: `for_update()`",
+    "On each database",
+    "Lock in a fixed order",
+    "What a lock refuses",
+    "The context rule",
+    "Migrations",
+    "Common errors",
+    "The notes app so far",
+)
+"""The headings docs/models.md had before the guide. Other pages, UPGRADE.md and people's bookmarks link to them."""
+
+
+def _child(command: list[str], cwd: Path, given: str | None = None) -> str:
+    env = {name: value for name, value in os.environ.items() if name in ("PATH", "HOME", "TMPDIR", "SYSTEMROOT")}
+    done = subprocess.run(
+        [sys.executable, *command], input=given, capture_output=True, text=True, cwd=cwd, timeout=120, check=False,
+        env=env | {"APP_ENV": "test"},
+    )
+    assert done.returncode == 0, done.stderr[-3000:]
+    return done.stdout
+
+
+def problems_of(page: PageExamples, tmp_path: Path) -> list[str]:
+    """What the page's examples get wrong, each with its line."""
+    url = _database_url(tmp_path)
+    # A served model registers its actions for good, so each such example runs in a process of its own.
+    served = [example for example in page.examples if "expose = " in example.model]
+    batches = [[example for example in page.examples if example not in served], *([example] for example in served)]
+    problems: list[str] = []
+    for batch in batches:
+        output = _child([str(CHILD)], tmp_path, job(batch, url))
+        problems += cast(list[str], json.loads(output.splitlines()[-1]))
+    return problems
+
+
+def test_every_page_of_the_guide_is_listed_here() -> None:
+    assert sorted(path.name for path in GUIDE.glob("*.md")) == sorted(PAGES)
+
+
+@pytest.mark.parametrize("name", PAGES)
+def test_the_examples_give_what_the_page_shows(name: str, tmp_path: Path) -> None:
+    page = parse((GUIDE / name).read_text(encoding="utf-8"))
+    if page.examples:
+        assert problems_of(page, tmp_path) == []
+
+
+@pytest.mark.parametrize("name", PAGES)
+def test_a_query_is_shown_as_the_bare_call(name: str) -> None:
+    """The context is explained once, in the project's files, not wrapped round each query."""
+    for example in parse((GUIDE / name).read_text(encoding="utf-8")).examples:
+        for call in example.calls:
+            assert "async with" not in call.source and "print(" not in call.source, f"{name}:{call.line}"
+
+
+SEED = """
+import asyncio, json, sys
+import bast
+from app import app
+from bast.models import registry
+async def seed():
+    async with bast.context(actor=bast.system("docs"), org=None):
+        for name, rows in json.loads(sys.argv[1]):
+            for row in rows:
+                values = {k: {"True": True, "False": False}.get(v, v) for k, v in row.items() if k != "id"}
+                await registry.resolve(name)(**values).save()
+    try:
+        await registry.resolve("Note").query().get()
+    except bast.MissingContextError as error:
+        print(f"{type(error).__name__}: {error}")
+asyncio.run(seed())
+"""
+CALL = """
+import json, sys
+from starlette.testclient import TestClient
+from app import app
+with TestClient(app) as client:
+    method, path = sys.argv[1].split()[:2]
+    answer = client.request(method, path)
+    print(json.dumps([answer.status_code, answer.json()]))
+"""
+PANTHER = "from bast.cli import main; main()"
+
+
+def _without_times(value: Any) -> Any:
+    if isinstance(value, list):
+        return [_without_times(item) for item in cast(list[Any], value)]
+    if isinstance(value, dict):
+        entries = cast(dict[str, Any], value)
+        return {key: "a time" if key.endswith("_at") else _without_times(item) for key, item in entries.items()}
+    return value
+
+
+PROJECTS = ("first-models.md", "queries.md")
+"""The pages with a project of their own."""
+
+
+@pytest.mark.parametrize("name", sorted(set(PAGES) - set(PROJECTS)))
+def test_only_a_project_page_shows_files(name: str) -> None:
+    """A block titled with a file name runs only as part of a project, so elsewhere it would go untested."""
+    assert parse((GUIDE / name).read_text(encoding="utf-8")).files == {}
+
+
+@pytest.mark.parametrize("name", PROJECTS)
+def test_the_pages_project_runs_as_shown(name: str, tmp_path: Path) -> None:
+    """The files of the page make an app: `panther` creates its tables, and its scripts and requests answer as shown."""
+    text = (GUIDE / name).read_text(encoding="utf-8")
+    page = parse(text)
+    assert page.files and page.outputs
+    for path, body in page.files.items():
+        file = tmp_path / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(body, encoding="utf-8")
+    _child(["-c", PANTHER, "migration:create"], tmp_path)
+    _child(["-c", PANTHER, "migration:run"], tmp_path)
+    refused = _child(["-c", SEED, json.dumps(page.rows)], tmp_path).strip()
+    assert refused.split(";")[0] in text  # MissingContextError: No active Bast context
+    for script, output in page.outputs.items():
+        assert _child([script], tmp_path) == output
+    for request, answer in page.requests:
+        status, got = json.loads(_child(["-c", CALL, request], tmp_path).splitlines()[-1])
+        assert (status, _without_times(got)) == (200, _without_times(json.loads(answer)))
+
+
+def test_every_old_heading_of_the_models_page_is_still_there() -> None:
+    text = re.sub(r"^```.*?^```", "", (REPO / "docs" / "models.md").read_text(encoding="utf-8"), flags=re.MULTILINE | re.DOTALL)
+    headings = re.findall(r"^#{2,4} (.+)$", text, re.MULTILINE)
+    assert [heading for heading in MODELS_HEADINGS if heading not in headings] == []
+    assert headings.count("Public ids") == 2  # the second is `#public-ids_1`, the first `#public-ids`
+
+
+# --- the checker catches a wrong page ------------------------------------------------------------
+
+GOOD = """
+```python title="Model"
+from bast import Model
+
+
+class Note(Model):
+    title: str
+```
+
+Rows in `Note`:
+
+| id | title |
+|---|---|
+| 1 | Groceries |
+
+<!-- statements: 1 -->
+```python title="Query"
+notes = await Note.query().get()
+```
+
+```python title="Response"
+[Note(id=1, title="Groceries")]
+```
+"""
+
+
+@pytest.mark.parametrize(
+    ("shown", "wrong", "said"),
+    [
+        ('title="Groceries")]', 'title="Shopping")]', "shown"),
+        ("statements: 1", "statements: 2", "1 statements, shown 2"),
+        ('[Note(id=1, title="Groceries")]', "[Note(id=1)]", "shown"),
+        ("Note.query()", "Note.where(nope=1)", "Cannot filter on 'nope'"),
+    ],
+)
+def test_a_wrong_response_is_found(shown: str, wrong: str, said: str, tmp_path: Path) -> None:
+    assert problems_of(parse(GOOD), tmp_path) == []
+    problem = problems_of(parse(GOOD.replace(shown, wrong)), tmp_path)[0]
+    assert said in problem
+
+
+def test_a_block_that_would_not_be_tested_is_refused() -> None:
+    with pytest.raises(BadPage, match="not tested"):
+        parse(GOOD + "\n```python\nNote.nope()\n```\n")
+    with pytest.raises(BadPage, match="a Query with no Response"):
+        parse(GOOD + '\n```python title="Query"\nNote.query()\n```\n')

@@ -335,7 +335,9 @@ def object_fields(cls: Any) -> list[ObjectField] | None:
     except Exception:  # noqa: BLE001  (a forward reference that names nothing, an annotation that is not a type)
         return None
     if is_dataclass(plain):
-        known = cast(dict[str, Any], getattr(plain, "__pydantic_fields__", None) or {})  # a Pydantic dataclass's own
+        # A Pydantic dataclass's own. A standard child has none: `getattr` would find its parent's, which does not say what
+        # the child marks. Pydantic reads the child's annotations and defaults too.
+        known = cast(dict[str, Any], vars(plain).get("__pydantic_fields__") or {})
         return [
             ObjectField(item.name, hints.get(item.name, item.type), False,
                         known.get(item.name) or _field_info(hints.get(item.name, item.type), item.default))

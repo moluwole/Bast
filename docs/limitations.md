@@ -102,7 +102,7 @@ a generic dataclass.
 | A computed field that returns `Hidden` | A plain property, which is not sent |
 | `-> Hidden`, `-> list[Hidden]`, `RootModel[Hidden]` | A class with a hidden field |
 | A child of a filled generic dataclass, `TypedDict` or `NamedTuple`: `class CardBox(Box[CardRow])` | `Box[CardRow]` itself; or, in a dataclass or `TypedDict`, the field again in the child: `item: CardRow` (a dataclass child needs `@dataclass` too) |
-| A dataclass's child that marks a field again but has no decorator of its own, or no annotation on the field | The parent's own decorator on the child, and `token: Annotated[str, Field(exclude=True)]` |
+| A dataclass's child that marks a field again but has no decorator of its own, or no annotation on the field | `@dataclass` on the child, standard or Pydantic's, and `token: Annotated[str, Field(exclude=True)]` |
 | A generic class or alias used bare, as a return type or a field: `-> Box`, `box: Box`, `-> Page` | `Box[CardRow]`, `Page[CardRow]` |
 | A generic base action whose `handle` returns its own type variable (`-> T`) | `handle` again in the concrete action: `-> CardRow` |
 | A generic `TypedDict` with anything but [plain types](#what-hides-the-key-of-a-generic-typeddict) in it or beside it: `Row[Any]`, `Row[Color]`, `Box[Row[int]]`, `Sequence[Row[int]]` | A Pydantic model in place of the `TypedDict`; or a `TypedDict` that is not generic |
@@ -119,8 +119,10 @@ a generic dataclass.
 | A union with a loose type: `JsonValue \| CardRow`, `Any \| Card`, `Box[Any] \| Box[CardRow]` | The class alone |
 | `dict`, `Any`, and the payload of an event | A result class; leave the value out of an event |
 
-- **On GraphQL only, a standard dataclass that is a child of a Pydantic dataclass** sends a field that the child marks
-  ([17tnw2bwgqy](https://app.clickup.com/t/17tnw2bwgqy)). Decorate both with `@pydantic.dataclasses.dataclass`.
+- **On GraphQL only, a serializer on a standard dataclass is ignored, and a value it masks is sent raw**
+  ([17tnw2bwhuc](https://app.clickup.com/t/17tnw2bwhuc)). This is a `@field_serializer` or a `@model_serializer` in a class
+  decorated with `@dataclasses.dataclass`. Decorate the class with `@pydantic.dataclasses.dataclass`, or write a Pydantic
+  model.
 - **Your own serializer writes what it likes.** With a `model_serializer`, or a serializer on a field that holds the
   class, leave the value out yourself.
 

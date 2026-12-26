@@ -838,6 +838,30 @@ The GraphQL schema and the MCP tools do not change.
 
 **Every cached action runs once more after you deploy,** on REST, MCP and the WebSocket. An answer cached by an older Bast may hold a hidden key, so none is read.
 
+### GraphQL hides a field that a standard dataclass marks when its parent is a Pydantic dataclass
+
+**Likelihood of impact: high if an action returns a class decorated with `@dataclasses.dataclass` that has a class decorated with `@pydantic.dataclasses.dataclass` among its parents, and a field of that parent is declared again below it; none otherwise.** It is the same when the result holds such a class inside another one. Bast read that field's mark, alias and description from the parent, not from the child:
+
+```python
+@pydantic.dataclasses.dataclass
+class Card:
+    value: int
+    token: str
+
+@dataclasses.dataclass
+class PublicCard(Card):
+    token: Annotated[str, Field(exclude=True)]
+```
+
+GraphQL had `token` in the schema and sent it. REST, MCP and the WebSocket did not send it.
+
+- **A field the child marks `exclude=True` leaves the GraphQL type.** A query that selects it is refused (`bad_request`). Remove it from your clients' queries.
+- **The type becomes `JSON` when the child marks a field `exclude_if` or gives it an alias,** or hides every field. That is the rule for [any such class](docs/how-to/rest-and-graphql.md#what-stays-json). A query with a sub-selection on it is then refused: remove the sub-selection.
+- **On every door, a hidden field is no longer checked against its type.** A `None` in a hidden `str` field was `internal_error`. The result is now answered, without the field.
+- **If GraphQL sent a hidden value, treat it as seen.** Rotate a token or a password that such a result held.
+
+A serializer on a standard dataclass is still ignored on GraphQL: see [the limitations](docs/limitations.md#hidden-fields).
+
 ### Cached results that cannot be stored exactly run every time on GraphQL and from code
 
 **Likelihood of impact: high if an action with `cached` returns a Pydantic model, a dataclass or a `TypedDict` that does not read back from its JSON as it was; low for a cached `dict` or `Any` result that holds a `Decimal`; none otherwise.** Such an action could give one answer on the first call and another on every call after it, until the `ttl` ended. Now every call gets the first call's answer. REST and MCP do not change.

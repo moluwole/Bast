@@ -8,6 +8,7 @@ these tests catch a return to work for each value of the body, not a few percent
 
 import gc
 import json
+import os
 import sys
 import threading
 import time
@@ -55,6 +56,7 @@ def _ratio(run: Callable[[], object], against: Callable[[], object]) -> float:
     return min(ours) / min(theirs)
 
 
+_TEMPORARY: list[str] = []
 _record: list[Callable[[str, object], None]] = []
 """The running test's `record_property`, set by `_report_ratios`."""
 
@@ -73,6 +75,7 @@ def _report_ratios(record_property: Callable[[str, object], None]) -> Iterator[N
 def _report(ratios: list[float], bound: float) -> str:
     line = f"cost ratio {', '.join(f'{r:.2f}' for r in ratios)} (bound {bound})"
     print(line)
+    _TEMPORARY.append(f"{os.environ.get('PYTEST_CURRENT_TEST', '')} {line}")
     if _record:
         _record[-1]("cost_ratios", ", ".join(f"{r:.3f}" for r in ratios))
         _record[-1]("cost_bound", bound)
@@ -525,3 +528,12 @@ def test_the_worst_mixed_body_costs_no_more_than_the_costliest_ordinary_request(
 
     read()
     _assert_at_most(CEILING, read, lambda: ordinary.model_validate(_json.loads(nested)))
+
+
+def test_temporary_probe(capfd: pytest.CaptureFixture[str]) -> None:
+    from tests.test_zz_cpu_probe import probe
+
+    probe(capfd)
+    with capfd.disabled():
+        for line in _TEMPORARY:
+            print("PROBE ratio", line)

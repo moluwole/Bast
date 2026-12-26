@@ -259,9 +259,10 @@ def test_a_body_of_strings_past_the_raw_count_costs_well_within_the_bound(unit: 
 
     `AT_THE_CAP` alone is held to the whole ceiling, which is what is promised of any body. Half of it is room for a
     CPU where the standard library is slower, and some of CI's x86 runners are that CPU: there this body, the costliest
-    of its kind, costs 0.88 to 0.96 (0.71 to 0.82 on others, about 0.64 on an arm64 host), so half the ceiling failed on its
-    true cost, by the runner CI was given (17tnw2bwh40). Work for each value is caught by the test below, whatever the CPU. What neither catches: more work
-    in C that keeps the body under its bound here, such as decoding it twice."""
+    of its kind, costs 0.88 to 0.96 (0.71 to 0.82 on others, about 0.64 on an arm64 host), so half the ceiling failed
+    on its true cost, by the runner CI was given (17tnw2bwh40). Work for each value is caught by the test below,
+    whatever the CPU. What neither catches: more work in C that keeps the body under its bound here, such
+    as decoding it twice."""
     body, nested = _body(MiB, unit, b"1.5"), _body(MiB, CHUNK, b"1")
     _json.loads(body, exact_fractions=True)
     bound = CEILING if unit == AT_THE_CAP else CEILING / 2
@@ -273,9 +274,10 @@ MOST_STEPS: Final = 1000
 
 
 def _steps(run: Callable[[], object]) -> int:
-    """How many steps `run` takes in Python: each function started (one that C calls back is seen only there),
-    line, call and jump (a comprehension's loop is a jump for each item, with no call). Counted, not timed: the same on any CPU, however loaded. Only this thread's, and with
-    the garbage collector off, so that no other thread and no finalizer of what other tests left is counted."""
+    """How many steps `run` takes in Python: each function started (one that C calls back is seen only there), line,
+    call and jump (a comprehension's loop is a jump for each item, with no call). Counted, not timed: the same on any
+    CPU, however loaded. Only this thread's, and with the garbage collector off, so that no other thread and no
+    finalizer of what other tests left is counted."""
     monitoring = sys.monitoring
     events = monitoring.events
     counted = (events.PY_START, events.LINE, events.CALL, events.JUMP)

@@ -297,6 +297,26 @@ def test_a_block_the_checker_would_miss_is_refused(block: str) -> None:
         parse(GOOD + "\n" + block)
 
 
+def test_a_difference_between_databases_is_held_to_the_page(tmp_path: Path) -> None:
+    """A page may give another count or error for a database, or name the only ones a model works on: each is checked."""
+    here = _database_url(tmp_path).split(":")[0].split("+")[0]
+    other = "mysql" if here != "mysql" else "sqlite"
+    count = "<!-- statements: 1 -->"
+    assert problems_of(parse(GOOD.replace(count, f"<!-- statements: 7; {here} 1 -->")), tmp_path) == []
+    assert "shown 7" in problems_of(parse(GOOD.replace(count, f"<!-- statements: 1; {here} 7 -->")), tmp_path)[0]
+    assert problems_of(parse(GOOD.replace(count, f"<!-- statements: 1; {other} 7 -->")), tmp_path) == []
+
+    model = '```python title="Model"'
+    assert problems_of(parse(GOOD.replace(model, f"<!-- only: {here} -->\n{model}")), tmp_path) == []
+    problem = problems_of(parse(GOOD.replace(model, f"<!-- only: {other} -->\n{model}")), tmp_path)[0]
+    assert f"works on {here}" in problem
+
+    response = '```python title="Response"'
+    problem = problems_of(parse(GOOD.replace(response, f"<!-- on: {here} NotFound -->\n{response}")), tmp_path)[0]
+    assert "shown 'NotFound'" in problem
+    assert problems_of(parse(GOOD.replace(response, f"<!-- on: {other} NotFound -->\n{response}")), tmp_path) == []
+
+
 def test_the_runner_leaves_a_database_that_is_not_for_tests_alone(tmp_path: Path) -> None:
     """The search tables too: they are dropped before the model tables, whose own check would come too late."""
     database = tmp_path / "real.db"

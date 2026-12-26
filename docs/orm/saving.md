@@ -96,9 +96,10 @@ moves to now. Saving a record you did not change writes nothing.
     `save()`. Do not set a field on a loaded record to a value you do not want to keep. Use a variable instead.
 
 To change many records to the same values, use
-[`update()`](../models.md#updating-many-rows-at-once-update). It is one statement, however many records match:
+[`update()`](../models.md#updating-many-rows-at-once-update). However many records match, it
+is one `UPDATE` statement. On MySQL and MariaDB, Bast first reads the ids of those records, so there it is two statements:
 
-<!-- statements: 1 -->
+<!-- statements: 1; mysql 2; mariadb 2 -->
 ```python title="Query"
 changed = await Note.where(pinned=False).update(pinned=True)
 ```

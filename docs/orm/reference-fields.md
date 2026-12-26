@@ -1099,14 +1099,17 @@ class PersonalNote(Model):
 Indexes over several fields, only some rows, or lower case: a list of `Index(*fields, unique=False, where=None, name=None)`.
 
 - For a relation, name its column: `"notebook_id"`.
-- `Lower("title")` ignores upper and lower case.
+- `Lower("title")` ignores upper and lower case. PostgreSQL, SQLite and MySQL have it.
 - `where` is SQL that picks the rows to index: one text for every database, or a dict by database. With `unique=True`, only
-  those rows must differ.
+  those rows must differ. PostgreSQL, SQLite and SQL Server have it.
 - In an app with organizations, Bast puts `organization_id` first.
 
-Not every database has each form. See
+On a database without the form, creating the table or the migration stops with a `ConfigurationError`. See
 [Indexes, checks and triggers](../features/database.md#indexes-checks-and-triggers).
 
+This model uses both forms, so it works on PostgreSQL and SQLite only:
+
+<!-- only: postgresql sqlite -->
 ```python title="Model"
 from bast import Index, Lower, Model, field
 
@@ -1165,7 +1168,7 @@ InvalidInput: This Note conflicts with existing data or is missing a required va
 ### `Meta.triggers`
 
 SQL the database runs by itself when a row changes: a list of `Trigger(name, create=..., drop=...)`. Give the SQL for each
-database you use. A migration creates it once: to change it later, give it a new name, and drop the old one yourself.
+database you use: on one you leave out, creating the table or the migration stops with a `ConfigurationError`. A migration creates it once: to change it later, give it a new name, and drop the old one yourself.
 This one refuses every update of a saved row. It does not stop a delete:
 
 ```python title="Model"
@@ -1187,10 +1190,19 @@ class Entry(Model):
                         "$$ BEGIN RAISE EXCEPTION 'entries never change' USING ERRCODE = 'restrict_violation'; END $$",
                         "CREATE TRIGGER keep_entries BEFORE UPDATE ON entries FOR EACH ROW EXECUTE FUNCTION keep_entries()",
                     ],
+                    "mysql": "CREATE TRIGGER keep_entries BEFORE UPDATE ON entries FOR EACH ROW SIGNAL "
+                    "SQLSTATE '23000' SET MYSQL_ERRNO = 1451, MESSAGE_TEXT = 'entries never change'",
+                    "mariadb": "CREATE TRIGGER keep_entries BEFORE UPDATE ON entries FOR EACH ROW SIGNAL "
+                    "SQLSTATE '23000' SET MYSQL_ERRNO = 1451, MESSAGE_TEXT = 'entries never change'",
+                    "mssql": "CREATE TRIGGER keep_entries ON entries INSTEAD OF UPDATE AS "
+                    "THROW 50000, 'entries never change', 1;",
                 },
                 drop={
                     "sqlite": "DROP TRIGGER IF EXISTS keep_entries",
                     "postgresql": ["DROP TRIGGER IF EXISTS keep_entries ON entries", "DROP FUNCTION IF EXISTS keep_entries()"],
+                    "mysql": "DROP TRIGGER IF EXISTS keep_entries",
+                    "mariadb": "DROP TRIGGER IF EXISTS keep_entries",
+                    "mssql": "DROP TRIGGER IF EXISTS keep_entries",
                 },
             )
         ]
@@ -1208,9 +1220,14 @@ entry.memo = "Closed"
 await entry.save()
 ```
 
+<!-- on: mssql ProgrammingError -->
 ```text title="Response"
 InvalidInput: This Entry conflicts with existing data or is missing a required value
 ```
+
+A trigger's error becomes `InvalidInput` when it has the code of a broken constraint, as `restrict_violation` and `1451` do
+here. SQL Server lets a trigger raise only codes of your own, so there you get SQLAlchemy's `ProgrammingError`, and a
+client gets a `500`.
 
 ### `Meta.external`
 

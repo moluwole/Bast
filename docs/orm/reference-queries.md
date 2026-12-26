@@ -385,7 +385,8 @@ rows = await Note.query().aggregate(pinned="pinned", notes=Count()).get()
 async def update(**values) -> int
 ```
 
-Sets the values on every match, and returns how many records changed. One statement, however many match. A
+Sets the values on every match, and returns how many records changed. One statement, however many match, or two on MySQL and MariaDB, where Bast
+reads the ids of the matches first. A
 value must have the field's type already (`Decimal("3.50")`, not `"3.50"`) and fit its length and choices. `read_only`
 and `hidden` are not checked, so never pass it a request body as it came. A query with `order_by()`, `limit()` or
 `offset()` is refused. See

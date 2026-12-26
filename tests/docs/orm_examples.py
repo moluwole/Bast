@@ -5,7 +5,10 @@ On a page, an example is a run of titled blocks:
 - ```python title="Model"``` starts one: the classes it declares. A ```text title="Error"``` right after it is
   what declaring them (or starting an app with them) raises.
 - "Rows in `Note`:" and a table: what is in the table before each query.
-- ```python title="Query"```: the bare call. `<!-- statements: 1 -->` above it is how many statements it sends.
+- ```python title="Query"```: the bare call. `<!-- statements: 1 -->` above it is how many statements it sends;
+  `<!-- statements: 1; mysql 2 -->` when a database differs.
+- `<!-- only: postgresql sqlite -->` above a Model: on every other database its table must be refused.
+- `<!-- on: mssql ProgrammingError -->` above a Response: the error on that database instead. The page must say so too.
 - ```python title="Response"```: the query's value; ```text title="Response"``` is the error it raises, as
   `ErrorClass: message`. A record shows every field it declares. A `...` string stands for any string.
 - "Rows in `Note` now:" and a table: what is in the table after the query.
@@ -32,13 +35,13 @@ from typing import Any, cast
 from uuid import UUID
 
 BLOCK = re.compile(
-    r"^(?P<notes>(?:<!-- (?:statements|features): [^\n]* -->\n)*)"
+    r"^(?P<notes>(?:<!-- (?:statements|features|only|on): [^\n]* -->\n)*)"
     r'```(?P<lang>\w+)(?: title="(?P<title>[^"]+)")?\n(?P<body>.*?)^```$'
     r"|^Rows in `(?P<model>\w+)`(?P<now> now)?:\n\n(?P<table>(?:\|[^\n]*\n)+)",
     re.MULTILINE | re.DOTALL,
 )
 MISSED = re.compile(
-    r"^[ \t]+```py(?:thon)?\b.*$|^```py\b.*$|^[ \t]*<!-- (?:statements|features):[^\n]*\n(?!```|<!-- (?:statements|features):)",
+    r"^[ \t]+```py(?:thon)?\b.*$|^```py\b.*$|^[ \t]*<!-- (?:statements|features|only|on):[^\n]*\n(?!```|<!-- (?:statements|features|only|on):)",
     re.MULTILINE,
 )
 """What `BLOCK` would pass over without a word: an indented or `py` block, and a note that is not right above its block."""
@@ -50,7 +53,9 @@ class Call:
 
     source: str
     line: int
-    statements: int | None = None
+    statements: str | None = None
+    otherwise: str | None = None
+    """`mssql ProgrammingError`: the error on that database, where the page says the response is another one."""
     response: str | None = None
     rows_now: list[tuple[str, list[dict[str, str]]]] = field(default_factory=list[tuple[str, list[dict[str, str]]]])
 
@@ -62,6 +67,7 @@ class Example:
     model: str
     line: int
     features: list[str]
+    only: list[str]
     error: str | None = None
     rows: list[tuple[str, list[dict[str, str]]]] = field(default_factory=list[tuple[str, list[dict[str, str]]]])
     calls: list[Call] = field(default_factory=list[Call])
@@ -114,7 +120,8 @@ def parse(text: str) -> PageExamples:
             else:
                 (page.rows if last is None else last.rows).append(rows)
         elif title == "Model":
-            page.examples.append(Example(body, line, (_note(found["notes"], "features") or "").split()))
+            features, only = ((_note(found["notes"], name) or "").split() for name in ("features", "only"))
+            page.examples.append(Example(body, line, features, only))
         elif title in ("Error", "Query", "Response"):
             if last is None:
                 raise BadPage(f"line {line}: {title} with no Model above it")
@@ -124,11 +131,12 @@ def parse(text: str) -> PageExamples:
                 if last.calls and last.calls[-1].response is None:
                     raise BadPage(f"line {last.calls[-1].line}: a Query with no Response")
                 statements = _note(found["notes"], "statements")
-                last.calls.append(Call(body, line, int(statements) if statements else None))
+                last.calls.append(Call(body, line, statements))
             else:
                 if not last.calls or last.calls[-1].response is not None:
                     raise BadPage(f"line {line}: a Response with no Query")
                 last.calls[-1].response = body.strip()
+                last.calls[-1].otherwise = _note(found["notes"], "on")
         elif title == "Output":
             if script is None:
                 raise BadPage(f"line {line}: Output with no script above it")
@@ -160,6 +168,12 @@ def parse(text: str) -> PageExamples:
 
 
 # --- the child process -------------------------------------------------------------------------
+
+
+def _counted_on(statements: str, database: str) -> int:
+    """`1; mysql 2; mariadb 2`: the count on `database`, or the first one."""
+    usual, *others = statements.split(";")
+    return int(dict(other.split() for other in others).get(database, usual))
 
 
 class _Any:
@@ -212,7 +226,7 @@ def _written(node: ast.AST) -> Any:
 
 async def _run(job: dict[str, Any]) -> list[str]:
     import bast
-    from bast import Bast, Model, OffsetPage, Page, Settings
+    from bast import Bast, ConfigurationError, Model, OffsetPage, Page, Settings
     from bast.models import registry
     from bast.models.registry import _registry_snapshot  # pyright: ignore[reportPrivateUsage]
     from bast.search.tables import create_search_tables, drop_search_tables
@@ -222,6 +236,7 @@ async def _run(job: dict[str, Any]) -> list[str]:
 
     check_safe_to_empty(job["url"])  # first: the search tables are dropped before drop_tables makes its own check
     problems: list[str] = []
+    database = job["url"].split(":")[0].split("+")[0]
     settings = Settings(
         database_url=job["url"], app_env="test", app_key=SecretStr("docs-example-key-at-least-32-bytes"),
         cache_store="memory", realtime_broker="memory",
@@ -256,8 +271,10 @@ async def _run(job: dict[str, Any]) -> list[str]:
         return {f"{model.plural}.{operation}" for model in models for operation in model.expose}
 
     async def clear(engine: Any) -> None:
-        async with engine.begin() as connection:
+        # Not `engine.begin()`: SQL Server drops and creates its full-text index outside a transaction.
+        async with engine.connect() as connection:
             await drop_search_tables(connection)
+            await connection.commit()
         await drop_tables(engine)
 
     async def call(source: str, names: dict[str, Any]) -> Any:
@@ -300,6 +317,17 @@ async def _run(job: dict[str, Any]) -> list[str]:
                 continue
             assert app.database is not None
             engine = app.database.engine
+            if example["only"] and database not in example["only"]:
+                # The page says this model does not work here: Bast must refuse its table, or the page is wrong.
+                try:
+                    await clear(engine)
+                    await create_tables(engine)
+                    problems.append(f"{where}: works on {database}, shown only on {example['only']}")
+                except ConfigurationError:
+                    pass
+                finally:
+                    await engine.dispose()
+                continue
             sent: list[str] = []
 
             def count(*args: Any, sent: list[str] = sent) -> None:
@@ -311,8 +339,9 @@ async def _run(job: dict[str, Any]) -> list[str]:
                 await clear(engine)
                 await create_tables(engine)
                 if "search" in example["features"]:
-                    async with engine.begin() as connection:
+                    async with engine.connect() as connection:
                         await create_search_tables(connection, "english")
+                        await connection.commit()
                 async with bast.context(actor=bast.system("docs"), org=None):
                     for name, rows in example["rows"]:
                         for row in rows:
@@ -342,10 +371,13 @@ async def _run(job: dict[str, Any]) -> list[str]:
                         want = _written(ast.parse(query["response"], mode="eval").body)
                     except (SyntaxError, ValueError):
                         want = query["response"]
+                    if (query["otherwise"] or "").split(" ")[0] == database:
+                        want = query["otherwise"].split(" ")[1]  # the class alone: the text is the driver's
+                        got = got.split(":")[0] if isinstance(got, str) else got
                     if got != want:
                         problems.append(f"{at}: got {got!r}\n  shown {want!r}")
-                    if query["statements"] is not None and counted != query["statements"]:
-                        problems.append(f"{at}: {counted} statements, shown {query['statements']}")
+                    if query["statements"] is not None and counted != _counted_on(query["statements"], database):
+                        problems.append(f"{at}: {counted} statements, shown {_counted_on(query['statements'], database)}")
                     for name, rows in query["rows_now"]:
                         async with bast.context(actor=bast.system("docs"), org=None):
                             found = [{k: getattr(r, k) for k in (rows[0] if rows else ["id"])} for r in await names[name].query().get()]

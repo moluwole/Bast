@@ -861,7 +861,8 @@ chooses which one a model's generated list uses. See [Long lists](orm/long-lists
 ### Updating many rows at once: `update()`
 
 `update(**values)` sets the values on every row the query matches, in one `UPDATE` statement, and returns how
-many rows it changed:
+many rows it changed. MySQL and MariaDB cannot say which rows an `UPDATE` changed, so there Bast reads the ids of the
+matches first, with a second statement:
 
 <!-- skip: next "inside an action: needs a built app and the notes database" -->
 ```python

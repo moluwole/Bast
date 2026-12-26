@@ -471,7 +471,7 @@ async def log_pin(note: Note) -> None:
 - Handlers must be `async`. They run one at a time, in the order they were registered.
 - A handler that raises is logged on the `bast.events` logger, and does not affect the caller.
 - A handler runs **after** the call's context has closed. To read or write the database, open one
-  with `bast.context(...)`, as in [The context rule](models.md#the-context-rule). Relations on the
+  with `bast.context(...)`, as in [Contexts](orm/contexts.md). Relations on the
   payload are not loaded.
 - Put handlers in a package listed in `Bast(modules=[...])`, such as `actions/`, or they are never
   registered.

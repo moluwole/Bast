@@ -226,7 +226,7 @@ Note(id=1, title="Untitled", code=UUID("..."))
 Each note gets its own `code`. A `dict` default is copied for each record, so two records never share one.
 
 A default is for new records. Adding a field to a table that already has rows needs a value for those rows too: see
-[Migrations](../models.md#migrations).
+[Migrations](migrations.md).
 
 ## Stop duplicates
 
@@ -324,7 +324,7 @@ A field's rules are not checked everywhere:
 | Where the value comes from | What Bast checks |
 |---|---|
 | A client, through the API | the type, `max_length`, digits, choices, required fields, `read_only` and `hidden` |
-| [`update()`](../models.md#updating-many-rows-at-once-update) in your code | the type, `max_length`, digits, choices and required fields, but not `read_only` or `hidden` |
+| [`update()`](bulk-and-locks.md#change-every-match) in your code | the type, `max_length`, digits, choices and required fields, but not `read_only` or `hidden` |
 | `save()` in your code | the type, `max_length`, digits, choices and required fields, but not `read_only` or `hidden` |
 | `Note(...)` and `note.title = ...` in your code | only that the field exists. The value is checked when it is saved |
 

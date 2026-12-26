@@ -61,18 +61,18 @@ Read them in order, or go to the one you need.
 | [Long lists](long-lists.md) | read a big table a page at a time |
 | [Counts and totals](totals.md) | count, add up and average, for the whole table or per group |
 | [Relations](relations.md) | link models together, and load what they link to |
+| [Changing many rows, and locks](bulk-and-locks.md) | change many records with one call, and stop two people from changing one at once |
+| [Contexts, transactions and errors](contexts.md) | say when a change is stored, what an error undoes, and when you can go on |
+| [What a query leaves out](hidden-rows.md) | explain why a query did not return a row that is in the table |
+| [Sharing and extending models](extending.md) | give several models the same fields, and add your own to `User` |
+| [Migrations and databases](migrations.md) | change a table that is in use without losing data |
+| [Testing models](testing.md) | test your models on an empty database, and on the one you use in production |
+| [Coming from Django](coming-from-django.md) | write in Bast what you know how to write in Django |
 
 To look something up:
 
 - [Reference: fields and `Meta`](reference-fields.md) lists every field type, field option and table setting.
 - [Reference: queries and records](reference-queries.md) lists every lookup and method.
-
-These topics are on the [Models](../models.md) page of the tutorial for now:
-[updating many rows at once](../models.md#updating-many-rows-at-once-update),
-[locking rows](../models.md#locking-rows-for_update),
-[sharing fields between models](../models.md#sharing-fields-abstract-models),
-[adding fields to Bast's own models](../models.md#adding-fields-to-basts-own-models),
-[public ids](../models.md#public-ids) and [migrations](../models.md#migrations).
 
 ## Next
 

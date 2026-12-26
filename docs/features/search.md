@@ -253,7 +253,7 @@ the entry away with the record. A record whose searched fields are all empty has
 Bast sees only the writes it makes. **Raw SQL leaves the index stale**: a row your own SQL inserts, changes or
 deletes is not searched as it now is. So does an ORM bulk `insert`, `update` or `delete` statement on a searchable
 model; Bast logs a warning naming the command. `Query.update()` doesn't: it refuses values a search entry holds
-([Updating many rows at once](../models.md#updating-many-rows-at-once-update)). After such writes, and after you change a model's `Meta.search`,
+([Updating many rows at once](../orm/bulk-and-locks.md#change-every-match)). After such writes, and after you change a model's `Meta.search`,
 rebuild the entries:
 
 ```sh

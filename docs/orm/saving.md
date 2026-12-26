@@ -96,7 +96,7 @@ moves to now. Saving a record you did not change writes nothing.
     `save()`. Do not set a field on a loaded record to a value you do not want to keep. Use a variable instead.
 
 To change many records to the same values, use
-[`update()`](../models.md#updating-many-rows-at-once-update). However many records match, it
+[`update()`](bulk-and-locks.md#change-every-match). However many records match, it
 is one `UPDATE` statement. On MySQL and MariaDB, Bast first reads the ids of those records, so there it is two statements:
 
 <!-- statements: 1; mysql 2; mariadb 2 -->
@@ -349,4 +349,4 @@ AttributeError: 'Query' object has no attribute 'delete'
 
 - [Making queries](queries.md): find the records to change.
 - [Fields](fields.md): types, defaults and options.
-- [Updating many rows at once](../models.md#updating-many-rows-at-once-update): what `update()` checks and refuses.
+- [Updating many rows at once](bulk-and-locks.md#change-every-match): what `update()` checks and refuses.

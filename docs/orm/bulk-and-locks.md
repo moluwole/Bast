@@ -44,7 +44,7 @@ Rows in `Product` now:
 - It changes the records `get()` would return, and no others. Those of another organization, and those the user may
   not see, are left alone.
 - `updated_at` moves to now on each of them.
-- You do not call `save()`.
+- You do not call `save()`. A record you had already loaded shows the new values too.
 - However many match, it is one statement. On MySQL and MariaDB it is two: Bast reads the ids first.
 
 To change every record of the table, start with `Product.query()`.
@@ -130,7 +130,8 @@ Rows in `Product` now:
 - Everyone who changes the value this way must lock it. A plain `find()` and `save()` elsewhere still overwrites it.
 - In an action, the action must be allowed to write: leave out `mutates = False`.
 
-`find()` takes no lock. Use `where(id=...)`, as here.
+`find()` takes no lock. Use `where(id=...)`, as here. If you had loaded the record before, the locked read brings it up to
+date.
 
 ## When someone else has the lock
 

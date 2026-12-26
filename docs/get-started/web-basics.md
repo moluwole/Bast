@@ -101,7 +101,7 @@ uses it. Production uses a server such as PostgreSQL ([Database](../features/dat
 When you change a model, the database table has to change too. A **migration** is a small file that
 says how: "add the column `pinned`". You write one with a command, apply them with another, and keep them
 in version control. That way every environment, from your laptop to production, gets the same
-tables in the same order ([Migrations](../models.md#migrations)).
+tables in the same order ([Migrations](../orm/migrations.md)).
 
 ## Who you are, and what you may do
 

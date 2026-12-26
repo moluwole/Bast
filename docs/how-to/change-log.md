@@ -170,7 +170,7 @@ The change log sees what goes through Bast's ORM flush, and nothing else:
 
 - **Raw SQL** (`session.execute(update(...))`, `text(...)`) and **bulk statements** are not captured.
   `Query.update()` refuses a `ChangeLogged` model, so it can't skip the log ([Updating many rows at
-  once](../models.md#updating-many-rows-at-once-update)).
+  once](../orm/bulk-and-locks.md#change-every-match)).
 - **`on_delete` actions** are not captured: the rows an `ON DELETE CASCADE` or `SET NULL` changes, whether the database
   runs it or Bast emulates it, get no entry. The deleted parent does.
 - Bast's own `User`, `Organization` and `Membership` are not logged yet.

@@ -159,8 +159,8 @@ bypasses that API.
 
 | You do | Result |
 |---|---|
-| Run raw SQL, or build a SQLAlchemy `select` yourself | No filter and no flush check. You must add `organization_id` yourself. To lock rows, use the query's [`for_update()`](../models.md#locking-rows-for_update), which keeps the filter |
-| Run an `update()` or `delete()` statement on `ctx.session` yourself, instead of the query API's [`update()`](../models.md#updating-many-rows-at-once-update) | The flush check sees ORM objects in the session, not these statements |
+| Run raw SQL, or build a SQLAlchemy `select` yourself | No filter and no flush check. You must add `organization_id` yourself. To lock rows, use the query's [`for_update()`](../orm/bulk-and-locks.md#take-turns-with-a-lock), which keeps the filter |
+| Run an `update()` or `delete()` statement on `ctx.session` yourself, instead of the query API's [`update()`](../orm/bulk-and-locks.md#change-every-match) | The flush check sees ORM objects in the session, not these statements |
 | Use a system actor with a context that names the wrong organization | The filter applies faithfully to that organization. System actors have every role |
 | Take an organization id from request input to open a context or a disk view | You have replaced the header's membership check with whatever you read. Never do it: declare `organization_argument` instead, which the pipeline checks as it checks the header |
 | Declare a model global when it holds customer data | Every organization can read it, subject only to scopes and policies |

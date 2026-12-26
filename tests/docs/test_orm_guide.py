@@ -240,6 +240,16 @@ def _prints(shown: str, printed: str) -> bool:
     return all(re.search(f"^{pattern}$", printed, re.MULTILINE) for pattern in patterns)
 
 
+def _added(block: str, migration: str, line: str, database: str) -> str:
+    """`migration` with `block` above the line that starts with `line`, or at the end of `upgrade()` where there is none."""
+    if line and database == "sqlite":
+        assert f"\n    {line}" in migration, f"no {line!r} in {migration}"
+    above = bool(line) and f"\n    {line}" in migration
+    before, found, after = migration.partition(f"\n    {line}" if above else "\n\ndef downgrade()")
+    assert found, f"no downgrade() in {migration}"
+    return before.rstrip() + ("\n\n" if above else "\n") + block + found + after
+
+
 def run_project(page: PageExamples, folder: Path) -> None:
     """Do what the page says, in its order: a step that needs a later one fails here too."""
     url = _database_url(folder)
@@ -267,11 +277,7 @@ def run_project(page: PageExamples, folder: Path) -> None:
             elif kind in ("append", "above"):
                 name, line = what.split("\n")
                 [revision] = folder.glob(name.replace("...", "*"))
-                start = "\n\ndef downgrade()" if kind == "append" else f"\n    {line}"
-                before, found, after = revision.read_text(encoding="utf-8").partition(start)
-                assert found, f"no {start!r} in {name}"
-                gap = "\n" if kind == "append" else "\n\n"
-                revision.write_text(before.rstrip() + gap + shown + found + after, encoding="utf-8")
+                revision.write_text(_added(shown, revision.read_text(encoding="utf-8"), line, database), encoding="utf-8")
             elif kind == "file":
                 file = folder / what
                 file.parent.mkdir(parents=True, exist_ok=True)
@@ -662,3 +668,11 @@ def test_true_is_not_one_in_the_rows_after_a_query(tmp_path: Path) -> None:
     page = _page(counted, rows, "count = await Note.query().count()", "1")
     page.examples[0].calls[0].rows_now.append(("Note", [{"id": "1", "count": "True"}]))
     assert "now holds" in problems_of(page, tmp_path)[0]
+
+
+def test_a_block_goes_to_the_end_when_the_migration_lacks_the_line(tmp_path: Path) -> None:
+    """Bast writes `# Bast: on SQLite, ...` only on SQLite: there it must be found, elsewhere the end will do."""
+    text = "def upgrade():\n    one()\n\n\ndef downgrade():\n    pass\n"
+    assert _added("    two()\n", text, "# Bast: restore", "postgresql") == text.replace("one()\n", "one()\n    two()\n")
+    with pytest.raises(AssertionError, match="restore"):
+        _added("    two()\n", text, "# Bast: restore", "sqlite")

@@ -178,8 +178,13 @@ WARNING: existing rows need a value for column notes.body: give it a database de
 + nullable=True
 ```
 
-**2 and 3.** Fill it and require it. Put these lines **above** the comment `# Bast: on SQLite, restore the indexes and
-triggers of notes`. Below it, SQLite would lose the table's triggers and some of its indexes, and not tell you:
+**2 and 3.** Fill it and require it. Where the lines go depends on the database you write the migration on:
+
+- **On SQLite**, put them above the comment `# Bast: on SQLite, restore the indexes and triggers of notes`. Below it,
+  SQLite would lose the table's triggers and some of its indexes, and not tell you.
+- **On any other database**, that comment is not there. Put them at the end of `upgrade()`. Do not run that file on
+  SQLite later if the table has triggers or an index on an expression, such as `Lower("title")`: nothing in it restores
+  them.
 
 ```python title="migrations/versions/..._body.py, above # Bast: on SQLite, restore"
     op.execute("UPDATE notes SET body = title")

@@ -33,7 +33,8 @@ tables, and each script's Output and each Request's Answer must be what the page
   command that must fail. `...` in a line stands for any text. The commands run are `panther migration:` and `python`.
 - `migrations/versions/..._color.py` is the migration made with that message: the block replaces its functions.
 - `migrations/versions/..._color.py, at the end of upgrade()` adds the block's lines there, and
-  `..., above # Bast: on SQLite, restore` adds them above the first line that starts so.
+  `..., above # Bast: on SQLite, restore` adds them above the first line that starts so
+  (Bast writes that line only on SQLite; elsewhere they go to the end).
 - ```diff``` changes one line, or a part of one, of the newest migration.
 - ```sql``` is one statement, run on the project's database.
 - `<!-- only: mysql mariadb -->` above any of these: a step for a reader on those databases.

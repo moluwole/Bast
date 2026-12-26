@@ -56,6 +56,10 @@ def is_constraint_refusal(exc: BaseException) -> TypeGuard[DBAPIError]:
     return bool(args) and args[0] in (MYSQL_CHECK_VIOLATED, MARIADB_CONSTRAINT_FAILED)
 
 
+MYSQL_WRONG_VALUES: Final = frozenset({1292, 3140})
+"""A wrong value MySQL raises as an `OperationalError`: a text that is not the date or number it is converted to (1292),
+and JSON the server cannot parse (3140). Read only when the driver gives no SQLSTATE (asyncmy before 0.2.14)."""
+
 _SQLSERVER_WRONG_VALUE: Final = re.compile(r"\((?:2628|8152|8114|8023)\) \(SQL[A-Za-z]{1,40}\)\Z")
 """The end of SQL Server's message for a wrong value it gives the SQLSTATE of a syntax error (42000): a text too long
 (2628, 8152 on older servers), one that is not a number (8114), a float that is not finite (8023). The driver writes the
@@ -84,7 +88,11 @@ def is_refused_value(exc: BaseException) -> TypeGuard[StatementError]:
     if isinstance(sqlstate, str):
         return sqlstate.startswith("22")
     args = getattr(exc.orig, "args", ())
-    if not args or not isinstance(exc, ProgrammingError):
+    if not args:
+        return False
+    if isinstance(exc, OperationalError):
+        return args[0] in MYSQL_WRONG_VALUES
+    if not isinstance(exc, ProgrammingError):
         return False
     if len(args) > 1 and isinstance(args[1], str):  # SQL Server (pyodbc): (sqlstate, message)
         return _SQLSERVER_WRONG_VALUE.search(args[1]) is not None

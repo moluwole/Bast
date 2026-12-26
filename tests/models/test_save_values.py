@@ -46,8 +46,15 @@ class Plain(enum.Enum):
 def models() -> Iterator[dict[str, Any]]:
     with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
 
+        class SvGrand(Model):
+            name: str
+
+            class Meta:
+                global_model = True
+
         class SvParent(Model):
             name: str
+            grand: SvGrand | None
 
             class Meta:
                 global_model = True
@@ -78,13 +85,23 @@ def models() -> Iterator[dict[str, Any]]:
             class Meta:
                 global_model = True
 
+        class SvHooked(bast.SoftDelete):
+            name: str
+            parent: SvParent
+
+            class Meta:
+                global_model = True
+
+            async def _bast_soft_deleted(self, ctx: Any) -> None:
+                return None
+
         class SvLogged(bast.ChangeLogged):
             name: str
 
             class Meta:
                 global_model = True
 
-        yield {"item": SvItem, "parent": SvParent, "child": SvChild, "logged": SvLogged}
+        yield {"item": SvItem, "parent": SvParent, "child": SvChild, "logged": SvLogged, "grand": SvGrand, "hooked": SvHooked}
 
 
 WRONG: list[tuple[str, Any, str, str]] = [
@@ -229,6 +246,65 @@ async def test_a_refused_new_record_takes_the_new_parent_it_holds_back_with_it(m
         with pytest.raises(InvalidInput):
             await child(name="valid", parent=parent(name=5)).save()
     assert (await count(parent), await count(child)) == (0, 0)
+
+
+@pytest.mark.parametrize("parent_name", ["new", 5], ids=["valid-parent", "wrong-parent"])
+@pytest.mark.parametrize("how", ["loaded", "pending"])
+async def test_a_refused_save_takes_back_the_new_parent_assigned_before_it(
+    models: dict[str, Any], database: Database, how: str, parent_name: Any
+) -> None:
+    """A record of the session takes a new parent into it as it is assigned, before the save."""
+    child, parent, grand = models["child"], models["parent"], models["grand"]
+    child_id = await saved(child, name="c", parent=parent(name="p"))
+    async with context(actor=SYSTEM, org=None) as ctx:
+        if how == "loaded":
+            record = await child.find_or_fail(child_id)
+        else:
+            record = child(name="second")
+            ctx.session.add(record)
+        record.parent = parent(name=parent_name, grand=grand(name="g"))
+        record.name = 5
+        with pytest.raises(InvalidInput):
+            await record.save()
+        assert not ctx.session.new
+        await models["item"]().save()
+    async with context(actor=SYSTEM, org=None):
+        assert [found.name for found in await parent.query().get()] == ["p"]
+        assert (await grand.query().count(), await models["item"].query().count()) == (0, 1)
+
+
+async def test_a_new_parent_another_record_holds_too_stays_with_it(models: dict[str, Any], database: Database) -> None:
+    child, parent = models["child"], models["parent"]
+    child_id = await saved(child, name="c", parent=parent(name="p"))
+    async with context(actor=SYSTEM, org=None) as ctx:
+        shared = parent(name="shared")
+        ctx.session.add(child(name="other", parent=shared))
+        record = await child.find_or_fail(child_id)
+        record.parent, record.name = shared, 5
+        with pytest.raises(InvalidInput):
+            await record.save()
+    async with context(actor=SYSTEM, org=None):
+        assert sorted([found.name for found in await parent.query().get()]) == ["p", "shared"]
+        assert sorted([found.name for found in await child.query().get()]) == ["c", "other"]
+
+
+@pytest.mark.parametrize(("name", "stored"), [(5, ["p"]), ("fine", ["new", "p"])], ids=["refused", "saved"])
+async def test_a_new_parent_goes_or_stays_with_a_soft_delete_that_runs_a_hook(
+    models: dict[str, Any], database: Database, name: Any, stored: list[str]
+) -> None:
+    hooked, parent = models["hooked"], models["parent"]
+    record_id = await saved(hooked, name="c", parent=parent(name="p"))
+    async with context(actor=SYSTEM, org=None):
+        record = await hooked.find_or_fail(record_id)
+        record.parent, record.name = parent(name="new"), name
+        if name == 5:
+            with pytest.raises(InvalidInput):
+                await record.soft_delete()
+        else:
+            await record.soft_delete()
+    async with context(actor=SYSTEM, org=None):
+        assert sorted([found.name for found in await parent.query().get()]) == stored
+        assert await hooked.query().count() == (1 if name == 5 else 0)
 
 
 async def test_a_refused_save_keeps_what_was_already_pending(models: dict[str, Any], database: Database) -> None:

@@ -252,3 +252,9 @@ class _Orig(Exception):
 )
 def test_a_number_or_words_inside_the_message_are_not_read(error: DBAPIError) -> None:
     assert not is_refused_value(error)
+
+
+@pytest.mark.parametrize(("number", "refused"), [(1292, True), (3140, True), (1205, False), (1064, False)])
+def test_a_mysql_driver_that_gives_no_sqlstate_is_read_by_its_number(number: int, refused: bool) -> None:
+    """asyncmy before 0.2.14."""
+    assert is_refused_value(OperationalError("UPDATE", {}, _Orig(number, f"Incorrect value: '{SECRET}'"))) is refused

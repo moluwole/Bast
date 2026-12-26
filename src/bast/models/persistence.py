@@ -200,6 +200,8 @@ async def _flush_with_hook(ctx: Context, obj: Model, hook: Any) -> None:
     ]
     for key in relations:
         held[key] = state.dict.get(key)
+    for parent in _new_parents(session, obj):  # an unsaved one too: assigned again inside, it joins the session again
+        session.expunge(parent)
     if relations:
         session.expire(obj, relations)
     connection = await session.connection()
@@ -530,13 +532,42 @@ def _chunks(distinct: list[Any], size: int) -> Iterable[list[Any]]:
         yield distinct[start : start + size]
 
 
+def _new_parents(session: AsyncSession, obj: Model) -> set[Any]:
+    """The unsaved records `obj` holds through its belongs-to relations, and those they hold, except one that another
+    record of the session holds too."""
+    new = set(session.new)
+    if not new:
+        return new
+    found: set[Any] = set()
+    waiting = [obj]
+    while waiting:
+        for parent in _held_parents(waiting.pop()):
+            if parent in new and parent is not obj and parent not in found:
+                found.add(parent)
+                waiting.append(parent)
+    kept = [record for record in session if record is not obj and record not in found]
+    while kept:
+        for parent in _held_parents(kept.pop()):
+            if parent in found:
+                found.remove(parent)
+                kept.append(parent)
+    return found
+
+
+def _held_parents(record: Any) -> list[Any]:
+    """The records `record` holds in memory through relations it writes (a has-many is view-only); reads nothing."""
+    state: InstanceState[Any] = sa_inspect(record)
+    held = (state.dict.get(relation.key) for relation in state.mapper.relationships if not relation.viewonly)
+    return [parent for parent in held if parent is not None]
+
+
 async def _undo_save(session: AsyncSession, obj: Model, was_attached: bool, pending: set[Any]) -> None:
     """Take back what a refused `save()` put into the session: `obj`, and each new record it holds (an unsaved parent)
-    that was not `pending` before. A loaded `obj` is read back as stored, every change of it. Nothing when the refusal came after the flush had begun to
+    that was not `pending` before, or that joined the session as it was assigned to an `obj` already in it. A loaded `obj` is read back as stored, every change of it. Nothing when the refusal came after the flush had begun to
     write (a change log row's): the transaction is rolled back, and the context fails as a whole."""
     if not session.is_active:
         return
-    for added in set(session.new) - pending:
+    for added in {*(set(session.new) - pending), *(_new_parents(session, obj) if was_attached else ())}:
         if added is not obj:
             session.expunge(added)
     state: InstanceState[Any] = sa_inspect(obj)

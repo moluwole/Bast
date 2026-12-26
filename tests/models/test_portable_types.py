@@ -21,6 +21,7 @@ from bast.models.migrate import compare_type, render_item
 from bast.organizations import Organization
 from bast.organizations import backfill
 from bast.auth import User
+from tests.support.refusals import assert_check_refusal, assert_unique_refusal
 from tests.conftest import ALL_FEATURES
 
 ALL = frozenset(ALL_FEATURES)
@@ -172,7 +173,7 @@ async def test_string_equality_and_uniqueness_are_case_and_accent_sensitive(data
             with pytest.raises(InvalidInput) as refused:
                 async with context(actor=system("t"), org=None) as ctx:
                     ctx.session.add(PortableCode(code="abc"))
-            assert refused.value.database is not None and refused.value.database.error == "IntegrityError"
+            assert_unique_refusal(refused.value, "code")
         finally:
             await _drop_code_table(database, PortableCode)
 
@@ -483,19 +484,18 @@ async def test_builtin_unique_keys_behave_identically(database: Database) -> Non
     async with context(actor=system("t"), org=None) as ctx:
         ctx.session.add(Organization(name="Acme", slug="acme"))
         ctx.session.add(User(email="dup@example.com", password_hash="x", name="A"))
-    for build in (
-        lambda: User(email="dup@example.com", password_hash="y", name="B"),
-        lambda: Organization(name="Other", slug="acme"),
+    for column, build in (
+        ("email", lambda: User(email="dup@example.com", password_hash="y", name="B")),
+        ("slug", lambda: Organization(name="Other", slug="acme")),
     ):
         with pytest.raises(InvalidInput) as duplicate:
             async with context(actor=system("t"), org=None) as ctx:
                 ctx.session.add(build())
-        assert duplicate.value.database is not None and duplicate.value.database.error == "IntegrityError"
-    with pytest.raises(InvalidInput, match="conflicts") as refused:  # MySQL and MariaDB raise a CHECK violation as an OperationalError
+        assert_unique_refusal(duplicate.value, column)
+    with pytest.raises(InvalidInput) as refused:
         async with context(actor=system("t"), org=None) as ctx:
             ctx.session.add(User(email="Dup@example.com", password_hash="z", name="C"))
-    assert refused.value.database is not None
-    assert refused.value.database.error in ("IntegrityError", "OperationalError"), refused.value.database
+    assert_check_refusal(refused.value, "ck_users_email_lower")
     async with context(actor=system("t"), org=None) as ctx:
         ctx.session.add(Organization(name="Upper", slug="ACME"))
     async with context(actor=system("t"), org=None):

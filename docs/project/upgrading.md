@@ -136,6 +136,22 @@ In an action, a value PostgreSQL or SQL Server refused could be a `500`. It is a
 
 To find what is affected, run your test suite: the check gives the same answer on SQLite as on your production database.
 
+### A `float` field refuses infinity and NaN
+
+**Likelihood of impact: low.** It affects PostgreSQL apps that store infinity or NaN in a `float` field, and SQLite apps that
+store infinity. MySQL, MariaDB and SQL Server never took them.
+
+Setting one on a record and saving it is now `InvalidInput`, with the code `finite_number`. A field whose default is one stops
+the app at start with a `ConfigurationError`. Use `None` for "no limit" or "not measured":
+
+```python
+limit: float = float("inf")  # before
+limit: float | None = None  # after
+```
+
+Rows that hold infinity or NaN still load, and still save while you do not change that field. If a required field becomes
+optional, as here, run `panther migration:create` and `panther migrate`, then replace the stored values with SQL.
+
 ### The audit log and the change log store less personal data by default
 
 **Likelihood of impact: high** for every app with the `audit` feature. From the next deploy, new entries in both logs

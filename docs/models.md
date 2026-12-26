@@ -315,6 +315,7 @@ Nothing is converted or rounded:
 - **Only what changed is checked** on a record you loaded. A row that already holds a wrong value, from raw SQL or from
   before this check, still saves its other fields.
 - **A refused `save()` writes nothing, and the context stays usable.** Catch the error, correct the value and save again.
+  The one exception is a refused [change log entry](how-to/change-log.md#when-an-entry-is-refused).
 - **Round a calculated amount yourself**, since only you know how it should round:
 
     <!-- skip: next "a fragment: `order` comes from the surrounding action" -->

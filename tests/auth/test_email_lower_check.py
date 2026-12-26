@@ -10,25 +10,18 @@ from bast._context import context, system
 from bast.auth import User
 from bast.database import Database
 from bast.errors import InvalidInput
+from tests.support.refusals import assert_check_refusal
 
 
 def _user(email: str) -> User:
     return User(email=email, password_hash="x", name="Ada")
 
 
-def _refused_by_a_constraint(error: InvalidInput) -> None:
-    """The database refused the row: an `IntegrityError`, or on MySQL and MariaDB, whose drivers raise a CHECK
-    violation (3819, 4025) as an `OperationalError`, that."""
-    found = error.database
-    assert found is not None and "conflicts" in error.message
-    assert (found.error, found.code) in (("OperationalError", "3819"), ("OperationalError", "4025")) or found.error == "IntegrityError"
-
-
 async def test_a_mixed_case_email_is_refused_on_insert(database: Database) -> None:
     with pytest.raises(InvalidInput) as refused:
         async with context(actor=system("t"), org=None) as ctx:
             ctx.session.add(_user("Ada@Example.test"))
-    _refused_by_a_constraint(refused.value)
+    assert_check_refusal(refused.value, "ck_users_email_lower")
 
 
 async def test_a_mixed_case_email_is_refused_on_update(database: Database) -> None:
@@ -39,7 +32,7 @@ async def test_a_mixed_case_email_is_refused_on_update(database: Database) -> No
             user = await User.where(email="ada@example.test").first()
             assert user is not None
             user.email = "ADA@example.test"
-    _refused_by_a_constraint(refused.value)
+    assert_check_refusal(refused.value, "ck_users_email_lower")
     async with context(actor=system("t"), org=None):
         assert [u.email for u in await User.query().get()] == ["ada@example.test"]
 

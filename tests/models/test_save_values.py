@@ -370,6 +370,24 @@ async def test_a_change_log_row_refused_for_a_loaded_record_says_so(models: dict
         assert (await logged.find_or_fail(record_id)).name == "old"
 
 
+async def test_nothing_is_written_when_the_app_catches_a_refused_change_log_row(models: dict[str, Any], database: Database) -> None:
+    """The record is already in the transaction when its change log row is refused, so the context fails as a whole."""
+    from bast.change_log import _rows  # pyright: ignore[reportPrivateUsage]
+
+    set_writer(ChangeEntry, lambda ctx, changes: [{**row, "actor_id": 42} for row in _rows(ctx, changes)])
+    try:
+        async with context(actor=Actor(type="user", id="42"), org=None):
+            with pytest.raises(InvalidInput):
+                await models["logged"](name="x").save()
+            with pytest.raises(sa.exc.PendingRollbackError):
+                await models["item"](title="later", code="later").save()
+    except sa.exc.PendingRollbackError:
+        pass
+    finally:
+        set_writer(ChangeEntry, _rows)
+    assert (await count(models["logged"]), await count(models["item"]), await count(ChangeEntry)) == (0, 0, 0)
+
+
 async def test_a_refused_flush_leaves_no_change_log_notes_for_the_next(models: dict[str, Any], database: Database) -> None:
     logged = models["logged"]
     async with context(actor=Actor(type="user", id="42"), org=None):

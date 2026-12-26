@@ -11,6 +11,7 @@ import enum
 import types
 import uuid
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -508,6 +509,9 @@ def test_constant_defaults() -> None:
         "rate": (False, None),
         "token": (False, None),
     }
+    ratio = Organization.__bast__.extension_fields["ratio"]
+    # `inf` is no Python literal. No declared field has it (`ConfigurationError`): the guard, tested on its own.
+    assert constant_default(replace(ratio, default=float("inf"))) == (False, None)
 
 
 class PinFields(Model, abstract=True):

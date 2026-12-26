@@ -24,6 +24,7 @@ from bast.errors import InvalidInput
 from bast.models import registry
 from bast.models.migrate import compare_type, render_item
 from bast.organizations import Organization
+from tests.support.refusals import assert_unique_refusal
 from tests.conftest import ALL_FEATURES
 
 pytestmark = pytest.mark.filterwarnings("ignore:This declarative base already contains a class")
@@ -78,11 +79,11 @@ async def test_two_nulls_and_a_duplicate_value(database: Database, tables: Any) 
     with pytest.raises(InvalidInput) as duplicate:
         async with context(actor=SYSTEM, org=None) as ctx:
             ctx.session.add(gadget(name="d", serial="X"))
-    assert duplicate.value.database is not None and duplicate.value.database.error == "IntegrityError"
+    assert_unique_refusal(duplicate.value, "serial")
     with pytest.raises(InvalidInput) as duplicate:
         async with context(actor=SYSTEM, org=organization.id) as ctx:
             ctx.session.add(tenant_gadget(serial="X"))
-    assert duplicate.value.database is not None and duplicate.value.database.error == "IntegrityError"
+    assert_unique_refusal(duplicate.value, "serial")
 
 
 async def test_the_live_database_matches_the_models(database: Database, tables: Any) -> None:

@@ -206,7 +206,7 @@ def _mentions_records(tp: Any, seen: set[int]) -> bool:
 _PAGES: Final = frozenset({"Page", "OffsetPage"})
 """The page classes of `bast.models.query`: a result typed with one holds records."""
 FORM_JSON: Final = "body"
-"""Not `json`, its name before every form of a result class was written by its declared type: an entry stored then may hold
+"""Not `json`, its name before more forms of a result were written by their declared type: an entry stored then may hold
 a hidden key, and is never read."""
 FORM_VALUE: Final = "exact"
 """Not `value`, its name before results were checked: an entry stored then may be wrong, and is never read."""

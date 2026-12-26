@@ -285,7 +285,7 @@ A field of a result class is non-null unless its type says otherwise:
   a type alias of one, such as Pydantic's `JsonValue`, a `RootModel` of one, or an enum with a `None` value. It is `JSON`, not `JSON!`. A list item follows the same rule:
   `list[Any]` is `[JSON]!`. Arguments and input fields do not: there, only `X | None` is nullable.
   A `None` the type does not allow is refused on every door, as a result that does not match its type. In a generic
-  class or a `NamedTuple`, it is sent as `null`.
+  dataclass or `TypedDict`, or a `NamedTuple`, it is sent as `null`.
 - A `TypedDict` key marked `NotRequired`, or any key of a `total=False` class, is nullable. A key the action
   leaves out is `null`. This holds under `from __future__ import annotations` too: Bast reads `NotRequired` and
   `Required` from the resolved annotations.
@@ -385,7 +385,8 @@ class CardRow(TypedDict):
 ```
 
 REST, GraphQL, MCP, the WebSocket and page templates then leave `token` out. The class can be a Pydantic model, a
-dataclass or a `TypedDict`. It can be generic, in a list, in a page or behind a type alias.
+dataclass or a `TypedDict`, in a list, in a page or behind a type alias. If it is generic, make it a Pydantic model: a
+generic `TypedDict` hides the field [only beside plain types](../limitations.md#what-hides-the-key-of-a-generic-typeddict).
 
 `Field(exclude_if=...)` hides the field only when the function you give says so of its value.
 

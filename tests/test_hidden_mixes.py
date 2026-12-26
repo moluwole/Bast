@@ -46,13 +46,11 @@ SHOWN: dict[str, Any] = {
     "later_rows": [{"value": 1}],
     "outer_row": {"value": 1, "row": {"value": 1}},
     "row_in_bare_row": {"value": {"value": 1}},
-    "data_beside_row": [{"value": 1}, {"value": 1}],
-    "data_or_row": {"value": 1},
-    "flag_beside_row": [1, {"value": 1}],
     "marked_parent_beside_row": [{}, {"value": 1}],
+    "model_or_row": {"value": 1},
     "alias_argument": [1, {"value": 1}],
-    "box": {"row": {"value": 1}},
-    "page_data_or_row": {"items": [{"value": 1}, {"value": 1}], "next_cursor": None},
+    "rows": [{"value": 1}, {"value": 1}],
+    "described_row": {"value": 1, "note": "a"},
 }
 SENT = {"value": 1, "token": "LEAK"}
 LIMITS: dict[str, Any] = {
@@ -62,6 +60,18 @@ LIMITS: dict[str, Any] = {
     "limit_any_in_row": {**SENT, "meta": {}},
     "limit_any_or_row": SENT,
     "limit_record_or_row": SENT,
+    "limit_data_beside_row": [{"value": 1}, SENT],
+    "limit_data_or_row": SENT,
+    "limit_box": {"row": SENT},
+    "limit_page_data_or_row": {"items": [{"value": 1}, SENT], "next_cursor": None},
+    "limit_enum_in_row": {"value": "red", "token": "LEAK"},
+    "limit_literal_in_row": {"value": "a", "token": "LEAK"},
+    "limit_sequence": [SENT],
+    "limit_iterable": [SENT],
+    "limit_collection": [SENT],
+    "limit_default_dict": {"a": SENT},
+    "limit_masked_row": {**SENT, "name": "seen"},
+    "limit_plain_class": SENT,
 }
 
 
@@ -87,5 +97,11 @@ async def test_a_mix_hides_what_it_hid_before(client: TestClient, mix: str, via:
 @EVERY_DOOR
 @pytest.mark.parametrize("mix", LIMITS)
 async def test_a_documented_limit_sends_no_more_than_it_did(client: TestClient, mix: str, via: Via) -> None:
-    """The row's key is sent, as before. Were the row written by its type, the other part's hidden key would be."""
+    """The row's key is sent, as before: another part of the type is not known to be safe."""
     assert (await client.call(mix, {}, via=via)).ok() == LIMITS[mix]
+
+
+async def test_an_enum_beside_a_row_is_answered_as_before(client: TestClient) -> None:
+    assert (await client.call("flag_beside_row", {}, via="graphql")).ok() == [1, SENT]
+    for via in ("rest", "tool", "websocket"):
+        assert (await client.call("flag_beside_row", {}, via=via)).error == "internal_error"

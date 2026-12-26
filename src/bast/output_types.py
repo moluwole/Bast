@@ -7,20 +7,19 @@ GraphQL door gives it a named object type.
 This module imports no engine: it is the kernel's view of object outputs.
 """
 
-import inspect
 import keyword
 import logging
 import re
-import sys
 import types
 import typing
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields, is_dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum
 from functools import partial
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, cast
+from uuid import UUID
 
 from bast._lazy import is_model_class, offset_page_class, page_class
 from bast.errors import ConfigurationError
@@ -137,96 +136,91 @@ def _contains_object_output(tp: Any, aliases: set[int]) -> bool:
 
 
 def _hides_by_type_alone(tp: Any) -> bool:
-    """Whether only its declared type can hide a key of a result declared `tp`. The value of a `TypedDict` is a plain dict,
-    which does not know its hidden keys; a dataclass or a model hides its own, however it is written.
-
-    False when something beside the hidden key would then show more: a loose type (`Any`), which Pydantic writes by
-    guessing, or a class one of whose children hides a field that it shows. Such a result is written as it always was."""
-    parts = list(_parts(tp, {}))
-    return any(map(_hides_a_key, parts)) and not any(_is_loose(part) or _child_hides_more(part) for part in parts)
+    """Whether a `TypedDict` in `tp` hides a key and every other part of `tp` is known to be safe (`_is_safe`). Its value is
+    a plain dict, which does not know its hidden keys: only the declared type can hide them. The value of any other class
+    hides its own, and may hide more than its declared type says, so a result that holds one is written as it always was."""
+    reached: set[tuple[Any, bool]] = set()
+    return _is_safe(tp, (), reached) and any(_hides_a_key(named) for named, _ in reached if is_typeddict(named))
 
 
-def _parts(tp: Any, seen: dict[int, Any]) -> Iterator[Any]:
-    """Each class and loose type in the annotation `tp`: through unions, containers, pages, type aliases, `NewType`s and the
-    fields of a `NamedTuple` or a `TypedDict`. A dataclass and a model are not looked into: they write their own fields."""
-    if isinstance(tp, typing.TypeVar):  # (not `seen`: one class's `T` may be open where another's is filled)
-        yield tp
-        return
-    if id(tp) in seen:  # a recursive type
-        return
-    seen[id(tp)] = tp  # (kept, not its id alone: resolved hints would go, and their ids be used again)
-    origin, args = typing.get_origin(tp), typing.get_args(tp)
-    named: Any = tp if origin is None else origin
-    if origin is Literal:
-        return
-    body: list[Any] = []  # what the class or alias itself says: `args` stand for the type variables in it
-    if origin is Annotated:
-        args = (Any if any(map(_as_any, tp.__metadata__)) else args[0],)
-    elif origin is typing.Union or origin is types.UnionType:
-        if any(map(is_model_class, args)):  # Pydantic does not know a record: it guesses which of them a value is
-            yield Any
-    elif is_type_alias(named):  # `typing_extensions`' own class of alias too
-        try:
-            body.append(named.__value__)
-        except Exception:  # noqa: BLE001  (evaluated only now, it names something that does not exist)
-            yield Any
-    elif isinstance(tp, typing.NewType):
-        body.append(tp.__supertype__)
-    elif is_named_tuple(named):
-        body += named_tuple_hints(named).values()
-    elif is_object_output(named):
-        yield tp
-        if is_typeddict(named):
-            body += [item.annotation for item in object_fields(named) or []]
-    elif not args:
-        yield tp
-    for part in args:
-        yield from _parts(part, seen)
-    for part in body:
-        yield from (held for held in _parts(part, seen) if not (args and isinstance(held, typing.TypeVar)))
+_SAFE: Final = (str, int, float, bool, bytes, type(None), date, datetime, time, timedelta, Decimal, UUID)
+"""Plain values. Pydantic refuses any other value where one of these is declared. Where a `Literal` or a `Sequence` is, it
+writes what it is given by guessing, so they are not here."""
+_SAFE_CONTAINERS: Final = (list, tuple, dict, Mapping, typing.Union, types.UnionType)
 
 
-def _as_any(metadata: Any) -> bool:
-    from pydantic import SerializeAsAny
-
-    return isinstance(metadata, cast(type, SerializeAsAny))
-
-
-def _is_loose(part: Any) -> bool:
-    """Whether Pydantic writes a value of `part` by guessing what it is: `Any`, `object`, a bare container or page, a name
-    in quotes or a type variable left open."""
-    if part is Any or part is object or isinstance(part, str | typing.ForwardRef | typing.TypeVar):
+def _is_safe(tp: Any, filled: tuple[Any, ...], reached: set[tuple[Any, bool]]) -> bool:
+    """Whether a value declared `tp` shows no more when written by that type than as it is: every part is exactly one of the
+    types named here, never a subclass, nor a type that is not known. `filled` are the type variables that stand for an
+    argument (looked into where it is given); `reached` collects the classes and aliases, each with whether it had any."""
+    if tp is None or any(tp is known for known in (*_SAFE, *filled)):
         return True
-    if not isinstance(part, type) or is_object_output(part) or issubclass(part, str | bytes | bytearray | Enum):
+    origin, args = typing.get_origin(tp), typing.get_args(tp)
+    if origin is Annotated:
+        return all(map(_is_note, tp.__metadata__)) and _is_safe(args[0], filled, reached)
+    if not all(_is_safe(arg, filled, reached) for arg in args if arg is not Ellipsis):
         return False
-    return issubclass(part, Collection) or _is_page(part)
-
-
-def _hides_a_key(part: Any) -> bool:
-    """Whether `part` is a `TypedDict` with a key that is hidden or has a serializer of its own, or whose keys cannot be read."""
-    cls = typing.get_origin(part) or part
-    if not is_typeddict(cls):
+    if args and (origin in _SAFE_CONTAINERS or _is_page(tp)):
+        return True
+    named: Any = tp if origin is None else origin
+    parts = _declared_parts(named)
+    if parts is None:
         return False
-    fields = object_fields(cls)
-    return fields is None or any(map(_masked, fields)) or any(map(_own_serializer, typing.get_args(part)))
+    if (named, bool(args)) in reached:  # looked into already, or a recursive type
+        return True
+    reached.add((named, bool(args)))
+    variables = getattr(named, "__parameters__", ())
+    return all(_is_safe(part, variables if args else (), reached) for part in parts)
 
 
-def _child_hides_more(part: Any) -> bool:
-    """Whether a child of the dataclass or model `part` hides or rewrites a field that `part` shows."""
-    cls = typing.get_origin(part) or part
-    if not is_object_output(cls) or is_typeddict(cls):
-        return False
-    shown = {item.name for item in object_fields(cls) or [] if not _masked(item)}
-    children = cls.__subclasses__()
-    for child in children:
-        children += child.__subclasses__()  # (read by this same loop)
-        if serializes_itself(child) or any(item.name in shown and _masked(item) for item in object_fields(child) or []):
-            return True
-    return False
+def _is_note(metadata: Any) -> bool:
+    """Whether an `Annotated` item cannot change how Pydantic writes the value, but by hiding it: a `Field`, a limit, text."""
+    from pydantic.fields import FieldInfo
+
+    if type(metadata) is FieldInfo:
+        return metadata.discriminator is None
+    return type(metadata) is str or type(metadata).__module__ == "annotated_types"
 
 
-def _masked(item: "ObjectField") -> bool:
-    return item.excluded or item.exclude_if is not None or _own_serializer(item.annotation)
+def _declared_parts(named: Any) -> list[Any] | None:
+    """The types that a type alias, a `NewType`, a `TypedDict` or a `NamedTuple` is made of. None for anything else, for a
+    class that says itself how it is written, and for one with an annotation that is missing or cannot be read."""
+    if hasattr(named, "__get_pydantic_core_schema__"):
+        return None
+    if isinstance(named, typing.NewType):
+        return [named.__supertype__]
+    try:
+        if is_type_alias(named):
+            return [named.__value__]
+        if is_typeddict(named) and not _is_customized(named):
+            return [strip_qualifiers(hint) for hint in typing.get_type_hints(named, include_extras=True).values()]
+        if _is_named_tuple(named):
+            hints = typing.get_type_hints(named, include_extras=True)
+            return [hints[name] for name in named._fields]
+    except Exception:  # noqa: BLE001  (a KeyError, a NameError, or whatever evaluating an annotation raises)
+        pass
+    return None
+
+
+def _is_named_tuple(tp: Any) -> bool:
+    return isinstance(tp, type) and issubclass(tp, tuple) and hasattr(cast(object, tp), "_fields")
+
+
+def _is_customized(cls: Any) -> bool:
+    """Whether the `TypedDict` `cls`, or one it extends, holds anything but its keys (a setting or a serializer for
+    Pydantic, a method), or takes keys that it does not declare."""
+    from typing_extensions import NoExtraItems  # lazy: comes with Pydantic, which the kernel imports on use
+
+    if getattr(cls, "__closed__", None) or getattr(cls, "__extra_items__", NoExtraItems) is not NoExtraItems:
+        return True
+    if any(name.startswith("__pydantic") or not name.startswith("__") for name in cast(dict[str, Any], vars(cls))):
+        return True
+    parents = [typing.get_origin(base) or base for base in types.get_original_bases(cls)]
+    return any(_is_customized(parent) for parent in parents if is_typeddict(parent))
+
+
+def _hides_a_key(cls: Any) -> bool:
+    return any(item.excluded or item.exclude_if is not None for item in object_fields(cls) or [])
 
 
 def is_type_alias(tp: Any) -> bool:
@@ -235,40 +229,6 @@ def is_type_alias(tp: Any) -> bool:
     from typing_extensions import TypeAliasType  # lazy: comes with Pydantic, which the kernel imports on use
 
     return isinstance(tp, typing.TypeAliasType | TypeAliasType)
-
-
-def is_named_tuple(tp: Any) -> bool:
-    return isinstance(tp, type) and hasattr(tp, "_fields") and issubclass(tp, tuple)
-
-
-def named_tuple_hints(tp: Any) -> dict[str, Any]:
-    """The annotations of a named tuple's fields, each resolved by itself: one that cannot be (a name imported only for
-    type checking) is left as written, without hiding what the others say. Any other annotation in a child is no field."""
-    try:
-        found = typing.get_type_hints(tp, include_extras=True)
-    except Exception:  # noqa: BLE001  (a NameError, or whatever evaluating an annotation raises)
-        found = dict[str, Any]()
-        for owner in reversed(cast(type, tp).__mro__):
-            for name, hint in _written_annotations(owner).items():
-                alone = type(owner.__name__, (), {"__annotations__": {name: hint}, "__module__": owner.__module__})
-                try:
-                    found |= typing.get_type_hints(alone, include_extras=True)
-                except Exception:  # noqa: BLE001
-                    found[name] = hint
-    return {name: hint for name, hint in found.items() if name in tp._fields}
-
-
-def _written_annotations(cls: type) -> dict[str, Any]:
-    """The annotations in the class's own body, not resolved: a name that names nothing stays a name."""
-    if sys.version_info >= (3, 14):
-        import annotationlib
-
-        return dict(annotationlib.get_annotations(cls, format=annotationlib.Format.FORWARDREF))
-    return dict(inspect.get_annotations(cls))
-
-
-def _own_serializer(tp: Any) -> bool:
-    return typing.get_origin(tp) is Annotated and any(reshapes(item) for item in tp.__metadata__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1344,19 +1304,10 @@ def _holds(tp: Any, seen: set[int]) -> bool:  # noqa: C901  (one branch per kind
     if tp in _CONTAINERS or tp is typing.Union:
         return True  # unparameterized: holds anything
     origin = typing.get_origin(tp)
-    named = tp if origin is None else origin
-    if is_type_alias(named) or (origin is not None and is_object_output(origin)):
-        return True  # as a plain type alias, and a generic result class subscripted: assumed to hold one
+    if isinstance(origin, typing.TypeAliasType):
+        return True  # a generic type alias, subscripted: as a plain one, assumed to hold one
     if origin is Literal:
         return False
-    if isinstance(tp, typing.NewType):
-        return _holds(tp.__supertype__, seen)
-    if is_named_tuple(named):
-        if id(named) in seen:
-            return False
-        seen.add(id(named))
-        hints = named_tuple_hints(named).values()
-        return any(_holds(hint, seen) for hint in [*hints, *typing.get_args(tp)])
     if isinstance(tp, type) and is_object_output(tp):
         if id(tp) in seen:
             return False

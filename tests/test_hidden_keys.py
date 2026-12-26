@@ -2,10 +2,12 @@
 class (17tnw2bwghf). The app is tests/apps/hidden_keys.py: every hidden value there is `LEAK`."""
 
 import collections
+import enum
 import json
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
+import typing
+from collections.abc import AsyncIterator, Callable, Collection, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import (
@@ -22,12 +24,26 @@ from typing import (
     NoReturn,
     TypedDict,
     TypeVar,
+    TypeVarTuple,
     cast,
 )
+from uuid import UUID
 
 import pytest
 import typing_extensions
-from pydantic import BaseModel, Field, JsonValue, PlainSerializer, PydanticUndefinedAnnotation, RootModel, SerializeAsAny
+from annotated_types import Ge
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    Json,
+    JsonValue,
+    PlainSerializer,
+    RootModel,
+    SecretStr,
+    SerializeAsAny,
+    field_serializer,
+)
 
 from bast import OffsetPage, Page, Settings
 from bast._context import context, system
@@ -35,7 +51,7 @@ from bast.actions import registry
 from bast.hooks import get_hooks
 from bast.output_types import contains_object_output
 from bast.pipeline import run_action
-from bast.serialization import JsonRenderer, ResultMismatch, TemplateRenderer, dumps, renderer_for, template_renderer_of
+from bast.serialization import JsonRenderer, ResultMismatch, dumps, renderer_for, template_renderer_of
 from bast.testing import ALL_DOORS, TestClient, Via
 from tests.support.mcp import mcp_client
 from tests.support.shop_models import Customer
@@ -49,8 +65,8 @@ EVERY_DOOR = pytest.mark.parametrize("via", ALL_DOORS)
 SYSTEM = system("test")
 FORMS = (
     "plain", "generic", "generic_open", "generic_new", "generic_later", "generic_child", "generic_in_generic", "listed",
-    "keyed", "paired", "sequence", "mapping", "optional", "union", "annotated", "alias", "alias_plain", "alias_generic",
-    "alias_list", "alias_inside", "alias_later", "new_type", "data", "boxed", "shape", "named_tuple",
+    "keyed", "paired", "every_item", "mapping", "optional", "union", "annotated", "alias", "alias_plain", "alias_generic",
+    "alias_list", "alias_inside", "alias_later", "new_type", "data", "shape", "named_tuple",
     "named_tuple_generic", "paged", "paged_optional", "paged_lists", "numbered", "listed_pages",
 )
 EVERY_FORM = pytest.mark.parametrize("form", FORMS)
@@ -133,56 +149,15 @@ async def test_nor_a_page_template(client: TestClient, form: str) -> None:
 
 @EVERY_DOOR
 @pytest.mark.parametrize("name", ["guarded_keys", "guarded_data", "guarded_pair"])
-async def test_exclude_if_a_serializer_and_a_secret_apply(client: TestClient, name: str, via: Via) -> None:
-    shown = {"value": 1, "masked": "***", "secret": "**********"}
+async def test_exclude_if_applies(client: TestClient, name: str, via: Via) -> None:
     answer = (await client.call(name, {}, via=via)).ok()
-    assert answer == ([shown] if name == "guarded_pair" else shown)
+    assert answer == ([{"value": 1}] if name == "guarded_pair" else {"value": 1})
 
 
 async def test_a_template_shows_a_record_in_a_generic_row_by_its_visible_fields(client: TestClient) -> None:
     item = (await _template("keep_cloaked_vault"))["item"]
     assert item["title"] == "seen"
     assert "LEAK" not in repr(item) and "code" not in item
-
-
-def _holding_a_record() -> dict[str, Any]:
-    """Forms of a class whose own field, not its argument, is a record."""
-
-    class WithRecord(TypedDict, Generic[T]):
-        value: T
-        token: Hidden
-        customer: Customer
-
-    class PairWithRecord(NamedTuple):
-        row: WithRecord[int]
-
-    class RecordPair(NamedTuple):
-        row: Plain
-        customer: Customer
-
-    later = typing_extensions.TypeAliasType("later", WithRecord[int])
-    renamed: Any = NewType("renamed", WithRecord[int])  # pyright: ignore
-    now = datetime(2026, 1, 1, tzinfo=UTC)
-    made: Any = {"id": 1, "name": "Ada", "email": "a@example.com", "organization_id": 1, "created_at": now, "updated_at": now}
-    row = {"value": 1, "token": "x", "customer": Customer(**made)}
-    return {
-        "generic": (WithRecord[int], row),
-        "listed": (list[WithRecord[int]], [row]),
-        "alias_later": (later, row),
-        "new_type": (renamed, row),
-        "named_tuple": (PairWithRecord, PairWithRecord(cast(Any, row))),
-        "record_pair": (RecordPair, RecordPair({"value": 1, "token": "x"}, row["customer"])),
-        "paged": (Page[WithRecord[int]], Page([row], None)),
-    }
-
-
-@pytest.mark.parametrize("form", ["generic", "listed", "alias_later", "new_type", "named_tuple", "record_pair", "paged"])
-def test_a_template_takes_a_record_in_any_form(form: str) -> None:
-    tp, value = _holding_a_record()[form]
-    render = renderer_for(tp)
-    assert isinstance(render, JsonRenderer)
-    shown = repr(TemplateRenderer(render)(value))
-    assert "'name': 'Ada'" in shown and "<" not in shown  # its fields, never the live record
 
 
 @EVERY_DOOR
@@ -195,7 +170,7 @@ async def test_and_so_does_every_door(client: TestClient, via: Via) -> None:
 
 
 async def test_the_graphql_schema_and_the_mcp_tools_do_not_change(client: TestClient) -> None:
-    """The two files were written by `main` at 77e29326, before these results were typed."""
+    """The two files were written by `main` at a92e34ec, before these results were typed."""
     schema = client.app.graphql_schema
     assert schema is not None
     assert schema.as_str().strip() == (APPS / "hidden_keys_schema.graphql").read_text().strip()
@@ -229,6 +204,7 @@ async def test_a_mutation_answering_a_wrong_value_saves_nothing(client: TestClie
 # --- which types are written by their declared type -------------------------------------------------
 
 T = TypeVar("T")
+Many = TypeVarTuple("Many")
 Hidden = Annotated[str, Field(exclude=True)]
 
 
@@ -306,32 +282,155 @@ Renamed = NewType("Renamed", Plain)
 RenamedList = NewType("RenamedList", list[Plain])
 Number = NewType("Number", int)
 
+class CloakedHeld(NamedTuple):
+    row: Plain
+
+
+class CloakedHeldChild(CloakedHeld):
+    registry: ClassVar[dict[str, "NeverDefinedAnywhere"]]  # noqa: F821  # pyright: ignore
+
+
+class UnreadableRow(TypedDict, Generic[T]):
+    value: T
+    other: "NeverDefinedAnywhere"  # noqa: F821  # pyright: ignore
+
+
+class LaterRow(typing_extensions.TypedDict, Generic[T]):
+    value: T
+    token: Hidden
+
+
+class ExtendsPlain(Plain):
+    more: int
+
+
+class ExtendsRow(Row[int]):
+    more: int
+
+
+class SerializedRow(TypedDict, Generic[T]):
+    value: T
+    token: Hidden
+
+    @field_serializer("value")  # pyright: ignore
+    def _write(self, value: Any) -> Any:
+        return value
+
+
+class ExtendsSerialized(SerializedRow[T], Generic[T]):
+    more: int
+
+
+class ConfiguredRow(TypedDict, Generic[T]):
+    __pydantic_config__ = ConfigDict(ser_json_bytes="base64")  # pyright: ignore
+    value: T
+    token: Hidden
+
+
+class ExtraRow(typing_extensions.TypedDict, Generic[T], extra_items=Any):
+    value: T
+    token: Hidden
+
+
+class ClosedRow(typing_extensions.TypedDict, Generic[T], closed=True):
+    value: T
+    token: Hidden
+
+
+OpenPair = collections.namedtuple("OpenPair", ["x"])  # noqa: PYI024  # pyright: ignore
+
+
+class OwnSchemaPair(Pair):
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: Any, handler: Any) -> Any:
+        return handler(source)
+
+
+class VariadicRow(TypedDict, Generic[*Many]):
+    values: tuple[*Many]
+    token: Hidden
+
+
+class TaggedA(TypedDict):
+    kind: str
+
+
+class TaggedB(TypedDict):
+    kind: str
+
+
+class QualifiedRow(typing_extensions.TypedDict, Generic[T], total=False):
+    value: typing_extensions.Required[T]
+    label: typing_extensions.ReadOnly[str]
+    token: typing_extensions.NotRequired[Hidden]
+    code: Annotated[typing_extensions.NotRequired[str], Field(exclude=True)]
+
+
+class TaggedRow(TypedDict, Generic[T]):
+    value: T
+    tagged: Annotated[TaggedA | TaggedB, Field(discriminator="kind")]
+    token: Hidden
+
+
+class Color(enum.StrEnum):
+    RED = "red"
+
+
+class Count(int):
+    pass
+
+
+class Rows(list[int]):
+    pass
+
+
 TYPED: list[Any] = [
+    # as before
     Plain, Row, BareRow, Data, Shape[int], Shape[Row[int]], list[Plain], Plain | None, set[Shape[int]], list[BareRow | int],
-    Row[int], Row[Row[int]], BareRow[Row[int]], GuardedRow[int], MaskedRow[int], BareRow[Annotated[str, PlainSerializer(str.upper)]],
-    Data[Row[int]], Row[int] | None, Row[int] | str, Annotated[Row[int], "note"], Literal["a"] | Row[int], Row[int] | Data[int],
-    list[Row[int]], dict[str, Row[int]], tuple[Row[int], int], tuple[Row[int], ...],
-    Sequence[Row[int]], Iterable[Row[int]], Mapping[str, Row[int]], collections.deque[Row[int]],
-    collections.OrderedDict[str, Row[int]], collections.defaultdict[str, list[Plain]],
+    collections.defaultdict[str, list[Plain]], Sequence[Plain], Literal["a"] | Plain, tuple[Any, Plain],
+    # a `TypedDict` that hides a key, and nothing but known types
+    Row[int], Row[Row[int]], BareRow[Row[int]], GuardedRow[int], Row[int] | None, Row[int] | str, Annotated[Row[int], "note"],
+    Annotated[Row[int], Field(description="A row.")], Row[Annotated[int, Ge(1), Field(lt=9)]],
+    list[Row[int]], dict[str, Row[int]], tuple[Row[int], int], tuple[Row[int], ...], Mapping[str, Row[int]],
+    *(Row[plain] for plain in (str, float, bool, bytes, None, date, datetime, time, timedelta, Decimal, UUID)),
     Alias, AliasOf[int], ListOf[Plain], ListOf[Row[int]], LaterAlias, LaterOf[Plain], Tree, list[Tree],
-    Renamed, RenamedList, list[Renamed], Pair, list[Pair], Holding[Plain], Holding[Row[int]],
+    Renamed, RenamedList, list[Renamed], Pair, list[Pair], Holding[Plain], Holding[Row[int]], CloakedHeld,
     Page[Plain], Page[Row[int]], Page[Plain | None], Page[list[Plain]], Page[Pair], OffsetPage[Row[int]],
     OffsetPage[Plain | None], list[Page[Plain]], dict[str, Page[Row[int]]], Page[Plain] | OffsetPage[Plain],
-    list[dict[str, tuple[AliasOf[int], ...]]],
+    list[dict[str, tuple[AliasOf[int], ...]]], LaterRow[int], BareRow[LaterRow[int]], NewType("Extends", ExtendsPlain),
+    QualifiedRow[int], list[QualifiedRow[Row[int]]],
 ]  # fmt: skip
-"""What `main` wrote by its declared type before 17tnw2bwghf, and each form of a `TypedDict` that hides or masks a key."""
 UNTYPED: list[Any] = [
+    # nothing in it is hidden by its declared type alone
     Any, None, int, str, datetime, Decimal, dict, list, dict[str, Any], list[int], int | None, Literal["a", "b"],
     JsonValue, list[JsonValue], Numeric, Endless, Number, ListOf[int], LaterOf[int], tuple[int, str], Numbers, Holding,
     Holding[int], collections.namedtuple("Untyped", "a b"), Rooted, RootModel[Plain], list[Rooted],
     Customer, Customer | None, list[Customer], Page, OffsetPage, Page[int], Page[Customer], Page[dict[str, Any]],
     list[Page[Customer]], OffsetPage[Customer | None],
     BareRow[int], list[BareRow[int]], BareRow[BareRow[int]], Page[BareRow[int] | None], Data[int], list[Data[int]],
-    NewType("Kept", Data[int]), Page[Data[int] | None], Unknowable,
-    tuple[Any, Row[int]], tuple[object, Row[int]], dict | Row[int], list[Any] | Row[int], tuple[T, Row[int]], tuple[Row[int], T], tuple[NewType("LostOne", Lost), Row[int]],
-    Customer | Row[int], tuple[SerializeAsAny[Data[int]], Row[int]],
+    NewType("Kept", Data[int]), Page[Data[int] | None],
+    # a part of it is not known: a loose type, a class, a subclass of a known type, another container
+    tuple[Any, Row[int]], tuple[object, Row[int]], dict | Row[int], list[Any] | Row[int], tuple[T, Row[int]],
+    tuple[Row[int], T], tuple[typing.List, Row[int]], tuple[typing.Dict, Row[int]], tuple[tuple[()], Row[int]],  # noqa: UP006
+    Row["int"], list["Row[int]"], Page["Row[int]"], tuple[Page, Row[int]], tuple[Row[int], Holding[int], Holding],
+    Data[Row[int]], Row[int] | Data[int], Customer | Row[int], Row[Color], Row[Count], Row[SecretStr], Row[Rows],
+    Row[Literal["a"]], tuple[SerializeAsAny[Data[int]], Row[int]], Row[SerializeAsAny[int]], Row[Json[int]],
+    Sequence[Row[int]], Iterable[Row[int]], Collection[Row[int]], MutableMapping[str, Row[int]], set[Row[int]],
+    collections.deque[Row[int]], collections.OrderedDict[str, Row[int]], collections.defaultdict[str, Row[int]],
+    # a class that says itself how it is written, or cannot be read
+    MaskedRow[int], BareRow[Annotated[str, PlainSerializer(str.upper)]], SerializedRow[int], ExtendsSerialized[int],
+    ConfiguredRow[int], ExtraRow[int], ClosedRow[int], tuple[OpenPair, Row[int]], OwnSchemaPair, UnreadableRow[int], Unknowable,
+    CloakedHeldChild, NewType("Extended", ExtendsRow),
+    tuple[NewType("LostOne", Lost), Row[int]], tuple[ListOf, Row[int]], VariadicRow[int, str], Row[Annotated[int, 5]],
+    TaggedRow[int],
 ]  # fmt: skip
-"""What is written as it always was: nothing in it is hidden by its declared type alone, or something beside is loose."""
+"""What is written as it always was."""
+
+
+def test_a_key_with_a_qualifier_is_hidden() -> None:
+    render = renderer_for(list[QualifiedRow[int]])
+    rows = [{"value": 1, "label": "a", "token": "LEAK", "code": "LEAK"}, {"value": 2}]
+    assert render(rows) == b'[{"value":1,"label":"a"},{"value":2}]'
 
 
 @pytest.mark.parametrize(("tp", "typed"), [(tp, True) for tp in TYPED] + [(tp, False) for tp in UNTYPED], ids=str)
@@ -380,24 +479,57 @@ def test_an_annotation_in_a_child_of_a_named_tuple_is_no_field() -> None:
     assert renderer_for(CloakedNumbersChild)(CloakedNumbersChild(1)) == b"[1]"
 
 
-class CloakedHeld(NamedTuple):
-    row: Plain
+# --- a value of another type than the declared one --------------------------------------------------
 
 
-class CloakedHeldChild(CloakedHeld):
-    registry: ClassVar[dict[str, "NeverDefinedAnywhere"]]  # noqa: F821  # pyright: ignore
+@dataclass(frozen=True)
+class Secretive:
+    shown: int
+    token: Hidden
 
 
-def test_a_field_a_named_tuple_inherits_is_looked_into() -> None:
-    assert contains_object_output(CloakedHeldChild)
+class SecretiveModel(BaseModel):
+    token: Hidden
 
 
-class UnreadableRow(TypedDict, Generic[T]):
-    value: T
-    other: "NeverDefinedAnywhere"  # noqa: F821  # pyright: ignore
+class SecretiveEnum(enum.Enum):
+    ONE = Secretive(1, "LEAK")
 
 
-def test_a_row_whose_keys_cannot_be_read_is_refused() -> None:
-    """It may hide one: Bast does not guess that it does not."""
-    with pytest.raises(PydanticUndefinedAnnotation):
-        renderer_for(UnreadableRow[int])
+type Nested[X] = dict[str, Nested[X]] | Row[X]
+
+PLAIN: list[Any] = [str, int, float, bool, bytes, None, date, datetime, time, timedelta, Decimal, UUID]
+ONE_SAFE: list[Any] = [
+    *PLAIN, *(tp | Row[int] for tp in PLAIN if tp is not None), *(list[tp] for tp in PLAIN), *(tuple[tp, ...] for tp in PLAIN),
+    *(tuple[tp, int] for tp in PLAIN), *(dict[str, tp] for tp in PLAIN), *(dict[tp, int] for tp in PLAIN),
+    *(Mapping[str, tp] for tp in PLAIN), *(Mapping[tp, int] for tp in PLAIN), Row[int], BareRow[int], Numbers, Pair, Holding[int], Holding[Row[int]],
+    Number, Renamed, Alias, ListOf[int], Nested[int], Page[int], Page[Row[int]], OffsetPage[int], Row[int] | BareRow[int], int | str | None,
+    Annotated[str, Field(max_length=3)],
+]  # fmt: skip
+"""Each plain type, alone and in each container, and each class that the rule knows."""
+_ONE = Secretive(1, "LEAK")
+WRONG: list[Any] = [
+    _ONE, SecretiveModel(token="LEAK"), SecretiveEnum.ONE, [_ONE], (_ONE,), (_ONE, _ONE), (1, _ONE), [[_ONE]], {_ONE: 1}, {_ONE},
+    {"a": _ONE}, {"value": _ONE, "token": "k"}, {"value": 1, "token": "k", "other": _ONE}, {"value": {"value": _ONE}},
+    Numbers(cast(Any, _ONE), 1), Holding(_ONE), Holding({"value": _ONE}), Pair(cast(Any, _ONE), 1), Page([_ONE], None),
+    Page([{"value": _ONE}], None), Page([], cast(Any, _ONE)), OffsetPage([_ONE], 1, 1, 1, False),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("tp", ONE_SAFE, ids=str)
+def test_a_value_of_another_type_shows_nothing_its_class_hides(tp: Any) -> None:
+    """Each type that the rule calls safe is one where Pydantic refuses a wrong value, and never guesses what it is."""
+    around: list[tuple[Any, Callable[[Any], Any]]] = [
+        (Row[tp], lambda value: {"value": value, "token": "k"}),
+        (tuple[tp, Row[int]], lambda value: (value, {"value": 1, "token": "k"})),
+        (Page[Holding[tp] | Row[int]], lambda value: Page([Holding(value)], None)),
+    ]
+    for returned, put in around:
+        assert contains_object_output(returned)
+        render = renderer_for(returned)
+        for value in WRONG:
+            try:
+                sent = render(put(value))
+            except Exception:  # noqa: BLE001, S112  (refused, by Bast or by Pydantic: nothing is sent)
+                continue
+            assert b"LEAK" not in sent, value

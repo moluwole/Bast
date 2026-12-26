@@ -3,12 +3,12 @@ return annotation may take (tests/test_hidden_keys.py, 17tnw2bwghf). Every hidde
 
 It declares its model itself, so it is built with the `fresh_process` fixture."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Annotated, Any, Generic, Literal, NamedTuple, NewType, TypedDict, TypeVar
 
 import typing_extensions
-from pydantic import BaseModel, Field, JsonValue, PlainSerializer, SecretStr
+from pydantic import BaseModel, Field, JsonValue
 
 from bast import Action, Context, Model, OffsetPage, Page, field
 from bast.cache import Cached
@@ -16,7 +16,6 @@ from bast.cache import Cached
 T = TypeVar("T")
 Hidden = Annotated[str, Field(exclude=True)]
 HiddenIf = Annotated[str, Field(exclude_if=lambda value: value == "LEAK")]
-Masked = Annotated[str, PlainSerializer(lambda value: "***")]
 
 
 class CloakedPlain(TypedDict):
@@ -54,11 +53,6 @@ class CloakedShape(BaseModel, Generic[T]):
     token: Hidden
 
 
-@dataclass
-class CloakedBox(Generic[T]):
-    row: T
-
-
 class CloakedPair(NamedTuple):
     row: CloakedPlain
     number: int
@@ -91,7 +85,7 @@ FORMS: dict[str, tuple[Any, Any]] = {
     "listed": (list[CloakedRow[int]], [KEYS]),
     "keyed": (dict[str, CloakedRow[int]], {"a": KEYS}),
     "paired": (tuple[CloakedRow[int], int], (KEYS, 1)),
-    "sequence": (Sequence[CloakedRow[int]], [KEYS]),
+    "every_item": (tuple[CloakedRow[int], ...], (KEYS,)),
     "mapping": (Mapping[str, CloakedRow[int]], {"a": KEYS}),
     "optional": (CloakedRow[int] | None, KEYS),
     "union": (CloakedRow[int] | str, KEYS),
@@ -104,7 +98,6 @@ FORMS: dict[str, tuple[Any, Any]] = {
     "alias_later": (CloakedLaterAlias, KEYS),
     "new_type": (CloakedRenamed, KEYS),
     "data": (CloakedData[int], CloakedData(1, "LEAK")),
-    "boxed": (CloakedBox[CloakedRow[int]], CloakedBox(KEYS)),
     "shape": (CloakedShape[int], CloakedShape[int](value=1, token="LEAK")),
     "named_tuple": (CloakedPair, CloakedPair(KEYS, 1)),
     "named_tuple_generic": (CloakedHolding[CloakedRow[int]], CloakedHolding(KEYS)),
@@ -137,23 +130,19 @@ NONES: dict[str, tuple[Any, Any]] = {
 class CloakedGuarded(TypedDict, Generic[T]):
     value: T
     maybe: HiddenIf
-    masked: Masked
-    secret: SecretStr
 
 
 @dataclass
 class CloakedGuardedData(Generic[T]):
     value: T
     maybe: HiddenIf
-    masked: Masked
-    secret: SecretStr
 
 
 class CloakedGuardedPair(NamedTuple):
     row: CloakedGuarded[int]
 
 
-GUARDS: Any = {"value": 1, "maybe": "LEAK", "masked": "LEAK", "secret": SecretStr("LEAK")}
+GUARDS: Any = {"value": 1, "maybe": "LEAK"}
 GUARDED: dict[str, tuple[Any, Any]] = {
     "guarded_keys": (CloakedGuarded[int], GUARDS),
     "guarded_data": (CloakedGuardedData[int], CloakedGuardedData(**GUARDS)),

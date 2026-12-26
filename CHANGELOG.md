@@ -773,12 +773,12 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Security
 
-- **A `TypedDict`'s key marked `exclude=True` is hidden in more forms of return type** (17tnw2bwghf). It was sent on every
-  door, and cached, when the class was generic (`Row[int]`), or sat behind a `NewType`, in a `NamedTuple`, or in a page of
-  `Row | None` or inside another type. Such a result is now written by its declared type, so `exclude_if` and serializers
-  apply too, undeclared keys are dropped, and a value of the wrong type is `internal_error` with nothing saved. The GraphQL
-  schema and the MCP tools do not change. Answers cached before are not read, so each cached action runs once more after
-  the deploy. Some forms still send a hidden key: see
+- **A `TypedDict`'s key marked `exclude=True` or `exclude_if` is hidden in more forms of return type** (17tnw2bwghf). It
+  was sent on every door, and cached, when the class was generic (`Row[int]`), or sat behind a `NewType`, in a
+  `NamedTuple`, or in a page of `Row | None` or inside another type. Such a result is now written by its declared type when
+  everything else in it is a plain value or one of these forms: undeclared keys are dropped, and a value of the wrong type
+  is `internal_error` with nothing saved. The GraphQL schema and the MCP tools do not change. Answers cached before are not
+  read, so each cached action runs once more after the deploy. Other forms still send a hidden key: see
   [the limitations](https://github.com/moluwole/Bast/blob/main/docs/limitations.md#hidden-fields) and the
   [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **Breaking: a record parameter of a global model whose rows belong to an organization is held to the caller's**

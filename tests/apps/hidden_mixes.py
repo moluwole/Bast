@@ -3,12 +3,15 @@ type, a record (tests/test_hidden_mixes.py, 17tnw2bwghf). Every hidden value is 
 
 It declares its model itself, so it is built with the `fresh_process` fixture."""
 
+import collections
 import enum
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Annotated, Any, Generic, NamedTuple, NewType, TypedDict, TypeVar
+from typing import Annotated, Any, Generic, Literal, NamedTuple, NewType, TypedDict, TypeVar
 
+import annotated_types
 import typing_extensions
-from pydantic import BaseModel, Field, JsonValue, SerializeAsAny, field_serializer
+from pydantic import BaseModel, Field, JsonValue, PlainSerializer, SerializeAsAny, field_serializer
 
 from bast import Action, Context, Model, Page
 
@@ -123,6 +126,26 @@ class MixedFlag(enum.Flag):
     ON = 1
 
 
+class MixedColor(enum.StrEnum):
+    RED = "red"
+
+
+class MixedPlainClass:
+    pass
+
+
+class MixedMaskedRow(TypedDict, Generic[T]):
+    value: T
+    name: Annotated[str, PlainSerializer(lambda value: "***")]
+    token: Hidden
+
+
+class MixedNotedRow(TypedDict, Generic[T]):
+    value: T
+    note: Annotated[str, Field(max_length=5), annotated_types.MinLen(1), "a note"]
+    token: Hidden
+
+
 class MixedBareRow(TypedDict, Generic[T]):
     value: T
 
@@ -207,18 +230,16 @@ MIXES: dict[str, tuple[Any, Any]] = {
     "as_any_or_row": (SerializeAsAny[MixedData[int]] | MixedRow[int], DATA),
     "record_or_data_or_row": (MixedNote | MixedData[int] | MixedRow[int], DATA),
     "alias_argument_any": (list[MixedOf[Any]], []),
-    # a `TypedDict` that hides a key, beside what cannot show more than before
+    # a `TypedDict` that hides a key, beside nothing that could show more than before
     "later_row": (MixedLaterRow[int], ROW),
     "later_rows": (list[MixedLaterRow[int]], [ROW]),
     "outer_row": (MixedOuterRow[int], {"value": 1, "row": ROW}),
     "row_in_bare_row": (MixedBareRow[MixedRow[int]], {"value": ROW}),
-    "data_beside_row": (tuple[MixedData[int], MixedRow[int]], (DATA, ROW)),
-    "data_or_row": (MixedData[int] | MixedRow[int], ROW),
-    "flag_beside_row": (tuple[MixedFlag, MixedRow[int]], (MixedFlag.ON, ROW)),
     "marked_parent_beside_row": (tuple[MixedMarked, MixedRow[int]], (MixedMarkedChild(LEAK), ROW)),
+    "model_or_row": (MixedClear | MixedRow[int], ROW),
     "alias_argument": (MixedOf[int], (1, ROW)),
-    "box": (MixedBox[MixedRow[int]], MixedBox(ROW)),
-    "page_data_or_row": (Page[MixedData[int] | MixedRow[int]], Page([DATA, ROW], None)),
+    "rows": (tuple[MixedRow[int], ...], (ROW, ROW)),
+    "described_row": (MixedNotedRow[int], {**ROW, "note": "a"}),
 }
 """Forms no door may send a `LEAK` in: a name, the return annotation and the value answered."""
 
@@ -229,8 +250,23 @@ LIMITS: dict[str, tuple[Any, Any]] = {
     "limit_any_in_row": (MixedMetaRow[int], {**ROW, "meta": CARD}),
     "limit_any_or_row": (Any | MixedRow[int], ROW),
     "limit_record_or_row": (MixedNote | MixedRow[int], ROW),
+    "limit_data_beside_row": (tuple[MixedData[int], MixedRow[int]], (DATA, ROW)),
+    "limit_data_or_row": (MixedData[int] | MixedRow[int], ROW),
+    "limit_box": (MixedBox[MixedRow[int]], MixedBox(ROW)),
+    "limit_page_data_or_row": (Page[MixedData[int] | MixedRow[int]], Page([DATA, ROW], None)),
+    "limit_enum_in_row": (MixedRow[MixedColor], {"value": MixedColor.RED, "token": LEAK}),
+    "limit_literal_in_row": (MixedRow[Literal["a"]], {"value": "a", "token": LEAK}),
+    "limit_sequence": (Sequence[MixedRow[int]], [ROW]),
+    "limit_iterable": (Iterable[MixedRow[int]], [ROW]),
+    "limit_collection": (Collection[MixedRow[int]], [ROW]),
+    "limit_default_dict": (collections.defaultdict[str, MixedRow[int]], {"a": ROW}),
+    "limit_masked_row": (MixedMaskedRow[int], {**ROW, "name": "seen"}),
+    "limit_plain_class": (MixedRow[MixedPlainClass], ROW),
 }
 """Forms where the `TypedDict`'s key is still sent, as before (docs/limitations.md, "Hidden fields")."""
+
+FLAG: tuple[Any, Any] = (tuple[MixedFlag, MixedRow[int]], (MixedFlag.ON, ROW))
+"""An enum whose value is no string is an error on every door but GraphQL, as before."""
 
 
 def _action(name: str, returns: Any, value: Any) -> None:
@@ -242,5 +278,5 @@ def _action(name: str, returns: Any, value: Any) -> None:
     type("Mixed" + name.title().replace("_", ""), (Action,), {**body, "name": name})
 
 
-for _name, (_tp, _value) in (MIXES | LIMITS).items():
+for _name, (_tp, _value) in (MIXES | LIMITS | {"flag_beside_row": FLAG}).items():
     _action(_name, _tp, _value)

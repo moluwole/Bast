@@ -91,7 +91,8 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 **Some results still send a field marked `exclude=True` or `exclude_if`.** Pydantic ignores or loses the mark in these
 forms, or Bast cannot apply it without showing something else, and Bast does not warn you. A start-up check is planned
 ([17tnw2bwgqz](https://app.clickup.com/t/17tnw2bwgqz)). In the table, `Hidden` is
-`Annotated[str, Field(exclude=True)]` and `CardRow` is a `TypedDict` with a hidden field.
+`Annotated[str, Field(exclude=True)]`, `CardRow` is a `TypedDict` with a hidden field, `Row` is a generic one, and `Box` is
+a generic dataclass.
 
 | Still sends the hidden value | Write instead |
 |---|---|
@@ -104,10 +105,11 @@ forms, or Bast cannot apply it without showing something else, and Bast does not
 | A dataclass's child that marks a field again but has no decorator of its own, or no annotation on the field | The parent's own decorator on the child, and `token: Annotated[str, Field(exclude=True)]` |
 | A generic class or alias used bare, as a return type or a field: `-> Box`, `box: Box`, `-> Page` | `Box[CardRow]`, `Page[CardRow]` |
 | A generic base action whose `handle` returns its own type variable (`-> T`) | `handle` again in the concrete action: `-> CardRow` |
-| A generic `TypedDict`, or a `TypedDict` in a `NamedTuple`, with a field typed `Any`, `object` or a bare `dict` | The field's types: `meta: dict[str, str \| int]`; or a Pydantic model or dataclass |
-| A hidden key beside `Any` in another form: `tuple[Any, Row[int]]`, `dict[str, Any] \| Row[int]` | No `Any` in the return type |
-| A hidden key beside a dataclass or model that has a child which hides or serializes more of its fields | The same mark on the parent's field |
-| A record in a union with a `TypedDict`: `Note \| CardRow`, `Row[int] \| Note` | A Pydantic model for the class |
+| A generic `TypedDict` with anything but [plain types](#what-hides-the-key-of-a-generic-typeddict) in it or beside it: `Row[Any]`, `Row[Color]`, `Box[Row[int]]`, `Sequence[Row[int]]` | A Pydantic model in place of the `TypedDict`; or a `TypedDict` that is not generic |
+| A `TypedDict` in a `NamedTuple`, behind a `NewType`, or in a page of `CardRow \| None` or of lists, with anything but plain types in it or beside it | A Pydantic model in place of the `TypedDict` |
+| A generic `TypedDict`, or one in a `NamedTuple`, with a key that a serializer masks | A Pydantic model |
+| A generic dataclass with a hidden field, inside another generic dataclass: `Box[Data[int]]` | A Pydantic model for the inner class |
+| A record or a `BigInt` in a union with a `TypedDict` or a standard dataclass: `Note \| CardRow`, `BigInt \| Card` | A Pydantic model for the class |
 | A child class that hides a field, returned where its parent is declared: `-> Card`, returning `HiddenCard` | The child as the return type |
 | A type variable as the type of a computed field, in a generic Pydantic dataclass | The class itself: `def first(self) -> CardRow` |
 | `SerializeAsAny[CardRow]` | `CardRow` |
@@ -121,6 +123,18 @@ forms, or Bast cannot apply it without showing something else, and Bast does not
   ([17tnw2bwgqy](https://app.clickup.com/t/17tnw2bwgqy)). Decorate both with `@pydantic.dataclasses.dataclass`.
 - **Your own serializer writes what it likes.** With a `model_serializer`, or a serializer on a field that holds the
   class, leave the value out yourself.
+
+### What hides the key of a generic `TypedDict`
+
+The value of a `TypedDict` is a plain dict, so only the declared type can hide its key. When a hidden key sits in one that is
+generic, or is behind a `NewType`, in a `NamedTuple` or in such a page, Bast writes the result by its type only if every part
+of it is one of these. Otherwise it could show what another class hides:
+
+- `str`, `int`, `float`, `bool`, `bytes`, `None`, `date`, `datetime`, `time`, `timedelta`, `Decimal` and `UUID`, but not a
+  subclass of one;
+- `list`, `tuple`, `dict`, `Mapping`, a union, a `Page` or an `OffsetPage`, each with its types given;
+- a `type` alias, a `NewType`, a `NamedTuple` or another `TypedDict` made of these, with no settings or methods for
+  Pydantic. `Annotated` may add a `Field(...)`, a limit from `annotated_types` or a text.
 
 ## Realtime
 

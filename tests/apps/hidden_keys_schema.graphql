@@ -55,8 +55,8 @@ type Query {
   """paired."""
   paired: JSON
 
-  """sequence."""
-  sequence: JSON
+  """every_item."""
+  everyItem: JSON
 
   """mapping."""
   mapping: JSON
@@ -93,9 +93,6 @@ type Query {
 
   """data."""
   data: JSON
-
-  """boxed."""
-  boxed: JSON
 
   """shape."""
   shape: JSON
@@ -196,8 +193,8 @@ type Query {
   """cached_paired."""
   cachedPaired: JSON
 
-  """cached_sequence."""
-  cachedSequence: JSON
+  """cached_every_item."""
+  cachedEveryItem: JSON
 
   """cached_mapping."""
   cachedMapping: JSON
@@ -234,9 +231,6 @@ type Query {
 
   """cached_data."""
   cachedData: JSON
-
-  """cached_boxed."""
-  cachedBoxed: JSON
 
   """cached_shape."""
   cachedShape: JSON

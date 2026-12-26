@@ -825,26 +825,24 @@ Testing helpers follow: `client.call(..., via="graphql")` selects a typed result
 
 ### A hidden key is hidden in more forms of result
 
-**Likelihood of impact: high if an action returns a `TypedDict` with a field marked `exclude=True` or `exclude_if`, or with a serializer, in one of the forms below; low for an app that caches action results; none otherwise.** Bast sent such a hidden key to clients, on every door. These results are now written by their declared type, which hides it:
+**Likelihood of impact: high if an action returns a `TypedDict` with a field marked `exclude=True` or `exclude_if` in one of the forms below; low for an app that caches action results; none otherwise.** Bast sent such a hidden key to clients, on every door. These results are now written by their declared type, which hides it:
 
 | Declared result, where `Row` is a `TypedDict` with a hidden key | Example |
 |---|---|
-| A generic `TypedDict`, alone, in a container, a union or another generic class | `Row[int]`, `list[Row[int]]`, `Box[Row[int]]` |
-| One behind a `NewType`, or an alias made by `typing_extensions` | `NewType("Card", Row)` |
+| A generic `TypedDict`, alone, in a `list`, `tuple`, `dict` or `Mapping`, or in a union | `Row[int]`, `list[Row[int]]`, `Row[int] \| None` |
+| A `type` alias of one, or an alias made by `typing_extensions` | `type Card = Row[int]` |
+| A `NewType` | `NewType("Card", Row)` |
 | A field of a `NamedTuple` | `class Pair(NamedTuple): row: Row` |
-| A page of `Row \| None` or of lists, and a page inside another type | `Page[Row \| None]`, `list[Page[Row]]` |
+| A page of a generic one, of `Row \| None` or of lists, and a page inside another type | `Page[Row[int]]`, `Page[Row \| None]`, `list[Page[Row]]` |
 
-- **Some forms still send a hidden key,** such as `Row[int]` when `Row` has a field typed `Any`. Check your result classes against [the list](../limitations.md#hidden-fields).
+- **This holds only when everything else in the result is a plain value** (text, a number, a date, a UUID) or one of these forms. With an `Any`, a `Literal`, an enum, a dataclass, a model or a record in it, the key is still sent. Check your result classes against [the list](../limitations.md#hidden-fields).
 - **If a hidden key was sent, treat its value as seen.** Rotate a token or a password that such a result held.
 
 In the results that change, and only there:
 
-- **`exclude_if` and serializers apply,** and a `SecretStr` is `**********`. It was an error before.
 - **Keys the class does not declare are no longer sent.** Declare every key a client reads.
 - **A value that does not match its declared type is `internal_error`, and a mutation saves nothing.** Before, a `str` in `Row[int]` was sent and the write was kept. A missing key and a `None` the type does not allow are still sent as they are.
-- **The container must match too.** A tuple returned as `list[Row[int]]`, a list returned as `tuple[Row[int], ...]` and a list returned as `Iterable[Row[int]]` are `internal_error`. Declare the type you return.
-- **A dataclass beside the hidden key has another spelling.** Its `datetime` without a zone gains `Z`, its `Decimal("1E+3")` is `"1000"`, and an `int` in its `float` field is `2`, not `2.0`.
-- **The app does not start if Pydantic cannot build the type,** such as `Row[SomePlainClass]`, `Collection[Row[int]]` or `defaultdict[str, Row[int]]`: "cannot be rendered as JSON". Declare a type Pydantic knows, such as `Sequence` or `dict`.
+- **The container must match too.** A tuple returned as `list[Row[int]]` and a list returned as `tuple[Row[int], ...]` are `internal_error`. Declare the type you return.
 
 The GraphQL schema and the MCP tools do not change.
 

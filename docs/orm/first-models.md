@@ -39,13 +39,13 @@ You do not declare `id`, `created_at` or `updated_at`. Every model has them, and
 
 ## Make the app
 
-The app says where your code is and which database to use. `actions` is for later on this page:
+The app says where the models are and which database to use:
 
 ```python title="app.py"
 from bast import Bast, Settings
 
 app = Bast(
-    modules=["models", "actions"],
+    modules=["models"],
     features=["database"],
     settings=Settings(database_url="sqlite+aiosqlite:///notes.db"),
 )
@@ -213,7 +213,8 @@ Where the context comes from depends on where your code is.
 
 You open it yourself, as the three scripts above do:
 
-- `actor` is who is asking. `bast.system("script")` is a trusted actor for your own scripts: it may see every row.
+- `actor` is who is asking. `bast.system("script")` is a trusted actor for your own scripts: the
+  [scopes](../policies.md#scopes) that hide rows from a user do not apply to it.
 - `org` is the organization to read from and write to, or `None` in an app without organizations.
 
 !!! warning "Do not use `bast.system` to answer a user's request"
@@ -241,6 +242,18 @@ class PinnedNotes(Action):
         return await Note.where(pinned=True).limit(100).get()
 ```
 
+Tell the app where to find it, by adding `actions` to `modules`:
+
+```python title="app.py"
+from bast import Bast, Settings
+
+app = Bast(
+    modules=["models", "actions"],
+    features=["database"],
+    settings=Settings(database_url="sqlite+aiosqlite:///notes.db"),
+)
+```
+
 Start the app with `panther run`. In another terminal, call the action with
 `curl -X POST localhost:8000/api/pinned-notes`. The records come back as JSON:
 
@@ -265,6 +278,7 @@ POST /api/pinned-notes
 - `policy = "public"` lets anyone call it, signed in or not. It is here to keep the example short.
   [Policies](../policies.md) shows how to choose who may.
 - `mutates = False` says that the action only reads.
+- The answer has every field that is not hidden, so also those you have added since, such as `done`.
 - `limit(100)` caps the answer, so that nobody can make the server load a whole table.
 
 ### Anywhere else

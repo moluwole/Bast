@@ -76,6 +76,9 @@ class PageExamples:
     rows: list[tuple[str, list[dict[str, str]]]]
     outputs: dict[str, str]
     requests: list[tuple[str, str]]
+    steps: list[tuple[str, str, str]] = field(default_factory=list[tuple[str, str, str]])
+    """What a reader does, in the page's order: (file, its name, its text), (panther, the arguments, ""),
+    (output, the script, what it prints), (request, the request, its answer)."""
 
 
 class BadPage(Exception):
@@ -130,19 +133,25 @@ def parse(text: str) -> PageExamples:
             if script is None:
                 raise BadPage(f"line {line}: Output with no script above it")
             page.outputs[script] = body
+            page.steps.append(("output", script, body))
         elif title == "Request":
             request = body
         elif title == "Answer":
             if request is None:
                 raise BadPage(f"line {line}: Answer with no Request")
             page.requests.append((request, body))
+            page.steps.append(("request", request, body))
             request = None
         elif title == "Signature":
             continue
         elif title and title.endswith(".py"):
             page.files[title] = body
+            page.steps.append(("file", title, body))
             if "asyncio.run(" in body:
                 script = title
+        elif found["lang"] == "sh":
+            commands = [line for line in body.splitlines() if line.startswith("panther migration:")]
+            page.steps += [("panther", command.removeprefix("panther "), "") for command in commands]
         elif found["lang"] == "python":
             raise BadPage(f"line {line}: this python block is not tested (title {title!r})")
     if page.examples and page.examples[-1].calls and page.examples[-1].calls[-1].response is None:

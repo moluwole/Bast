@@ -90,7 +90,8 @@ titles = sorted(titles)
   `DEFAULT_PAGE_SIZE` and `MAX_PAGE_SIZE` change both.
 - `limit()` and `offset()` on the query are ignored.
 - Do not read or build a cursor yourself. What is inside may change.
-- A cursor holds the values of the fields you sort by, and anyone can read them. Never sort a page you send to clients by a
+- A cursor holds the values of the fields you sort by, and anyone can read them unless the model has a
+  [public id](../models.md#public-ids). Never sort a page you send to clients by a
   `hidden` field.
 
 ## Page 3 of 12: `page()`

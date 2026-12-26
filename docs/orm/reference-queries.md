@@ -10,7 +10,8 @@ A query leaves out soft-deleted rows, rows of other organizations, and rows the 
 [scopes](../policies.md#scopes) hide. There are two exceptions:
 
 - A system actor, such as `bast.system("script")`, skips the scopes.
-- A [global model](reference-fields.md#metaglobal_model) belongs to no organization, so its rows are not limited to one.
+- A [global model](reference-fields.md#metaglobal_model) gets no organization filter. If its rows do belong to an
+  organization, as those of `Membership` do, filter on `organization_id` yourself.
 
 ## Starting a query and finding records
 

@@ -125,7 +125,7 @@ notes = await Note.where(title__contains="bank").get()
 
 `contains` finds "Bank" as well as "bank". On SQLite, that is only so for the letters A to Z.
 
-A test for "equals" is exact on most databases: `title="groceries"` does not find "Groceries".
+A test for "equals" is exact: `title="groceries"` does not find "Groceries".
 
 ## Fields with no value
 

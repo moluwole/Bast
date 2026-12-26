@@ -7,6 +7,7 @@ How an example is written and run is in tests/docs/orm_examples.py. The examples
 import json
 import os
 import re
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -183,17 +184,22 @@ def _project(text: str, folder: Path) -> PageExamples:
 def test_the_pages_project_runs_as_shown(name: str, tmp_path: Path) -> None:
     """The files of the page make an app: `panther` creates its tables, and its scripts and requests answer as shown."""
     text = (GUIDE / name).read_text(encoding="utf-8")
-    page = _project(text, tmp_path)
-    assert page.files and page.outputs
-    _child(["-c", PANTHER, "migration:create"], tmp_path)
-    _child(["-c", PANTHER, "migration:run"], tmp_path)
-    refused = _child(["-c", SEED, json.dumps(page.rows)], tmp_path).strip()
+    page = parse(text)
+    assert page.files and page.outputs and page.requests
+    for kind, what, shown in page.steps:  # in the page's order, so a step that needs a later one fails here too
+        if kind == "file":
+            file = tmp_path / what
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(shown, encoding="utf-8")
+        elif kind == "panther":
+            _child(["-c", PANTHER, *shlex.split(what)], tmp_path)
+        elif kind == "output":
+            assert _child([what], tmp_path) == shown
+        else:
+            status, got = json.loads(_child(["-c", CALL, what], tmp_path).splitlines()[-1])
+            assert (status, _without_times(got)) == (200, _without_times(json.loads(shown)))
+    refused = _child(["-c", SEED, "[]"], tmp_path).strip()
     assert refused.split(";")[0] in text  # MissingContextError: No active Bast context
-    for script, output in page.outputs.items():
-        assert _child([script], tmp_path) == output
-    for request, answer in page.requests:
-        status, got = json.loads(_child(["-c", CALL, request], tmp_path).splitlines()[-1])
-        assert (status, _without_times(got)) == (200, _without_times(json.loads(answer)))
 
 
 def test_a_field_can_be_added_later_as_shown(tmp_path: Path) -> None:

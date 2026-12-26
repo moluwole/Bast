@@ -191,12 +191,16 @@ class ChangeEntry(AppendOnly):
 
     @classmethod
     def for_record(cls, record: Model) -> Query[Self]:
-        """The entries of one row (`record`'s table and id), oldest first. In a context with an organization, only
-        that organization's entries and those of none: another organization's events about a shared global row stay
-        theirs."""
+        """The entries of one row (`record`'s table and id), oldest first: the context's organization's and those of
+        none, so another organization's events about a shared global row stay theirs. With no organization, only
+        those of none (a door's call is refused: `organization_required`), so nothing of an organization's own
+        record. `ChangeEntry.where(...)` reads every organization's."""
         query = cls.query().where(target_type=type(record).__bast__.table_name, target_id=getattr(record, "id")).order_by("id")  # noqa: B009
-        org = current_context().organization_id
-        return query if org is None else in_organization_or_none(query, org)
+        ctx = current_context()
+        if ctx.organization_id is None:
+            refuse(ctx)
+            return query.where(organization_id=None)
+        return in_organization_or_none(query, ctx.organization_id)
 
 
 def diff(

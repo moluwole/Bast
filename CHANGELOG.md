@@ -801,6 +801,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Security
 
+- **Breaking: with no organization, `ChangeEntry.for_record()` never returns an organization's entries** (17tnw2bwjaj).
+  It returned every organization's entries about a global record, with who made each change and from which address: to a
+  signed-in caller who left out the organization header, and to anyone in a `public` action. A call that names no
+  organization is now refused (`organization_required`), as `for_current_org()` refuses it. A public action, an action
+  with `needs_organization = False`, a script and a job get only the entries that belong to no organization.
+  `ChangeEntry.where(...)` still reads them all. See the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **A `TypedDict`'s key marked `exclude=True` or `exclude_if` is hidden in more forms of return type** (17tnw2bwghf). It
   was sent on every door, and cached, when the class was generic (`Row[int]`), or sat behind a `NewType`, in a
   `NamedTuple`, or in a page of `Row | None` or inside another type. Such a result is now written by its declared type when

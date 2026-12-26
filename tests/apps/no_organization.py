@@ -407,6 +407,36 @@ class CountChanges(_Read):
         return await ChangeEntry.for_current_org().count()
 
 
+class ReadHistory(_Read):
+    """A global record's change log entries, by action."""
+
+    tool = True
+
+    async def handle(self, ctx: Context, hue: Hue) -> list[str]:
+        return [entry.action for entry in await ChangeEntry.for_record(hue).get()]
+
+
+class ReadHistoryEitherWay(ReadHistory):
+    """The same, wanted without an organization too."""
+
+    tool = True
+    needs_organization = False
+
+
+class ReadHistoryPublic(ReadHistory):
+    """The same, for the public."""
+
+    tool = True
+    policy = "public"
+
+
+class ReadHistoryForAnyone(ReadHistory):
+    """The same, behind a policy that lets anyone in."""
+
+    tool = True
+    policy = "desk.anyone"
+
+
 class StoreFile(Action):
     """Keep a file, for anyone."""
 
@@ -509,6 +539,30 @@ class QueueCount(Action):
     async def handle(self, ctx: Context) -> str:
         await CountJob.dispatch()
         return "queued"
+
+
+class QueueHistory(Action):
+    """Queue a job that reads a global record's entries."""
+
+    policy = "authenticated"
+    tool = True
+
+    async def handle(self, ctx: Context, hue: Hue) -> str:
+        await HistoryJob.dispatch(hue_id=hue.id)
+        return "queued"
+
+
+HISTORY: list[tuple[str, int | None, list[str]]] = []
+
+
+class HistoryJob(Job):
+    """Read them, later."""
+
+    policy = "authenticated"
+
+    async def handle(self, ctx: Context, hue_id: int) -> None:
+        entries = await ChangeEntry.for_record(await Hue.find_or_fail(hue_id)).get()
+        HISTORY.append((ctx.actor.type, ctx.organization_id, [entry.action for entry in entries]))
 
 
 COUNTED: list[tuple[str, int | None, int]] = []

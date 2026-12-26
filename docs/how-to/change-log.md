@@ -124,12 +124,30 @@ questions:
     In a context with an organization, `for_record` returns that organization's entries and those of none. A global
     row (a plan, a user) can have events recorded about it by several organizations; each sees its own and none of
     the others'. Entries with no organization are seen by every organization: those of a global `ChangeLogged` row,
-    and events recorded with `organization=None`, actor, address and `User-Agent` included. In a context with no
-    organization `for_record` returns them all. `for_current_org` returns nothing without an
-    organization, and refuses a request that names none.
+    and events recorded with `organization=None`, actor, address and `User-Agent` included.
+
+    With no organization, neither ever returns an organization's entries:
+
+    | Called from | `for_record` | `for_current_org` |
+    |---|---|---|
+    | an action called in an organization | its entries and those of none | its entries |
+    | an action called with no organization | refused: [`organization_required`](../features/organizations.md#a-call-that-names-no-organization), or `401` when signed out | refused, the same |
+    | a `"public"` action, or one with `needs_organization = False` called with no organization | those of none | nothing |
+    | a script, a job or a system actor with no organization | those of none | nothing |
+
+    A tenant model's record has only its organization's entries, so with no organization `for_record` returns nothing
+    for it. An app without the `organizations` feature has only entries of none, and
+    `for_record` returns them all.
 
     Use `for_record` and `for_current_org` to show entries to tenant users. `ChangeEntry` is a global model, so
-    `ChangeEntry.query()` reads every organization's entries.
+    `ChangeEntry.query()` and `ChangeEntry.where()` read every organization's entries. A script or a support tool that
+    wants them all asks for them so:
+
+    ```python
+    async def full_history(product: Product) -> list[ChangeEntry]:
+        """Every organization's entries: for your own staff only."""
+        return await ChangeEntry.where(target_type="products", target_id=product.id).order_by("id").get()
+    ```
 
     Each entry has:
 

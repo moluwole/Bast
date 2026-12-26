@@ -270,8 +270,7 @@ async def test_for_record_of_global_row_keeps_other_orgs_events_out(database: Da
     async with context(actor=USER, org=acme):
         seen_by_acme = await ChangeEntry.for_record(user).get()
     async with context(actor=SYSTEM, org=None):
-        seen_by_system = await ChangeEntry.for_record(user).get()
-    created = [entry.organization_id for entry in seen_by_system if entry.action == "plan.discussed"]
-    assert sorted(created) == sorted([acme, other])
+        seen_in_none = await ChangeEntry.for_record(user).get()
+    assert [entry.organization_id for entry in seen_in_none if entry.action == "plan.discussed"] == []
     assert [entry.organization_id for entry in seen_by_other if entry.action == "plan.discussed"] == [other]
     assert [entry.organization_id for entry in seen_by_acme if entry.action == "plan.discussed"] == [acme]

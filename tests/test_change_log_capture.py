@@ -223,6 +223,17 @@ async def test_hard_delete_writes_deleted_with_full_before(build: Build) -> None
     assert Decimal(str(before["price"])) == Decimal("1.50")
 
 
+async def test_without_organizations_for_record_returns_every_entry(build: Build) -> None:
+    async with build(("database", "auth", "audit")):
+        async with context(actor=USER, org=None):
+            parent = Models.parent(title="p")
+            await parent.save()
+            await bast.record_event("parent.read", parent)
+        async with context(actor=USER, org=None):
+            entries = await ChangeEntry.for_record(parent).get()
+            assert [entry.action for entry in entries] == ["created", "parent.read"]
+
+
 async def test_global_model_entry_has_no_organization(build: Build) -> None:
     async with build():
         org = await _organization()

@@ -110,7 +110,7 @@ authenticates" on the WebSocket, and "Choose an organization first" on a [page](
 - is given a record that belongs to an organization, unless the parameter is in
   [`across_organizations`](../actions.md#records-that-belong-to-an-organization);
 - reads, searches or saves a tenant model in its own code, however deep, reads the organization's audit or change log
-  (`for_current_org()`), or opens its files (`disk()`);
+  (`for_current_org()`, `ChangeEntry.for_record()`), or opens its files (`disk()`);
 - is refused by its policy with a plain "You are not allowed to do this" and no record. A user holds no role outside
   an organization, so the missing organization is the likelier reason. A policy that raises its own error or message
   keeps it.

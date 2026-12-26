@@ -618,13 +618,11 @@ from the text sent only by expanded parameters, unless an app's own `before_curs
 listener (`retval=True`) rewrites the text: app code, trusted as the app's own SQL is."""
 
 
-def _is_control(statement: str, context: DefaultExecutionContext | None) -> bool:
-    """Whether `statement` is SQLAlchemy's to set, release or roll back to a savepoint, or puts a setting back."""
+def _controls_a_savepoint(statement: str, context: DefaultExecutionContext | None) -> bool:
+    """Whether `statement` is SQLAlchemy's to set, release or roll back to a savepoint."""
     compiled = None if context is None else context.compiled
-    return (
-        statement in _DIALECT_CONTROL
-        or (compiled is not None and isinstance(compiled.statement, _TRANSACTION_CONTROL))
-        or _BUSY_TIMEOUT_SQL.fullmatch(statement) is not None
+    return statement in _DIALECT_CONTROL or (
+        compiled is not None and isinstance(compiled.statement, _TRANSACTION_CONTROL)
     )
 
 
@@ -665,8 +663,8 @@ def _before_cursor_execute(
     session = _session_of(conn)
     if session is None:
         return statement, parameters
-    control = _is_control(statement, context)
-    if not control or root_has_failed(session):
+    control = _controls_a_savepoint(statement, context)
+    if root_has_failed(session) or not (control or _BUSY_TIMEOUT_SQL.fullmatch(statement)):
         refuse_failed(session, conn)
     ctx = owning_context(session)
     if ctx is None or statement == _SET_READ_ONLY or (

@@ -22,11 +22,11 @@ from sqlalchemy.orm import Session
 
 import bast
 from bast import Action, Bast, Context, Model, Settings, TransactionRolledBack, field
-from bast._context import child_context, context, current_context, system
+from bast._context import child_context, context, current_context, open_context, system
 from bast.actions import registry as actions
 from bast.audit import AuditEntry
 from bast.database import Database
-from bast.errors import BastError, InvalidInput
+from bast.errors import BastError, ConfigurationError, InvalidInput
 from bast.models import registry
 from bast.pipeline import run_action
 from bast.testing.database import create_tables, drop_tables, test_database_url
@@ -370,6 +370,48 @@ async def test_a_savepoint_opened_on_the_connection_undoes_only_itself(stored: A
     assert await names(stored) == ({"early", "between", "late"} if within else {"early", "late"})
 
 
+async def test_sqlites_lock_wait_is_put_back_after_a_refused_lock(stored: Any, database: Database) -> None:
+    """It is the pooled connection's setting, 0 for the `nowait` lock alone; a read-only context cannot change it."""
+    if database.engine.dialect.name != "sqlite":
+        pytest.skip("SQLite's busy timeout")
+
+    async def wait() -> int:
+        return int((await session().execute(sa.text("PRAGMA busy_timeout"))).scalar_one())
+
+    async with context(actor=SYSTEM, org=None):
+        before = await wait()
+    ready, done = asyncio.Event(), asyncio.Event()
+
+    async def holder() -> None:
+        async with context(actor=SYSTEM, org=None):
+            await stored(name="held").save()
+            ready.set()
+            await done.wait()
+
+    task = asyncio.create_task(holder(), context=contextvars.Context())
+    await ready.wait()
+    connection: Any = None
+    try:
+        with pytest.raises(TransactionRolledBack):
+            async with context(actor=SYSTEM, org=None):
+                connection = await session().connection()
+                driver = (await connection.get_raw_connection()).driver_connection
+                with pytest.raises(DBAPIError):
+                    await stored.query().for_update(nowait=True).first()
+                assert not connection.invalidated
+                cursor = await driver.execute("PRAGMA busy_timeout")
+                assert (await cursor.fetchone())[0] == before != 0
+                done.set()
+    finally:
+        done.set()
+        await task
+    with pytest.raises(ConfigurationError):
+        async with open_context(
+            actor=SYSTEM, org=None, via="internal", label="reader", defer_events=False, read_only=True, audit_writes=True
+        ):
+            await session().execute(sa.text("PRAGMA busy_timeout = 7"))
+
+
 @pytest.mark.parametrize("write", ["update", "save"])
 async def test_a_deadlock_in_a_savepoint_never_loses_earlier_work_unseen(
     stored: Any, database: Database, write: str
@@ -429,7 +471,8 @@ async def test_a_deadlock_in_a_savepoint_never_loses_earlier_work_unseen(
 # --- what the error says ---------------------------------------------------------------------------
 
 
-async def test_the_error_chains_nothing_when_raised_beside_the_drivers_error(stored: Any) -> None:
+@pytest.mark.parametrize("savepoint", [False, True])
+async def test_the_error_chains_nothing_when_raised_beside_the_drivers_error(stored: Any, savepoint: bool) -> None:
     """In code run on the session itself (`run_sync`), Python would chain the error being handled."""
 
     def twice(sync: Session) -> None:
@@ -439,9 +482,19 @@ async def test_the_error_chains_nothing_when_raised_beside_the_drivers_error(sto
         except DBAPIError:
             sync.execute(clash)
 
+    def in_a_savepoint(sync: Session) -> None:
+        clash = sa.insert(stored.__table__).values(name=SECRET, n=1)
+        try:
+            with sync.begin_nested():
+                sync.execute(clash)
+        except DBAPIError:
+            with sync.begin_nested():
+                with pytest.raises(DBAPIError):
+                    sync.execute(clash)
+
     with pytest.raises(TransactionRolledBack) as raised:
         async with context(actor=SYSTEM, org=None):
-            await session().run_sync(twice)
+            await session().run_sync(in_a_savepoint if savepoint else twice)
     assert raised.value.__context__ is None and raised.value.__cause__ is None
 
 

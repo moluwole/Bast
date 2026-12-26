@@ -671,7 +671,7 @@ The error's `database` says what the first refusal was. It is `None` when nothin
 [cancelled](../features/database.md#cancelled-statements), or a record that was gone when it was saved. The error never
 quotes a value, and chains nothing.
 
-Only your own `await ctx.session.rollback()` makes the context usable again. The work before it is gone, but events emitted
+Your own `await ctx.session.rollback()` makes the context usable again. The work before it is gone, but events emitted
 before it are still sent, so prefer a savepoint.
 
 To try something and go on when it is refused, run it in a savepoint. Only what is inside the block is undone:
@@ -686,7 +686,8 @@ except InvalidInput:
 
 Put the `try` around the block, not inside it. If your code catches the refusal inside, the block raises
 `TransactionRolledBack` as it ends, because its work is gone. Emit events after the block: one emitted inside it is still
-sent when the block is undone.
+sent when the block is undone. On SQLite, keep the context short after a savepoint: even one that only reads holds a lock
+until the context ends, and others wait to write.
 
 A deadlock is the exception: MySQL, MariaDB and SQL Server
 undo the whole transaction then, savepoints included, so the context is finished. SQL Server does the same for some

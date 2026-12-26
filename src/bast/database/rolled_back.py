@@ -191,7 +191,7 @@ class BastTransaction(SessionTransaction):
         failed = _rolled_back(session) if self._state is SessionTransactionState.DEACTIVE else None
         super().__exit__(None, None, None)
         if failed is not None:
-            raise failed
+            _raise(failed)
 
 
 def make_bast_transaction(session: Session, transaction: SessionTransaction) -> None:
@@ -239,7 +239,10 @@ def _rolled_back(session: Session) -> TransactionRolledBack:
 
 
 def _raise_rolled_back(session: Session) -> NoReturn:
-    error = _rolled_back(session)
+    _raise(_rolled_back(session))
+
+
+def _raise(error: TransactionRolledBack) -> NoReturn:
     try:
         raise error
     finally:

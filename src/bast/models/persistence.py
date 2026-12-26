@@ -4,13 +4,15 @@ Write rules are enforced at one place, the flush boundary (ruling R10): a
 `before_flush` listener on every Bast session checks everything about to be
 written, however it got into the session (`save()`, an attribute changed without
 `save()` and then autoflushed or committed, a cascade, `session.add`). Tenant models exist only
-with the `organizations` feature; without it only the read-only rule applies.
+with the `organizations` feature; without it only the read-only rule and the check of values apply.
 
 - a new tenant row takes the context's organization (none in the context: PolicyDenied);
 - `organization_id` never changes and must equal the context's organization (else PolicyDenied),
   for inserts, updates and deletes alike;
 - nothing at all is written in a read-only context (an action declared `mutates = False`):
   ConfigurationError;
+- every value of a new record, and every changed value of a loaded one, is one its field holds (else InvalidInput
+  naming each wrong field: `bast.models.values`), so a wrong value is refused before any database sees it;
 - every new or changed belongs-to id pointing at a tenant model must exist in the context's
   organization, and not be soft-deleted (else InvalidInput naming the field); with no organization in the
   context such a reference is PolicyDenied, whichever model holds it;
@@ -32,7 +34,7 @@ from typing import Any, Final, Literal, cast
 
 from sqlalchemy import ColumnElement, column, event, false, select, union_all
 from sqlalchemy import inspect as sa_inspect
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, StatementError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstanceState, Session, UOWTransaction
 from sqlalchemy.orm.attributes import set_committed_value
@@ -43,12 +45,11 @@ from sqlalchemy.sql.elements import BindParameter, ColumnClause
 from bast._context import Context, current_context
 from bast.database.dialect import dialect_name
 from bast.database.engine import BastSession
-from bast.database.refusal import is_constraint_refusal, refused_input, refusal_of
+from bast.database.refusal import is_constraint_refusal, is_refused_value, refused_input, refused_write, refusal_of
 from bast.database.session import SESSION_CONTEXT_KEY
 from bast.errors import (
     BastError,
     ConfigurationError,
-    DatabaseRefusal,
     FieldError,
     InvalidInput,
     MissingContextError,
@@ -62,6 +63,7 @@ from bast.models.extensions import organization_column
 from bast.models.on_delete import emulate_delete_actions, fix_up_after_flush, refuse_referenced_deletes, run_delete_actions
 from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]
 from bast.models.soft_delete import is_soft_delete
+from bast.models.values import check_values
 from bast.settings import get_settings
 from bast.subscriptions import record_change
 
@@ -121,11 +123,12 @@ async def save(obj: Model) -> None:
     ctx = current_context()
     session = ctx.session
     was_attached = obj in session
+    pending = set(session.new)
     watched = bool(type(obj).__bast__.subscriptions)
     change = _change(obj) if watched else None  # read before the flush, which forgets what changed
     flip = _flip(obj)
     hook = getattr(type(obj), flip, None) if flip is not None else None
-    refused: DatabaseRefusal | None = None
+    refused: InvalidInput | None = None
     gone = False
     try:
         if type(obj).__bast__.tenant:
@@ -139,18 +142,18 @@ async def save(obj: Model) -> None:
             await _flush_with_hook(ctx, obj, hook)
         await _load_public_references(session, obj)
     except BastError:
-        await _undo_save(session, obj, was_attached)
+        await _undo_save(session, obj, was_attached, pending)
         raise
-    except DBAPIError as exc:  # a refused row: the transaction is rolled back; the context fails as a whole
-        if not is_constraint_refusal(exc):
+    except StatementError as exc:  # a refused row: the transaction is rolled back; the context fails as a whole
+        if not is_refused_value(exc):
             raise
-        refused = refusal_of(exc)
+        refused = refused_write(f"This {type(obj).__name__}", exc)
     except StaleDataError:  # a row it writes is gone: deleted since it was loaded (an ON DELETE cascade, say)
         gone = True
     if gone:
         raise NotFound("A record this save writes no longer exists")
     if refused is not None:  # raised outside the `except`: no __cause__ or __context__ (the row's values)
-        raise refused_input(f"This {type(obj).__name__} conflicts with existing data or is missing a required value", refused)
+        raise refused
     if change is not None:
         record_change(obj, change)
 
@@ -197,6 +200,8 @@ async def _flush_with_hook(ctx: Context, obj: Model, hook: Any) -> None:
     ]
     for key in relations:
         held[key] = state.dict.get(key)
+    for parent in _new_parents(session, obj):  # an unsaved one too: assigned again inside, it joins the session again
+        session.expunge(parent)
     if relations:
         session.expire(obj, relations)
     connection = await session.connection()
@@ -365,19 +370,26 @@ async def delete(obj: Model) -> None:
     announced = is_soft_delete(type(obj)) and _saved_deleted(state)
     record_id = obj.id if type(obj).__bast__.subscriptions and not announced else None
     await session.delete(obj)
-    refused: DatabaseRefusal | None = None
+    refused: InvalidInput | None = None
+    name = type(obj).__name__
     try:
         await session.flush()
     except BastError:
+        # Refused before anything was written (another record's pending change, say): the delete is not left pending.
+        if session.is_active and obj in session.deleted:
+            session.add(obj)
         if not was_attached and obj in session:
             session.expunge(obj)
         raise
-    except DBAPIError as exc:
-        if not is_constraint_refusal(exc):
+    except StatementError as exc:
+        if is_constraint_refusal(exc):
+            refused = refused_input(f"This {name} is still referenced by other records", refusal_of(exc))
+        elif is_refused_value(exc):  # another record's pending change, which the same flush writes
+            refused = refused_write(f"A change written while deleting this {name}", exc)
+        else:
             raise
-        refused = refusal_of(exc)
     if refused is not None:  # raised outside the `except`: no __cause__ or __context__ (the row's values)
-        raise refused_input(f"This {type(obj).__name__} is still referenced by other records", refused)
+        raise refused
     if record_id is not None:
         record_change(obj, "deleted", record_id=record_id)
 
@@ -520,8 +532,44 @@ def _chunks(distinct: list[Any], size: int) -> Iterable[list[Any]]:
         yield distinct[start : start + size]
 
 
-async def _undo_save(session: AsyncSession, obj: Model, was_attached: bool) -> None:
-    """Take back what a refused `save()` put into the session."""
+def _new_parents(session: AsyncSession, obj: Model) -> set[Any]:
+    """The unsaved records `obj` holds through its belongs-to relations, and those they hold, except one that another
+    record of the session holds too."""
+    new = set(session.new)
+    if not new:
+        return new
+    found: set[Any] = set()
+    waiting = [obj]
+    while waiting:
+        for parent in _held_parents(waiting.pop()):
+            if parent in new and parent is not obj and parent not in found:
+                found.add(parent)
+                waiting.append(parent)
+    kept = [record for record in session if record is not obj and record not in found]
+    while kept:
+        for parent in _held_parents(kept.pop()):
+            if parent in found:
+                found.remove(parent)
+                kept.append(parent)
+    return found
+
+
+def _held_parents(record: Any) -> list[Any]:
+    """The records `record` holds in memory through relations it writes (a has-many is view-only); reads nothing."""
+    state: InstanceState[Any] = sa_inspect(record)
+    held = (state.dict.get(relation.key) for relation in state.mapper.relationships if not relation.viewonly)
+    return [parent for parent in held if parent is not None]
+
+
+async def _undo_save(session: AsyncSession, obj: Model, was_attached: bool, pending: set[Any]) -> None:
+    """Take back what a refused `save()` put into the session: `obj`, and each new record it holds (an unsaved parent)
+    that was not `pending` before, or that joined the session as it was assigned to an `obj` already in it. A loaded `obj` is read back as stored, every change of it. Nothing when the refusal came after the flush had begun to
+    write (a change log row's): the transaction is rolled back, and the context fails as a whole."""
+    if not session.is_active:
+        return
+    for added in {*(set(session.new) - pending), *(_new_parents(session, obj) if was_attached else ())}:
+        if added is not obj:
+            session.expunge(added)
     state: InstanceState[Any] = sa_inspect(obj)
     if not was_attached or state.key is None:
         if obj in session:
@@ -548,20 +596,21 @@ def _before_flush(session: Session, flush_context: UOWTransaction, instances: It
             raise ctx.refuse_write()
         return
     tenants = registry.has_tenants()
-    deleted = set(session.deleted) if tenants else set[Any]()
+    deleted = set(session.deleted)
     if tenants:
         for obj in deleted:  # a foreign parent is refused before any delete action writes
             if isinstance(obj, Model) and type(obj).__bast__.tenant:
                 _check_organization(ctx, obj, sa_inspect(obj))
-    if tenants:  # without a tenant model no organization or reference check can apply
-        for obj in [*session.new, *session.dirty]:
-            if not isinstance(obj, Model) or obj in deleted:
-                continue
-            state: InstanceState[Any] = sa_inspect(obj)
-            if type(obj).__bast__.tenant:
-                org = _check_organization(ctx, obj, state)
-                if state.key is None and state.dict.get("organization_id") is None:
-                    setattr(obj, "organization_id", org)  # noqa: B010  (not declared on every model)
+    for obj in [*session.new, *session.dirty]:
+        if not isinstance(obj, Model) or obj in deleted:
+            continue
+        state: InstanceState[Any] = sa_inspect(obj)
+        if type(obj).__bast__.tenant:
+            org = _check_organization(ctx, obj, state)
+            if state.key is None and state.dict.get("organization_id") is None:
+                setattr(obj, "organization_id", org)  # noqa: B010  (not declared on every model)
+        check_values(obj, state)
+        if tenants:  # without a tenant model no reference check can apply
             _check_references(session, ctx, obj, state)
     _stamp(session, ctx)  # global and tenant models alike, once every check let the flush through
     if registry.has_change_logged():  # after the stamps, which it records; none mapped: nothing to look for
@@ -812,7 +861,8 @@ async def check_reference(ctx: Context, model: type[Model], column: str, relatio
         raise missing
     if ctx.organization_id is None:
         raise PolicyDenied(f"{model.__name__}.{column}: a reference to a {target.__name__} requires an organization context")
-    if await ctx.session.scalar(_reference_lookup(target, target_id, scope, ctx.organization_id)) is None:
+    found = await _execute(ctx.session, _reference_lookup(target, target_id, scope, ctx.organization_id))
+    if found.scalar() is None:
         raise missing
 
 

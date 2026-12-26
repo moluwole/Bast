@@ -81,6 +81,7 @@ from bast.models.fields import (
     unwrap_field,
     unwrap_optional,
 )
+from bast.models.values import field_check
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -94,6 +95,7 @@ if TYPE_CHECKING:
     from bast.search.results import SearchPage
     from bast.models.on_delete import Blocker, Referrer
     from bast.models.query import Q, Query
+    from bast.models.values import ModelRules
 
 Operation = Literal["list", "get", "create", "update", "delete"]
 type Pagination = Literal["cursor", "offset"]
@@ -180,6 +182,8 @@ class ModelInfo:
     schemas: dict[str, type[BaseModel]] = dataclass_field(default_factory=lambda: {})
     adapters: dict[str, "TypeAdapter[Any]"] = dataclass_field(default_factory=lambda: {})
     """Cached pydantic adapters over the output model (`output_adapter`, `output_list_adapter`)."""
+    value_rules: "ModelRules | None" = None
+    """What each column holds (`bast.models.values`), built at the first check and cleared by `apply_features`."""
     extension_fields: dict[str, FieldSpec] = dataclass_field(default_factory=lambda: {})
     """Fields the app's extensions add after the declared ones (`bast.models.extensions`), set by
     `registry.configure()` before `apply_features` and cleared when it starts over."""
@@ -250,6 +254,7 @@ class ModelInfo:
                 spec = fields[name] = public_id_field(name)
             _check_public_id(f"{self.name}.{name}", spec)
             self.public_id = name
+        self.value_rules = None
         self.schemas.clear()
         self.adapters.clear()
 
@@ -985,6 +990,11 @@ def _parse(
             max_digits=None if digits is None else digits[0],
             decimal_places=None if digits is None else digits[1],
         )
+        if options.default not in (MISSING, None) and not callable(options.default):
+            refused = field_check(fields[attr])(options.default)
+            if refused is not None and refused.details is not None:
+                rule = refused.details[attr][0]["message"]
+                raise ConfigurationError(f"{where}: default {options.default!r} is not a value this field holds: {rule}")
 
     clashes = (set(fields) & set(relations)) | (set(fields) & reserved)
     if clashes:

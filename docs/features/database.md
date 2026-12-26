@@ -525,9 +525,9 @@ for it:
   line: a start-up error names the scheme, never the URL, and a `panther` command that cannot connect
   prints `Could not reach the database: ConnectionError (details withheld: they may contain the database URL)`
   (the class name varies). Put it in the environment or an untracked `.env`, not in code.
-- **Database errors never reach the caller.** A constraint or data error becomes `InvalidInput`
-  (`This Customer conflicts with existing data or is missing a required value`); the SQL and the
-  driver's message stay in the server's log.
+- **A constraint or data error never reaches the caller.** It becomes `InvalidInput` on every database
+  (`This Customer conflicts with existing data or is missing a required value`), with no SQL, no value and
+  no driver's message. Wrong values are refused before that, by [what `save()` checks](../models.md#what-save-checks).
 - **SQL Server: never use `TrustServerCertificate=yes` in production.** It turns off certificate
   verification, so the connection can be intercepted.
 - **Give the application's database user only what it needs.** `migration:*` needs rights to change
@@ -564,6 +564,7 @@ for it:
 | `SQL Server's TLS certificate could not be verified ...` | ODBC Driver 18 does not trust the server's certificate | give the server a trusted certificate; for a local container only, `TrustServerCertificate=yes` |
 | REST 503 `busy`, GraphQL code `busy`: "The database is busy; try again in a moment" | a lock wait timed out, or the database stopped a statement at its time limit (its own `statement_timeout`, or the bound GraphQL subscription delivery sets) | retry; find the transaction that holds the lock, or the slow query |
 | `InvalidInput`: "This Customer conflicts with existing data or is missing a required value" | a unique, foreign-key, not-null or CHECK constraint failed on save | send a value that satisfies the constraint |
+| `InvalidInput`: "This Customer holds a value the database cannot store" | a value Bast does not check: inside a JSON field, from a SQL expression, or text too long as SQL Server counts emoji (two each) | correct the value |
 | `Product.Meta.indexes: uq_products_organization_id_name: MySQL has no partial indexes, ...` | a partial unique index on MySQL or MariaDB | drop `where` (unique over every row), or keep the rule in the action |
 | `Product.Meta.indexes: ...: MariaDB has no expression indexes (Lower)` (or SQL Server) | `Lower(...)` on MariaDB or SQL Server | index the field itself; for a case-insensitive key, store the folded value in a field of its own |
 | `Product.Meta.checks: ck_products_rate_range: no SQL for mssql` | a per-database dict that leaves out the database in use | add that database's SQL |

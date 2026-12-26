@@ -8,15 +8,13 @@ from typing import Any, Literal
 
 import pytest
 import sqlalchemy as sa
-from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy import Boolean, DateTime, Index, String, Text, UniqueConstraint
 from sqlalchemy.dialects import mssql, mysql, oracle, postgresql, sqlite
 
 from bast import Model, field
 from bast._context import context, system
 from bast.database import Database
-from bast.database.refusal import is_constraint_refusal
-from bast.errors import ConfigurationError
+from bast.errors import ConfigurationError, InvalidInput
 from bast.models import registry
 from bast.models.fields import UTCDateTime, column_type, server_utc_now, string_type
 from bast.models.migrate import compare_type, render_item
@@ -171,9 +169,10 @@ async def test_string_equality_and_uniqueness_are_case_and_accent_sensitive(data
             async with context(actor=system("t"), org=None):
                 for value in values:
                     assert [row.code for row in await PortableCode.where(code=value).get()] == [value]
-            with pytest.raises(IntegrityError):
+            with pytest.raises(InvalidInput) as refused:
                 async with context(actor=system("t"), org=None) as ctx:
                     ctx.session.add(PortableCode(code="abc"))
+            assert refused.value.database is not None and refused.value.database.error == "IntegrityError"
         finally:
             await _drop_code_table(database, PortableCode)
 
@@ -488,13 +487,15 @@ async def test_builtin_unique_keys_behave_identically(database: Database) -> Non
         lambda: User(email="dup@example.com", password_hash="y", name="B"),
         lambda: Organization(name="Other", slug="acme"),
     ):
-        with pytest.raises(IntegrityError):
+        with pytest.raises(InvalidInput) as duplicate:
             async with context(actor=system("t"), org=None) as ctx:
                 ctx.session.add(build())
-    with pytest.raises(DBAPIError) as refused:  # MySQL and MariaDB raise a CHECK violation as an OperationalError
+        assert duplicate.value.database is not None and duplicate.value.database.error == "IntegrityError"
+    with pytest.raises(InvalidInput, match="conflicts") as refused:  # MySQL and MariaDB raise a CHECK violation as an OperationalError
         async with context(actor=system("t"), org=None) as ctx:
             ctx.session.add(User(email="Dup@example.com", password_hash="z", name="C"))
-    assert is_constraint_refusal(refused.value), refused.value
+    assert refused.value.database is not None
+    assert refused.value.database.error in ("IntegrityError", "OperationalError"), refused.value.database
     async with context(actor=system("t"), org=None) as ctx:
         ctx.session.add(Organization(name="Upper", slug="ACME"))
     async with context(actor=system("t"), org=None):

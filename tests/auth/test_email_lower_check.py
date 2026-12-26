@@ -5,12 +5,10 @@ On the test database (SQLite file, or `TEST_DATABASE_URL`)."""
 from typing import Any
 
 import pytest
-from sqlalchemy.exc import DBAPIError
 
 from bast._context import context, system
 from bast.auth import User
 from bast.database import Database
-from bast.database.refusal import is_constraint_refusal
 from bast.errors import InvalidInput
 
 
@@ -18,14 +16,16 @@ def _user(email: str) -> User:
     return User(email=email, password_hash="x", name="Ada")
 
 
-def _refused_by_a_constraint(error: BaseException) -> None:
+def _refused_by_a_constraint(error: InvalidInput) -> None:
     """The database refused the row: an `IntegrityError`, or on MySQL and MariaDB, whose drivers raise a CHECK
     violation (3819, 4025) as an `OperationalError`, that."""
-    assert is_constraint_refusal(error), error
+    found = error.database
+    assert found is not None and "conflicts" in error.message
+    assert (found.error, found.code) in (("OperationalError", "3819"), ("OperationalError", "4025")) or found.error == "IntegrityError"
 
 
 async def test_a_mixed_case_email_is_refused_on_insert(database: Database) -> None:
-    with pytest.raises(DBAPIError) as refused:
+    with pytest.raises(InvalidInput) as refused:
         async with context(actor=system("t"), org=None) as ctx:
             ctx.session.add(_user("Ada@Example.test"))
     _refused_by_a_constraint(refused.value)
@@ -34,7 +34,7 @@ async def test_a_mixed_case_email_is_refused_on_insert(database: Database) -> No
 async def test_a_mixed_case_email_is_refused_on_update(database: Database) -> None:
     async with context(actor=system("t"), org=None) as ctx:
         ctx.session.add(_user("ada@example.test"))
-    with pytest.raises(DBAPIError) as refused:
+    with pytest.raises(InvalidInput) as refused:
         async with context(actor=system("t"), org=None):
             user = await User.where(email="ada@example.test").first()
             assert user is not None

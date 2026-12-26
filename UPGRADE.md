@@ -19,6 +19,111 @@ the newest pre-release, uv refuses it unless you pass `--prerelease=allow`).
 
 These changes are on `main` after 2.0.0a1.
 
+### `save()` refuses a value its field does not hold
+
+**Likelihood of impact: high** for every app that uses the `database` feature.
+
+`save()` now checks a record against its model before the database sees it. A value the field does not hold is
+`InvalidInput` (`422 validation_error`), naming every wrong field. Before, each database did something else: SQLite
+stored almost anything, and the others converted, rounded or raised their driver's own error. See
+[What `save()` checks](docs/models.md#what-save-checks).
+
+Rows already stored are not touched, and they still save while you do not change the wrong field. No migration is needed.
+
+**A `Decimal` with too many places is refused, no longer rounded.** This is the change you are most likely to meet, in
+amounts your code calculates. Round them yourself:
+
+```python
+order.tax = order.total * Decimal("0.075")  # before: the database rounded it, and not all of them alike
+order.tax = (order.total * Decimal("0.075")).quantize(Decimal("0.01"))  # after
+```
+
+Trailing zeros do not count: `Decimal("10.500")` still saves to a field of 2 places.
+
+**A `float` or text is not a `Decimal`.**
+
+```python
+order.total = 9.99  # before
+order.total = Decimal("9.99")  # after; a whole number (order.total = 10) still works
+```
+
+**Text, a `float` or a `bool` is not an `int`, and text, a `Decimal` or a `bool` is not a `float`.**
+
+```python
+note.position = request["position"]  # before: "5" was stored as text on SQLite, as 5 on MySQL
+note.position = int(request["position"])  # after
+```
+
+**A number or text is not a `bool`.**
+
+```python
+note.pinned = 1  # before
+note.pinned = True  # after
+```
+
+**Text is not a `UUID`, a `datetime` or a `date`, and a `datetime` is not a `date`.**
+
+```python
+note.key = "0198c0de-0000-7000-8000-000000000000"  # before
+note.key = UUID("0198c0de-0000-7000-8000-000000000000")  # after
+
+invoice.due_on = datetime.now(UTC)  # before
+invoice.due_on = datetime.now(UTC).date()  # after
+```
+
+**Text over `max_length`, and a value a `Literal` does not list, are refused on SQLite too.** SQLite stored both, and the
+other databases stored a short enough wrong choice.
+
+```python
+note.title = title  # before
+note.title = title[:200]  # after, if cutting it is right for your app; else tell the user
+```
+
+**Text with a NUL character is refused everywhere,** as PostgreSQL always did.
+
+```python
+note.body = body  # before
+note.body = body.replace("\0", "")  # after
+```
+
+**`None` in a required field names the field.** It was already refused. Its entry in `details` is now `missing`, and
+`error.database` is `None`, since the database is no longer asked.
+
+```python
+except InvalidInput as error:
+    if error.database and error.database.code == "23502": ...  # before
+    if "title" in (error.details or {}): ...  # after
+```
+
+**A default its field does not hold stops the app at start,** with a `ConfigurationError` naming the field.
+
+```python
+price: Decimal = 0.5  # before
+price: Decimal = Decimal("0.5")  # after
+```
+
+**`Query.update()` gives the same codes as `save()`,** in place of `invalid_value`. Only a hidden field still gets
+`invalid_value`. Text with a NUL character is refused there too.
+
+```python
+{"total": [{"code": "invalid_value", "message": "Invalid value"}]}  # before
+{"total": [{"code": "decimal_max_places", "message": "Decimal input should have no more than 2 decimal places"}]}  # after
+```
+
+A belongs-to id of the wrong type (`customer_id="7"`) is `int_type`, no longer `not_found`.
+
+**A `bast.context()` raises `InvalidInput` for a change the database refuses as it ends,** when you made the change without
+calling `save()`. It raised SQLAlchemy's error. A lock wait and a lost connection are raised as before.
+
+```python
+except sqlalchemy.exc.IntegrityError: ...  # before
+except bast.InvalidInput: ...  # after
+```
+
+In an action, a value PostgreSQL or SQL Server refused could be a `500`. It is a `422` on every database.
+
+To find what is affected, run your test suite: the check gives the same answer on SQLite as on your production database.
+
 ### The audit log and the change log store less personal data by default
 
 **Likelihood of impact: high** for every app with the `audit` feature. From the next deploy, new entries in both logs

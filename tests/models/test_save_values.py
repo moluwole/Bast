@@ -386,7 +386,7 @@ async def test_a_refused_flush_leaves_no_change_log_notes_for_the_next(models: d
 
 @pytest.mark.parametrize(
     ("annotation", "default"),
-    [(Decimal, 0.5), (int, "5"), (bool, 1), (str, 5), (UUID, "0198c0de-0000-7000-8000-000000000000"), (date, datetime(2026, 1, 1))],
+    [(Decimal, 0.5), (float, float("inf")), (int, "5"), (bool, 1), (str, 5), (UUID, "0198c0de-0000-7000-8000-000000000000"), (date, datetime(2026, 1, 1))],
 )
 def test_a_default_its_own_field_cannot_hold_is_refused_at_declaration(annotation: Any, default: Any) -> None:
     with pytest.raises(ConfigurationError, match=r"SvWrong\.value: default .* is not a value"):

@@ -257,13 +257,13 @@ class StockLevel(Model):
 - **The limits are what every supported database holds**: `max_digits` from 1 to 38 (SQL Server's most),
   `decimal_places` from 0 to 30 (MySQL and MariaDB's most) and never more than `max_digits`. Outside them, or on a
   field that is not a `Decimal`, the model is refused when it is defined (`ConfigurationError`, naming the field).
-  So is a `default` that does not fit.
+  So is a `default` that does not fit, or that is not a `Decimal` or a whole number.
 - **A value that does not fit is refused, never rounded**, on REST, GraphQL, MCP and the WebSocket alike, as a
   `validation_error` whose detail under the field has one of Pydantic's codes:
   `decimal_max_places` (`"1.23456"` for `qty`: "Decimal input should have no more than 4 decimal places"),
   `decimal_whole_digits` (`"1000"` for `tax_rate`, which holds 3 whole digits) or `decimal_max_digits`. Trailing
   zeros do not count: `"1.23450"` fits 4 places. A bulk [`update()`](#updating-many-rows-at-once-update) refuses such a
-  value too (`invalid_value`). A list filter takes any decimal, since comparing with more places (`>= 9.995`)
+  value too, and so does [`save()`](#what-save-checks), with the same codes. A list filter takes any decimal, since comparing with more places (`>= 9.995`)
   is meaningful.
 - **Every door sends the value at its field's places**: `1.2` saved to `qty` comes back as `"1.2000"`.
 
@@ -279,6 +279,57 @@ every door sends `"1.23"`. Check the data before you narrow.
     there only up to about 15 significant digits (`12345678901234.1234` reads back as `12345678901234.1230`).
     PostgreSQL, MySQL, MariaDB and SQL Server store every declared digit. This is tracked in ticket 17tnw2bvrbh;
     until it is fixed, use one of those databases for values longer than 15 digits.
+
+### What `save()` checks
+
+`save()` checks a record against its model before the database sees it, so a wrong value is the same error on every
+database. It is `InvalidInput` (`422 validation_error`), and `details` names every wrong field at once, each with a
+[detail code](reference/errors.md#detail-codes). The error never holds the value:
+
+<!-- skip: next "inside an action: needs a built app and its database" -->
+```python
+await StockLevel(qty=Decimal("1.23456"), price="9.99").save()
+# InvalidInput: This StockLevel has invalid values: qty, price
+# details: {"qty": [{"code": "decimal_max_places", ...}], "price": [{"code": "decimal_type", ...}]}
+```
+
+Nothing is converted or rounded:
+
+| Field | Holds | Refuses |
+|---|---|---|
+| `str` | text up to `max_length`, a `StrEnum` member | any other type, a NUL character, text that is not valid Unicode |
+| `Literal["a", "b"]` | one of its values | anything else |
+| `int`, a belongs-to's `<name>_id` | a whole number of 64 bits, an `IntEnum` member | `"5"`, `5.0`, `True` |
+| `float` | a `float` or an `int` | `"1.5"`, a `Decimal`, NaN and infinity |
+| `Decimal` | a `Decimal` or an `int` that fits its [digits and places](#decimal-digits-and-places) | a `float`, text, a value that would be rounded |
+| `bool` | `True`, `False` | `1`, `0`, `"yes"` |
+| `datetime` | a `datetime`; one with no time zone is UTC | text, a `date` |
+| `date` | a `date` | text, a `datetime` |
+| `UUID` | a `UUID` | its text form |
+| `dict[str, Any]` | a `dict` | a list, text |
+
+`None` is refused for a required field. On a new record, `None` for a field with a default takes the default.
+
+- **It runs when the change is written**, not when you set the attribute. So it also covers a record you changed
+  without calling `save()`, which is written by the next query or as the context ends.
+- **Only what changed is checked** on a record you loaded. A row that already holds a wrong value, from raw SQL or from
+  before this check, still saves its other fields.
+- **A refused `save()` writes nothing, and the context stays usable.** Catch the error, correct the value and save again.
+- **Round a calculated amount yourself**, since only you know how it should round:
+
+    <!-- skip: next "a fragment: `order` comes from the surrounding action" -->
+    ```python
+    order.tax = (order.total * Decimal("0.075")).quantize(Decimal("0.01"))
+    ```
+
+- **A hidden field is named without its rule**: its code is always `invalid_value`.
+- **A `default` its own field cannot hold** (`price: Decimal = 0.5`) stops the app at start with `ConfigurationError`.
+- **Not checked:** what is inside a `dict[str, Any]`, a SQL expression set on a field, and raw SQL. The database
+  answers for those: what it refuses is `InvalidInput` too, without the field's name.
+
+!!! note "SQL Server counts an emoji as two characters"
+    There, `max_length=20` holds 20 letters but only 10 emoji. A longer text passes Bast's check, which counts
+    characters, and SQL Server refuses it: still `InvalidInput`, without the field's name.
 
 ### Field options
 
@@ -1349,6 +1400,7 @@ first one declared only.
   the acting user, unless the values set it.
 - A `<relation>_id` value must name a row in the context's organization, otherwise `InvalidInput`, as for a
   save.
+- Each value is checked as [`save()` checks it](#what-save-checks), and refused with the same detail codes.
 - A value the database refuses, such as a duplicate unique value, becomes `422 validation_error`.
 
 Pass `update()` values your code chose, never a request body as it came. Like a constructor and `save()`, it
@@ -1362,7 +1414,7 @@ enforce `read_only`.
 | No values, or a name the model has no field for | Nothing, or nothing known, to set |
 | `id`, `created_at`, `updated_at`, `organization_id`, and the organization column of a global model whose rows belong to one | Bast sets these. A row never moves to another organization |
 | `is_deleted` | Use `soft_delete()` and `restore()`, which run the model's hooks |
-| A value not of the field's type: `"5"` for an `int`, a string not in a `Literal`, text over `max_length`, a `Decimal` with more places or whole digits than its field holds, `None` for a required field | Values are written as given, never converted (an `int` is a number for a `float` or `Decimal` field, as for a save) |
+| A value its field does not hold: `"5"` for an `int`, text over `max_length`, a `Decimal` that would be rounded, `None` for a required field | Values are written as given, never converted: [the same rules as a save](#what-save-checks) |
 
 These are refused outright with `ConfigurationError`, because one statement can't say which rows it wrote:
 

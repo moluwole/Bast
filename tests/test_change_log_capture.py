@@ -509,10 +509,11 @@ async def test_long_value_recorded_as_its_length(build: Build) -> None:
 async def test_failed_flush_leaves_no_notes_for_the_next(build: Build) -> None:
     async with build():
         async with context(actor=USER, org=None) as ctx:
+            await ctx.session.execute(sa.insert(Models.thing.__table__).values(id=999, label="taken"))  # raw SQL: not captured
             with pytest.raises(sa.exc.IntegrityError):
                 async with ctx.session.begin_nested():
                     ctx.session.add(Models.thing(label="rolled back"))
-                    ctx.session.add(Models.thing(label=None))  # NOT NULL: the flush fails after the noting
+                    ctx.session.add(Models.thing(id=999, label="again"))  # a taken id: the flush fails after the noting
                     await ctx.session.flush()
             await Models.thing(label="good").save()
         entries = await _entries()

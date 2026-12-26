@@ -489,7 +489,6 @@ class Constants(Model, abstract=True):
     ratio: float = 0.5
     label: str = "x"
     kind: str = field(default=Kind.B, max_length=8)
-    infinite: float = float("inf")
     rate: Decimal = Decimal("1.50")
     token: uuid.UUID = field(default=uuid.uuid4)
 
@@ -506,7 +505,6 @@ def test_constant_defaults() -> None:
         "ratio": (True, 0.5),
         "label": (True, "x"),
         "kind": (True, "b"),
-        "infinite": (False, None),  # `inf` is no Python literal
         "rate": (False, None),
         "token": (False, None),
     }

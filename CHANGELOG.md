@@ -535,6 +535,15 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
+- **Breaking: `save()` refuses a value its field does not hold, the same way on every database** (17tnw2bvkjp). A record
+  is checked against its model before the database sees it: `InvalidInput` names every wrong field with a detail code
+  (`string_too_long`, `int_type`, `decimal_max_places`, ...) and never the value, and the context stays usable. Nothing
+  is converted or rounded: a `Decimal` with too many places, a `float` for a `Decimal`, `"5"` for an `int`, `1` for a
+  `bool`, a UUID as text, a `datetime` for a `date` and a NUL character in text are refused. A record you loaded is
+  checked only where it changed. `Query.update()` gives the same codes in place of `invalid_value`, and a `default` its
+  field does not hold is a `ConfigurationError` at start. See
+  [What `save()` checks](https://bast.readthedocs.io/en/latest/models/#what-save-checks) and the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **Breaking: a page of a result class is typed and checked** (17tnw2bwetg). An action returning `Page[Row]` or
   `OffsetPage[Row]`, where `Row` is a Pydantic model, a dataclass or a `TypedDict`, answers an object type on GraphQL
   (`<Row>Page`, `<Row>OffsetPage`) instead of `JSON`, and each row is checked and written as in `list[Row]` on every
@@ -681,6 +690,10 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **A value the database refuses is `InvalidInput` on every database** (17tnw2bvkjp). PostgreSQL's and SQL Server's
+  drivers, and some of MySQL's and MariaDB's errors, were not recognised: `save()` raised the driver's own error, and an
+  action could answer `500`. A change made without `save()` that the database refuses as a `bast.context()` ends, or as
+  a query writes it first, is `InvalidInput` too. A lost connection or a wrong statement never is.
 - **A cancelled statement no longer leaves a SQLite database locked** (17tnw2btraz). A deadline, a disconnect or a
   shutdown that cancelled a write closed its connection with the transaction still open, and every later write failed
   with "database is locked" until Python freed the statement's cursor. The connection now closes its cursors and rolls

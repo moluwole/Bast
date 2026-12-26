@@ -1,0 +1,183 @@
+{
+ "plain": {
+  "properties": {
+   "value": {
+    "title": "Value",
+    "type": "integer"
+   }
+  },
+  "required": [
+   "value"
+  ],
+  "title": "CloakedPlain",
+  "type": "object"
+ },
+ "generic": null,
+ "generic_open": {
+  "properties": {
+   "value": {
+    "title": "Value"
+   }
+  },
+  "required": [
+   "value"
+  ],
+  "title": "CloakedRow",
+  "type": "object"
+ },
+ "generic_new": null,
+ "generic_later": null,
+ "generic_child": {
+  "properties": {
+   "value": {
+    "title": "Value"
+   },
+   "extra": {
+    "title": "Extra",
+    "type": "integer"
+   }
+  },
+  "required": [
+   "value",
+   "extra"
+  ],
+  "title": "CloakedRowChild",
+  "type": "object"
+ },
+ "generic_in_generic": null,
+ "listed": null,
+ "keyed": null,
+ "paired": null,
+ "every_item": null,
+ "mapping": null,
+ "optional": null,
+ "union": null,
+ "annotated": null,
+ "alias": null,
+ "alias_plain": null,
+ "alias_generic": null,
+ "alias_list": null,
+ "alias_inside": null,
+ "alias_later": null,
+ "new_type": null,
+ "data": null,
+ "shape": {
+  "properties": {
+   "value": {
+    "title": "Value",
+    "type": "integer"
+   }
+  },
+  "required": [
+   "value"
+  ],
+  "title": "CloakedShape[int]",
+  "type": "object"
+ },
+ "named_tuple": null,
+ "named_tuple_generic": null,
+ "paged": null,
+ "paged_optional": null,
+ "paged_lists": null,
+ "numbered": null,
+ "listed_pages": null,
+ "none_optional": null,
+ "none_alias": null,
+ "none_alias_plain": null,
+ "none_alias_later": null,
+ "none_json": null,
+ "none_literal": null,
+ "none_alias_in_union": null,
+ "none_listed": null,
+ "none_listed_later": null,
+ "none_listed_json": null,
+ "none_keyed": null,
+ "none_keyed_json": null,
+ "guarded_keys": null,
+ "guarded_data": null,
+ "guarded_pair": null,
+ "cached_plain": {
+  "properties": {
+   "value": {
+    "title": "Value",
+    "type": "integer"
+   }
+  },
+  "required": [
+   "value"
+  ],
+  "title": "CloakedPlain",
+  "type": "object"
+ },
+ "cached_generic": null,
+ "cached_generic_open": {
+  "properties": {
+   "value": {
+    "title": "Value"
+   }
+  },
+  "required": [
+   "value"
+  ],
+  "title": "CloakedRow",
+  "type": "object"
+ },
+ "cached_generic_new": null,
+ "cached_generic_later": null,
+ "cached_generic_child": {
+  "properties": {
+   "value": {
+    "title": "Value"
+   },
+   "extra": {
+    "title": "Extra",
+    "type": "integer"
+   }
+  },
+  "required": [
+   "value",
+   "extra"
+  ],
+  "title": "CloakedRowChild",
+  "type": "object"
+ },
+ "cached_generic_in_generic": null,
+ "cached_listed": null,
+ "cached_keyed": null,
+ "cached_paired": null,
+ "cached_every_item": null,
+ "cached_mapping": null,
+ "cached_optional": null,
+ "cached_union": null,
+ "cached_annotated": null,
+ "cached_alias": null,
+ "cached_alias_plain": null,
+ "cached_alias_generic": null,
+ "cached_alias_list": null,
+ "cached_alias_inside": null,
+ "cached_alias_later": null,
+ "cached_new_type": null,
+ "cached_data": null,
+ "cached_shape": {
+  "properties": {
+   "value": {
+    "title": "Value",
+    "type": "integer"
+   }
+  },
+  "required": [
+   "value"
+  ],
+  "title": "CloakedShape[int]",
+  "type": "object"
+ },
+ "cached_named_tuple": null,
+ "cached_named_tuple_generic": null,
+ "cached_paged": null,
+ "cached_paged_optional": null,
+ "cached_paged_lists": null,
+ "cached_numbered": null,
+ "cached_listed_pages": null,
+ "keep_cloaked_vault": null,
+ "save_wrong_row": null
+}

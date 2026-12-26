@@ -284,7 +284,7 @@ without anything more: `orders` is a default tag.
 
 What is cached is what the door would have returned, so a hit and a miss look the same.
 
-- **REST and MCP** (`json` form): the rendered body. A hit sends the same bytes.
+- **REST and MCP** (`body` form): the rendered body. A hit sends the same bytes.
 - **GraphQL and `run_action` from code** (`exact` form): the result, when it holds no records. A typed result (a
   Pydantic model, a dataclass, a `NamedTuple` or a `TypedDict`, generic ones included, also in a list) is stored as JSON only if that JSON reads back
   identical to it ([below](#results-that-cannot-be-stored-exactly)), so a hit is the same value of the same class. A

@@ -35,7 +35,7 @@ per class however many actions use it (`UserError` -> `UserError`, `list[P]` -> 
 taken as an input is `UserErrorInput` there). Its fields are camelCase: a model's fields (not
 `exclude=True`) and computed fields, a dataclass's fields, a TypedDict's keys; each field's
 metadata holds the key REST renders under `OUTPUT_KEY`. A field is non-null unless its type is
-optional, allows `None` in any other way (`Any`, `int | str | None`: `_may_be_null`) or the key `NotRequired` (or
+optional, allows `None` in any other way (`Any`, `int | str | None`: `may_be_null`) or the key `NotRequired` (or
 `total=False`), and so is a list item (`list[Any]` is `[JSON]`); an argument is only for `X | None`: `errors:
 list[UserError]` is `[UserError!]!`. A nested Bast model is its usual object type (its public `ID`, its relations loaded with the
 caller's policies, as at the top level); a nested object class its type; recursive classes are
@@ -165,7 +165,6 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from uuid import UUID
 from tempfile import SpooledTemporaryFile
-from functools import partial
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -177,7 +176,6 @@ from typing import (
     NoReturn,
     Optional,
     TypeAliasType,
-    TypeVar,
     Union,
     cast,
     get_args,
@@ -270,7 +268,8 @@ from bast.hooks import Caller, get_hooks
 from bast.json_depth import too_deep, too_deep_message
 from bast.types import BIGINT_MAX, BIGINT_MIN, INT32_MAX, INT32_MIN, ApiMarker, Id, api_marker, bigint_text, parse_bigint
 from bast.output_types import bare, contains_object_output, has_serializer, is_object_output, object_fields, reshapes, serializes_itself
-from bast.output_types import TypedPage, strip_qualifiers, typed_page, typeddict_required_keys, valid_graphql_name
+from bast.output_types import TypedPage, may_be_null, resolve_references, strip_qualifiers, typed_page, typeddict_required_keys
+from bast.output_types import valid_graphql_name
 from bast.output_types import is_typeddict as _is_typeddict
 from bast.serialization import (
     DECIMAL_TEXT_MOST,
@@ -640,62 +639,11 @@ def _output_alias(tp: Any) -> Any:
     return tp
 
 
-type _Given = Mapping[Any, Callable[[], bool]]
-"""What each type variable of a generic alias stands for, as whether it may be `null` (`_may_be_null`)."""
-_NOTHING_GIVEN: Final[_Given] = {}
-
-
-def _may_be_null(tp: Any, given: _Given = _NOTHING_GIVEN, seen: frozenset[int] = frozenset()) -> bool:
-    """Whether a result of the type `tp` may be `null`: it allows `None` anywhere but inside a container (`Any`,
-    `object`, a union or a `Literal` with `None`, a type alias of one, such as `JsonValue`, an unbound type variable),
-    or Bast writes one of its values as `null` (a `RootModel` of such a type, an enum with a `None` member). A type
-    that cannot be read (a name still written as a string) may be. `given` is what the type variables of the generic
-    alias being read stand for; `seen` holds the aliases and `RootModel`s being read, for one naming itself."""
-    tp = bare(tp)
-    if tp is None or tp is type(None) or tp is Any or tp is object or isinstance(tp, str | ForwardRef):
-        return True
-    if isinstance(tp, TypeVar):
-        if tp in given:
-            return given[tp]()
-        limits = tp.__constraints__ or ((tp.__bound__,) if tp.__bound__ is not None else ())
-        return not limits or any(_may_be_null(limit) for limit in limits)
-    origin = get_origin(tp)
-    args = get_args(tp)
-    if origin is Union or origin is types.UnionType:
-        return any(_may_be_null(arg, given, seen) for arg in args)
-    if origin is Literal:
-        return None in args
-    alias: Any = tp if origin is None else origin
-    inside = seen | {id(alias)}
-    try:  # a type alias: read so, `typing_extensions`' own class of it (`JsonValue`) counts too
-        value = getattr(alias, "__value__", alias)
-    except Exception:  # noqa: BLE001  (evaluated only now, it names something that does not exist)
-        return True
-    if value is not alias:
-        if id(alias) in seen:
-            return False
-        # Each argument is read as the place that passes it reads it, not as the alias's own body.
-        names = zip(alias.__type_params__, args, strict=False)
-        passed = {name: partial(_may_be_null, arg, given, seen) for name, arg in names}
-        return _may_be_null(value, passed, inside)
-    if not isinstance(tp, type):
-        return False
-    if issubclass(tp, enum.Enum):
-        return any(member.value is None for member in tp)
-    from pydantic import RootModel
-
-    if not issubclass(tp, RootModel) or id(alias) in seen:
-        return False
-    model = cast(Any, tp)
-    _resolve_references(model)
-    return _may_be_null(model.model_fields["root"].annotation, seen=inside)
-
-
 def _unwrap_output_optional(tp: Any) -> tuple[Any, bool]:
     """`_unwrap_optional` for an output annotation, through plain type aliases (`_output_alias`): also nullable when its
-    type allows `None` in any other way (`_may_be_null`), so that a `None` there is an answer, never an error."""
+    type allows `None` in any other way (`may_be_null`), so that a `None` there is an answer, never an error."""
     inner, nullable = _unwrap_optional(_output_alias(tp))
-    return _output_alias(inner), nullable or _may_be_null(tp)
+    return _output_alias(inner), nullable or may_be_null(tp)
 
 
 def _string_enum(tp: Any) -> bool:
@@ -714,7 +662,7 @@ def _value_type(
 ) -> Any:
     """The GraphQL type (as a Strawberry annotation) of a non-model value; JSON when nothing fits. `enum_type` (the
     schema builder's `_Builder.enum_type`) types an enum of strings (`_string_enum`); without it one is `JSON`.
-    A `result`'s list items are nullable whenever their type allows `None` (`_may_be_null`), an argument's only when
+    A `result`'s list items are nullable whenever their type allows `None` (`may_be_null`), an argument's only when
     it is `X | None`."""
     marker = api_marker(tp)
     if marker is not None and marker.kind == "bigint":
@@ -744,7 +692,7 @@ def _value_type(
         if len(args) == 1:
             inner, nullable = _unwrap_optional(args[0])
             item = _value_type(inner, enum_type, result=result)
-            nullable = nullable or (result and _may_be_null(args[0]))
+            nullable = nullable or (result and may_be_null(args[0]))
             return list[Optional[item]] if nullable else list[item]  # noqa: UP045
     return JSON
 
@@ -780,19 +728,6 @@ def _is_object_input(tp: Any) -> bool:
     return isinstance(tp, type) and issubclass(tp, BaseModel) and not issubclass(tp, RootModel) and not is_model_class(tp)
 
 
-def _resolve_references(model: "type[BaseModel]") -> None:
-    """Rebuild an incomplete `model` (`_model_fields`); one that cannot be is left as it is."""
-    if model.__pydantic_complete__:
-        return
-    try:
-        # `_types_namespace` is private, but the only way to rebuild without Pydantic adding
-        # the calling frame's locals (this function's) to the names it resolves. Should a
-        # release drop it, the call raises and the fields stay `JSON`: never retried without it.
-        model.model_rebuild(raise_errors=False, _types_namespace={})
-    except Exception:  # noqa: BLE001  (any error evaluating an annotation: e.g. `NotGeneric[int]`)
-        logger.debug("Could not resolve the forward references of %s", model.__qualname__, exc_info=True)
-
-
 def _model_fields(model: "type[BaseModel]") -> "dict[str, FieldInfo]":
     """`model.model_fields`, with the string forward references of an object input model resolved
     as Pydantic resolves them when it first validates the model: an incomplete model is rebuilt
@@ -806,7 +741,7 @@ def _model_fields(model: "type[BaseModel]") -> "dict[str, FieldInfo]":
     either, so an app refuses to start on an action that takes one (`actions.ensure_input_complete`);
     the `JSON` fallback remains for a schema built directly."""
     if _is_object_input(model):
-        _resolve_references(model)
+        resolve_references(model)
     return model.model_fields
 
 

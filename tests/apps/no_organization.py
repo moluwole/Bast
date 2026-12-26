@@ -52,6 +52,17 @@ class Locker(Model):
         global_model = True
 
 
+class Badge(Model):
+    """A global row that may point at an organization's."""
+
+    label: str = field(max_length=40)
+    swatch: Swatch | None
+    swatch_id: int | None
+
+    class Meta:
+        global_model = True
+
+
 class SignInFirst(PolicyDenied):
     """The app's own refusal."""
 
@@ -318,6 +329,27 @@ class MyOrganizations(_Read):
 
     async def handle(self, ctx: Context) -> int:
         return await Membership.where(user_id=int(ctx.actor.id or 0)).count()
+
+
+class PinBadge(Action):
+    """Save a global row that points at an organization's."""
+
+    policy = "authenticated"
+    tool = True
+
+    async def handle(self, ctx: Context) -> str:
+        await Badge(label="b", swatch_id=1).save()
+        return "pinned"
+
+
+class RepinBadges(Action):
+    """Point global rows at an organization's in one statement."""
+
+    policy = "authenticated"
+    tool = True
+
+    async def handle(self, ctx: Context) -> int:
+        return await Badge.query().update(swatch_id=1)
 
 
 class WriteSwatch(Action):

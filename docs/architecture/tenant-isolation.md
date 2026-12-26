@@ -54,8 +54,8 @@ When the context has no organization, the condition is `false`: the query return
 tenant data.
 
 A call that came through a door is refused at that point instead: `403` `organization_required`, or `401` for a
-signed-out caller. Finding nothing is safe, but it hides the client's mistake. `ORGANIZATION_MISSING=empty` and
-`needs_organization = False` bring the empty result back. See
+signed-out caller. Finding nothing is safe, but it hides the client's mistake. An action with
+`needs_organization = False` finds nothing, as a script does. See
 [A call that names no organization](../features/organizations.md#a-call-that-names-no-organization).
 
 ### Other organizations' records are `not_found`

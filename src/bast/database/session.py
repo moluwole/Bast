@@ -57,7 +57,7 @@ from weakref import WeakKeyDictionary
 from sqlalchemy import event
 from sqlalchemy.engine import Connection, Engine, ExceptionContext
 from sqlalchemy.engine.default import DefaultExecutionContext
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, StatementError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 from sqlalchemy.orm import Session, SessionTransaction, UOWTransaction
 from sqlalchemy.pool import ConnectionPoolEntry, Pool
@@ -74,7 +74,7 @@ from bast.database.dialect import (
     _statement_timeout_sql,  # pyright: ignore[reportPrivateUsage]
 )
 from bast.database.engine import BastSession, get_database
-from bast.database.refusal import is_refused_value, refusal_of, refused_input
+from bast.database.refusal import is_refused_value, refused_input, refused_pending_change, refused_write, refusal_of
 from bast.errors import BastError, Busy
 from bast.hooks import audit_record, get_hooks
 
@@ -247,10 +247,17 @@ class DatabaseSessions:
                     # on its first statement and again after each `commit(ctx)`.
                     try:
                         yield
-                        await session.commit()
-                    except BaseException:
+                        await _checked(session.commit)
+                    except BaseException as exc:
                         await session.rollback()
-                        raise
+                        # A change never saved, refused as another statement wrote it first: answered as `_checked` does.
+                        refused = refused_pending_change(exc) if isinstance(exc, StatementError) else None
+                        if refused is None:
+                            raise
+                        try:
+                            raise refused
+                        finally:
+                            refused.__context__ = None  # `exc` holds the row's values
         except BaseException as exc:
             if audit_writes and ctx.wrote:
                 try:
@@ -271,7 +278,7 @@ class DatabaseSessions:
 
     async def commit(self, ctx: Context) -> None:
         """Commit `ctx`'s transaction now; see `SessionProvider.commit`."""
-        await ctx.session.commit()
+        await _checked(ctx.session.commit)
 
     async def cancel_safely[T](self, work: Callable[[], Awaitable[T]], *, deadline: float | None = None) -> T:
         """`work()`, never cancelled inside the driver; see `SessionProvider.cancel_safely`."""
@@ -333,6 +340,20 @@ def is_lock_timeout(orig: BaseException | None) -> bool:
     return SQLSERVER_LOCK_TIMEOUT in text or "database is locked" in text
 
 
+async def _checked(write: Callable[[], Awaitable[None]]) -> None:
+    """Commit or flush with `write`. A change never given to `save()` reaches the database only here: one it refuses is
+    `InvalidInput`, as from a save, with nothing chained (the error holds the row's values). Any other error is raised
+    as it is: a lock wait, a lost connection."""
+    try:
+        await write()
+        return
+    except StatementError as exc:
+        if not is_refused_value(exc):
+            raise
+        refused = refused_write("A change made in this context", exc)
+    raise refused
+
+
 @asynccontextmanager
 async def _joined(state: _RequestSession, ctx: Context, join: RequestJoin) -> AsyncGenerator[None]:
     """Run `ctx` on the request session: in its open transaction, else a new one. On error the
@@ -366,9 +387,9 @@ async def _joined(state: _RequestSession, ctx: Context, join: RequestJoin) -> As
                 await _make_read_only(session)
             yield
             if join != "continue":
-                await session.commit()
+                await _checked(session.commit)
             else:
-                await session.flush()
+                await _checked(session.flush)
                 session.expunge_all()
         except BaseException:
             await session.rollback()

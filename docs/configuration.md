@@ -224,7 +224,6 @@ and `SPACES_PATH_STYLE` are not in it). The tables below explain them all.
 | `ORGANIZATION_HEADER` | `X-Organization` | The request header that names the organization (`organizations` feature) |
 | `ORGANIZATION_OWNERS` | `many` | How many owners an organization may have: `many` (the default), any number; `one`, at most one, kept by a unique index on memberships. It shapes the schema: make a migration after changing it. See [One owner per organization](features/organizations.md#one-owner-per-organization) |
 | `ORGANIZATION_REFUSAL` | `forbidden` | How the header refuses an organization that is not the caller's: `forbidden` (the default) keeps 403 "You are not a member of this organization"; `not_found` answers 404 `organization_not_found`, "Organization not found". An organization argument always answers 404 |
-| `ORGANIZATION_MISSING` | `refuse` | What a call that needs an organization and names none gets: `refuse` (the default), 403 `organization_required`; `empty`, the answers before that rule, such as an empty list. See [A call that names no organization](features/organizations.md#a-call-that-names-no-organization) |
 | `ERROR_CODES` | `{}` | The code clients see for each of Bast's own error codes, as a JSON object: `{"validation_error":"BAD_USER_INPUT"}`. See [Errors](reference/errors.md#renaming-basts-codes-error_codes) |
 | `DEFAULT_PAGE_SIZE` | `25` | Items per page when a list call does not say |
 | `MAX_PAGE_SIZE` | `100` | The most items one page may hold |

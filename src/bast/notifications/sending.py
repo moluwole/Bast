@@ -21,6 +21,7 @@ from bast.database.refusal import refused_input, refusal_of
 from bast.errors import BastError, ConfigurationError, InvalidInput, MissingContextError, PolicyDenied
 from bast.hooks import get_hooks
 from bast.models.query import BIGINT_MAX
+from bast.models.values import check_row
 from bast.notifications.models import InAppNotification
 from bast.notifications.notification import InAppContent, MailContent, Notification
 
@@ -155,8 +156,11 @@ async def _insert(ctx: Context, values: list[dict[str, Any]]) -> list[int]:
     rows in insert order, which SQLite does not promise, so the user id matches each id to its row). The model
     is global and refers only to global models, so the flush-time organization rules have nothing to check; the
     session's statement hook still refuses it in a read-only context and records the write for the audit.
-    Elsewhere (MySQL) the rows are added and flushed together, one INSERT each. A row the database refuses is
-    `InvalidInput`, as with `save()`, chained to nothing (the database's error holds every row's values)."""
+    Elsewhere (MySQL) the rows are added and flushed together, one INSERT each. The rows are checked against the
+    model first, as `save()` does, so a wrong value has the same answer on every database. A row the database refuses
+    is `InvalidInput` too, chained to nothing (the database's error holds every row's values)."""
+    for row in values:
+        check_row(InAppNotification, row)
     session = ctx.session
     table = InAppNotification.__table__
     try:

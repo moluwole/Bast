@@ -36,7 +36,8 @@ class DatabaseRefusal:
     (`.params`), and the driver's own error can quote the conflicting key."""
 
     error: str
-    """SQLAlchemy's class for it: `IntegrityError`, `DataError`, `OperationalError`, `StatementError`."""
+    """SQLAlchemy's class for it: `IntegrityError`, `DataError`, `OperationalError`, `ProgrammingError`, `DBAPIError`,
+    `StatementError`. The drivers differ in which they raise for the same mistake."""
     code: str | None = None
     """The driver's code: the SQLSTATE (PostgreSQL, SQL Server), the extended result code's name (SQLite,
     `SQLITE_CONSTRAINT_UNIQUE`) or the error number (MySQL, `1062`); None if it gives none."""
@@ -147,7 +148,7 @@ class OrganizationRequired(PolicyDenied):
 
     Raised for a signed-in caller of a door (REST, GraphQL, MCP, the WebSocket, a page) whose call reaches an
     organization's records; it depends only on the missing organization, never on whether a record exists. See
-    `Action.needs_organization` and `ORGANIZATION_MISSING`."""
+    `Action.needs_organization`."""
 
     code = "organization_required"
     default_message = "This action needs an organization"

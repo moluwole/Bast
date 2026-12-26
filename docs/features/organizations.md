@@ -150,10 +150,6 @@ would not help them.
 **Not affected:** public actions, jobs, scripts, `bast.context(...)` and system actors. With no organization, a query on
 a tenant model there still finds nothing.
 
-**The old answers.** `ORGANIZATION_MISSING=empty` answers as Bast did before this rule: a list is `200` with no items, a
-record by id is `404`, a role-guarded action and saving a tenant row are `403 forbidden`. An action with
-`needs_organization = True` still refuses.
-
 ## The organization as an argument
 
 An API whose clients name the organization in each call's arguments (`organizationId: 1` in GraphQL,
@@ -1071,7 +1067,6 @@ app = Bast(membership_check=membership_check)
 | `INVITATION_RECEIPT_TIMEOUT` | unset | seconds after a delivery before a missing receipt reads as `failed` (`stale`); unset, `MAIL_JOB_MAX_AGE` plus 600 with `jobs`, 3600 without |
 | `ORGANIZATION_OWNERS` | `many` | how many owners an organization may have: `many`, any number; `one`, at most one, kept by the database ([one owner](#one-owner-per-organization)); make a migration after changing it |
 | `ORGANIZATION_REFUSAL` | `forbidden` | how the header refuses an organization that is not the caller's: `forbidden` (the default) keeps `403` "You are not a member of this organization"; `not_found` answers `404` `organization_not_found`, "Organization not found", as an organization argument always does |
-| `ORGANIZATION_MISSING` | `refuse` | a call that needs an organization and names none: `refuse`, `403` `organization_required`; `empty`, the answers before that rule, such as an empty list ([details](#a-call-that-names-no-organization)) |
 
 ## Related
 

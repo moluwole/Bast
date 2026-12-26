@@ -19,6 +19,131 @@ the newest pre-release, uv refuses it unless you pass `--prerelease=allow`).
 
 These changes are on `main` after 2.0.0a1.
 
+### `save()` refuses a value its field does not hold
+
+**Likelihood of impact: high** for every app that uses the `database` feature.
+
+`save()` now checks a record against its model before the database sees it. A value the field does not hold is
+`InvalidInput` (`422 validation_error`), naming every wrong field. Before, each database did something else: SQLite
+stored almost anything, and the others converted, rounded or raised their driver's own error. See
+[What `save()` checks](docs/models.md#what-save-checks).
+
+Rows already stored are not touched, and they still save while you do not change the wrong field. No migration is needed.
+
+If your code catches the error from saving a record it loaded, set all the changes again before the next save: the refused
+save reads the record back as stored.
+
+**A `Decimal` with too many places is refused, no longer rounded.** This is the change you are most likely to meet, in
+amounts your code calculates. Round them yourself:
+
+```python
+order.tax = order.total * Decimal("0.075")  # before: the database rounded it, and not all of them alike
+order.tax = (order.total * Decimal("0.075")).quantize(Decimal("0.01"))  # after
+```
+
+Trailing zeros do not count: `Decimal("10.500")` still saves to a field of 2 places.
+
+**A `float` or text is not a `Decimal`.**
+
+```python
+order.total = 9.99  # before
+order.total = Decimal("9.99")  # after; a whole number (order.total = 10) still works
+```
+
+**Text, a `float` or a `bool` is not an `int`, and text, a `Decimal` or a `bool` is not a `float`.**
+
+```python
+note.position = request["position"]  # before: "5" was stored as 5 on SQLite and MySQL, an error on PostgreSQL
+note.position = int(request["position"])  # after
+```
+
+**A number or text is not a `bool`.**
+
+```python
+note.pinned = 1  # before
+note.pinned = True  # after
+```
+
+**Text is not a `UUID`, a `datetime` or a `date`, and a `datetime` is not a `date`.**
+
+```python
+note.key = "0198c0de-0000-7000-8000-000000000000"  # before
+note.key = UUID("0198c0de-0000-7000-8000-000000000000")  # after
+
+invoice.due_on = datetime.now(UTC)  # before
+invoice.due_on = datetime.now(UTC).date()  # after
+```
+
+**Text over `max_length`, and a value a `Literal` does not list, are refused on SQLite too.** SQLite stored both, and the
+other databases stored a short enough wrong choice.
+
+```python
+note.title = title  # before
+note.title = title[:200]  # after, if cutting it is right for your app; else tell the user
+```
+
+**Text with a NUL character is refused everywhere,** as PostgreSQL always did.
+
+```python
+note.body = body  # before
+note.body = body.replace("\0", "")  # after
+```
+
+**`None` in a required field names the field.** It was already refused. Its entry in `details` is now `missing`, and
+`error.database` is `None`, since the database is no longer asked.
+
+```python
+def title_is_missing(error: InvalidInput) -> bool:
+    return error.database is not None and error.database.code == "23502"  # before
+    return "title" in (error.details or {})  # after
+```
+
+**A default its field does not hold stops the app at start,** with a `ConfigurationError` naming the field.
+
+```python
+price: Decimal = 0.5  # before
+price: Decimal = Decimal("0.5")  # after
+```
+
+**`Query.update()` gives the same codes as `save()`,** in place of `invalid_value`. Only a hidden field still gets
+`invalid_value`. Text with a NUL character is refused there too.
+
+```python
+{"total": [{"code": "invalid_value", "message": "Invalid value"}]}  # before
+{"total": [{"code": "decimal_max_places", "message": "Decimal input should have no more than 2 decimal places"}]}  # after
+```
+
+A belongs-to id of the wrong type (`customer_id="7"`) is `int_type`, no longer `not_found`.
+
+**A `bast.context()` raises `InvalidInput` for a change the database refuses as it ends,** when you made the change without
+calling `save()`. It raised SQLAlchemy's error. A lock wait and a lost connection are raised as before.
+
+```python
+REFUSED = sqlalchemy.exc.IntegrityError  # before: what to catch around `async with bast.context(...)`
+REFUSED = bast.InvalidInput  # after
+```
+
+In an action, a value PostgreSQL or SQL Server refused could be a `500`. It is a `422` on every database.
+
+To find what is affected, run your test suite: the check gives the same answer on SQLite as on your production database. A few
+[limits of one database](docs/models.md#what-save-checks) still show only there.
+
+### A `float` field refuses infinity and NaN
+
+**Likelihood of impact: low.** It affects PostgreSQL apps that store infinity or NaN in a `float` field, and SQLite apps that
+store infinity. MySQL, MariaDB and SQL Server never took them.
+
+Setting one on a record and saving it is now `InvalidInput`, with the code `finite_number`. A field whose default is one stops
+the app at start with a `ConfigurationError`. Use `None` for "no limit" or "not measured":
+
+```python
+limit: float = float("inf")  # before
+limit: float | None = None  # after
+```
+
+Rows that hold infinity or NaN still load, and still save while you do not change that field. If a required field becomes
+optional, as here, run `panther migration:create` and `panther migration:run`, then replace the stored values with SQL.
+
 ### The audit log and the change log store less personal data by default
 
 **Likelihood of impact: high** for every app with the `audit` feature. From the next deploy, new entries in both logs
@@ -50,31 +175,16 @@ entries become prunable, but **nothing is deleted on its own**: they stay until 
 
 ### A call that needs an organization and names none is refused
 
-**Likelihood of impact: high** for an app with `organizations` that has clients which do not always send the organization
-header. None for any other app.
+**Likelihood of impact: high** for an app with `organizations` whose clients do not always send the organization header.
+None for any other app.
 
-Such a call used to find nothing: a list was `200` with no items, a record by id was `404`, and a role-guarded action was
-`403 forbidden`. A signed-in caller now gets **`403` `organization_required`**, "This action needs an organization: send
-the X-Organization header", on REST, GraphQL, MCP and the WebSocket. What changes for clients:
+Such a call used to find nothing: an empty list, or a `404`. A signed-in caller now gets **`403`
+`organization_required`** on every door, and a signed-out one `401`. In GraphQL that includes a relation to an
+organization's records; on a page, a user who has not chosen an organization sees "Choose an organization first". Jobs,
+scripts and public actions do not change.
 
-- **Lists and records:** `200` with no items, and `404`, become `403`. For a signed-out caller whom the policy lets in,
-  they become `401`.
-- **Policies:** a plain "You are not allowed to do this" with no record becomes the new error when the user names no
-  organization. An error or message of the policy's own is kept.
-- **GraphQL:** a relation to an organization's records is now an error on that field. If the field is not nullable, the
-  parent becomes `null` too, so a query that used to answer in part may lose more. Subscribing to an organization's
-  records without one is refused, where it was accepted and never sent anything.
-- **Pages:** a user in several organizations who has not chosen one, or in none, sees a `403` page, "Choose an
-  organization first". A user in exactly one is not affected.
-
-Jobs, scripts, `bast.context(...)` and public actions answer as before. What to do:
-
-- **Send the header** from every client (or use `organization_argument`). This is the fix for most apps.
-- **Actions meant to run without an organization,** such as "staff only" ones, or a dashboard that is empty until the
-  user joins one: set `needs_organization = False` on them.
-- **Actions Bast cannot see into** (raw SQL, code that only reads `ctx.organization_id`): set
-  `needs_organization = True` to have them refused too.
-- **To keep the old answers,** set `ORGANIZATION_MISSING=empty`.
+- **Send the organization header** from every client.
+- **For an action that also works without an organization,** set `needs_organization = False`.
 - See [A call that names no organization](docs/features/organizations.md#a-call-that-names-no-organization).
 
 ### An action's record of another organization is refused for global models too

@@ -10,8 +10,8 @@ module enforces them itself, before the statement:
 
 - a context (MissingContextError), a writable one (an action declared `mutates = False`: ConfigurationError), and an
   organization for a tenant model (PolicyDenied, as for a save);
-- at least one value, each for a declared field, of the field's own type (no conversion: `"5"` is not an int) and
-  within its rules (a `Literal`'s values, `max_length`, a `Decimal`'s digits, None only where the field allows it);
+- at least one value, each for a declared field and one the field holds, by the rules a save checks and with the same
+  codes (`bast.models.values`: no conversion, so `"5"` is not an int);
   never `id`, `created_at`, `updated_at`, `organization_id` or `is_deleted` (InvalidInput naming the field);
 - a belongs-to id must name a row the save's reference check accepts (`persistence.check_reference`): checked once,
   since every row gets the same value;
@@ -36,12 +36,9 @@ clash) is InvalidInput, as for a save. The count is the rows the WHERE matched: 
 `updated_at` changes, so it is the rows changed on every database.
 """
 
-from datetime import date, datetime
-from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Final, cast
-from uuid import UUID
 
-from sqlalchemy import BinaryExpression, BooleanClauseList, ColumnElement, CursorResult, Numeric, update
+from sqlalchemy import BinaryExpression, BooleanClauseList, ColumnElement, CursorResult, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.sql import operators
 
@@ -49,7 +46,7 @@ from bast._context import current_context
 from bast._missing_organization import refuse
 from bast.database.refusal import is_constraint_refusal, refused_input, refusal_of
 from bast.errors import ConfigurationError, FieldError, InvalidInput, PolicyDenied
-from bast.models.fields import FieldSpec, fits_digits, is_json_dict, literal_values
+from bast.models.values import value_rules
 
 if TYPE_CHECKING:
     from bast.models.base import Model
@@ -193,42 +190,10 @@ def _value(model: type["Model"], name: str, value: Any, owned_by: str | None) ->
     spec = model.__bast__.fields.get(name)
     if spec is None:
         raise InvalidInput(f"Cannot update {name!r}", details={name: FieldError(code="unknown_field", message=f"Unknown field of {model.__name__}")})
-    if not _is_value_of(model, spec, value):
-        raise InvalidInput(f"Invalid value for {name!r}", details={name: FieldError(code="invalid_value", message="Invalid value")})
+    rule = value_rules(model)[spec.name]
+    refused = None if value is None and rule.nullable else rule.check(value)
+    if refused is not None:
+        error = InvalidInput(f"Invalid value for {name!r}")
+        error.details = refused.details
+        raise error
     return value
-
-
-def _is_value_of(model: type["Model"], spec: FieldSpec, value: Any) -> bool:
-    """Whether `value` is one field `spec` holds, as it is: no conversion."""
-    if value is None:
-        return spec.nullable
-    python_type = spec.python_type
-    if isinstance(value, bool):
-        return python_type is bool
-    if python_type is int:
-        return isinstance(value, int) and -(2**63) <= value < 2**63
-    if python_type is float:
-        if isinstance(value, int):
-            return -(2**63) <= value < 2**63  # as an int field holds it, not a number no float can be
-        return isinstance(value, float) and value == value and value not in (float("inf"), float("-inf"))
-    if python_type is Decimal:
-        if not isinstance(value, Decimal | int) or (isinstance(value, Decimal) and not value.is_finite()):
-            return False
-        column_type = model.__table__.c[spec.name].type
-        if isinstance(column_type, Numeric) and column_type.precision is not None:  # as the input check reads it
-            return fits_digits(value, column_type.precision, column_type.scale or 0)
-        return True
-    if python_type is datetime:
-        return isinstance(value, datetime)
-    if python_type is date:
-        return isinstance(value, date) and not isinstance(value, datetime)
-    if python_type is UUID:
-        return isinstance(value, UUID)
-    if is_json_dict(python_type):
-        return isinstance(value, dict)
-    allowed = literal_values(python_type)
-    if allowed is not None:
-        return isinstance(value, str) and value in allowed
-    if python_type is str:
-        return isinstance(value, str) and (spec.max_length is None or len(value) <= spec.max_length)
-    return False

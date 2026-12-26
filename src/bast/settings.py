@@ -394,11 +394,6 @@ class Settings(BaseSettings):
     organization answers the same); `not_found`, 404 "Organization not found" for an unknown organization, a
     non-member and an API key of another organization alike (the code is `organization_not_found`). An
     organization named by an action argument (`Action.organization_argument`) is always refused so."""
-    organization_missing: Literal["refuse", "empty"] = "refuse"
-    """What a door answers a call that needs an organization and names none (`ORGANIZATION_MISSING`, read with the
-    `organizations` feature): `refuse`, the default, 403 `organization_required`; `empty`, what Bast answered before
-    the error existed: an empty list, a record that is not found, a policy's refusal. An action declared
-    `needs_organization = True` refuses under either."""
     organization_owners: Literal["one", "many"] = "many"
     """How many owners an organization may have (`ORGANIZATION_OWNERS`, read with the `organizations` feature):
     `many`, the default, any number (an owner may invite or grant `owner`); `one`, at most one, which the database

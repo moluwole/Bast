@@ -107,7 +107,6 @@ nothing is written. See [`worker`](../cli/commands.md#worker) and
 | `INVITATION_RECEIPT_TIMEOUT` | integer (seconds), at least 60 | unset | `organizations` | Seconds after a delivery before an invitation whose mail receipt has not come back lists as `failed` (`stale`). Unset: `MAIL_JOB_MAX_AGE` plus 600 with `jobs`, 3600 without |
 | `ORGANIZATION_OWNERS` | `one` or `many` | `many` | `organizations` | How many owners an organization may have: `many`, any number; `one`, at most one, kept by a unique index on memberships and refused as `owner_taken`. It shapes the schema: make a migration after changing it ([one owner per organization](../features/organizations.md#one-owner-per-organization)) |
 | `ORGANIZATION_HEADER` | text | `X-Organization` | `organizations` (and every app) | The request header that names the organization. On an app without `organizations`, sending it is a `422` |
-| `ORGANIZATION_MISSING` | `refuse` or `empty` | `refuse` | `organizations` | What a door answers a call that needs an organization and names none: `refuse`, `403` `organization_required`; `empty`, the answers before that rule (an empty list, `404`, `403` `forbidden`). An action with `needs_organization = True` refuses under both ([details](../features/organizations.md#a-call-that-names-no-organization)) |
 
 ## API
 

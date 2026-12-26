@@ -1,5 +1,5 @@
 """A page whose action needs an organization, opened by a signed-in user who is in none or has not chosen one
-(17tnw2bwj59): the 403 page asks for one, as every other door refuses; `ORGANIZATION_MISSING=empty` answers as before."""
+(17tnw2bwj59): the 403 page asks for one, as every other door refuses."""
 
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -16,12 +16,12 @@ CHOOSE = "Choose an organization first"
 
 
 @pytest.fixture
-async def app(tmp_path: Path, request: pytest.FixtureRequest) -> AsyncIterator[Bast]:
+async def app(tmp_path: Path) -> AsyncIterator[Bast]:
     @page("/orders-count")
     async def orders_count(page: Page) -> Any:  # pyright: ignore[reportUnusedFunction]
         return await page.render("echo.html", text=f"count {await page.run('count_orders')}", trusted="")
 
-    async for built in built_app(tmp_path, organization_missing=getattr(request, "param", "refuse")):
+    async for built in built_app(tmp_path):
         await make_world()
         yield built
 
@@ -49,15 +49,3 @@ async def test_a_visitor_is_sent_to_sign_in(app: Bast) -> None:
         response = await client.get("/customers/1")
     assert response.status_code == 303
     assert response.headers["location"].startswith("/sign-in")
-
-
-@pytest.mark.parametrize("app", ["empty"], indirect=True)
-async def test_pages_answer_as_before_under_empty(app: Bast) -> None:
-    async with browser(app) as client:
-        await sign_in(client, "owner@x.io")
-        answers = {path: await client.get(path) for path in ("/orders-count", "/customers", "/customers/1")}
-    assert {path: response.status_code for path, response in answers.items()} == {
-        "/orders-count": 200, "/customers": 403, "/customers/1": 404,
-    }  # fmt: skip
-    assert "count 0" in answers["/orders-count"].text
-    assert not any(CHOOSE in response.text for response in answers.values())

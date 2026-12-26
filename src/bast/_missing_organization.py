@@ -28,9 +28,9 @@ class MissingOrganization:
     """The mark on a call that names no organization."""
 
     door: Via
-    refuses: bool
-    """Whether reaching an organization's records is refused; False: they are empty, as in a script
-    (`ORGANIZATION_MISSING=empty`, `Action.needs_organization = False`)."""
+    refuses: bool = True
+    """Whether reaching an organization's records is refused; False (`Action.needs_organization = False`): they are
+    empty, as in a script."""
 
     def needed_by(self, spec: "ActionSpec", validated: Any) -> bool:
         """Whether a call of `spec` can be refused before its policy is asked: the action declares it, is a generated
@@ -69,7 +69,7 @@ def at_door(via: Via, actor: Actor, organization_id: int | None) -> MissingOrgan
         return None
     if "organizations" not in get_hooks().features:
         return None
-    return MissingOrganization(via, get_settings().organization_missing == "refuse")
+    return MissingOrganization(via)
 
 
 def for_action(spec: "ActionSpec", via: Via, actor: Actor, running: Context | None) -> MissingOrganization | None:

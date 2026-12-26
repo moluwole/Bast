@@ -66,8 +66,7 @@ page runs it from start to finish. A project whose tables hold no rows yet needs
 6. **Update what talks to the app.**
 
     - Clients send `X-Organization: <id>` with each request. A call that needs an organization and names none is
-      `403` `organization_required`. To roll the header out to clients gradually, set `ORGANIZATION_MISSING=empty`:
-      such calls then find nothing instead.
+      `403` `organization_required`.
     - A user who registers from now on creates their own organization, as its `owner`. They send
       `organization_name` to `POST /api/auth/register`.
     - Scripts and seeds name the organization: `bast.context(actor=bast.system("seed"), org=1)`.
@@ -150,7 +149,7 @@ header the same call is `403` `organization_required`.
 | `migration:run` stops with `Tables with rows: ...` | The revision was written for empty tables, and this database has rows. Delete it and run the backfill |
 | `Target database is not up to date. Run panther migration:run first.` | Apply the earlier migrations before writing the backfill |
 | `403` `organization_required` | The request has no `X-Organization` header |
-| The data is there but the API returns nothing | The request names another organization, or has no header under `ORGANIZATION_MISSING=empty` |
+| The data is there but the API returns nothing | The request names another organization |
 | 403 `You are not a member of this organization` | The user is not a member of the organization in the header |
 | You want to go back | Undoing the backfill (`migration:rollback`) refuses if other organizations already hold rows. Restore your backup instead |
 

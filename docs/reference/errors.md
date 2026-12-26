@@ -525,11 +525,26 @@ clients branch on them.
 | --- | --- |
 | `invalid` | A refusal given as a bare message, with no code of its own. |
 | `too_many_errors` | Under `__root__`: how many problems past the first 100 were not named. |
-| `missing` | A required value was not sent (also Pydantic's type), such as the password and name that create an account from an invitation. |
+| `missing` | A required value was not sent, or a record was saved without one (also Pydantic's type), such as the password and name that create an account from an invitation. |
 | `decimal_too_long` | A `Decimal` longer, written out, than Bast takes. |
-| `decimal_whole_digits` | More whole digits than a model's `Decimal` field holds (also Pydantic's type); Bast writes it for a field of only places, such as `NUMERIC(3, 3)`, which holds zero. |
+| `decimal_whole_digits` | More whole digits than a model's `Decimal` field holds (also Pydantic's type); Bast writes it when a record is saved, and for a field of only places, such as `NUMERIC(3, 3)`, which holds zero. |
+| `string_type` | Not text, saved to a text field (this code and the ones down to `dict_type` are Pydantic's types or named like them; Bast writes them when a record is saved, see [What `save()` checks](../models.md#what-save-checks)). |
+| `string_too_long` | Text longer than the field's `max_length` (also Pydantic's type). |
+| `string_unicode` | Text that is not valid Unicode: it holds a lone surrogate (also Pydantic's type). |
+| `nul_character` | Text holding a NUL character, which PostgreSQL cannot store. |
+| `literal_error` | Not one of the field's `Literal` values (also Pydantic's type). |
+| `int_type` | Not a whole number (also Pydantic's type). |
+| `float_type` | Not a number (also Pydantic's type). |
+| `finite_number` | NaN or an infinity (also Pydantic's type). |
+| `decimal_type` | Neither a `Decimal` nor a whole number (also Pydantic's type). |
+| `decimal_max_places` | More decimal places than the field holds (also Pydantic's type). |
+| `bool_type` | Not a boolean (also Pydantic's type). |
+| `datetime_type` | Not a `datetime` (also Pydantic's type). |
+| `date_type` | Not a `date`, or a `datetime` (also Pydantic's type). |
+| `uuid_type` | Not a `UUID` (also Pydantic's type). |
+| `dict_type` | Not a `dict` (also Pydantic's type). |
 | `bigint_type` | Not a `BigInt`: a boolean, a float, or a string that is not base-10 digits. |
-| `bigint_range` | A `BigInt` outside 64 bits, as a signed integer. |
+| `bigint_range` | A `BigInt`, or a whole number saved to an `int` or `float` field, outside 64 bits, as a signed integer. |
 | `int32_range` | An `Int32` outside 32 bits, as a signed integer. |
 | `sent_more_than_once` | A query parameter or multipart part was sent more than once. |
 | `given_by_url` | The record's id is in the URL, so the body must not send it. |
@@ -571,7 +586,7 @@ clients branch on them.
 | `not_orderable` | The field cannot be ordered by. |
 | `unknown_field` | The model has no field of this name. |
 | `unknown_relation` | The model has no relation of this name. |
-| `invalid_value` | The value cannot be used for this filter or field. |
+| `invalid_value` | The value cannot be used for this filter or field. The only code a hidden field gets when a record is saved. |
 | `cannot_be_updated` | The field cannot be set by a bulk update. |
 | `relation_mismatch` | The id disagrees with the related record given. |
 | `mixed_models` | The records are not all of one model. |
@@ -614,9 +629,14 @@ clients branch on them.
 
 ## A database refusal
 
-A unique, foreign-key, not-null or check violation, or a value the database rejects, is `InvalidInput`.
-`save()`, `delete()`, a query and an action all answer it this way. A lock wait that timed out is
-`Busy`. The message never quotes the database: it says only that the record conflicts with existing
+Bast checks a record's values itself [before it saves them](../models.md#what-save-checks), so most wrong values never
+reach the database, and the error names the field.
+
+What the database still refuses is `InvalidInput` as well, on every database: a unique, foreign-key, not-null or check
+violation, or a value it cannot store. `save()`, `delete()`, `update()`, a query and an action all answer it this way.
+So does the end of a `bast.context()`, for a change you made without calling `save()`. A lock wait that timed out is
+`Busy`: an action answers it so, while a `bast.context()` of your own raises the driver's error, as it does for a lost
+connection. The message never quotes the database: it says only that the record conflicts with existing
 data or that the value was invalid. The database's error is not chained either, because SQLAlchemy's
 error holds every bound value of the statement. Both `__cause__` and `__context__` are `None`.
 
@@ -624,13 +644,14 @@ What an operator needs is on the error as `database`, a `DatabaseRefusal` that n
 
 | Field | What it holds |
 |---|---|
-| `error` | SQLAlchemy's class: `IntegrityError`, `DataError`, `OperationalError` or `StatementError` |
+| `error` | SQLAlchemy's class. It differs by driver for the same mistake, so branch on `code` instead: `IntegrityError`, `DataError`, `OperationalError`, `ProgrammingError`, `DBAPIError` or `StatementError` |
 | `code` | The driver's code: the SQLSTATE on PostgreSQL (such as `23505`) and SQL Server (such as `23000`), the result code's name on SQLite (such as `SQLITE_CONSTRAINT_UNIQUE`), or the error number on MySQL (such as `1062`) |
 | `constraint` | The constraint's name (PostgreSQL), or the `table.column` list (SQLite). `None` on MySQL and SQL Server, whose messages quote the row's values beside the name |
 
 `database` is `None` on any error that did not come from the database.
 
-A refusal rolls back the context's transaction. If your code catches the `InvalidInput` from `save()`,
+A database refusal rolls back the context's transaction. (A value Bast's own check refuses does not: the context stays
+usable.) If your code catches the `InvalidInput` from `save()`,
 do not go on using the context's session: SQLAlchemy refuses it with a `PendingRollbackError`, whose
 message repeats the database's error text. Let the error leave the context, or start a new one.
 

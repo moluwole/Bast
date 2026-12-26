@@ -125,7 +125,8 @@ REFUSED = bast.InvalidInput  # after
 
 In an action, a value PostgreSQL or SQL Server refused could be a `500`. It is a `422` on every database.
 
-To find what is affected, run your test suite: the check gives the same answer on SQLite as on your production database.
+To find what is affected, run your test suite: the check gives the same answer on SQLite as on your production database. A few
+[limits of one database](docs/models.md#what-save-checks) still show only there.
 
 ### A `float` field refuses infinity and NaN
 

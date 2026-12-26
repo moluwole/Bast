@@ -329,9 +329,14 @@ Nothing is converted or rounded:
 - **Not checked:** what is inside a `dict[str, Any]`, a SQL expression set on a field, and raw SQL. The database
   answers for those: what it refuses is `InvalidInput` too, without the field's name.
 
-!!! note "SQL Server counts an emoji as two characters"
-    There, `max_length=20` holds 20 letters but only 10 emoji. A longer text passes Bast's check, which counts
-    characters, and SQL Server refuses it: still `InvalidInput`, without the field's name.
+!!! note "Three limits only the database knows"
+    Bast's check gives the same answer everywhere, but these values pass it and one database then refuses them. The
+    answer is still `InvalidInput`, without the field's name.
+
+    - **SQL Server counts an emoji as two characters.** There, `max_length=20` holds 20 letters but only 10 emoji.
+    - **MySQL and MariaDB hold 65,535 bytes in a `str` with no `max_length`.** The other databases hold far more.
+    - **MySQL and MariaDB hold a `float` in 32 bits.** One beyond about 3.4e38 is refused, and only about 7 digits are
+      kept. Use a `Decimal` for a number that must come back exactly.
 
 ### Field options
 

@@ -122,23 +122,51 @@ def test_probe_reports_in_each_shard(shard: int, capfd: pytest.CaptureFixture[st
     probe(capfd)
 
 
+COUNT = 131068  # fixed, not from the caps: a raised cap must show
+
+
+def yardstick() -> Callable[[], Any]:
+    """The same kinds of work, a fixed amount: the standard library's decode, a Decimal each, validation, a Python loop."""
+    model = create_model("Yard", x=(list[Decimal], ...))
+    text = '{"x": [' + ",".join(["9e307"] * COUNT) + "]}"
+
+    def run() -> None:
+        value = json.loads(text, parse_float=_json.NumberText)
+        validated: Any = model.model_validate({"x": list(map(Decimal, value["x"]))})
+        long = 0
+        for _ in range(4):
+            for item in validated.x:
+                if item is None:
+                    long += 1
+        assert not long
+
+    return run
+
+
 def probe(capfd: pytest.CaptureFixture[str]) -> None:
     if DONE:
         return
     DONE.append(1)
-    runs = cases()
-    best = dict.fromkeys(runs, 1e9)
-    gc.collect()
-    gc.freeze()
-    try:
-        for _ in range(7):
-            for name, run in runs.items():
-                started = time.process_time()
-                run()
-                best[name] = min(best[name], time.process_time() - started)
-    finally:
-        gc.unfreeze()
+    from tests.test_json_cost import WORST, WORST_IDS, _at_the_cap, _ratio, _steps
+
+    runs, yard, lines = cases(), yardstick(), []
+    decimals = create_model("Decimals", values=(list[Decimal], ...), pad=(str, ...))
+    ints = create_model("Ints", t=(Any, ...), x=(list[Decimal], ...))
+    plain = body(b"1,")
+    runs["ints-full-path"] = lambda: _read_numbers(
+        ints.model_validate(_json.exact_input(ints, _json.loads(plain, exact_fractions=True)))
+    )
+    for (first, number), name in zip(WORST, WORST_IDS, strict=True):
+        text, _ = _at_the_cap(first, number)
+        runs[f"worst-{name}"] = lambda text=text: _read_numbers(
+            decimals.model_validate(_json.exact_input(decimals, _json.loads(text, exact_fractions=True)))
+        )
+    for name, run in runs.items():
+        if name.startswith("worst-") or name in ("9e307", "slow", "ints-full-path"):
+            run()
+            lines.append(f"PROBE old {name:32} x{_ratio(run, runs['base']):.2f}  steps {_steps(run):,}")
+        if name.startswith(("9e307", "slow")) and (name in ("9e307", "slow") or "BAD" in name):
+            lines.append(f"PROBE new {name:32} x{_ratio(run, yard):.2f}  steps {_steps(run):,}")
     with capfd.disabled():
         print(f"\nPROBE cpu {platform.python_version()} | {cpu()}")
-        for name, took in best.items():
-            print(f"PROBE {name:28} {took * 1000:8.2f} ms  x{took / best['base']:.2f}")
+        print("\n".join(lines))

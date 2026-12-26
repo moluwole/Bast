@@ -13,6 +13,12 @@ class Plan(UserStamps, ChangeLogged):
         global_model = True
 
 
+class Note(UserStamps, ChangeLogged):
+    """An organization's own record."""
+
+    name: str = field(max_length=40)
+
+
 class Sheet(ChangeLogged):
     """A column named like a stamp that is none: the app's own data."""
 

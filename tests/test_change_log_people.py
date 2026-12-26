@@ -10,12 +10,13 @@ from typing import Any, Final
 
 import pytest
 
-from bast import Q, Settings
+from bast import Q, Settings, scope
 from bast._context import Actor, context, system
 from bast.auth import issue_access_token
 from bast.change_log import ChangeEntry, record_event
 from bast.errors import ConfigurationError, InvalidInput
 from bast.mcp import tokens as _tokens  # noqa: F401  # pyright: ignore[reportUnusedImport]  # registered once, outside any `fresh_process`
+from bast.models.changes import permit_insert
 from bast.models.query import Query
 from bast.testing import TestClient, Via
 from tests.testing.conftest import built_app
@@ -25,7 +26,7 @@ FEATURES: Final = ("database", "auth", "organizations", "mcp", "realtime", "audi
 DOORS: Final[tuple[Via, ...]] = ("rest", "graphql", "tool", "websocket")
 SYSTEM: Final = system("billing")
 AGENT: Final = "browser/1"
-HIDDEN: Final = "[redacted]"
+STAMPS: Final = {"created_by_id", "updated_by_id"}
 
 
 @dataclass
@@ -34,6 +35,7 @@ class Shop:
     acme: int
     globex: int
     ann: int
+    bob: int
     in_acme: TestClient
     in_globex: TestClient
     nowhere: TestClient
@@ -71,7 +73,7 @@ async def shop(tmp_path: Path, settings: Settings, fresh_process: None) -> Async
         await _rename(person, acme.id, plan.id, "in acme")
         await _rename(person, None, plan.id, "in none")
         yield Shop(
-            client=client, acme=acme.id, globex=globex.id, ann=ann.id,
+            client=client, acme=acme.id, globex=globex.id, ann=ann.id, bob=bob.id,
             in_acme=client.as_user(ann, acme), in_globex=client.as_user(bob, globex),
             nowhere=client.with_headers({"Authorization": f"Bearer {issue_access_token(ann.id)}"}), plan=plan,
         )  # fmt: skip
@@ -109,6 +111,7 @@ async def test_the_organization_the_person_acted_in_reads_the_whole_entry(shop: 
         _, in_acme, in_none = await ChangeEntry.for_record(shop.plan).get()
     assert person_of(in_acme) == (str(shop.ann), "203.0.113.0", AGENT, shop.acme)
     assert _stamp(in_acme) == shop.ann
+    assert in_acme.changes["before"] == {"updated_by_id": None, "name": "new"}  # made by no user: nobody to hide
     assert person_of(in_none) == NOBODY  # Ann acted in no organization: nobody's, Acme's neither
 
 
@@ -121,9 +124,54 @@ async def test_everyone_else_reads_the_change_without_the_person(shop: Shop, rea
         assert (entry.action, entry.actor_type, entry.via, entry.target_id) == ("updated", "user", "internal", shop.plan.id)
         assert (entry.changes["before"]["name"], entry.changes["after"]["name"]) == (before, name)
         assert entry.id and entry.created_at
-    assert in_acme.changes["before"]["updated_by_id"] == in_acme.changes["after"]["updated_by_id"] == HIDDEN
     assert (created.actor_type, created.actor_id) == ("system", "billing")
-    assert created.changes["after"]["created_by_id"] == HIDDEN
+    # Left out, not masked: a stamp is recorded only when it changes, so one missing beside a mask would tell that two
+    # changes were made by the same person.
+    assert not any(STAMPS & entry.changes[side].keys() for entry in (created, in_acme, in_none) for side in entry.changes)
+
+
+async def test_a_whole_entry_does_not_name_the_person_before(shop: Shop) -> None:
+    """Whoever changes or deletes a shared record next is not told who changed it last, in either direction."""
+    for caller, name in ((shop.in_acme, "acme"), (shop.in_globex, "globex"), (shop.in_acme, "acme again")):
+        (await caller.call("rename_plan", {"plan_id": shop.plan.id, "name": name}, via="rest")).ok()
+    for caller, name, person in ((shop.in_globex, "globex", shop.bob), (shop.in_acme, "acme again", shop.ann)):
+        for via in DOORS:
+            rows = (await caller.call("plan_history", {"plan_id": shop.plan.id}, via=via)).ok()
+            [changes] = [row["changes"] for row in rows if row["changes"]["after"]["name"] == name]
+            assert "updated_by_id" not in changes["before"], (via, name)
+            assert changes["after"]["updated_by_id"] == person, (via, name)
+    async with context(actor=Actor(type="user", id=str(shop.bob)), org=shop.globex):
+        await (await app_module().Plan.find_or_fail(shop.plan.id)).delete()
+        deleted = (await ChangeEntry.for_record(shop.plan).get())[-1]
+        assert (deleted.action, deleted.actor_id) == ("deleted", str(shop.bob))
+        assert deleted.changes["before"]["name"] == "acme again"
+        assert "updated_by_id" not in deleted.changes["before"]
+
+
+async def test_an_organizations_own_record_keeps_its_stamps(shop: Shop) -> None:
+    async with context(actor=shop.person(), org=shop.acme):
+        note = app_module().Note(name="n")
+        await note.save()
+    async with context(actor=Actor(type="user", id=str(shop.bob)), org=shop.acme):
+        note = await app_module().Note.find_or_fail(note.id)
+        note.name = "m"
+        await note.save()
+        edited = (await ChangeEntry.for_record(note).get())[-1]
+    assert (edited.changes["before"]["updated_by_id"], edited.changes["after"]["updated_by_id"]) == (shop.ann, shop.bob)
+
+
+async def test_an_organizations_entry_from_before_the_column_is_whole_to_it(shop: Shop) -> None:
+    async with context(actor=SYSTEM, org=shop.acme):
+        old = ChangeEntry(
+            action="plan.old", target_type="plans", target_id=shop.plan.id, organization_id=shop.acme,
+            acting_organization_id=None, actor_type="user", actor_id="5", via="rest", changes={}, metadata={},
+            client_address="203.0.113.0", user_agent=AGENT,
+        )  # fmt: skip
+        permit_insert(old)
+        await old.save()
+        [found] = await ChangeEntry.for_record(shop.plan).where(actor_id="5").get()
+        assert person_of(found) == ("5", "203.0.113.0", AGENT, None)
+        assert person_of((await ChangeEntry.for_record(shop.plan).get())[-1]) == person_of(found)
 
 
 async def test_a_systems_name_stays_and_its_address_does_not(shop: Shop) -> None:
@@ -131,6 +179,17 @@ async def test_a_systems_name_stays_and_its_address_does_not(shop: Shop) -> None
     async with context(actor=SYSTEM, org=shop.globex):
         entry = (await ChangeEntry.for_record(shop.plan).get())[-1]
     assert person_of(entry) == ("billing", None, None, None)
+
+
+@pytest.mark.parametrize("kind", ["api_key", "agent"])
+async def test_an_api_key_and_an_agent_are_hidden_as_a_user_is(shop: Shop, kind: Any) -> None:
+    async with context(actor=Actor(type=kind, id="77"), org=shop.acme):
+        await record_event("plan.read", shop.plan, organization=None)
+    for org, seen in ((shop.acme, "77"), (shop.globex, None), (None, None)):
+        async with context(actor=SYSTEM, org=org):
+            entry = (await ChangeEntry.for_record(shop.plan).get())[-1]
+            assert (entry.actor_type, entry.actor_id) == (kind, seen)
+            assert await ChangeEntry.for_record(shop.plan).where(actor_id="77").count() == (1 if seen else 0)
 
 
 async def test_a_column_only_named_like_a_stamp_is_kept(shop: Shop) -> None:
@@ -186,7 +245,7 @@ async def test_no_door_sends_the_person_to_anyone_else(shop: Shop, reader: str, 
             values = {key.replace("_", "").lower(): value for key, value in row.items()}
             assert [values[key] for key in ("actorid", "clientaddress", "useragent", "actingorganizationid")] == [None] * 4, via
             assert values["actortype"] == "user", via
-            assert values["changes"]["after"].get("updated_by_id", HIDDEN) == HIDDEN, via
+            assert not any(STAMPS & side.keys() for side in values["changes"].values()), via
 
 
 @pytest.mark.parametrize("action", ["plan_history", "plan_history_page", "plan_history_numbered"])
@@ -272,6 +331,34 @@ async def test_a_filter_on_the_person_matches_only_entries_shown_whole(shop: Sho
                 query = ChangeEntry.for_record(shop.plan).where(actor_type="user")
                 assert await query.where(guess).count() == 0, (name, org)
                 assert await query.where(guess).get() == [], (name, org)
+
+
+async def test_a_hidden_entry_matches_an_or_only_by_what_is_shown(shop: Shop) -> None:
+    hidden = [Q(actor_id=str(shop.ann)), Q(changes__isnull=False), Q(user_agent__isnull=True), Q(acting_organization_id__isnull=True)]
+    async with context(actor=SYSTEM, org=shop.globex):
+        query = ChangeEntry.for_record(shop.plan)
+        for left in hidden:
+            for right in hidden:
+                found = await query.where(left | right).get()
+                assert [entry.actor_type for entry in found if entry.actor_type == "user"] == []
+                assert await query.where(left | right).count() == len(found)
+            both = await query.where(left | Q(action="updated")).get()  # the shown side matches, and still hides
+            assert [person_of(entry) for entry in both if entry.actor_type == "user"] == [NOBODY, NOBODY]
+
+
+async def test_a_policy_scope_on_the_person_confirms_nobody(shop: Shop) -> None:
+    guess = str(shop.ann)
+    scope(ChangeEntry)(lambda actor, query: query.where(actor_id=guess))
+    async with context(actor=Actor(type="user", id=str(shop.bob)), org=shop.globex):  # no scope binds the system
+        query = ChangeEntry.for_record(shop.plan)
+        page = await query.page()
+        assert (page.total_count, page.items, await query.count(), await query.get()) == (0, [], 0, [])
+
+
+async def test_narrowing_it_in_basts_own_code_still_hides(shop: Shop) -> None:
+    async with context(actor=SYSTEM, org=shop.globex):
+        narrowed = ChangeEntry.for_record(shop.plan)._and(ChangeEntry.__table__.c.action == "updated")  # pyright: ignore[reportPrivateUsage]
+        assert [person_of(entry) for entry in await narrowed.get()] == [NOBODY, NOBODY]
 
 
 async def test_the_persons_organization_filters_by_them(shop: Shop) -> None:

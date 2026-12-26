@@ -193,7 +193,7 @@ scripts and public actions do not change.
 
 **Likelihood of impact: high** for every app with the `audit` feature: `bast_changes` has a new nullable column,
 `acting_organization_id`. Run `panther migration:create` and `panther migration:run`. Until it has run, saving a
-`ChangeLogged` record fails.
+`ChangeLogged` record, `record_event()` and reading `ChangeEntry` fail.
 
 The rest is for an app with `organizations` that reads the change log.
 
@@ -204,8 +204,9 @@ a job get the entries that belong to no organization, and nothing for a tenant m
 - **A script or support tool that needs every organization's entries** asks for them:
   `ChangeEntry.where(target_type="plans", target_id=plan.id).order_by("id")`. Keep it to your own staff.
 - **An entry of a global record shows the person only to the organization they acted in.** For anyone else `actor_id`,
-  `client_address` and `user_agent` are `None`, and the user stamps in `changes` are `"[redacted]"`. Entries from before
-  the migration do not say where the person acted, so `for_record()` hides them from everyone.
+  `client_address` and `user_agent` are `None`, and the user stamps are left out of `changes`. Entries of no
+  organization from before the migration do not say where the person acted, so `for_record()` hides the person from
+  everyone. An organization's own entries (`organization_id`) stay whole to it.
 - **`aggregate()`, `for_update()` and ordering by a hidden field** are refused on a `for_record()` query. Use
   `ChangeEntry.where(...)`.
 - **If an action showed `for_record()` of a global record,** treat what it sent as seen by other organizations.

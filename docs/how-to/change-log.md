@@ -228,7 +228,7 @@ database's grants.
 ## Who sees the person
 
 Someone in Acme changes a plan that every organization shares. Everyone who may read the plan's history sees the
-change; only Acme sees who made it. `for_record` returns:
+change; only Acme sees who made it. For a global record, `for_record` returns:
 
 | The change was made by | To the organization they acted in | To anyone else |
 |---|---|---|
@@ -236,11 +236,17 @@ change; only Acme sees who made it. `for_record` returns:
 | a user, in no organization (your own staff, often) | | the change, without the person |
 | a system actor | the whole entry | the change and the system's name, without an address |
 
-"Anyone else" is another organization, a public action, and code with no organization. Without the person means:
+An entry recorded in an organization (`organization_id`), such as an event it recorded about the plan, is whole to that
+organization and not returned to any other. "Anyone else" is another organization, a public action, and code with no
+organization. Without the person means:
 
 - `actor_id`, `client_address`, `user_agent` and `acting_organization_id` are `None`;
 - the model's user stamps (`created_by` and `updated_by`, from
-  [`CreatedBy` and `UserStamps`](soft-delete-and-stamps.md#stamps)) are `"[redacted]"` in `changes`.
+  [`CreatedBy` and `UserStamps`](soft-delete-and-stamps.md#stamps)) are left out of
+  `changes`.
+
+A whole entry of a global record leaves out one thing: a stamp that names another user, such as the `updated_by_id` in
+`before`. That is whoever changed the record last, perhaps in another organization.
 
 The action, the time, the door (`via`), the kind of caller (`actor_type`), the other changed values and the metadata
 stay. Bast cannot tell whether those hold a name: list such keys in

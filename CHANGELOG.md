@@ -810,7 +810,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 - **Breaking: a global record's change log entry shows the person only to the organization they acted in** (17tnw2bwjaj).
   `ChangeEntry.for_record()` showed every organization, and any caller of a public action, the user or API key id, the
   address and the `User-Agent` behind each change, and the user's id again in `changes` for a model with `created_by`
-  or `updated_by`. Everyone else now gets the change without them; a system's name stays. The new column
+  or `updated_by`. Everyone else now gets the change without them; a system's name stays. An organization's own entries
+  stay whole to it, but for a stamp that names another user. The new column
   `ChangeEntry.acting_organization_id` records where the change was made: **run a migration**. See
   [Who sees the person](https://bast.readthedocs.io/en/latest/how-to/change-log/#who-sees-the-person) and the
   [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).

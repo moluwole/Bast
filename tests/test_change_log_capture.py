@@ -225,13 +225,16 @@ async def test_hard_delete_writes_deleted_with_full_before(build: Build) -> None
 
 async def test_without_organizations_for_record_returns_every_entry(build: Build) -> None:
     async with build(("database", "auth", "audit")):
-        async with context(actor=USER, org=None):
+        async with context(actor=USER, org=None) as ctx:
+            ctx.client_address, ctx.user_agent = "203.0.113.9", "browser/1"
             parent = Models.parent(title="p")
             await parent.save()
             await bast.record_event("parent.read", parent)
         async with context(actor=USER, org=None):
             entries = await ChangeEntry.for_record(parent).get()
             assert [entry.action for entry in entries] == ["created", "parent.read"]
+            shown = {(entry.actor_id, entry.client_address, entry.user_agent) for entry in entries}
+            assert shown == {("42", "203.0.113.0", "browser/1")}
 
 
 async def test_global_model_entry_has_no_organization(build: Build) -> None:

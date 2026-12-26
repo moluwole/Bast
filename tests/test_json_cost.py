@@ -9,9 +9,9 @@ these tests catch a return to work for each value of the body, not a few percent
 import gc
 import json
 import sys
+import threading
 import time
 import timeit
-import warnings
 from collections.abc import Callable, Iterator
 from types import SimpleNamespace
 from typing import Any, Final
@@ -73,7 +73,6 @@ def _report_ratios(record_property: Callable[[str, object], None]) -> Iterator[N
 def _report(ratios: list[float], bound: float) -> str:
     line = f"cost ratio {', '.join(f'{r:.2f}' for r in ratios)} (bound {bound})"
     print(line)
-    warnings.warn(line, stacklevel=1)  # TEMPORARY: CI prints a passing test's ratio only so
     if _record:
         _record[-1]("cost_ratios", ", ".join(f"{r:.3f}" for r in ratios))
         _record[-1]("cost_bound", bound)
@@ -259,9 +258,9 @@ def test_a_body_of_strings_past_the_raw_count_costs_well_within_the_bound(unit: 
     library, beside every string it holds; at most about half the ceiling here, as the bodies read within the cap.
 
     `AT_THE_CAP` alone is held to the whole ceiling, which is what is promised of any body. Half of it is room for a
-    CPU where the standard library is twice as slow, and CI's x86 runners are that CPU: there this body, the costliest
-    of its kind, costs 0.88 to 0.96 (about 0.64 on an arm64 host), so half the ceiling failed on its true cost
-    (17tnw2bwh40). Work for each value is caught by the test below, whatever the CPU. What neither catches: more work
+    CPU where the standard library is slower, and some of CI's x86 runners are that CPU: there this body, the costliest
+    of its kind, costs 0.88 to 0.96 (0.71 to 0.82 on others, about 0.64 on an arm64 host), so half the ceiling failed on its
+    true cost, by the runner CI was given (17tnw2bwh40). Work for each value is caught by the test below, whatever the CPU. What neither catches: more work
     in C that keeps the body under its bound here, such as decoding it twice."""
     body, nested = _body(MiB, unit, b"1.5"), _body(MiB, CHUNK, b"1")
     _json.loads(body, exact_fractions=True)
@@ -275,17 +274,20 @@ MOST_STEPS: Final = 1000
 
 def _steps(run: Callable[[], object]) -> int:
     """How many steps `run` takes in Python: each function started (one that C calls back is seen only there),
-    line, call and jump (a comprehension's loop is a jump for each item, with no call). Counted, not timed: the same on any CPU, however loaded."""
+    line, call and jump (a comprehension's loop is a jump for each item, with no call). Counted, not timed: the same on any CPU, however loaded. Only this thread's, and with
+    the garbage collector off, so that no other thread and no finalizer of what other tests left is counted."""
     monitoring = sys.monitoring
     events = monitoring.events
     counted = (events.PY_START, events.LINE, events.CALL, events.JUMP)
     tool, steps = 4, 0  # an id no debugger, coverage or profiler takes by convention
+    ours, collecting = threading.get_ident(), gc.isenabled()
 
     def count(*_: object) -> None:
         nonlocal steps
-        steps += 1
+        steps += threading.get_ident() == ours
 
     monitoring.use_tool_id(tool, "bast-json-cost")
+    gc.disable()
     try:
         for event in counted:
             monitoring.register_callback(tool, event, count)
@@ -296,6 +298,8 @@ def _steps(run: Callable[[], object]) -> int:
         for event in counted:
             monitoring.register_callback(tool, event, None)
         monitoring.free_tool_id(tool)
+        if collecting:
+            gc.enable()
     return steps
 
 

@@ -21,13 +21,15 @@ ROOT = Path(__file__).resolve().parents[1]
 CI = ROOT / ".github" / "workflows" / "ci.yml"
 MATRIX_JOBS = ("test-mysql", "test-mariadb", "test-mssql")
 """Sharded by a matrix. The parts are the same everywhere: a hash of the test id (tests/conftest.py's `--shard`)."""
-SPLIT_JOBS = ("test-sqlite-312", "test-sqlite-313", "test-postgres-312", "test-postgres-313")
+UNSHARDED_JOBS = ("test-sqlite-312", "test-sqlite-313")
+"""One job per Python with the whole suite: it is quick enough on one runner."""
+SPLIT_JOBS = ("test-postgres-312", "test-postgres-313")
 """The first of two shards, one job per Python, each under its required name; `<job>-2` is the second. Not a matrix: a
 job skipped by its `if` keeps its name (tests/test_ci_workflow.py)."""
 JSON_COST = "tests/test_json_cost.py"
-PROOFS_ELSEWHERE = '"${proofs[@]/#/--deselect=}"'  # SQL Server's live proofs have a step of their own
 """Times the JSON codec and touches no database, so it runs once per Python, in the `json-cost` job, not in every
 database job."""
+PROOFS_ELSEWHERE = '"${proofs[@]/#/--deselect=}"'  # SQL Server's live proofs have a step of their own
 
 
 @pytest.mark.parametrize(
@@ -159,9 +161,18 @@ def test_each_matrix_job_runs_its_shard_in_parallel_then_its_serial_tests(name: 
     _assert_serial_step_runs_after_a_failure(job)
 
 
+@pytest.mark.parametrize("name", UNSHARDED_JOBS)
+def test_each_unsharded_job_runs_the_suite_in_parallel_then_its_serial_tests(name: str) -> None:
+    job = _ci_jobs()[name]
+    assert "strategy" not in job and "SHARD" not in job["env"]
+    runs = [" ".join(run.split()) for run in _pytest_runs(job)]
+    assert runs == ['uv run pytest -n auto -m "not serial"', f"uv run pytest -m serial --ignore={JSON_COST}"], runs
+    _assert_serial_step_runs_after_a_failure(job)
+
+
 @pytest.mark.parametrize("name", SPLIT_JOBS)
 def test_each_split_job_and_its_second_half_run_the_two_shards(name: str) -> None:
-    """Branch protection requires `test-sqlite (3.12)`, `test-postgres (3.13)` and so on by name: the first shard
+    """Branch protection requires `test-postgres (3.12)` and `test-postgres (3.13)` by name: the first shard
     carries the name, the second says it is one. The two are the same job but for the shard."""
     jobs = _ci_jobs()
     first, second = jobs[name], jobs[f"{name}-2"]
@@ -214,7 +225,7 @@ def _assert_serial_step_runs_after_a_failure(job: dict[str, Any]) -> None:
 def test_every_database_job_is_in_ci() -> None:
     jobs = _ci_jobs()
     halves = {f"{name}-2" for name in SPLIT_JOBS}
-    assert {name for name in jobs if name.startswith("test-")} == {*MATRIX_JOBS, *SPLIT_JOBS, *halves}
+    assert {name for name in jobs if name.startswith("test-")} == {*MATRIX_JOBS, *UNSHARDED_JOBS, *SPLIT_JOBS, *halves}
 
 
 def test_the_sql_server_proofs_run_once_each_and_on_their_own() -> None:

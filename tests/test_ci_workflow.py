@@ -38,8 +38,8 @@ SCRIPT = ROOT / "scripts" / "ci_plan.py"
 
 REQUIRED = ("test-sqlite (3.12)", "test-sqlite (3.13)", "test-postgres (3.12)", "test-postgres (3.13)", "typecheck")
 EXPLICIT = {"sqlite": ("test-sqlite-312", "test-sqlite-313"), "postgres": ("test-postgres-312", "test-postgres-313")}
-SECOND_HALVES = {database: tuple(f"{key}-2" for key in keys) for database, keys in EXPLICIT.items()}
-"""The second shard of each explicit leg: a job of its own, gated exactly as the first."""
+SECOND_HALVES = {"sqlite": (), "postgres": tuple(f"{key}-2" for key in EXPLICIT["postgres"])}
+"""The second shard of a split leg: a job of its own, gated exactly as the first."""
 MATRIX_JOBS = {"mysql": "test-mysql", "mariadb": "test-mariadb", "mssql": "test-mssql"}
 FOLDED = ("checks", "integration")
 GONE = ("lockfile", "audit", "architecture", "docs", "test-s3", "docker", "test-mail-py3123", "test-sqlite", "test-postgres")
@@ -133,7 +133,7 @@ def test_the_old_jobs_are_gone() -> None:
 def test_typecheck_and_the_sqlite_pr_leg_wait_for_nothing() -> None:
     jobs = _jobs()
     sqlite = f"test-sqlite-{ci_plan.PR_PYTHON['sqlite'].replace('.', '')}"
-    for key in ("typecheck", "json-cost", sqlite, f"{sqlite}-2"):
+    for key in ("typecheck", "json-cost", sqlite):
         assert "needs" not in jobs[key] and "if" not in jobs[key], key
 
 
@@ -186,7 +186,7 @@ def test_a_docs_only_pull_request_reports_every_required_check() -> None:
         assert "strategy" not in job, required
         assert job.get("if") is None or not _runs(job["if"], outputs), f"{required} is neither unconditional nor skipped by its `if`"
     sqlite = f"test-sqlite-{ci_plan.PR_PYTHON['sqlite'].replace('.', '')}"
-    assert running == {"plan", "checks", "typecheck", "json-cost", sqlite, f"{sqlite}-2"}
+    assert running == {"plan", "checks", "typecheck", "json-cost", sqlite}
 
 
 def test_a_bench_only_pull_request_adds_the_postgres_leg() -> None:
@@ -195,7 +195,7 @@ def test_a_bench_only_pull_request_adds_the_postgres_leg() -> None:
     assert outputs["full"] == "false" and outputs["suites"] == "false" and outputs["postgres"] == "true"
     sqlite = f"test-sqlite-{ci_plan.PR_PYTHON['sqlite'].replace('.', '')}"
     postgres = f"test-postgres-{ci_plan.PR_PYTHON['postgres'].replace('.', '')}"
-    assert _running(outputs) == {"plan", "checks", "typecheck", "json-cost", sqlite, f"{sqlite}-2", postgres, f"{postgres}-2"}
+    assert _running(outputs) == {"plan", "checks", "typecheck", "json-cost", sqlite, postgres, f"{postgres}-2"}
 
 
 def test_a_code_pull_request_runs_one_python_per_database() -> None:
@@ -205,7 +205,8 @@ def test_a_code_pull_request_runs_one_python_per_database() -> None:
     for database, keys in EXPLICIT.items():
         ran = [key for key in keys if key in running]
         assert [jobs[key]["env"]["PYTHON_VERSION"] for key in ran] == [ci_plan.PR_PYTHON[database]], database
-        assert [key for key in SECOND_HALVES[database] if key in running] == [f"{key}-2" for key in ran], database
+        halves = [f"{key}-2" for key in ran if SECOND_HALVES[database]]
+        assert [key for key in SECOND_HALVES[database] if key in running] == halves, database
     for database, key in MATRIX_JOBS.items():
         assert key in running
         assert _pythons(jobs[key], outputs) == [ci_plan.PR_PYTHON[database]], database

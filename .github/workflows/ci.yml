@@ -169,10 +169,10 @@ jobs:
         run: uv run pytest tests/test_json_cost.py
 
   # SQLite and Postgres: one explicit job per Python, not a matrix, so the leg a pull request skips still reports its
-  # required name (`test-sqlite (3.12)` and so on). Each leg is two shards on two runners (tests/conftest.py's
-  # --shard): the first carries the required name, the second (`<job>-2`) says `shard 2/2`. They share their services
-  # and steps through YAML anchors; each sets its Python in `PYTHON_VERSION` and its half in `SHARD`. The pull
-  # request's SQLite leg (3.13) runs on every event, docs-only pull requests included: many tests read the docs and
+  # required name (`test-sqlite (3.12)` and so on). Each Postgres leg is two shards on two runners (tests/conftest.py's
+  # --shard): the first carries the required name, the second (`<job>-2`) says `shard 2/2`. The legs of a database
+  # share their services and steps through YAML anchors; each sets its Python in `PYTHON_VERSION` and, on Postgres,
+  # its half in `SHARD`. The pull request's SQLite leg (3.13) runs on every event, docs-only pull requests included: many tests read the docs and
   # benchmarks, so one database still runs the whole suite. The pull request's Postgres leg (3.12) runs when the
   # database suites do, and also when the benchmark's code changes (the plan's `postgres`), because the ladder's
   # parity tests run on Postgres; the other two legs only on the full matrix.
@@ -192,7 +192,6 @@ jobs:
           --health-retries 10
     env:
       PYTHON_VERSION: "3.13"
-      SHARD: "1/2"
       TEST_REDIS_URL: &redis-url redis://127.0.0.1:6379/0
     steps: &sqlite-steps
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
@@ -203,25 +202,14 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - run: uv sync --locked --extra dev --extra postgres
-      # This shard's tests across every CPU (tests/conftest.py gives each worker its own database, `<name>_gw<n>`, and
-      # Redis db), then its `serial` tests one at a time: they measure time or wait on deadlines
-      # (tests/support/selection.py). The JSON cost tests run in `json-cost`.
-      - name: This shard's tests, in parallel
-        run: uv run pytest -n auto -m "not serial" --shard "$SHARD"
-      - name: This shard's timing-sensitive tests, one at a time
+      # The suite across every CPU (tests/conftest.py gives each worker its own database, `<name>_gw<n>`, and Redis
+      # db), then its `serial` tests one at a time: they measure time or wait on deadlines (tests/support/selection.py).
+      # The JSON cost tests run in `json-cost`.
+      - name: The tests, in parallel
+        run: uv run pytest -n auto -m "not serial"
+      - name: The timing-sensitive tests, one at a time
         if: ${{ !cancelled() }}  # after a failure in the parallel step too: its result is still worth seeing
-        run: uv run pytest -m serial --shard "$SHARD" --ignore=tests/test_json_cost.py
-
-  test-sqlite-313-2:
-    name: test-sqlite (3.13, shard 2/2)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30  # a hang fails the job, not six hours later
-    services: *sqlite-services
-    env:
-      PYTHON_VERSION: "3.13"
-      SHARD: "2/2"
-      TEST_REDIS_URL: *redis-url
-    steps: *sqlite-steps
+        run: uv run pytest -m serial --ignore=tests/test_json_cost.py
 
   test-sqlite-312:
     name: test-sqlite (3.12)
@@ -232,20 +220,6 @@ jobs:
     services: *sqlite-services
     env:
       PYTHON_VERSION: "3.12"
-      SHARD: "1/2"
-      TEST_REDIS_URL: *redis-url
-    steps: *sqlite-steps
-
-  test-sqlite-312-2:
-    name: test-sqlite (3.12, shard 2/2)
-    needs: plan
-    if: ${{ !cancelled() && needs.plan.outputs.full != 'false' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30  # a hang fails the job, not six hours later
-    services: *sqlite-services
-    env:
-      PYTHON_VERSION: "3.12"
-      SHARD: "2/2"
       TEST_REDIS_URL: *redis-url
     steps: *sqlite-steps
 

@@ -214,7 +214,7 @@ def for_update(*, key_share: bool = False, nowait: bool = False, skip_locked: bo
 ```
 
 Locks the records it reads until the context ends, so that nobody else changes them in between. See
-[Locking rows](../models.md#locking-rows-for_update).
+[Locking rows](bulk-and-locks.md#take-turns-with-a-lock).
 
 - `nowait=True`: raise `Busy` instead of waiting for a record someone else has locked.
 - `skip_locked=True`: leave out the records others have locked. Not with `nowait`.
@@ -391,7 +391,7 @@ value must have the field's type already (`Decimal("3.50")`, not `"3.50"`) and f
 for `save()`. `read_only`
 and `hidden` are not checked, so never pass it a request body as it came. A query with `order_by()`, `limit()` or
 `offset()` is refused. See
-[Updating many rows at once](../models.md#updating-many-rows-at-once-update).
+[Updating many rows at once](bulk-and-locks.md#change-every-match).
 
 ```python title="Query"
 changed = await Note.where(pinned=True).update(priority=5)
@@ -1139,7 +1139,7 @@ notes = await Note.query().alive().get()
 
 ## Public ids
 
-For a model with a [public id](../models.md#public-ids): a field that clients use in place of `id`.
+For a model with a [public id](hidden-rows.md#an-id-that-says-nothing): a field that clients use in place of `id`.
 
 ```python title="Model"
 from uuid import UUID, uuid4

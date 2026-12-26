@@ -113,7 +113,7 @@ rolled back. A client may retry.
 Where Bast itself needs a row lock, it takes it explicitly. The built-in auth actions lock the user
 row (`FOR UPDATE`, or the table hint on SQL Server) before they issue or revoke tokens, in one fixed
 order, so they cannot deadlock each other. Your own actions take no locks unless you write them to: lock a
-model's rows with its query's [`for_update()`](../models.md#locking-rows-for_update), in a fixed order.
+model's rows with its query's [`for_update()`](../orm/bulk-and-locks.md#take-turns-with-a-lock), in a fixed order.
 
 The built-in actions follow two lock orders, which never cross:
 

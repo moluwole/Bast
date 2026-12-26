@@ -104,8 +104,9 @@ row, and what a soft delete does to Bast's own `User`, `Organization` and `Membe
         print(len(live), len(same), len(everything), len(trash), counted)
     ```
 
-    `with_deleted()` and `only_deleted()` on a model without `SoftDelete` raise `ConfigurationError` naming the
-    model: asking for deleted rows of a model that has none is a mistake. `alive()` there changes nothing.
+    A model without `SoftDelete` has none of these: `Note.with_deleted()` is an `AttributeError`. On a query,
+    `Note.query().with_deleted()` and `only_deleted()` raise `ConfigurationError` naming the model, and `alive()`
+    changes nothing.
 
 7. **A belongs-to to a deleted parent loads `None`.** The child's own key is unchanged, and so is the public key
    it shows. The row still points at the parent, so a restore brings the relation back. This is what Bast

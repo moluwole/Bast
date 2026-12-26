@@ -70,7 +70,7 @@ key = await client.api_keys.create(org=org, role="member")
   app-wide roles, which an app with `organizations` does not have: it is refused there. Without
   `organizations`, `org` must be `None` and each of `roles` is saved as an app-wide role.
 - `orgs.create(name, **fields)` saves an organization with a slug made from the name, unique.
-- `fields` are the app's [extension fields](../models.md#adding-fields-to-basts-own-models) of
+- `fields` are the app's [extension fields](../orm/extending.md#add-fields-to-user) of
   `User` or `Organization` (a belongs-to by its `<name>_id`): `users.create(is_test=True)`,
   `orgs.create("Acme", seats=10)`. Any other name is a `TypeError`.
 - `api_keys.create(*, org=None, role="member", name="test key")` saves an API key the way the

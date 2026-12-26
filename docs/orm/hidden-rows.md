@@ -87,8 +87,8 @@ organization = project.organization_id
 2
 ```
 
-**With no organization, there is nothing to see.** This is the usual reason why a script finds no rows. It opened its
-context with `org=None`:
+**In a script with no organization, there is nothing to see.** This is the usual reason why a script finds no rows. It
+opened its context with `org=None`:
 
 <!-- as: system org none -->
 ```python title="Query"
@@ -110,8 +110,14 @@ await Project(name="Launch").save()
 PolicyDenied: A Project belongs to an organization, and this context has none
 ```
 
-In a script that works on every organization, open one context for each. An action with `policy = "public"` has no
-organization either, not even for a user who is signed in.
+In a script that works on every organization, open one context for each.
+
+A signed-in user who calls an action gets an error, not an empty list. If the call reaches a `Project` and names no
+organization, the answer is `403 organization_required`. See [A call that names no
+organization](../features/organizations.md#a-call-that-names-no-organization).
+
+An action with `policy = "public"` has no organization, not even for a user who is signed in. It finds no projects, as
+in the script above.
 
 ### Models that every organization shares
 

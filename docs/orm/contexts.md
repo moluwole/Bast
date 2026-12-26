@@ -386,6 +386,7 @@ work that must not be lost, such as an email, use a [background job](../how-to/b
 | `InvalidInput`, `error.database` is set | The database refused a change: a duplicate, a missing record | is finished; after `update()`, [end it yourself](#a-refusal-by-the-database) | `422` |
 | `NotFound` | No such record, or the user may not see it | still works | `404` |
 | `PolicyDenied` | The record belongs to another organization, or the context has none | still works | `403` |
+| `OrganizationRequired`, a kind of `PolicyDenied` | A signed-in user's call needs [an organization and names none](../features/organizations.md#a-call-that-names-no-organization) | still works | `403` |
 | `Busy` | Somebody else held a lock for too long | is finished | `503`, try again |
 | `ConfigurationError` | Your code asked for something Bast refuses, such as a change in an action with `mutates = False` | fix the code | `500` |
 | `MissingContextError` | There is no context | open one | `500` |

@@ -116,14 +116,14 @@ holds over GraphQL, because both reach the same `policies.check` call.
 ## Numbers on each door
 
 A number keeps its type on every door, and no door rounds it, cuts it short or turns it into a float
-without telling you. The type is chosen by the annotation (see [Numbers](../models.md#numbers-bigint-int32-and-asstring)
+without telling you. The type is chosen by the annotation (see [Numbers](../orm/reference-fields.md#bigint)
 on the models page):
 
 | Python | GraphQL | Sent out (every door) | Taken in |
 |---|---|---|---|
 | `int` | `Int` (32 bits) | a JSON number; on GraphQL a value past 32 bits fails the field (`internal_error`, naming `Type.field`), and a mutation saves nothing | a JSON integer; on GraphQL past 32 bits is refused (`bad_request`) |
 | `BigInt` | `BigInt` | a string of base-10 digits, from -2^63 to 2^63 - 1 | a string of digits or a JSON integer, within 64 bits |
-| `Decimal` | `Decimal` | a decimal string, never with an exponent (`Decimal("1E+3")` is `"1000"`); a model field's at its [declared places](../models.md#decimal-digits-and-places) (`"1.2000"`) | a decimal string or an integer; see below for a JSON number with a fraction. A model field's create and update refuse more places or whole digits than it declares |
+| `Decimal` | `Decimal` | a decimal string, never with an exponent (`Decimal("1E+3")` is `"1000"`); a model field's at its [declared places](../orm/reference-fields.md#decimal) (`"1.2000"`) | a decimal string or an integer; see below for a JSON number with a fraction. A model field's create and update refuse more places or whole digits than it declares |
 | `Annotated[Decimal, AsString]` | `String` | a decimal string, as for `Decimal` | as for `Decimal` on REST, MCP and the WebSocket; a string on GraphQL |
 
 A refusal names the argument or variable and the rule, never the value: "Argument 'total': a Decimal is a
@@ -131,7 +131,7 @@ decimal string or an integer", "Variable '$count': an Int is a whole number from
 
 ### Identifiers on each door
 
-A `bast.Id` is a `str` that GraphQL types as `ID`; see [Identifiers](../models.md#identifiers-id). The doors differ in
+A `bast.Id` is a `str` that GraphQL types as `ID`; see [Identifiers](../orm/reference-fields.md#id). The doors differ in
 one value, a number:
 
 | Sent for an `Id` | GraphQL | REST, MCP and the WebSocket |

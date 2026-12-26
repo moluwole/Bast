@@ -14,6 +14,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **A guide to models and queries** (17tnw2bwh4g): fields, table settings, saving, queries, lookups, long lists, totals
+  and relations, each example with its model, its query and the response, and two reference pages that list every field
+  option, `Meta` option, lookup and method. See [Models and data](https://bast.readthedocs.io/en/latest/orm/).
 - **`Action.across_organizations`** (17tnw2bvq8r) names the record parameters that may be any organization's, for a
   global model whose rows belong to one. See
   [Records that belong to an organization](https://bast.readthedocs.io/en/latest/actions/#records-that-belong-to-an-organization).

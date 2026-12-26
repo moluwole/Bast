@@ -77,7 +77,7 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   its column holds 64 bits. A value past the range is refused coming in and fails its field going out
   (`internal_error`); it is never cut short. Declare a field that can grow `BigInt` (a string of digits on every
   door) or accept the limit with `Annotated[int, Int32]`: the start-up warning names each plain `int` model
-  field ([numbers](models.md#numbers-bigint-int32-and-asstring)).
+  field ([numbers](orm/reference-fields.md#bigint)).
 - A float sent to an `Annotated[Decimal, AsString]` argument is refused by GraphQL's `String` with graphql-core's
   own message, which repeats the value ("String cannot represent a non string value: 1.5"); so is any wrong
   value for another built-in scalar. Removing the value from those messages is planned.

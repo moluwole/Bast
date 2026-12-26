@@ -74,7 +74,7 @@ from bast.database.dialect import (
     _statement_timeout_sql,  # pyright: ignore[reportPrivateUsage]
 )
 from bast.database.engine import BastSession, get_database
-from bast.database.refusal import is_refused_value, refused_input, refused_write, refusal_of
+from bast.database.refusal import is_refused_value, refused_input, refused_pending_change, refused_write, refusal_of
 from bast.errors import BastError, Busy
 from bast.hooks import audit_record, get_hooks
 
@@ -248,9 +248,16 @@ class DatabaseSessions:
                     try:
                         yield
                         await _checked(session.commit)
-                    except BaseException:
+                    except BaseException as exc:
                         await session.rollback()
-                        raise
+                        # A change never saved, refused as another statement wrote it first: answered as `_checked` does.
+                        refused = refused_pending_change(exc) if isinstance(exc, StatementError) else None
+                        if refused is None:
+                            raise
+                        try:
+                            raise refused
+                        finally:
+                            refused.__context__ = None  # `exc` holds the row's values
         except BaseException as exc:
             if audit_writes and ctx.wrote:
                 try:

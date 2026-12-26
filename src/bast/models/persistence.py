@@ -123,6 +123,7 @@ async def save(obj: Model) -> None:
     ctx = current_context()
     session = ctx.session
     was_attached = obj in session
+    pending = set(session.new)
     watched = bool(type(obj).__bast__.subscriptions)
     change = _change(obj) if watched else None  # read before the flush, which forgets what changed
     flip = _flip(obj)
@@ -141,7 +142,7 @@ async def save(obj: Model) -> None:
             await _flush_with_hook(ctx, obj, hook)
         await _load_public_references(session, obj)
     except BastError:
-        await _undo_save(session, obj, was_attached)
+        await _undo_save(session, obj, was_attached, pending)
         raise
     except StatementError as exc:  # a refused row: the transaction is rolled back; the context fails as a whole
         if not is_refused_value(exc):
@@ -372,6 +373,9 @@ async def delete(obj: Model) -> None:
     try:
         await session.flush()
     except BastError:
+        # Refused before anything was written (another record's pending change, say): the delete is not left pending.
+        if session.is_active and obj in session.deleted:
+            session.add(obj)
         if not was_attached and obj in session:
             session.expunge(obj)
         raise
@@ -526,11 +530,15 @@ def _chunks(distinct: list[Any], size: int) -> Iterable[list[Any]]:
         yield distinct[start : start + size]
 
 
-async def _undo_save(session: AsyncSession, obj: Model, was_attached: bool) -> None:
-    """Take back what a refused `save()` put into the session. Nothing when the refusal came after the flush had begun to
+async def _undo_save(session: AsyncSession, obj: Model, was_attached: bool, pending: set[Any]) -> None:
+    """Take back what a refused `save()` put into the session: `obj`, and each new record it holds (an unsaved parent)
+    that was not `pending` before. A loaded `obj` is read back as stored, every change of it. Nothing when the refusal came after the flush had begun to
     write (a change log row's): the transaction is rolled back, and the context fails as a whole."""
     if not session.is_active:
         return
+    for added in set(session.new) - pending:
+        if added is not obj:
+            session.expunge(added)
     state: InstanceState[Any] = sa_inspect(obj)
     if not was_attached or state.key is None:
         if obj in session:
@@ -822,7 +830,8 @@ async def check_reference(ctx: Context, model: type[Model], column: str, relatio
         raise missing
     if ctx.organization_id is None:
         raise PolicyDenied(f"{model.__name__}.{column}: a reference to a {target.__name__} requires an organization context")
-    if await ctx.session.scalar(_reference_lookup(target, target_id, scope, ctx.organization_id)) is None:
+    found = await _execute(ctx.session, _reference_lookup(target, target_id, scope, ctx.organization_id))
+    if found.scalar() is None:
         raise missing
 
 

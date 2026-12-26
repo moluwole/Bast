@@ -4,10 +4,14 @@ from bast.errors import InvalidInput
 
 
 def assert_unique_refusal(error: InvalidInput, column: str) -> None:
-    """A duplicate in `column`: every driver names the unique constraint or index (SQLite, its column)."""
+    """A duplicate in `column`: the driver names the unique constraint or index (SQLite, its column). SQL Server names
+    an index only, and gives a constraint's duplicate the constraint violation's SQLSTATE."""
     found = error.database
     assert found is not None and found.error == "IntegrityError", found
-    assert found.constraint is not None and found.constraint.endswith(column), found
+    if found.constraint is None:
+        assert found.code == "23000", found
+    else:
+        assert found.constraint.endswith(column), found
 
 
 def assert_check_refusal(error: InvalidInput, name: str) -> None:

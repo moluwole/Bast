@@ -77,6 +77,9 @@ def check_values(obj: "Model", state: InstanceState[Any]) -> None:
     if state.key is None:
         for name, (check, nullable, has_default, relation) in rules.columns.items():
             value = values.get(name)
+            if value is None and has_default and not nullable:
+                values.pop(name, None)  # not given: a JSON column would store None as `null`, not take its default
+                continue
             if value is None and (nullable or has_default or (relation is not None and values.get(relation) is not None)):
                 continue
             refused = check(value)
@@ -93,13 +96,19 @@ def check_values(obj: "Model", state: InstanceState[Any]) -> None:
                 if column is not None and value is None and state.attrs[name].history.has_changes():
                     found.append(_missing(column))
                 continue
-            if value is None and (rule.nullable or (rule.relation is not None and values.get(rule.relation) is not None)):
+            if value is None and (rule.nullable or _gets_its_id(rule, state)):
                 continue
             refused = rule.check(value)
             if refused is not None and not _is_expression(value) and state.attrs[name].history.has_changes():
                 found.append(refused)
     if found:
         raise _all_of(type(obj).__name__, found)
+
+
+def _gets_its_id(rule: Rule, state: InstanceState[Any]) -> bool:
+    """Whether the flush fills this column of a loaded record from a parent assigned to it, not one it held already."""
+    name = rule.relation
+    return name is not None and state.dict.get(name) is not None and state.attrs[name].history.has_changes()
 
 
 def check_row(model: type["Model"], row: Mapping[str, Any]) -> None:

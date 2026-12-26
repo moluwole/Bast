@@ -18,6 +18,8 @@ from bast.database import Database
 from bast.database.refusal import is_refused_value
 from bast.errors import InvalidInput
 from bast.models import registry
+from bast.organizations import Organization
+from tests.support.shop_models import Customer, Order
 
 SYSTEM = system("test")
 SECRET = "secret-value"
@@ -164,6 +166,38 @@ async def test_a_change_a_query_writes_first_is_answered_the_same_way(
         async with context(actor=SYSTEM, org=None):
             (await models["item"].find_or_fail(item_id)).code = SECRET
             await models["item"].query().get()
+    assert_clean(raised.value)
+
+
+async def test_a_change_the_reference_check_of_an_update_writes_first_is_answered_the_same_way(
+    models: dict[str, Any], database: Database
+) -> None:
+    item = models["item"]
+    async with context(actor=SYSTEM, org=None):
+        organization = Organization(name="Acme", slug="acme")
+        await organization.save()
+    async with context(actor=SYSTEM, org=organization.id):
+        customer = Customer(name="Ada", email="ada@example.test")
+        await customer.save()
+    await saved(item, code=SECRET)
+    other = await saved(item, code="b")
+    with pytest.raises(InvalidInput, match="A change made in this context conflicts") as raised:
+        async with context(actor=SYSTEM, org=organization.id):
+            (await item.find_or_fail(other)).code = SECRET
+            await Order.query().update(customer_id=customer.id)
+    assert_clean(raised.value)
+
+
+async def test_a_change_the_app_s_own_statement_writes_first_is_answered_as_the_context_ends(
+    models: dict[str, Any], database: Database
+) -> None:
+    item = models["item"]
+    await saved(item, code=SECRET)
+    other = await saved(item, code="b")
+    with pytest.raises(InvalidInput, match="A change made in this context conflicts") as raised:
+        async with context(actor=SYSTEM, org=None) as ctx:
+            (await item.find_or_fail(other)).code = SECRET
+            await ctx.session.execute(sa.select(item))
     assert_clean(raised.value)
 
 

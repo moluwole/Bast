@@ -56,10 +56,6 @@ def is_constraint_refusal(exc: BaseException) -> TypeGuard[DBAPIError]:
     return bool(args) and args[0] in (MYSQL_CHECK_VIOLATED, MARIADB_CONSTRAINT_FAILED)
 
 
-MYSQL_WRONG_VALUES: Final = frozenset({1292, 3140})
-"""A wrong value MySQL's and MariaDB's driver raises as an `OperationalError`: a text that is not the date or number it
-is converted to (1292), and JSON the server cannot parse (3140, a NaN in it)."""
-
 _SQLSERVER_WRONG_VALUE: Final = re.compile(r"\((?:2628|8152|8114|8023)\) \(SQL[A-Za-z]{1,40}\)\Z")
 """The end of SQL Server's message for a wrong value it gives the SQLSTATE of a syntax error (42000): a text too long
 (2628, 8152 on older servers), one that is not a number (8114), a float that is not finite (8023). The driver writes the
@@ -74,8 +70,8 @@ def is_refused_value(exc: BaseException) -> TypeGuard[StatementError]:
     hold, or one that cannot be sent to it at all.
 
     The drivers share no class for a wrong value: SQLAlchemy's `DataError` is one of them, asyncpg's is a bare
-    `DBAPIError`, pyodbc's can be a `ProgrammingError`. So the SQLSTATE's class (22, "data exception") decides, or the
-    server's own number. A lost connection never is one, whatever it says."""
+    `DBAPIError`, pyodbc's can be a `ProgrammingError`. So the SQLSTATE's class (22, "data exception") decides, or the end of
+    SQL Server's message. A lost connection never is one, whatever it says."""
     if not isinstance(exc, StatementError):
         return False
     if not isinstance(exc, DBAPIError):  # refused before it was sent: a column type could not write the value
@@ -84,19 +80,23 @@ def is_refused_value(exc: BaseException) -> TypeGuard[StatementError]:
         return False
     if isinstance(exc, DataError) or is_constraint_refusal(exc):
         return True
-    sqlstate = getattr(exc.orig, "sqlstate", None)  # PostgreSQL
+    sqlstate = getattr(exc.orig, "sqlstate", None)  # PostgreSQL, MySQL and MariaDB
     if isinstance(sqlstate, str):
         return sqlstate.startswith("22")
     args = getattr(exc.orig, "args", ())
-    if not args:
-        return False
-    if isinstance(exc, OperationalError):
-        return args[0] in MYSQL_WRONG_VALUES
-    if not isinstance(exc, ProgrammingError):
+    if not args or not isinstance(exc, ProgrammingError):
         return False
     if len(args) > 1 and isinstance(args[1], str):  # SQL Server (pyodbc): (sqlstate, message)
         return _SQLSERVER_WRONG_VALUE.search(args[1]) is not None
     return isinstance(args[0], str) and args[0].startswith(_SQLITE_UNBOUND)
+
+
+def refused_pending_change(exc: StatementError) -> InvalidInput | None:
+    """The InvalidInput for a change the app had not saved, refused as another statement wrote it first (an autoflush);
+    None for any other error."""
+    if is_refused_value(exc) and any("autoflush" in detail for detail in exc.detail):
+        return refused_write("A change made in this context", exc)
+    return None
 
 
 def refused_write(subject: str, exc: StatementError) -> InvalidInput:

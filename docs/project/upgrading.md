@@ -42,6 +42,9 @@ stored almost anything, and the others converted, rounded or raised their driver
 
 Rows already stored are not touched, and they still save while you do not change the wrong field. No migration is needed.
 
+If your code catches the error from saving a record it loaded, set all the changes again before the next save: the refused
+save reads the record back as stored.
+
 **A `Decimal` with too many places is refused, no longer rounded.** This is the change you are most likely to meet, in
 amounts your code calculates. Round them yourself:
 
@@ -62,7 +65,7 @@ order.total = Decimal("9.99")  # after; a whole number (order.total = 10) still 
 **Text, a `float` or a `bool` is not an `int`, and text, a `Decimal` or a `bool` is not a `float`.**
 
 ```python
-note.position = request["position"]  # before: "5" was stored as text on SQLite, as 5 on MySQL
+note.position = request["position"]  # before: "5" was stored as 5 on SQLite and MySQL, an error on PostgreSQL
 note.position = int(request["position"])  # after
 ```
 

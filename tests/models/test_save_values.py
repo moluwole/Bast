@@ -221,6 +221,77 @@ async def test_a_refused_save_leaves_the_context_usable_and_writes_nothing(
         assert sorted(row.title for row in await item.query().get()) == ["after", "before", "one"]
 
 
+async def test_a_refused_new_record_takes_the_new_parent_it_holds_back_with_it(models: dict[str, Any], database: Database) -> None:
+    child, parent = models["child"], models["parent"]
+    async with context(actor=SYSTEM, org=None):
+        with pytest.raises(InvalidInput):
+            await child(name=5, parent=parent(name="valid")).save()
+        with pytest.raises(InvalidInput):
+            await child(name="valid", parent=parent(name=5)).save()
+    assert (await count(parent), await count(child)) == (0, 0)
+
+
+async def test_a_refused_save_keeps_what_was_already_pending(models: dict[str, Any], database: Database) -> None:
+    child, parent = models["child"], models["parent"]
+    async with context(actor=SYSTEM, org=None) as ctx:
+        ctx.session.add(parent(name="mine"))
+        with pytest.raises(InvalidInput):
+            await child(name=5, parent=parent(name="its own")).save()
+    async with context(actor=SYSTEM, org=None):
+        assert [found.name for found in await parent.query().get()] == ["mine"]
+
+
+async def test_a_loaded_record_is_read_back_as_stored_after_a_refused_save(models: dict[str, Any], database: Database) -> None:
+    """As documented: every change is set again, not the wrong one only."""
+    item = models["item"]
+    item_id = await saved(item, title="old", body="old")
+    async with context(actor=SYSTEM, org=None):
+        record = await item.find_or_fail(item_id)
+        record.title, record.body = "new", "a\0b"
+        with pytest.raises(InvalidInput):
+            await record.save()
+        assert (record.title, record.body) == ("old", "old")
+        record.title, record.body = "new", "ab"
+        await record.save()
+    async with context(actor=SYSTEM, org=None):
+        record = await item.find_or_fail(item_id)
+        assert (record.title, record.body) == ("new", "ab")
+
+
+async def test_a_delete_that_raises_deletes_nothing(models: dict[str, Any], database: Database) -> None:
+    item = models["item"]
+    first, second = await saved(item), await saved(item)
+    async with context(actor=SYSTEM, org=None):
+        record, other = await item.find_or_fail(first), await item.find_or_fail(second)
+        other.title = "x" * 21
+        with pytest.raises(InvalidInput):
+            await record.delete()
+        other.title = "fixed"
+    assert await count(item) == 2
+    async with context(actor=SYSTEM, org=None):
+        await (await item.find_or_fail(first)).delete()
+    assert await count(item) == 1
+
+
+async def test_none_for_a_dict_with_a_default_takes_the_default(models: dict[str, Any], database: Database) -> None:
+    item = models["item"]
+    item_id = await saved(item, data=None)
+    async with context(actor=SYSTEM, org=None):
+        assert (await item.find_or_fail(item_id)).data == {}
+
+
+async def test_a_parent_id_taken_away_is_missing_while_the_old_parent_is_held(models: dict[str, Any], database: Database) -> None:
+    child, parent = models["child"], models["parent"]
+    async with context(actor=SYSTEM, org=None):
+        record = child(name="c", parent=parent(name="p"))
+        await record.save()
+        assert record.parent is not None
+        record.parent_id = None
+        with pytest.raises(InvalidInput) as raised:
+            await record.save()
+        assert raised.value.details == {"parent_id": [{"code": "missing", "message": "A value is required"}]}
+
+
 async def test_a_change_never_saved_is_refused_as_the_context_ends(models: dict[str, Any], database: Database) -> None:
     item_id = await saved(models["item"])
     with pytest.raises(InvalidInput) as raised:
@@ -380,7 +451,7 @@ async def test_nothing_is_written_when_the_app_catches_a_refused_change_log_row(
             with pytest.raises(InvalidInput):
                 await models["logged"](name="x").save()
             with pytest.raises(sa.exc.PendingRollbackError):
-                await models["item"](title="later", code="later").save()
+                await models["item"](title="later").save()
     except sa.exc.PendingRollbackError:
         pass
     finally:

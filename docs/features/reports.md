@@ -445,5 +445,5 @@ see [Not in Bast yet](../project/not-yet.md).
 ## Related
 
 - Reference: [`bast.reports`](../reference/reports.md), [errors](../reference/errors.md).
-- Concepts: [actions](../actions.md), [policies](../policies.md), [models and queries](../models.md),
+- Concepts: [actions](../actions.md), [policies](../policies.md), [counts and totals](../orm/totals.md),
   [organizations](organizations.md), [jobs](jobs.md).

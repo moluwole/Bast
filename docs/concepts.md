@@ -108,7 +108,7 @@ From that, with no further code:
 
 That list is the shop with every feature switched on (the jobs feature is in [Features](features/jobs.md)). Each of those pieces is optional.
 
-Each building block has its own guide: [Models](models.md), [Actions](actions.md) and
+Each building block has its own guide: [Models](models.md) (and in depth, [Models and data](orm/index.md)), [Actions](actions.md) and
 [Policies](policies.md).
 
 ## Features are opt-in

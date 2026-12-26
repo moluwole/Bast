@@ -178,10 +178,10 @@ WARNING: existing rows need a value for column notes.body: give it a database de
 + nullable=True
 ```
 
-**2 and 3.** Fill it and require it, at the end of `upgrade()`. Copy the column's type from the line Bast wrote, all
-of it. A shorter one can change how your database compares text:
+**2 and 3.** Fill it and require it. Put these lines **above** the comment `# Bast: on SQLite, restore the indexes and
+triggers of notes`. Below it, SQLite would lose the table's triggers and some of its indexes, and not tell you:
 
-```python title="migrations/versions/..._body.py, at the end of upgrade()"
+```python title="migrations/versions/..._body.py, above # Bast: on SQLite, restore"
     op.execute("UPDATE notes SET body = title")
     body = (
         sa.Text()
@@ -191,6 +191,9 @@ of it. A shorter one can change how your database compares text:
     with op.batch_alter_table("notes") as notes:
         notes.alter_column("body", existing_type=body, nullable=False)
 ```
+
+This type is the one Bast wrote for `body`. For your own field, copy all of the type from the line that adds the
+column. A shorter one can change how your database compares text.
 
 ```sh
 panther migration:run
@@ -405,9 +408,12 @@ Error: Migration failed: ...nmae...
 you only correct the mistake, the next run stops at the first step, with `Duplicate column name 'due'` (`duplicate
 column name: due` on SQLite). So:
 
-**1. Find what was kept.** Look at the table itself, and compare it with `upgrade()`. Here the new column is there. On
-MySQL and MariaDB, every change to a table above the failed step is kept. On SQLite, those after the first change to
-rows are undone.
+**1. Find what was kept.** Look at the table itself, for example with `sqlite3 notes.db ".schema notes"` or `SHOW CREATE
+TABLE notes` on MySQL and MariaDB, and compare it with `upgrade()`. Here the new column is there.
+
+- On MySQL and MariaDB, every change to a table above the failed step is kept. So are changes to rows, if a change to a
+  table came after them.
+- On SQLite, everything after the first change to rows is undone, and that change too.
 
 **2. Take it back**, in the tool you use to talk to your database. For more than one step, begin with the last:
 

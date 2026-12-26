@@ -264,11 +264,14 @@ def run_project(page: PageExamples, folder: Path) -> None:
                 [revision] = folder.glob(what.replace("...", "*"))
                 written = revision.read_text(encoding="utf-8")
                 revision.write_text(written[: written.index("def upgrade()")] + shown, encoding="utf-8")
-            elif kind == "append":
-                [revision] = folder.glob(what.replace("...", "*"))
-                before, down, after = revision.read_text(encoding="utf-8").partition("\n\ndef downgrade()")
-                assert down, f"no downgrade() in {what}"
-                revision.write_text(before.rstrip() + "\n" + shown + down + after, encoding="utf-8")
+            elif kind in ("append", "above"):
+                name, line = what.split("\n")
+                [revision] = folder.glob(name.replace("...", "*"))
+                start = "\n\ndef downgrade()" if kind == "append" else f"\n    {line}"
+                before, found, after = revision.read_text(encoding="utf-8").partition(start)
+                assert found, f"no {start!r} in {name}"
+                gap = "\n" if kind == "append" else "\n\n"
+                revision.write_text(before.rstrip() + gap + shown + found + after, encoding="utf-8")
             elif kind == "file":
                 file = folder / what
                 file.parent.mkdir(parents=True, exist_ok=True)
@@ -641,3 +644,21 @@ def test_a_block_can_add_lines_to_a_migration_and_a_script_can_be_run(tmp_path: 
     revision.write_text("def upgrade():\n    one()\n\n\ndef downgrade():\n    pass\n", encoding="utf-8")
     run_project(page, tmp_path)
     assert revision.read_text(encoding="utf-8") == "def upgrade():\n    one()\n    two()\n\n\ndef downgrade():\n    pass\n"
+
+
+def test_a_block_can_go_above_a_line_of_a_migration(tmp_path: Path) -> None:
+    page = parse('```python title="migrations/versions/..._x.py, above # Bast: restore"\n    two()\n```\n')
+    revision = tmp_path / "migrations" / "versions" / "1_x.py"
+    revision.parent.mkdir(parents=True)
+    revision.write_text("def upgrade():\n    one()\n\n    # Bast: restore the rest\n    three()\n", encoding="utf-8")
+    run_project(page, tmp_path)
+    expected = "def upgrade():\n    one()\n\n    two()\n\n    # Bast: restore the rest\n    three()\n"
+    assert revision.read_text(encoding="utf-8") == expected
+
+
+def test_true_is_not_one_in_the_rows_after_a_query(tmp_path: Path) -> None:
+    counted = HELD.replace("title: str", "count: int")
+    rows = "Rows in `Note`:\n\n| id | count |\n|---|---|\n| 1 | 1 |\n"
+    page = _page(counted, rows, "count = await Note.query().count()", "1")
+    page.examples[0].calls[0].rows_now.append(("Note", [{"id": "1", "count": "True"}]))
+    assert "now holds" in problems_of(page, tmp_path)[0]

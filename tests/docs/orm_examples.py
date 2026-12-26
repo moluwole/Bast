@@ -32,7 +32,8 @@ tables, and each script's Output and each Request's Answer must be what the page
 - An Output under a ```sh``` block is the lines its last command prints, among others; an Error is the same for a
   command that must fail. `...` in a line stands for any text. The commands run are `panther migration:` and `python`.
 - `migrations/versions/..._color.py` is the migration made with that message: the block replaces its functions.
-- `migrations/versions/..._color.py, at the end of upgrade()` adds the block's lines there.
+- `migrations/versions/..._color.py, at the end of upgrade()` adds the block's lines there, and
+  `..., above # Bast: on SQLite, restore` adds them above the first line that starts so.
 - ```diff``` changes one line, or a part of one, of the newest migration.
 - ```sql``` is one statement, run on the project's database.
 - `<!-- only: mysql mariadb -->` above any of these: a step for a reader on those databases.
@@ -215,9 +216,9 @@ def parse(text: str) -> PageExamples:
             request = None
         elif title in ("Signature", "Django"):  # nothing of Bast to run
             continue
-        elif title and title.endswith(".py, at the end of upgrade()"):
+        elif title and (added := re.fullmatch(r"(.+\.py), (?:at the end of upgrade\(\)|above (# .+))", title)):
             command = False
-            page.steps.append(("append", title.partition(",")[0], body))
+            page.steps.append(("above" if added[2] else "append", f"{added[1]}\n{added[2] or ''}", body))
         elif title and re.search(r"\.(py|ini)$", title):
             command = False
             if "/..." not in title:
@@ -543,7 +544,7 @@ async def _run(job: dict[str, Any]) -> list[str]:
                     for name, rows in query["rows_now"]:
                         found = await stored(names[name], list(rows[0]) if rows else ["id"])
                         shown_rows = [{k: _cell(v) for k, v in row.items()} for row in rows]
-                        if found != shown_rows:
+                        if _exact(found) != _exact(shown_rows):
                             problems.append(f"{at}: {name} now holds {found!r}\n  shown {shown_rows!r}")
                 for name, rows in example["rows"]:
                     missing = set(fields(names[name])) - set(rows[0])

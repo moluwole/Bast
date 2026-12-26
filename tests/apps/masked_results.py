@@ -11,7 +11,7 @@ from decimal import Decimal
 from typing import Annotated, Any, Generic, NamedTuple, Optional, TypeVar, TypedDict
 
 import pydantic
-from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, SerializeAsAny, WrapSerializer, computed_field, field_serializer, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, RootModel, SerializeAsAny, WrapSerializer, computed_field, field_serializer, model_serializer
 
 from bast import Action, BigInt, Context, Page
 
@@ -579,6 +579,34 @@ FORMS.update({
     "generic_whole": (GenericWhole[Plain], PLAIN, LEFT_OUT),
     "as_any_more": (SerializeAsAny[Shown], ShownMore(value=1, token="t", extra="more"),
                     {"value": 1, "token": "t", "extra": "more"}),
+})  # fmt: skip
+
+
+# --- `SerializeAsAny` around a container of no result class, a `BigInt` in it or not --------------------------
+
+
+class Name(RootModel[str]):
+    pass
+
+
+class MaskedName(Name):
+    @model_serializer
+    def mask(self) -> str:
+        return "***"
+
+
+class NameRow(NamedTuple):
+    name: Name
+    number: BigInt
+
+
+HIDDEN_NAME = MaskedName(LEAK)
+FORMS.update({
+    "as_any_tuple": (SerializeAsAny[tuple[Name, BigInt]], (HIDDEN_NAME, 5), ["***", 5]),
+    "as_any_keyed": (SerializeAsAny[dict[str, NameRow]], {"a": NameRow(HIDDEN_NAME, 5)}, {"a": ["***", 5]}),
+    "as_any_name": (SerializeAsAny[Name], HIDDEN_NAME, "***"),
+    "as_any_names": (SerializeAsAny[tuple[Name, str]], (HIDDEN_NAME, "b"), ["***", "b"]),
+    "as_any_name_list": (list[SerializeAsAny[Name]], [HIDDEN_NAME], ["***"]),
 })  # fmt: skip
 
 

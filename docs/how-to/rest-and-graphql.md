@@ -439,9 +439,11 @@ sub-selection. A `JSON` result is whole: the client cannot choose its fields.
   a dataclass and a `TypedDict`. The class is `JSON` as a whole. When the serializer sits behind a generic or recursive
   `type` alias or a `NewType`, only that field is `JSON`.
 
-  Every door sends the same values for such a class. What a `field_serializer`, or a `model_serializer` that does not wrap,
+  Every door sends the same values for such a class, except that MCP refuses a result that a `model_serializer` writes as
+  text. What a `field_serializer`, or a `model_serializer` that does not wrap,
   returns is sent as returned. A `model_serializer(mode="wrap")` returns Bast's values and your own in one dict, and
-  Bast cannot tell them apart. So a key that is a declared field follows its type: a `BigInt` is a string of digits, and your
+  Bast cannot tell them apart. So a declared field that no
+  `field_serializer` writes follows its type: a `BigInt` is a string of digits, and your
   own `5` under it is sent as `"5"`. A number past 64 bits there is an `internal_error`. Text such as `"***"`, `None` and
   undeclared keys are sent as returned.
 - A result with a `PlainSerializer`, a `WrapSerializer` or `SerializeAsAny` in its return type, when the type holds a
@@ -549,8 +551,9 @@ the rest of the object is answered.
   value is `JSON` (`-> BigInt | str`, `-> dict[str, BigInt]`, or a field of a result class typed so). An
   exception, on every door alike: a `BigInt` inside one of two union members that both dump to an object. Bast
   cannot tell which member the value is, and a `BigInt` there may be sent as a number.
-- Two more places send a `BigInt` as a number, on every door: a dataclass or a `TypedDict` that renames its keys with an
-  alias, and a field that only the child has when a class with `polymorphic_serialization=True` returns a child.
+- These also send a `BigInt` as a number, on every door: a dataclass or a `TypedDict` that renames its keys with an alias,
+  and a field that only the child has, when a class with `polymorphic_serialization=True` or `SerializeAsAny` returns a child.
+  `-> SerializeAsAny[BigInt]` is a number on every door but GraphQL.
 - A serializer that runs only in JSON mode, and a `ser_json_*` setting, are refused in a result class (see
   above), not applied.
 

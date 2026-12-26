@@ -139,8 +139,9 @@ async def test_create_needs_a_signed_in_member(shop: Bast, world: World) -> None
     anonymous = await create(shop, {})
     keyed = await create(shop, {"X-API-Key": world.key})
     no_org = await create(shop, user(world.ada, None))
-    for response in (anonymous, keyed, no_org):
+    for response in (anonymous, keyed):
         assert response.json()["error"]["code"] == "forbidden", response.text
+    assert no_org.json()["error"]["code"] == "organization_required", no_org.text
     assert await rows() == []
 
 

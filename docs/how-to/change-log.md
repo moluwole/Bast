@@ -239,8 +239,8 @@ change; only Acme sees who made it. `for_record` returns:
 "Anyone else" is another organization, a public action, and code with no organization. Without the person means:
 
 - `actor_id`, `client_address`, `user_agent` and `acting_organization_id` are `None`;
-- the model's user stamps (`created_by` and `updated_by`, from [`CreatedBy` and
-  `UserStamps`](../models.md)) are `"[redacted]"` in `changes`.
+- the model's user stamps (`created_by` and `updated_by`, from
+  [`CreatedBy` and `UserStamps`](soft-delete-and-stamps.md#stamps)) are `"[redacted]"` in `changes`.
 
 The action, the time, the door (`via`), the kind of caller (`actor_type`), the other changed values and the metadata
 stay. Bast cannot tell whether those hold a name: list such keys in

@@ -1,5 +1,5 @@
 """After collection, tests/conftest.py takes what is already loaded out of the garbage collector's scans
-(`gc.freeze`): walking a million objects that live to the end of the run was about an eighth of the suite's time."""
+(`gc.freeze`): those objects live to the end of the run, so walking them over and over is wasted work."""
 
 import os
 import subprocess

@@ -156,8 +156,11 @@ def test_each_matrix_job_runs_its_shard_in_parallel_then_its_serial_tests(name: 
     assert len(parallel) == 1 and '-m "not serial"' in parallel[0] and shard in parallel[0], runs
     assert len(serial) == 1 and "-n " not in serial[0] and shard in serial[0], runs
     assert all(shard in run for run in runs), "every pytest step of a shard runs only its shard"
-    left_out = [re.findall(r"--(?:ignore|deselect)\S*|-k\b.*", run.replace(PROOFS_ELSEWHERE, "")) for run in (*parallel, *serial)]
-    assert left_out == [[], [f"--ignore={JSON_COST}"]], "nothing else is left out"
+    commands = [run[run.index("uv run pytest"):].replace(PROOFS_ELSEWHERE, "").strip() for run in (*parallel, *serial)]
+    assert commands == [
+        f'uv run pytest -n auto -m "not serial" {shard}',
+        f"uv run pytest -m serial {shard} --ignore={JSON_COST}",
+    ], "the whole shard, but for the JSON cost tests"
     _assert_serial_step_runs_after_a_failure(job)
 
 

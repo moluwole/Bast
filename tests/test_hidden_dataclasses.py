@@ -6,9 +6,10 @@ from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
+from pydantic import Field
 
 from bast import Settings
 from bast.output_types import object_fields
@@ -22,7 +23,7 @@ CHILDREN = (
     "marked_slots", "marked_frozen", "marked_keyword", "marked_box", "marked_by_mixin", "marked_grandchild", "grandchild",
     "undecorated", "inherited", "still_marked", "hidden_behind_mixin", "hidden_in_undecorated", "hidden_diamond",
     "hidden_pydantic_diamond", "standard_behind_mixin", "standard_undecorated", "standard_diamond", "own_name_child",
-    "own_name_undecorated", "own_name_marked", "hidden_by_factory", "hidden_none",
+    "own_name_undecorated", "own_name_marked", "own_class_var", "hidden_by_factory", "hidden_none",
 )  # fmt: skip
 OTHERS: dict[str, Any] = {
     "sometimes": {"value": 1},
@@ -150,6 +151,31 @@ async def test_and_a_value_its_type_does_not_allow_is_refused(client: TestClient
 async def test_every_form_the_docs_call_safe_is_safe(client: TestClient, via: Via) -> None:
     expected = SAFE if via != "graphql" else {**SAFE, "with_computed": {"value": 1}}
     assert await _answers(client, SAFE, via) == expected
+
+
+Token = str  # the classes below have a `Token` of their own, which is hidden
+
+
+@dataclass
+class _TypeInAField:
+    Token: Any = Annotated[str, Field(exclude=True)]
+    token: "Token" = ""
+
+
+@dataclass
+class _Numbered:
+    Token: int = 0
+
+
+@dataclass
+class _TypeOverAField(_Numbered):
+    Token = Annotated[str, Field(exclude=True)]
+    token: "Token" = ""
+
+
+@pytest.mark.parametrize("cls", [_TypeInAField, _TypeOverAField])
+def test_a_type_in_the_class_body_wins_even_under_the_name_of_a_field(cls: type) -> None:
+    assert [(item.name, item.excluded) for item in object_fields(cls) or []] == [("Token", False), ("token", True)]
 
 
 @dataclass

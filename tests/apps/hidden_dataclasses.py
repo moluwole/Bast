@@ -7,7 +7,7 @@ It is built with the `fresh_process` fixture."""
 
 import dataclasses
 from dataclasses import dataclass
-from typing import Annotated, Any, Generic, NamedTuple, TypedDict, TypeVar
+from typing import Annotated, Any, ClassVar, Generic, NamedTuple, TypedDict, TypeVar
 
 import pydantic
 from pydantic import BaseModel, Field, computed_field
@@ -342,6 +342,18 @@ class OwnNameMarked(Card):
 
 
 @pydantic.dataclasses.dataclass
+class OwnClassVar:
+    Token: ClassVar[Any] = Hidden
+    value: int
+    token: "Token"
+
+
+@dataclass
+class OwnClassVarChild(OwnClassVar):
+    pass
+
+
+@pydantic.dataclasses.dataclass
 class FactoryCard:
     value: int
     token: str = Field(default_factory=str, exclude=True)
@@ -513,6 +525,7 @@ CHILDREN: dict[str, tuple[Any, Any]] = {
     "own_name_child": (OwnNameChild, OwnNameChild(1, LEAK)),
     "own_name_undecorated": (OwnNameUndecorated, OwnNameUndecorated(1, LEAK)),
     "own_name_marked": (OwnNameMarked, OwnNameMarked(1, LEAK)),
+    "own_class_var": (OwnClassVarChild, OwnClassVarChild(1, LEAK)),
     "hidden_by_factory": (HiddenByFactory, HiddenByFactory(1, LEAK)),
     "hidden_none": (HiddenNone, HiddenNone(1, None)),  # pyright: ignore[reportArgumentType]
 }

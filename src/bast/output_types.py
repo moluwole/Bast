@@ -320,6 +320,10 @@ def _field_info(annotation: Any, default: Any) -> Any:
     return FieldInfo.from_annotated_attribute(annotation, default if isinstance(default, FieldInfo) else PydanticUndefined)
 
 
+def _is_type(value: Any) -> bool:
+    return isinstance(value, type) or typing.get_origin(value) is not None
+
+
 def _dataclass_types(cls: type) -> dict[str, Any]:
     """The type of each field of the dataclass `cls`, as Pydantic reads it: the one its field holds, in the names of the
     nearest dataclass that annotates it. `get_type_hints(cls)` gives the nearest annotation, which may be of a class that
@@ -335,10 +339,10 @@ def _dataclass_types(cls: type) -> dict[str, Any]:
             holder = type(base.__name__, (), {"__annotations__": own, "__module__": base.__module__})
             names = {**vars(base), **{param.__name__: param for param in getattr(base, "__type_params__", ())}}
             module = getattr(sys.modules.get(base.__module__), "__dict__", {})
-            # The names of the class body win, as for Pydantic, but not a field's default: a field may be named as its
-            # type (`date: "date | None" = None`).
-            known = getattr(base, "__dataclass_fields__")  # with the parents': a child with no decorator has none
-            body = {name: value for name, value in names.items() if name not in known}
+            # The names of the class body win, as for Pydantic, but not a field's default that is no type: a field may be
+            # named as its type (`date: "date | None" = None`).
+            defaults = {item.name for item in fields(base)}
+            body = {name: value for name, value in names.items() if name not in defaults or _is_type(value)}
             found |= typing.get_type_hints(holder, names, {**module, **body}, include_extras=True)
     return {**left, **found}
 

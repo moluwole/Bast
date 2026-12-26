@@ -38,6 +38,8 @@ SCRIPT = ROOT / "scripts" / "ci_plan.py"
 
 REQUIRED = ("test-sqlite (3.12)", "test-sqlite (3.13)", "test-postgres (3.12)", "test-postgres (3.13)", "typecheck")
 EXPLICIT = {"sqlite": ("test-sqlite-312", "test-sqlite-313"), "postgres": ("test-postgres-312", "test-postgres-313")}
+SECOND_HALVES = {database: tuple(f"{key}-2" for key in keys) for database, keys in EXPLICIT.items()}
+"""The second shard of each explicit leg: a job of its own, gated exactly as the first."""
 MATRIX_JOBS = {"mysql": "test-mysql", "mariadb": "test-mariadb", "mssql": "test-mssql"}
 FOLDED = ("checks", "integration")
 GONE = ("lockfile", "audit", "architecture", "docs", "test-s3", "docker", "test-mail-py3123", "test-sqlite", "test-postgres")
@@ -130,7 +132,8 @@ def test_the_old_jobs_are_gone() -> None:
 
 def test_typecheck_and_the_sqlite_pr_leg_wait_for_nothing() -> None:
     jobs = _jobs()
-    for key in ("typecheck", f"test-sqlite-{ci_plan.PR_PYTHON['sqlite'].replace('.', '')}"):
+    sqlite = f"test-sqlite-{ci_plan.PR_PYTHON['sqlite'].replace('.', '')}"
+    for key in ("typecheck", "json-cost", sqlite, f"{sqlite}-2"):
         assert "needs" not in jobs[key] and "if" not in jobs[key], key
 
 
@@ -182,7 +185,8 @@ def test_a_docs_only_pull_request_reports_every_required_check() -> None:
         job = jobs[key]
         assert "strategy" not in job, required
         assert job.get("if") is None or not _runs(job["if"], outputs), f"{required} is neither unconditional nor skipped by its `if`"
-    assert running == {"plan", "checks", "typecheck", f"test-sqlite-{ci_plan.PR_PYTHON['sqlite'].replace('.', '')}"}
+    sqlite = f"test-sqlite-{ci_plan.PR_PYTHON['sqlite'].replace('.', '')}"
+    assert running == {"plan", "checks", "typecheck", "json-cost", sqlite, f"{sqlite}-2"}
 
 
 def test_a_bench_only_pull_request_adds_the_postgres_leg() -> None:
@@ -191,7 +195,7 @@ def test_a_bench_only_pull_request_adds_the_postgres_leg() -> None:
     assert outputs["full"] == "false" and outputs["suites"] == "false" and outputs["postgres"] == "true"
     sqlite = f"test-sqlite-{ci_plan.PR_PYTHON['sqlite'].replace('.', '')}"
     postgres = f"test-postgres-{ci_plan.PR_PYTHON['postgres'].replace('.', '')}"
-    assert _running(outputs) == {"plan", "checks", "typecheck", sqlite, postgres}
+    assert _running(outputs) == {"plan", "checks", "typecheck", "json-cost", sqlite, f"{sqlite}-2", postgres, f"{postgres}-2"}
 
 
 def test_a_code_pull_request_runs_one_python_per_database() -> None:
@@ -201,10 +205,11 @@ def test_a_code_pull_request_runs_one_python_per_database() -> None:
     for database, keys in EXPLICIT.items():
         ran = [key for key in keys if key in running]
         assert [jobs[key]["env"]["PYTHON_VERSION"] for key in ran] == [ci_plan.PR_PYTHON[database]], database
+        assert [key for key in SECOND_HALVES[database] if key in running] == [f"{key}-2" for key in ran], database
     for database, key in MATRIX_JOBS.items():
         assert key in running
         assert _pythons(jobs[key], outputs) == [ci_plan.PR_PYTHON[database]], database
-    assert {"plan", "checks", "typecheck", "integration"} <= running
+    assert {"plan", "checks", "typecheck", "json-cost", "integration"} <= running
 
 
 @pytest.mark.parametrize("event", ["push", "schedule", "workflow_dispatch"])
@@ -229,6 +234,47 @@ def test_the_explicit_legs_match_pr_python(database: str) -> None:
             assert job.get("if") == (None if database == "sqlite" else POSTGRES_IF), version
         else:
             assert job["if"] == FULL_IF, version
+
+
+MEMORY_DISK = "--tmpfs /var/lib/mysql:size=4g"
+
+
+@pytest.mark.parametrize("database", ["mysql", "mariadb"])
+def test_the_data_is_on_a_memory_disk_and_a_full_one_fails_the_job(database: str) -> None:
+    """MySQL does not fail on a full disk: its binary log waits for room, so a test would hang. Each test step has a
+    limit inside the job's, and the last step, which always runs, fails when the disk is nearly full."""
+    job = _jobs()[MATRIX_JOBS[database]]
+    assert MEMORY_DISK in job["services"][database]["options"]
+    tests = [step for step in job["steps"] if "pytest" in str(step.get("run", ""))]
+    assert len(tests) == 2 and sum(step["timeout-minutes"] for step in tests) < job["timeout-minutes"]
+    room = job["steps"][-1]
+    assert room["if"] == "${{ always() }}" and room["env"] == {"SERVER": f"${{{{ job.services.{database}.id }}}}"}
+    assert "${{" not in room["run"]
+
+
+def _room_step(tmp_path: Path, docker: str) -> subprocess.CompletedProcess[str]:
+    """The memory disk step's script, run as GitHub runs it, with `docker` standing in for the real one."""
+    fake = tmp_path / "docker"
+    fake.write_text(f"#!/bin/sh\n{docker}\n")
+    fake.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}", "SERVER": "abc"}
+    script = _jobs()["test-mysql"]["steps"][-1]["run"]
+    assert script == _jobs()["test-mariadb"]["steps"][-1]["run"]
+    return subprocess.run(["bash", "-eo", "pipefail", "-c", script], env=env, capture_output=True, text=True, check=False)
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+@pytest.mark.parametrize(("docker", "passes"), [
+    ("echo 'Use%'; echo ' 12%'", True),
+    ("echo 'Use%'; echo ' 80%'", False),
+    ("echo 'Use%'; echo '100%'", False),
+    ("exit 1", False),  # the server is gone: MariaDB stops when its disk is full
+    ("echo nothing", False),
+])
+def test_the_memory_disk_step_fails_on_a_full_disk_or_a_dead_server(tmp_path: Path, docker: str, passes: bool) -> None:
+    result = _room_step(tmp_path, docker)
+    assert (result.returncode == 0) is passes, result.stdout + result.stderr
+    assert ("::error" in result.stdout) is not passes
 
 
 @pytest.mark.parametrize("database", sorted(MATRIX_JOBS))

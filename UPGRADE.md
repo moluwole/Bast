@@ -838,9 +838,9 @@ The GraphQL schema and the MCP tools do not change.
 
 **Every cached action runs once more after you deploy,** on REST, MCP and the WebSocket. An answer cached by an older Bast may hold a hidden key, so none is read.
 
-### GraphQL hides a field that a standard dataclass marks when its parent is a Pydantic dataclass
+### GraphQL hides the fields of a child dataclass that the other doors hide
 
-**Likelihood of impact: high if an action returns a class decorated with `@dataclasses.dataclass` that has a class decorated with `@pydantic.dataclasses.dataclass` among its parents, and a field of that parent is declared again below it; none otherwise.** It is the same when the result holds such a class inside another one. Bast read that field's mark, alias and description from the parent, not from the child:
+**Likelihood of impact: high if an action returns a class decorated with `@dataclasses.dataclass` that has a class decorated with `@pydantic.dataclasses.dataclass` among its parents, and a field of that parent is declared again in the child or in another of its parents. The same if a dataclass has such a field declared again in a class with no decorator (a child or a mix-in), or in one of two parents that share a parent. None otherwise.** It is the same when the result holds such a class inside another one. Bast read the field's type, mark, alias or description from the wrong class:
 
 ```python
 @pydantic.dataclasses.dataclass
@@ -853,12 +853,13 @@ class PublicCard(Card):
     token: Annotated[str, Field(exclude=True)]
 ```
 
-GraphQL had `token` in the schema and sent it. REST, MCP and the WebSocket did not send it.
+GraphQL had `token` in the schema and sent it. REST, MCP and the WebSocket did not send it. GraphQL now follows the same class as they do: the one whose field the dataclass keeps. **A class with no decorator does not count:** it does not hide a field of its parent, show it again or change its type. Decorate it if it must.
 
-- **A field the child marks `exclude=True` leaves the GraphQL type.** A query that selects it is refused (`bad_request`). Remove it from your clients' queries.
+- **A field that the other doors hide leaves the GraphQL type.** A query that selects it is refused (`bad_request`). Remove it from your clients' queries.
 - **The type becomes `JSON` when the child marks a field `exclude_if` or gives it an alias,** or hides every field. That is the rule for [any such class](docs/how-to/rest-and-graphql.md#what-stays-json). A query with a sub-selection on it is then refused: remove the sub-selection.
-- **A field the parent hides and the child shows again joins the GraphQL type, and GraphQL sends it.** An example is `token: str` in a child of a class that marks `token: Annotated[str, Field(exclude=True)]`. REST, MCP and the WebSocket already sent it. **Look for such a child before you upgrade:** if the field must stay hidden, mark it in the child too. A child that has no default of its own over a parent's `token: str = Field(exclude=True)` keeps the parent's `Field`, so its field stays hidden. If the parent used `exclude_if`, the type was `JSON` and is now an object type: a query must select its fields.
+- **A field the parent hides and the child shows again joins the GraphQL type, and GraphQL sends it.** An example is `token: str` in a child of a class that marks `token: Annotated[str, Field(exclude=True)]`. REST, MCP and the WebSocket already sent it. **Look for such a child before you upgrade:** if the field must stay hidden, mark it in the child too. A child that has no default of its own over a parent's `token: str = Field(exclude=True)` keeps the parent's `Field`, so its field stays hidden. A `Field` with a default does not carry over, so the field is shown. If the parent used `exclude_if`, the type was `JSON` and is now an object type: a query must select its fields.
 - **On every door, a hidden field is no longer checked against its type, and a field shown again is.** A `None` in a hidden `str` field was `internal_error`. The result is now answered, without the field. A `None` in a `str` field that the child shows again was sent. It is now `internal_error`.
+- **A description that Pydantic took from the parent's docstrings** (`use_attribute_docstrings`) is no longer in the GraphQL schema of a standard child. Pydantic does not pass it on.
 - **If GraphQL sent a hidden value, treat it as seen.** Rotate a token or a password that such a result held.
 
 A serializer on a standard dataclass is still ignored on GraphQL: see [the limitations](docs/limitations.md#hidden-fields).

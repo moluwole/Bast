@@ -206,6 +206,116 @@ class HiddenNone(Card):
     token: Hidden
 
 
+# --- children where the nearest annotation of `token` is not the one that counts: Pydantic takes the field that the
+# --- dataclass machinery kept, and a class with no decorator, or a field that another parent replaces, adds none ------
+
+
+class HasToken:
+    token: str
+
+
+class HasMark:
+    token: Hidden
+
+
+@dataclass
+class StandardCard:
+    value: int
+    token: str
+
+
+@dataclass
+class StandardMarked:
+    value: int
+    token: Hidden
+
+
+@dataclass
+class HiddenBehindMixin(HasToken, MarkedCard):
+    pass
+
+
+class HiddenInUndecorated(MarkedCard):
+    token: str
+
+
+@dataclass
+class HiddenLeft(MarkedCard):
+    pass
+
+
+@dataclass
+class ShownRight(MarkedCard):
+    token: str
+
+
+@dataclass
+class HiddenDiamond(HiddenLeft, ShownRight):
+    pass
+
+
+@pydantic.dataclasses.dataclass
+class PydanticLeft(MarkedCard):
+    pass
+
+
+@pydantic.dataclasses.dataclass
+class PydanticRight(MarkedCard):
+    token: str
+
+
+@dataclass
+class HiddenPydanticDiamond(PydanticLeft, PydanticRight):
+    pass
+
+
+@dataclass
+class StandardBehindMixin(HasToken, StandardMarked):
+    pass
+
+
+class StandardUndecorated(StandardMarked):
+    token: str
+
+
+@dataclass
+class StandardLeft(StandardMarked):
+    pass
+
+
+@dataclass
+class StandardRight(StandardMarked):
+    token: str
+
+
+@dataclass
+class StandardDiamond(StandardLeft, StandardRight):
+    pass
+
+
+@dataclass
+class SometimesBehindMixin(HasToken, SometimesCard):
+    pass
+
+
+@dataclass
+class ShownBehindMixin(HasMark, Card):
+    pass
+
+
+class ShownInUndecorated(Card):
+    token: Hidden
+
+
+@dataclass
+class ShownDiamond(Unmarked, Marked):
+    pass
+
+
+class ShownInStandard(StandardCard):
+    token: Hidden
+
+
 # --- standard children that show again the `token` their parent hides --------------------------------
 
 
@@ -344,11 +454,19 @@ CHILDREN: dict[str, tuple[Any, Any]] = {
     "undecorated": (Undecorated, Undecorated(1, LEAK)),
     "inherited": (Inherited, Inherited(1, LEAK)),
     "still_marked": (StillMarked, StillMarked(1, LEAK)),
+    "hidden_behind_mixin": (HiddenBehindMixin, HiddenBehindMixin(1, LEAK)),
+    "hidden_in_undecorated": (HiddenInUndecorated, HiddenInUndecorated(1, LEAK)),
+    "hidden_diamond": (HiddenDiamond, HiddenDiamond(1, LEAK)),
+    "hidden_pydantic_diamond": (HiddenPydanticDiamond, HiddenPydanticDiamond(1, LEAK)),
+    "standard_behind_mixin": (StandardBehindMixin, StandardBehindMixin(1, LEAK)),
+    "standard_undecorated": (StandardUndecorated, StandardUndecorated(1, LEAK)),
+    "standard_diamond": (StandardDiamond, StandardDiamond(1, LEAK)),
     "hidden_none": (HiddenNone, HiddenNone(1, None)),  # pyright: ignore[reportArgumentType]
 }
 OTHERS: dict[str, tuple[Any, Any]] = {
     "sometimes": (MarkedSometimes, MarkedSometimes(1, LEAK)),
     "sometimes_shown": (MarkedSometimes, MarkedSometimes(1, "shown")),
+    "sometimes_behind_mixin": (SometimesBehindMixin, SometimesBehindMixin(1, LEAK)),
     "only_hidden": (OnlyHidden, OnlyHidden(1, LEAK)),
     "held": (Holder, Holder(Marked(1, LEAK))),
     "listed": (list[Marked], [Marked(1, LEAK)]),
@@ -360,8 +478,14 @@ SHOWN: dict[str, tuple[Any, Any]] = {
     "shown_default": (ShownDefault, ShownDefault(1, "seen")),
     "shown_by_field": (ShownByField, ShownByField(1, "seen")),
     "shown_sometimes": (ShownSometimes, ShownSometimes(1, "seen")),
+    "shown_behind_mixin": (ShownBehindMixin, ShownBehindMixin(1, "seen")),
+    "shown_in_undecorated": (ShownInUndecorated, ShownInUndecorated(1, "seen")),
+    "shown_diamond": (ShownDiamond, ShownDiamond(1, "seen")),
+    "shown_in_standard": (ShownInStandard, ShownInStandard(1, "seen")),
 }
-WRONG: dict[str, tuple[Any, Any]] = {name: (declared, declared(1, None)) for name, (declared, _) in SHOWN.items()}
+WRONG: dict[str, tuple[Any, Any]] = {name: (declared, declared(1, "seen")) for name, (declared, _) in SHOWN.items()}
+for _, _value in WRONG.values():
+    _value.token = None  # not in the constructor: an undecorated child has its Pydantic parent's, which refuses it
 SAFE: dict[str, tuple[Any, Any]] = {
     "pydantic_child": (PydanticChild, PydanticChild(1, LEAK)),
     "whole_type": (WholeType, WholeType(1, LEAK)),

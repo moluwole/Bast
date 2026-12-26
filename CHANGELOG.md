@@ -791,9 +791,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   read, so each cached action runs once more after the deploy. Other forms still send a hidden key: see
   [the limitations](https://github.com/moluwole/Bast/blob/main/docs/limitations.md#hidden-fields) and the
   [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
-- **GraphQL hides a field that a standard dataclass marks when its parent is a Pydantic dataclass** (17tnw2bwgqy). GraphQL
-  read the parent's mark, not the child's, so it had an `exclude=True` or `exclude_if` field in the schema and sent its
-  value; the other doors hid it. The field leaves the type, or the type becomes `JSON`: a query that selects the field is
+- **GraphQL hides the fields of a child dataclass that the other doors hide** (17tnw2bwgqy). For a standard child of a
+  Pydantic dataclass, and for a field declared again in a class with no decorator or in one of two parents, GraphQL read the
+  mark of the wrong class. It had an `exclude=True` or `exclude_if` field in the schema and sent its value. The field leaves the type, or the type becomes `JSON`: a query that selects the field is
   refused. **A field that the parent hides and the child declares again without the mark is now in the type, and GraphQL
   sends it,** as the other doors did: mark it in the child too if it must stay hidden. On every door, the value of a hidden
   field is no longer checked against its type, and the value of a field shown again is. Treat a value that was sent as

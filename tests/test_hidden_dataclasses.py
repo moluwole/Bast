@@ -3,12 +3,15 @@
 
 import re
 from collections.abc import AsyncIterator, Iterable
+from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from bast import Settings
+from bast.output_types import object_fields
 from bast.testing import TestClient, Via
 from tests.support.mcp import mcp_client
 from tests.testing.conftest import built_app
@@ -17,18 +20,23 @@ EVERY_DOOR = pytest.mark.parametrize("via", ["rest", "graphql", "tool", "websock
 CHILDREN = (
     "marked", "marked_by_field", "marked_default", "marked_field_default", "marked_standard_field", "marked_over_field",
     "marked_slots", "marked_frozen", "marked_keyword", "marked_box", "marked_by_mixin", "marked_grandchild", "grandchild",
-    "undecorated", "inherited", "still_marked", "hidden_none",
+    "undecorated", "inherited", "still_marked", "hidden_behind_mixin", "hidden_in_undecorated", "hidden_diamond",
+    "hidden_pydantic_diamond", "standard_behind_mixin", "standard_undecorated", "standard_diamond", "hidden_none",
 )  # fmt: skip
 OTHERS: dict[str, Any] = {
     "sometimes": {"value": 1},
     "sometimes_shown": {"value": 1, "token": "shown"},
+    "sometimes_behind_mixin": {"value": 1},
     "only_hidden": {},
     "held": {"row": {"value": 1}},
     "listed": [{"value": 1}],
     "optional": {"value": 1},
     "paged": {"items": [{"value": 1}], "next_cursor": None},
 }
-SHOWN = ("shown", "shown_default", "shown_by_field", "shown_sometimes")
+SHOWN = (
+    "shown", "shown_default", "shown_by_field", "shown_sometimes", "shown_behind_mixin", "shown_in_undecorated",
+    "shown_diamond", "shown_in_standard",
+)  # fmt: skip
 SAFE: dict[str, Any] = {
     "pydantic_child": {"value": 1},
     "whole_type": {"value": 1},
@@ -114,7 +122,7 @@ async def test_nor_when_it_is_hidden_by_value_or_sits_in_another_type(client: Te
 
 async def test_a_class_that_hides_by_value_or_hides_all_is_json_on_graphql(client: TestClient) -> None:
     types = _graphql_types(client)
-    assert not {"MarkedSometimes", "OnlyHidden"} & set(types)
+    assert not {"MarkedSometimes", "SometimesBehindMixin", "OnlyHidden"} & set(types)
     assert "showSometimes: JSON\n" in types["Query"] and "showOnlyHidden: JSON\n" in types["Query"]
 
 
@@ -124,9 +132,11 @@ async def test_a_field_the_child_shows_again_is_sent(client: TestClient, via: Vi
 
 
 async def test_and_it_is_in_the_graphql_type(client: TestClient) -> None:
+    from tests.apps.hidden_dataclasses import SHOWN as DECLARED
+
     types = _graphql_types(client)
-    for name in ("Shown", "ShownDefault", "ShownByField", "ShownSometimes"):
-        assert re.findall(r"^  (\w+: \S+)", types[name], re.MULTILINE) == ["value: Int!", "token: String!"], name
+    fields = {form: re.findall(r"^  (\w+: \S+)", types[declared.__name__], re.MULTILINE) for form, (declared, _) in DECLARED.items()}
+    assert fields == {form: ["value: Int!", "token: String!"] for form in SHOWN}
 
 
 @EVERY_DOOR
@@ -139,3 +149,12 @@ async def test_and_a_value_its_type_does_not_allow_is_refused(client: TestClient
 async def test_every_form_the_docs_call_safe_is_safe(client: TestClient, via: Via) -> None:
     expected = SAFE if via != "graphql" else {**SAFE, "with_computed": {"value": 1}}
     assert await _answers(client, SAFE, via) == expected
+
+
+@dataclass
+class _Dated:
+    date: "date | None" = None
+
+
+def test_a_field_named_as_its_type_is_read_by_the_type() -> None:
+    assert [item.annotation for item in object_fields(_Dated) or []] == [date | None]

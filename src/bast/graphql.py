@@ -249,6 +249,7 @@ from bast import policies
 from bast._context import Actor, Via, open_context
 from bast._graphql_shape import ShapeLimiter, lines_error
 from bast._lazy import is_model_class, offset_page_class, page_class
+from bast._missing_organization import at_door
 from bast._naming import camel, snake_case
 from bast.actions import ActionSpec
 from bast.body_limit import allow_body
@@ -1072,6 +1073,9 @@ def _own_doc(cls: type) -> str | None:
 class _Caller:
     actor: Actor
     organization_id: int | None
+    needs_none: bool = False
+    """The root field's action answers without an organization (`public`, `needs_organization = False`), so its
+    relations do too."""
 
 
 class _EventLoads:
@@ -3056,6 +3060,7 @@ class _Builder:
                         read_only=True,
                         audit_writes=True,
                         statement_timeout=request.statement_timeout,
+                        missing_organization=None if caller.needs_none else at_door(request.via, caller.actor, caller.organization_id),
                     ):
                         loaded = await load_related([row.record for row in rows], relation.name)
                         refusals = await authorize(caller.actor, loaded)
@@ -3166,7 +3171,8 @@ class _Builder:
             try:
                 async with request.slots:  # the caller lookup, a refusal's audit entry and the action
                     served = await request.caller(spec, raw)
-                    caller = _Caller(served.actor, served.organization_id)
+                    needs_none = spec.policy == "public" or spec.needs_organization is False
+                    caller = _Caller(served.actor, served.organization_id, needs_none)
                     if request.multipart:
                         raw = _upload_input(spec, raw)
                     http = request.request

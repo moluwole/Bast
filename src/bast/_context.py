@@ -33,6 +33,7 @@ def user_agent_of(headers: Mapping[str, str]) -> str | None:
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
+    from bast._missing_organization import MissingOrganization
     from bast.rate_limits.limits import RateLimitResult
     from bast.search.drivers import Entry, EntryKey
 
@@ -150,6 +151,9 @@ class Context:
     # Framework-internal state, set by the jobs runtime's chunked loop (see `bast.jobs.chunks`).
     chunks_committed: int | None = field(default=None, repr=False)
     """Committed chunks of the running job's `chunks` loop; None if it never started one."""
+    missing_organization: "MissingOrganization | None" = field(default=None, repr=False)
+    """The mark of a door's call that names no organization (`bast._missing_organization`); None for every other
+    context."""
     parent: "Context | None" = field(default=None, repr=False)
     """For a child context (`child_context`, an override's `accepted` hook): the action's own context, whose
     transaction it shares; None for every other context."""
@@ -324,6 +328,7 @@ async def open_context(
     audit_writes: bool,
     join_request: RequestJoin | None = None,
     statement_timeout: float | None = None,
+    missing_organization: "MissingOrganization | None" = None,
 ) -> AsyncGenerator[Context]:
     """Framework-internal: `context()` with the switches the pipeline needs.
 
@@ -344,6 +349,8 @@ async def open_context(
     the statement fails with the database's own error. GraphQL subscription delivery passes it, so a statement
     an event's bound gave up on does not keep its connection. Applied when the context's own transaction begins:
     a context that joins a request's transaction (`join_request`) cannot have one (ConfigurationError).
+
+    `missing_organization` marks a door's call that names no organization (`bast._missing_organization`).
     """
     from bast.hooks import get_hooks  # bast.hooks imports this module
 
@@ -357,7 +364,7 @@ async def open_context(
         )
     ctx = Context(
         actor=actor, organization_id=org, via=via, label=label, features=hooks.features, read_only=read_only,
-        statement_timeout=statement_timeout,
+        statement_timeout=statement_timeout, missing_organization=missing_organization,
     )
     token = _current.set(ctx)
     try:

@@ -230,7 +230,8 @@ any the person knew.
 
 | What you see | Cause and fix |
 |---|---|
-| `403 forbidden` creating a key | With `organizations` on: no `X-Organization` header, so the caller acts in no organization and holds no role. Otherwise the caller is not an owner or admin: grant a role first (step 1) |
+| `403 organization_required` creating a key | With `organizations` on: the request has no `X-Organization` header |
+| `403 forbidden` creating a key | The caller is not an owner or admin: grant a role first (step 1) |
 | `Only an owner can grant the owner role` | An admin tried to grant `owner` |
 | `422` with a role-name message | A role name is a lower-case letter, then letters, digits, `_` or `-` |
 | `422` `Send either an Authorization header or an X-API-Key header, not both` | Send one credential |

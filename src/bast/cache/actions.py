@@ -251,7 +251,9 @@ async def run_cached(
     assert cached is not None
     name, store = runtime.store(cached.store)
     org = runtime.org_segment(ctx.organization_id)
-    where = Where(name, store, f"o:{org}:c:{runtime.caller_digest(ctx.actor)}:", org)
+    # A door's call that names no organization never shares the empty answer code outside one computed.
+    caller = "c" if ctx.missing_organization is None or not ctx.missing_organization.refuses else "m"
+    where = Where(name, store, f"o:{org}:{caller}:{runtime.caller_digest(ctx.actor)}:", org)
     inputs = input_digest_source(validated)
     key = f"{where.scope}r:{spec.name}:{runtime.digest('inputs', spec.name, inputs)}:{form}"
     tag_keys = runtime.tag_keys(where, cached.tags or ())

@@ -45,6 +45,7 @@ from sqlalchemy.exc import DBAPIError, StatementError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bast._context import Context, current_context
+from bast._missing_organization import refuse
 from bast.database.dialect import _LIKE_ESCAPE, _ContainsPattern, dialect_name, nulls_last  # pyright: ignore[reportPrivateUsage]
 from bast.database.dialect import _locked, _sqlite_write_lock  # pyright: ignore[reportPrivateUsage]
 from bast.database.refusal import is_constraint_refusal, is_refused_value, refused_input, refused_pending_change, refusal_of
@@ -452,6 +453,8 @@ class Query[M: "Model"]:
         if self._model.__bast__.tenant:
             org_column = self._model.__table__.c["organization_id"]
             org = ctx.organization_id
+            if org is None:
+                refuse(ctx)
             conditions.insert(0, org_column == org if org is not None else false())
         # Then the deleted-row filter: this query's own choice, never a scope's, and for system actors too.
         if self._deleted != "include" and is_soft_delete(self._model):

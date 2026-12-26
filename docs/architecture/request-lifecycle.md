@@ -116,7 +116,10 @@ Both headers at once, or either sent twice, is `422`. A bad, expired or inactive
 [`OrganizationStep`](https://github.com/moluwole/Bast/blob/main/src/bast/organizations/request.py)
 reads the organization header:
 
-- **No header:** the caller as `auth` left it, with the user's account checked.
+- **No header:** the caller as `auth` left it, with the user's account checked. The pipeline then refuses the call
+  (`403` `organization_required`) if it needs an organization: before anything is looked up when the action shows it,
+  else when its code first reaches an organization's records. See
+  [A call that names no organization](../features/organizations.md#a-call-that-names-no-organization).
 - **A user:** must be an active member of that organization, and gets that membership's role as their
   only role. The account check and the membership come back in one query (user left-joined to
   `memberships`, the status part of the join). A non-member, or a suspended member, is refused with `403`

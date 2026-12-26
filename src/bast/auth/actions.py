@@ -60,6 +60,7 @@ from bast.auth.tokens import (
     new_session_id,
 )
 from bast._context import Actor, Context, child_context, system
+from bast._missing_organization import refuse
 from bast._redaction import SecretText
 from bast._naming import slugify
 from bast.hooks import get_hooks
@@ -417,6 +418,7 @@ async def revoke_deleted_account(ctx: Context, user_id: int) -> None:
 
 def require_organization(ctx: Context) -> int:
     if ctx.organization_id is None:
+        refuse(ctx)
         header = get_settings().organization_header
         raise PolicyDenied(f"This action needs an organization: send the {header} header")
     return ctx.organization_id

@@ -43,6 +43,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.sql import operators
 
 from bast._context import current_context
+from bast._missing_organization import refuse
 from bast.database.refusal import is_constraint_refusal, refused_input, refusal_of
 from bast.errors import ConfigurationError, FieldError, InvalidInput, PolicyDenied
 from bast.models.values import value_rules
@@ -70,6 +71,7 @@ async def update_rows(query: "Query[Any]", values: dict[str, Any]) -> int:
         raise ctx.refuse_write()
     info = model.__bast__
     if info.tenant and ctx.organization_id is None:
+        refuse(ctx)
         raise PolicyDenied(f"A {model.__name__} belongs to an organization, and this context has none")
     if not values:
         raise InvalidInput("update() needs at least one value")

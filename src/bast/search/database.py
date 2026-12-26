@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
 from sqlalchemy import ColumnElement, Subquery, and_, func, select
 
 from bast._context import Context, current_context
+from bast._missing_organization import refuse
 from bast.database.dialect import dialect_name
 from bast.errors import ConfigurationError, FieldError, InvalidInput
 from bast.hooks import get_hooks
@@ -410,6 +411,7 @@ async def _rank_external[M: "Model"](
             "reveal records the scope hides. Search it without facets, or use the database backend"
         )
     if info.tenant and ctx.organization_id is None:
+        refuse(ctx)
         # No organization sees no tenant record, as on the database backend. The driver is not asked: `None` means
         # "the global model's" to it, and a driver that read it as "no filter" would count every organization.
         return RankedPage(query=query, terms=terms, hits=[], facets={output: {} for output in facet_columns}, next_cursor=None)

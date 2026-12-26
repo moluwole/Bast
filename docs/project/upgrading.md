@@ -154,7 +154,7 @@ limit: float | None = None  # after
 ```
 
 Rows that hold infinity or NaN still load, and still save while you do not change that field. If a required field becomes
-optional, as here, run `panther migration:create` and `panther migrate`, then replace the stored values with SQL.
+optional, as here, run `panther migration:create` and `panther migration:run`, then replace the stored values with SQL.
 
 ### The audit log and the change log store less personal data by default
 

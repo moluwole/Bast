@@ -514,7 +514,7 @@ class _Converter:
     dump can hold something JSON does not write as it is (a `datetime`, a `date`, a `Decimal`, a record, a set, a
     `bool` at an `int`, an `int` at a `float`, a value of a type it does not know) are visited; a position of
     `str`, `bool` or `None` is skipped. A position whose dump the declared type cannot foretell (`Any`, an
-    unresolved annotation, a custom serializer, `SerializeAsAny`, a class that dumps extra fields or renames its
+    unresolved annotation, a custom serializer's output, `SerializeAsAny`, an extra field, a class that renames its
     keys) goes through `json_values` whole.
 
     With `verify`, only what can refuse a value is compiled: the positions `json_values` runs on whole (a
@@ -524,6 +524,8 @@ class _Converter:
     def __init__(self, verify: bool) -> None:
         self.verify = verify
         self.objects: dict[type, list[tuple[str, _ConvertNode]]] = {}
+        self.loose: set[type] = set()
+        """The object classes whose dump may hold more than their fields' types say (`output_types.dump_unforeseen`)."""
         self.open: set[type] = set()
         self.aliases: set[int] = set()  # the type aliases and named tuples being compiled, by id
         self.open_ended = False
@@ -535,7 +537,7 @@ class _Converter:
 
         found = typed_page(output_type)
         root = self.compile(output_type) if found is None else self.page(found)
-        return None if root is None else _generate_converter(root, self.objects)
+        return None if root is None else _generate_converter(root, self.objects, self.loose)
 
     def page(self, found: "TypedPage") -> _ConvertNode | None:
         """The node of a page of a result class: its fields, each row by its class. Only a whole return type is one
@@ -630,13 +632,19 @@ class _Converter:
         return self.any()
 
     def object(self, cls: type) -> _ConvertNode | None:
+        from bast.output_types import dump_unforeseen
+
         if cls in self.open:  # a class that holds itself: its converter is being compiled
             return _Fields(cls)
         if cls in self.objects:
-            return _Fields(cls) if self.objects[cls] else None
-        fields = _dump_fields(cls)
+            return _Fields(cls) if self.objects[cls] or cls in self.loose else None
+        loose = dump_unforeseen(cls)
+        fields = None if loose and self.verify else _dump_fields(cls)
         if fields is None:
             return self.any()
+        if loose:  # its other keys are written whole: see `_generate_converter`
+            self.any()
+            self.loose.add(cls)
         self.objects[cls] = []
         self.open.add(cls)
         try:
@@ -644,7 +652,7 @@ class _Converter:
         finally:
             self.open.discard(cls)
         self.objects[cls] = converts
-        return _Fields(cls) if converts else None
+        return _Fields(cls) if converts or loose else None
 
 
 def _union(members: "list[_ConvertNode | None]") -> _Union:
@@ -673,7 +681,9 @@ def _union(members: "list[_ConvertNode | None]") -> _Union:
 _INLINE: Final = {"date": ("_DATE", "_date"), "Decimal": ("_DECIMAL", "_decimal_text")}
 
 
-def _generate_converter(root: _ConvertNode, objects: dict[type, list[tuple[str, _ConvertNode]]]) -> Callable[[Any], Any]:
+def _generate_converter(
+    root: _ConvertNode, objects: dict[type, list[tuple[str, _ConvertNode]]], loose: set[type]
+) -> Callable[[Any], Any]:
     """The plan as Python source, compiled once: one function per object class (its fields' conversions inlined,
     `if x.__class__ is Decimal: d["price"] = _decimal_text(x)`) and per container, and one for the root. Each takes
     `p`, the datetimes met so far (container, key, value, flat): the root writes them all at once (`_datetimes`), as
@@ -802,7 +812,8 @@ def _generate_converter(root: _ConvertNode, objects: dict[type, list[tuple[str, 
         for key, node in fields:
             body.append(f"    x = d.get({key!r})")
             body += assign(node, "x", f"d[{key!r}]", 1, ("d", repr(key)))
-        body.append("    return d")
+        # What a serializer or a child wrote, and extra fields: whole, as `json_values` writes (JSON values stay as they are).
+        body.append("    return _json_values(d)" if cls in loose else "    return d")
         lines.extend(body)
     lines += [
         "def _root(v):",
@@ -821,12 +832,14 @@ def _generate_converter(root: _ConvertNode, objects: dict[type, list[tuple[str, 
 
 
 def _dump_fields(cls: type) -> list[tuple[str, Any]] | None:
-    """The (key, annotation) of each field the Python-mode dump of the object class `cls` holds, or None when the
-    declared fields cannot foretell its dump: a custom serializer, extra fields (`extra="allow"`), keys renamed by
-    an alias (a dataclass or TypedDict), or annotations that cannot be resolved."""
-    from bast.output_types import dump_unforeseen, object_fields, reshapes
+    """The (key, annotation) of each field the Python-mode dump of the object class `cls` holds as its type says, or None
+    when the declared fields cannot foretell any: a `model_serializer` of the app's own, keys renamed by an alias (a
+    dataclass or TypedDict), or annotations that cannot be resolved. A field that a `field_serializer` writes is not here;
+    its key, and any other the dump may hold, is written as it is (`output_types.dump_unforeseen`)."""
+    from bast.output_types import object_fields, reshapes, serialized_fields
 
-    if dump_unforeseen(cls):
+    written = serialized_fields(cls)
+    if written is None:
         return None
     config = cast(dict[str, Any], getattr(cls, "model_config", None) or getattr(cls, "__pydantic_config__", None) or {})
     by_alias = config.get("serialize_by_alias") is True
@@ -837,7 +850,7 @@ def _dump_fields(cls: type) -> list[tuple[str, Any]] | None:
         return None
     fields: list[tuple[str, Any]] = []
     for item in found:
-        if item.excluded:
+        if item.excluded or item.name in written or "*" in written:
             continue
         info = item.info
         alias = None if info is None else (getattr(info, "serialization_alias", None) or getattr(info, "alias", None))

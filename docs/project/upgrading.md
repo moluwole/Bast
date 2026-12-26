@@ -1017,20 +1017,24 @@ GraphQL had `token` in the schema and sent it. REST, MCP and the WebSocket did n
 
 ### GraphQL sends what a serializer writes, not the value it masks
 
-**Likelihood of impact: high if an action returns, alone or inside another result, a class with a serializer in one of the forms below. None otherwise.** GraphQL ignored these serializers and sent the real value. REST, MCP and the WebSocket sent what the serializer writes, and now GraphQL does too.
+**Likelihood of impact: high if an action returns, alone or inside another result, a class with a serializer, or `SerializeAsAny`, in one of the forms below. None otherwise.** GraphQL ignored these serializers and sent the real value. REST, MCP and the WebSocket sent what the serializer writes, and now GraphQL does too.
 
 | Form | Example |
 |---|---|
 | A `@field_serializer` or a `@model_serializer` in a class decorated with `@dataclasses.dataclass`, in a mix-in or in a `TypedDict` | `@field_serializer("token")` in `class Card` |
-| The same in a class with no decorator, or in the second of two parents, when a parent is a Pydantic dataclass | `class Masked(Mask, Card)` |
+| The same in a child with no decorator of any dataclass, or in the second of two parents | `class Masked(Mask, Card)` |
 | A `PlainSerializer` or a `WrapSerializer` behind a `type` alias | `type Masked = Annotated[str, PlainSerializer(mask)]`, then `token: Masked` |
 | The same in the type of a Pydantic model's computed field | `def token(self) -> Annotated[str, PlainSerializer(mask)]` |
 | The same around the class in the return type | `-> Annotated[Card, PlainSerializer(public)]`, also in a `list` or with `None` |
 | `SerializeAsAny` in the return type, in a computed field or behind a `type` alias | `-> list[SerializeAsAny[Card]]` |
+| A serializer around a `BigInt` in the return type | `-> Annotated[BigInt, PlainSerializer(mask)]` |
+| A serializer in a child of a class with `polymorphic_serialization=True` | `-> Card`, which returns a `MaskedCard` |
 
 - **If GraphQL sent a masked value, treat it as seen.** Rotate a token or a password that such a result held.
+- **With `SerializeAsAny`, GraphQL now sends a subclass's own fields too,** as REST does, also when no class has a serializer. Check that clients may see them. The result or the field is `JSON`, so remove its sub-selection.
 - **The class becomes `JSON` in the GraphQL schema,** and its named type leaves it. That is the rule for [any class with a serializer](../how-to/rest-and-graphql.md#what-stays-json). A query with a sub-selection on it is refused (`bad_request`): remove the sub-selection. With a serializer in the return type itself, the whole result is `JSON`. With `SerializeAsAny` on a field, only that field is.
 - **A datetime or a `Decimal` that such a serializer returns has one spelling.** On REST, MCP and the WebSocket, the serializer of a standard dataclass or a `TypedDict` could send `2026-01-01T00:00:00` and `1E+3`. They are now `2026-01-01T00:00:00Z` and `1000`, as for a Pydantic class.
+- **A `BigInt` beside a serializer is a string of digits on every door.** In a Pydantic model or dataclass with a serializer, in a model with `extra="allow"`, and on GraphQL in a class with `exclude_if`, it was a number (`1152921504606846977`). It is now `"1152921504606846977"`, as in every other result. A `float` field there that holds `1` is now `1.0`. What your own serializer returns is sent as before.
 
 A serializer that a class or a mark sets in its own `__get_pydantic_core_schema__` is still ignored on GraphQL: see [the limitations](../limitations.md#hidden-fields).
 

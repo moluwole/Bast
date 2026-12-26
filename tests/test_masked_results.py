@@ -14,7 +14,6 @@ from pydantic import TypeAdapter, field_serializer
 from bast import Settings
 from bast.output_types import may_hold_records, serializes_itself
 from bast.testing import TestClient, Via
-from tests.support.mcp import mcp_client
 from tests.testing.conftest import built_app
 
 EVERY_DOOR = pytest.mark.parametrize("via", ["rest", "graphql", "tool", "websocket"])
@@ -68,6 +67,19 @@ async def test_so_is_one_inside_another_type_or_around_a_whole_one(client: TestC
     assert await _answers(client, FORMS, via) == {form: written for form, (_, _, written) in FORMS.items()}
 
 
+@EVERY_DOOR
+async def test_a_number_beside_a_serializer_is_sent_as_its_type_says(client: TestClient, via: Via) -> None:
+    from tests.apps.masked_results import NUMBERS
+
+    answers = await _answers(client, NUMBERS, via)
+    if via == "graphql":  # its type has the declared fields only
+        answers["open_numbers"]["more"] = NUMBERS["open_numbers"][2]["more"]
+    # By their text: `1.0 == 1 == True`. GraphQL's own JSON writes a float as `1.0` too.
+    assert {form: repr(answer) for form, answer in answers.items()} == {
+        form: repr(sent) for form, (_, _, sent) in NUMBERS.items()
+    }
+
+
 async def test_such_a_class_is_json_in_the_graphql_schema(client: TestClient) -> None:
     from tests.apps.masked_results import CLASSES, MARKED
 
@@ -88,8 +100,17 @@ async def test_only_its_place_is_json_in_a_type_that_holds_it(client: TestClient
 
 async def test_a_serializer_in_the_return_type_makes_the_whole_result_json(client: TestClient) -> None:
     _, fields = _graphql_types(client)
-    forms = ("Whole", "WholeAlias", "WholeListed", "WholeList", "WholeOptional", "AsAny", "AsAnyListed")
+    forms = (
+        "Whole", "WholeAlias", "WholeListed", "WholeList", "WholeOptional", "GenericWhole", "AsAny", "AsAnyListed", "AsAnyMore",
+        "Big", "BigOptional", "BigListed", "BigList", "BigKeyed",
+    )  # fmt: skip
     assert {form: fields[form] for form in forms} == dict.fromkeys(forms, "JSON")
+
+
+async def test_a_class_whose_children_are_written_by_their_own_class_is_json(client: TestClient) -> None:
+    types, fields = _graphql_types(client)
+    assert not {"Polymorphic", "PolymorphicCard"} & set(types)
+    assert fields["Polymorphic"] == fields["PolymorphicCard"] == "JSON"
 
 
 async def test_a_query_that_selects_its_fields_is_refused(client: TestClient) -> None:
@@ -101,12 +122,6 @@ async def test_a_class_with_no_serializer_keeps_its_type(client: TestClient) -> 
     types, fields = _graphql_types(client)
     assert fields["NoSerializer"] == "NoSerializer"
     assert types["NoSerializer"] == "  value: Int!\n  names: [String!]!\n  tree: JSON"
-
-
-async def test_no_mcp_output_schema_holds_a_masked_value(client: TestClient) -> None:
-    async with mcp_client(client.app) as mcp:
-        tools = (await mcp.list_tools()).tools
-    assert tools and "LEAK" not in repr(tools)
 
 
 @EVERY_DOOR

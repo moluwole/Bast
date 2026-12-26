@@ -4,15 +4,16 @@
 It is built with the `fresh_process` fixture."""
 # pyright: reportIncompatibleVariableOverride=false, reportGeneralTypeIssues=false, reportUntypedFunctionDecorator=false
 
-from dataclasses import dataclass
+import types
+from dataclasses import dataclass, make_dataclass
 from datetime import datetime
 from decimal import Decimal
-from typing import Annotated, Any, Generic, NamedTuple, TypedDict, TypeVar
+from typing import Annotated, Any, Generic, NamedTuple, Optional, TypeVar, TypedDict
 
 import pydantic
-from pydantic import BaseModel, PlainSerializer, SerializeAsAny, WrapSerializer, computed_field, field_serializer, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, SerializeAsAny, WrapSerializer, computed_field, field_serializer, model_serializer
 
-from bast import Action, Context, Page
+from bast import Action, BigInt, Context, Page
 
 T = TypeVar("T")
 LEAK: Any = "LEAK"
@@ -506,6 +507,166 @@ FORMS: dict[str, tuple[Any, Any, Any]] = {
 """Each other form: its return type, the value, and what REST writes."""
 
 
+# --- a child written by its own class, a mark around a `BigInt` -------------------------------------------
+
+
+class Polymorphic(BaseModel):
+    model_config = ConfigDict(polymorphic_serialization=True)
+    value: int
+    token: str
+
+
+class PolymorphicMasked(Polymorphic):
+    @field_serializer("token")
+    def mask(self, value: str) -> str:
+        return "***"
+
+
+@pydantic.dataclasses.dataclass(config=ConfigDict(polymorphic_serialization=True))
+class PolymorphicCard:
+    value: int
+    token: str
+
+
+@pydantic.dataclasses.dataclass
+class PolymorphicCardMasked(PolymorphicCard):
+    @field_serializer("token")
+    def mask(self, value: str) -> str:
+        return "***"
+
+
+SECRET = 424242424242
+POLYMORPHIC = PolymorphicMasked(value=1, token=LEAK)
+FORMS.update({
+    "polymorphic": (Polymorphic, POLYMORPHIC, MASKED),
+    "polymorphic_listed": (list[Polymorphic], [POLYMORPHIC], [MASKED]),
+    "polymorphic_paged": (Page[Polymorphic], Page([POLYMORPHIC], None), {"items": [MASKED], "next_cursor": None}),
+    "polymorphic_card": (PolymorphicCard, PolymorphicCardMasked(1, LEAK), MASKED),
+    "big": (Annotated[BigInt, PlainSerializer(stars)], SECRET, "***"),
+    "big_optional": (Optional[Annotated[BigInt, PlainSerializer(stars)]], SECRET, "***"),
+    "big_listed": (list[Annotated[BigInt, PlainSerializer(stars)]], [SECRET], ["***"]),
+    "big_list": (Annotated[list[BigInt], PlainSerializer(stars)], [SECRET], "***"),
+    "big_keyed": (Annotated[dict[str, BigInt], PlainSerializer(stars)], {"a": SECRET}, "***"),
+    "none_masked": (Annotated[Plain | None, PlainSerializer(stars)], None, "***"),
+})  # fmt: skip
+
+
+# --- a `TypedDict` with two parents, a generic alias around the result, a child that adds a field ------------
+
+
+class PlainRow(TypedDict):
+    value: int
+    token: str
+
+
+class RowGrandchild(RowChild):
+    pass
+
+
+class RowTwoParents(PlainRow, Row):
+    pass
+
+
+class ShownMore(Shown):
+    extra: str
+
+
+type GenericWhole[X] = Annotated[X, PlainSerializer(only_value)]
+
+FORMS.update({
+    "row_grandchild": (RowGrandchild, {"value": 1, "token": LEAK}, MASKED),
+    "row_two_parents": (RowTwoParents, {"value": 1, "token": LEAK}, MASKED),
+    "generic_whole": (GenericWhole[Plain], PLAIN, LEFT_OUT),
+    "as_any_more": (SerializeAsAny[Shown], ShownMore(value=1, token="t", extra="more"),
+                    {"value": 1, "token": "t", "extra": "more"}),
+})  # fmt: skip
+
+
+# --- the numbers of a class that has a serializer --------------------------------------------------------
+
+BIG = 2**60 + 1
+
+
+class _Numbers:
+    """What each class below adds a serializer to. `id` and `ids` are written by Bast; `own` by the serializer."""
+
+    __annotations__ = {"id": BigInt, "ids": list[BigInt], "ratio": float, "count": int, "own": BigInt}
+
+
+def _own(self: Any, value: int) -> Any:
+    return 7
+
+
+def _wrapped(self: Any, handler: Any) -> Any:
+    return {**handler(self), "own": "***", "at": datetime(2026, 1, 2)}
+
+
+def _numbers(name: str, serializer: Any, make: Any, **more: Any) -> Any:
+    body = {"__annotations__": dict(_Numbers.__annotations__), "write": serializer, "__module__": __name__, **more}
+    return make(name, body)
+
+
+def _standard(name: str, body: Any) -> Any:
+    return dataclass(type(name, (), body))
+
+
+def _pydantic(name: str, body: Any) -> Any:
+    return pydantic.dataclasses.dataclass(type(name, (), body))
+
+
+def _model(name: str, body: Any) -> Any:
+    return type(name, (BaseModel,), body)
+
+
+def _row(name: str, body: Any) -> Any:
+    return types.new_class(name, (TypedDict,), {}, lambda space: space.update(body))
+
+
+def _number_values(declared: Any) -> Any:
+    value: Any = declared(id=BIG, ids=[BIG], ratio=1.5, count=1, own=BIG)
+    whole = {"ratio": 1, "count": True}  # what only a door writes as the declared type
+    if hasattr(value, "keys"):  # the `TypedDict`
+        return {**value, **whole}
+    for name, item in whole.items():
+        object.__setattr__(value, name, item)
+    return value
+
+
+NUMBERS: dict[str, tuple[Any, Any, Any]] = {}
+"""Classes with a serializer and numbers: the class, the value, and what every door sends."""
+for _kind, _make in {"standard": _standard, "pydantic": _pydantic, "model": _model, "row": _row}.items():
+    _field = _numbers(f"Numbers{_kind.title()}", field_serializer("own")(_own), _make)
+    _wrap = _numbers(f"Wrapped{_kind.title()}", model_serializer(mode="wrap")(_wrapped), _make)
+    _sent = {"id": str(BIG), "ids": [str(BIG)], "ratio": 1.0, "count": 1}
+    NUMBERS[f"numbers_{_kind}"] = (_field, _number_values(_field), {**_sent, "own": 7})
+    NUMBERS[f"wrapped_{_kind}"] = (_wrap, _number_values(_wrap), {**_sent, "own": "***", "at": "2026-01-02T00:00:00Z"})
+
+
+class OpenNumbers(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    id: BigInt
+
+
+class SometimesNumbers(BaseModel):
+    id: BigInt
+    token: Annotated[str, Field(exclude_if=lambda value: value == "LEAK")]
+
+
+HoldsNumbers: Any = make_dataclass("HoldsNumbers", [("row", NUMBERS["numbers_standard"][0])])
+
+
+NUMBERS.update({
+    "open_numbers": (OpenNumbers, OpenNumbers.model_validate({"id": BIG, "more": datetime(2026, 1, 2)}),
+                     {"id": str(BIG), "more": "2026-01-02T00:00:00Z"}),
+    "sometimes_numbers": (SometimesNumbers, SometimesNumbers(id=BIG, token=LEAK), {"id": str(BIG)}),
+    "holds_numbers": (HoldsNumbers, HoldsNumbers(NUMBERS["numbers_standard"][1]), {"row": NUMBERS["numbers_standard"][2]}),
+    "polymorphic_numbers": (_numbers("PolymorphicNumbers", field_serializer("own")(_own), _model,
+                                     model_config=ConfigDict(polymorphic_serialization=True)), None, None),
+})  # fmt: skip
+_poly = NUMBERS["polymorphic_numbers"][0]
+NUMBERS["polymorphic_numbers"] = (_poly, _number_values(_poly), NUMBERS["numbers_model"][2])
+
+
 # --- what a serializer returns, and a class without one -------------------------------------------------
 
 
@@ -555,7 +716,7 @@ def _card(cls: type) -> Any:
 
 ANSWERS: dict[str, tuple[Any, Any]] = {
     **{name: (cls, _card(cls)) for name, (cls, _) in {**CLASSES, **MARKED}.items()},
-    **{name: (declared, value) for name, (declared, value, _) in FORMS.items()},
+    **{name: (declared, value) for name, (declared, value, _) in {**FORMS, **NUMBERS}.items()},
     "standard_stamp": (StandardStamp, StandardStamp("x", "x")),
     "pydantic_stamp": (PydanticStamp, PydanticStamp("x", "x")),
     "no_serializer": (NoSerializer, NoSerializer(1, ["a"], [None])),

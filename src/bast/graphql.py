@@ -270,7 +270,7 @@ from bast.json_depth import too_deep, too_deep_message
 from bast.types import BIGINT_MAX, BIGINT_MIN, INT32_MAX, INT32_MIN, ApiMarker, Id, api_marker, bigint_text, parse_bigint
 from bast.output_types import bare, contains_object_output, has_serializer, is_object_output, object_fields, reshapes, serializes_itself
 from bast.output_types import TypedPage, may_be_null, resolve_references, strip_qualifiers, typed_page, typeddict_required_keys
-from bast.output_types import valid_graphql_name
+from bast.output_types import valid_graphql_name, writes_children_whole
 from bast.output_types import is_typeddict as _is_typeddict
 from bast.serialization import (
     DECIMAL_TEXT_MOST,
@@ -1010,7 +1010,7 @@ def _output_fields(cls: type) -> list[_OutputField] | None:
     missing."""
     from pydantic import BaseModel
 
-    if serializes_itself(cls):
+    if serializes_itself(cls) or writes_children_whole(cls):
         return None
     fields: list[_OutputField] = []
     if issubclass(cls, BaseModel):
@@ -1212,6 +1212,12 @@ def _leaf(tp: Any) -> _Present:
         return _declared_values(tp)
     from pydantic import ConfigDict, TypeAdapter
 
+    if contains_object_output(tp):  # the same for the fields of a class that is `JSON`
+        try:
+            return _declared_values(tp)
+        except Exception:  # noqa: BLE001  (a type that needs its enclosing class's config: below)
+            logger.debug("No JsonRenderer for %r alone", tp, exc_info=True)
+
     try:
         adapter: Any = TypeAdapter(tp)
     except Exception:  # noqa: BLE001  (any annotation Pydantic cannot build alone)
@@ -1337,12 +1343,15 @@ class _Output:
     """How an action's result becomes a GraphQL value (`typed`: through `presenter`, compiled from the
     declared type)."""
 
-    kind: Literal["model", "page", "offset_page", "models", "none", "value", "typed"]
+    kind: Literal["model", "page", "offset_page", "models", "none", "value", "typed", "whole"]
     presenter: _Present | None = None
 
     def present(self, value: Any, caller: _Caller) -> Any:
         if self.kind == "none":
             return True
+        if self.kind == "whole":  # `None` too: a serializer in the return type may write it as something else
+            assert self.presenter is not None
+            return self.presenter(value, caller)
         if value is None:
             return None
         if self.kind == "typed":
@@ -2906,10 +2915,11 @@ class _Builder:
         if found is not None:
             typed = self.typed_page_type(found) or (JSON, _declared_values(tp))
             return _nullable(typed[0], nullable), _Output("typed", typed[1])
+        if _serializes_as_any(annotation) and (contains_object_output(tp) or holds_bigint(tp)):
+            # A serializer (or `SerializeAsAny`) in the return type of a result REST writes by it: what it writes, whole.
+            return JSON, _Output("whole", _declared_values(annotation))
         if contains_object_output(tp):
-            # A serializer (or `SerializeAsAny`) in the return type itself: what it writes, as REST sends it.
-            marked = _serializes_as_any(annotation)
-            graphql_type, present = (JSON, _leaf(annotation)) if marked else self.output_type(tp)
+            graphql_type, present = self.output_type(tp)
             return _nullable(graphql_type, nullable), _Output("typed", present)
         if _bigint_in_json(tp):  # `BigInt | str`, `dict[str, BigInt]`: REST's values, each BigInt its string
             return _nullable(_value_type(tp, result=True), nullable), _Output("typed", _declared_values(tp))

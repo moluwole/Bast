@@ -437,8 +437,13 @@ sub-selection. A `JSON` result is whole: the client cannot choose its fields.
 - A class with a custom serializer: a `model_serializer` or a `field_serializer`, its own or from a parent or a
   mix-in, or a `PlainSerializer` or `WrapSerializer` in the type of a field or a computed field. This holds for a model,
   a dataclass and a `TypedDict`. The class is `JSON` as a whole.
-- A result with a `PlainSerializer`, a `WrapSerializer` or `SerializeAsAny` in its return type
-  (`list[Annotated[Card, PlainSerializer(public)]]`). The whole result is `JSON`.
+  A `BigInt` that no serializer writes is still a string of digits there, on every door.
+- A result with a `PlainSerializer`, a `WrapSerializer` or `SerializeAsAny` in its return type, when the type holds a
+  result class or a `BigInt` (`list[Annotated[Card, PlainSerializer(public)]]`). The whole result is `JSON`.
+  Around another plain value or a Bast model (`Annotated[str, PlainSerializer(mask)]`) in a return type, no door runs the
+  serializer: put it on a field of a result class.
+- A class with `polymorphic_serialization=True` in its config: REST sends a child of it by the child's own class. The class
+  is `JSON` as a whole.
 - A class with a field name that is not a valid GraphQL name, or two fields that are one name in camelCase
   (`unit_price` and `unitPrice`).
 - A class with a field that uses `exclude_if`, which REST sends for some values only. The class is `JSON` as a

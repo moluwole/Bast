@@ -806,7 +806,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   signed-in caller who left out the organization header, and to anyone in a `public` action. A call that names no
   organization is now refused (`organization_required`), as `for_current_org()` refuses it. A public action, an action
   with `needs_organization = False`, a script and a job get only the entries that belong to no organization.
-  `ChangeEntry.where(...)` still reads them all. See the
+  `ChangeEntry.where(...)` still reads them all.
+- **Breaking: a global record's change log entry shows the person only to the organization they acted in** (17tnw2bwjaj).
+  `ChangeEntry.for_record()` showed every organization, and any caller of a public action, the user or API key id, the
+  address and the `User-Agent` behind each change, and the user's id again in `changes` for a model with `created_by`
+  or `updated_by`. Everyone else now gets the change without them; a system's name stays. The new column
+  `ChangeEntry.acting_organization_id` records where the change was made: **run a migration**. See
+  [Who sees the person](https://bast.readthedocs.io/en/latest/how-to/change-log/#who-sees-the-person) and the
   [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **A `TypedDict`'s key marked `exclude=True` or `exclude_if` is hidden in more forms of return type** (17tnw2bwghf). It
   was sent on every door, and cached, when the class was generic (`Row[int]`), or sat behind a `NewType`, in a

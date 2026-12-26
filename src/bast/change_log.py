@@ -17,18 +17,21 @@ import json
 import math
 import re
 from collections.abc import Mapping
+from copy import deepcopy
 from datetime import date, time
 from decimal import Decimal
 from enum import Enum
 from typing import Any, ClassVar, Final, Literal, Self, cast
 from uuid import UUID
 
+from sqlalchemy import ColumnElement, false, or_
+
 from bast._context import USER_AGENT_LENGTH as _USER_AGENT_LENGTH
 from bast._context import Context, current_context
 from bast._missing_organization import refuse
 from bast._redaction import REDACTED, hidden_names_of_class, is_sensitive_name, redact_personal, stored_address, stored_user_agent
 from bast.audit import _clean  # pyright: ignore[reportPrivateUsage]  # the audit log's JSON cleaning, shared
-from bast.errors import InvalidInput, PolicyDenied
+from bast.errors import ConfigurationError, InvalidInput, PolicyDenied
 from bast.hooks import get_hooks
 from bast.models.base import Model
 from bast.models.changes import (
@@ -41,7 +44,7 @@ from bast.models.changes import (
     set_writer,
 )
 from bast.models.fields import field
-from bast.models.query import Query
+from bast.models.query import OffsetPage, Page, Q, Query
 from bast.models.table_schema import Index, Trigger
 
 TABLE: Final = "bast_changes"
@@ -150,8 +153,9 @@ class ChangeEntry(AppendOnly):
     (`AppendOnly`: `save()` of a saved entry, `delete()` and a flush of one changed by hand raise `ConfigurationError`).
 
     `created_at` is when the change was flushed. `target_type` is the changed row's table and `target_id` its primary
-    key (none for a `record_event` with no target). `organization_id`, `actor_type` and `actor_id` are plain values,
-    no foreign keys, so an entry never blocks deleting a user or an organization and is never blanked when one goes.
+    key (none for a `record_event` with no target). `organization_id` is whose the entry is (None: nobody's, as a global
+    row's), `acting_organization_id` where the change was made. Both, `actor_type` and `actor_id` are plain values, no
+    foreign keys, so an entry never blocks deleting a user or an organization and is never blanked when one goes.
     `changes` is `{"before": {...}, "after": {...}}` with only the keys that changed, secrets masked after the diff."""
 
     _bast_written_by_bast: ClassVar[bool] = True  # record_event and the flush write entries; nothing else may
@@ -160,6 +164,8 @@ class ChangeEntry(AppendOnly):
     target_type: str = field(max_length=TARGET_TYPE_LENGTH)
     target_id: int | None
     organization_id: int | None
+    acting_organization_id: int | None
+    """The organization the actor acted in, a global row's entry included; None for a change made in none."""
     actor_type: str
     actor_id: str | None
     via: str
@@ -194,13 +200,139 @@ class ChangeEntry(AppendOnly):
         """The entries of one row (`record`'s table and id), oldest first: the context's organization's and those of
         none, so another organization's events about a shared global row stay theirs. With no organization, only
         those of none (a door's call is refused: `organization_required`), so nothing of an organization's own
-        record. `ChangeEntry.where(...)` reads every organization's."""
+        record.
+
+        The person is shown to the organization they acted in only: any other entry is a copy without `actor_id` (a
+        system's name stays), `client_address`, `user_agent`, `acting_organization_id` and the user stamps in
+        `changes` (`_RecordEntries`). `ChangeEntry.where(...)` reads every organization's entries, whole."""
         query = cls.query().where(target_type=type(record).__bast__.table_name, target_id=getattr(record, "id")).order_by("id")  # noqa: B009
         ctx = current_context()
-        if ctx.organization_id is None:
+        org = ctx.organization_id
+        if org is None:
             refuse(ctx)
-            return query.where(organization_id=None)
-        return in_organization_or_none(query, ctx.organization_id)
+            query = query.where(organization_id=None)
+        else:
+            query = in_organization_or_none(query, org)
+        if "organizations" not in ctx.features:  # no other organization to hide anyone from
+            return query
+        return cast("Query[Self]", _RecordEntries.over(cast("Query[ChangeEntry]", query), type(record), org))
+
+
+_PERSON: Final = ("actor_id", "client_address", "user_agent", "acting_organization_id")
+"""The columns that tell who made a change, or where they acted."""
+_HIDDEN: Final = frozenset({*_PERSON, "changes"})
+"""The columns `for_record` may hide, all or in part: `changes` holds the row's user stamps."""
+
+
+class _RecordEntries(Query[ChangeEntry]):
+    """`ChangeEntry.for_record`'s query, read by the organization `_reader` (None: none). An entry is whole when it is
+    the reader's or its actor acted in the reader's organization; any other is handed out as a copy without the person
+    (`_without_person`), never the loaded record, which other queries of the context share.
+
+    A filter on a column of `_HIDDEN` matches only entries whose value the reader is shown, so none can confirm a
+    hidden one, in a `Q` too; ordering by one is refused. Every public method of `Query` that is not in `_ANSWERED`
+    is refused, one added later included."""
+
+    __slots__ = ("_reader", "_stamps")
+
+    _reader: int | None
+    _stamps: frozenset[str]
+
+    @classmethod
+    def over(cls, query: Query[ChangeEntry], model: type[Model], reader: int | None) -> "_RecordEntries":
+        info = model.__bast__
+        columns = (info.relations[name].column for name in info.stamps)
+        return cls._of(query, reader, frozenset(column for column in columns if column is not None))
+
+    @classmethod
+    def _of(cls, query: Query[ChangeEntry], reader: int | None, stamps: frozenset[str]) -> "_RecordEntries":
+        new = cls(
+            query._model, query._conditions, query._ordering, query._limit, query._deleted, query._offset, query._lock
+        )
+        new._reader, new._stamps = reader, stamps
+        return new
+
+    def _like(self, query: Query[ChangeEntry]) -> "_RecordEntries":
+        return self._of(query, self._reader, self._stamps)
+
+    def where(self, *groups: Q, **filters: Any) -> "_RecordEntries":
+        return self._like(super().where(*groups, **filters))
+
+    def order_by(self, *fields: str) -> "_RecordEntries":
+        for name in fields:
+            if name.removeprefix("-") in _HIDDEN:
+                raise _refusal(f"order_by({name!r})")
+        return self._like(super().order_by(*fields))
+
+    def limit(self, n: int) -> "_RecordEntries":
+        return self._like(super().limit(n))
+
+    def offset(self, n: int) -> "_RecordEntries":
+        return self._like(super().offset(n))
+
+    def _condition(self, key: str, value: Any) -> ColumnElement[bool]:
+        condition = super()._condition(key, value)
+        name = key.partition("__")[0]
+        if name not in _HIDDEN:
+            return condition
+        columns = ChangeEntry.__table__.c
+        org = self._reader
+        shown = false() if org is None else or_(columns.organization_id == org, columns.acting_organization_id == org)
+        return condition & (or_(shown, columns.actor_type == "system") if name == "actor_id" else shown)
+
+    async def get(self) -> list[ChangeEntry]:
+        return [self._shown(entry) for entry in await super().get()]
+
+    async def paginate(self, first: int | None = None, after: str | None = None) -> Page[ChangeEntry]:
+        return (await super().paginate(first, after)).map(self._shown)
+
+    async def page(self, number: int = 1, size: int | None = None) -> OffsetPage[ChangeEntry]:
+        return (await super().page(number, size)).map(self._shown)
+
+    def _shown(self, entry: ChangeEntry) -> ChangeEntry:
+        org = self._reader
+        if org is not None and org in (entry.organization_id, entry.acting_organization_id):
+            return entry
+        return _without_person(entry, self._stamps)
+
+
+_ANSWERED: Final = frozenset(
+    {"model", "where", "order_by", "limit", "offset", "get", "first", "first_or_fail", "count", "paginate", "page"}
+)
+"""What `_RecordEntries` answers: its own methods, and those of `Query` built on them (`first`, `first_or_fail`) or
+giving no entry (`model`, `count`)."""
+
+
+def _refusal(what: str) -> ConfigurationError:
+    return ConfigurationError(
+        f"{what} is refused on ChangeEntry.for_record(), which hides who made a change from other organizations: "
+        "use ChangeEntry.where(...), which reads every organization's entries whole"
+    )
+
+
+def _refused(name: str) -> Any:
+    def refused(self: _RecordEntries, *args: Any, **values: Any) -> Any:
+        raise _refusal(f"{name}()")
+
+    return refused
+
+
+for _name in vars(Query):
+    if not _name.startswith("_") and _name not in _ANSWERED:
+        setattr(_RecordEntries, _name, _refused(_name))
+
+
+def _without_person(entry: ChangeEntry, stamps: frozenset[str]) -> ChangeEntry:
+    """A copy of `entry`, in no session, without the person who made the change: a system's name is no person's, and
+    `stamps` are the columns of the row's user stamps (`ModelInfo.stamps`), masked in `changes`."""
+    values = {column.key: deepcopy(getattr(entry, column.key)) for column in ChangeEntry.__table__.c}
+    kept = values["actor_id"] if entry.actor_type == "system" else None
+    values |= {**dict.fromkeys(_PERSON), "actor_id": kept}
+    values["changes"] = {
+        side: {key: REDACTED if key in stamps else value for key, value in columns.items()}
+        for side, columns in values["changes"].items()
+    }
+    return ChangeEntry(**values)
 
 
 def diff(
@@ -392,6 +524,7 @@ def _row(
         "target_type": target_type,
         "target_id": target_id,
         "organization_id": organization_id,
+        "acting_organization_id": ctx.organization_id,
         "actor_type": ctx.actor.type,
         "actor_id": ctx.actor.id,
         "via": ctx.via,

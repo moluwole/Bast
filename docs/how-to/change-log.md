@@ -124,7 +124,8 @@ questions:
     In a context with an organization, `for_record` returns that organization's entries and those of none. A global
     row (a plan, a user) can have events recorded about it by several organizations; each sees its own and none of
     the others'. Entries with no organization are seen by every organization: those of a global `ChangeLogged` row,
-    and events recorded with `organization=None`, actor, address and `User-Agent` included.
+    and events recorded with `organization=None`. They show the change to everyone, and the person only to the
+    organization they acted in ([Who sees the person](#who-sees-the-person)).
 
     With no organization, neither ever returns an organization's entries:
 
@@ -156,6 +157,7 @@ questions:
     | `action` | see the table above, or a `record_event` action |
     | `target_type`, `target_id` | the row's table and primary key (empty and `None` for an event with no target) |
     | `organization_id` | a tenant row's organization; `None` for a global row, even when the change was made in an organization |
+    | `acting_organization_id` | the organization the actor acted in, for a global row too; `None` when they acted in none |
     | `actor_type`, `actor_id` | the context's actor: `user` and the user's id, `api_key`, `agent`, `system` and its name, or `anonymous` |
     | `via` | the door: `rest`, `graphql`, `tool`, `websocket`, `page`, `job` or `internal` |
     | `changes` | `{"before": ..., "after": ...}`, masked |
@@ -163,7 +165,7 @@ questions:
     | `client_address`, `user_agent` | the caller's address (after `TRUSTED_PROXIES`) and `User-Agent` (up to 256 characters); `None` for a job, a script and an internal call |
     | `created_at` | when the change was flushed |
 
-    `actor_id` and `organization_id` are plain values with no foreign key: deleting a user or an organization never
+    `actor_id`, `organization_id` and `acting_organization_id` are plain values with no foreign key: deleting a user or an organization never
     touches its entries, and is never held back by them.
 
 6. **Log lines, too.** Every entry also writes one line on the `bast.changes` logger at `INFO`, with the action and
@@ -222,6 +224,35 @@ skip the triggers. So in production:
 
 See [Database roles for the change log](../deployment/configuration.md#database-roles-for-the-change-log) for each
 database's grants.
+
+## Who sees the person
+
+Someone in Acme changes a plan that every organization shares. Everyone who may read the plan's history sees the
+change; only Acme sees who made it. `for_record` returns:
+
+| The change was made by | To the organization they acted in | To anyone else |
+|---|---|---|
+| a user, an API key or an agent, in an organization | the whole entry | the change, without the person |
+| a user, in no organization (your own staff, often) | | the change, without the person |
+| a system actor | the whole entry | the change and the system's name, without an address |
+
+"Anyone else" is another organization, a public action, and code with no organization. Without the person means:
+
+- `actor_id`, `client_address`, `user_agent` and `acting_organization_id` are `None`;
+- the model's user stamps (`created_by` and `updated_by`, from [`CreatedBy` and
+  `UserStamps`](../models.md)) are `"[redacted]"` in `changes`.
+
+The action, the time, the door (`via`), the kind of caller (`actor_type`), the other changed values and the metadata
+stay. Bast cannot tell whether those hold a name: list such keys in
+[`audit_redaction`](../features/audit.md#personal-data), and leave people out of the `metadata` of an event recorded with
+`organization=None`.
+
+Asking does not get round it. In a `for_record` query, a filter on a hidden field, or on `changes`, matches only
+entries shown whole. Ordering by one, `aggregate()`, `for_update()` and the other ways to run the query are a
+`ConfigurationError`. `ChangeEntry.where()` hides nothing and takes them all, so an action that returns its entries
+sends the person too.
+
+An app without the `organizations` feature hides nothing: there is no other organization.
 
 ## Retention and erasure
 

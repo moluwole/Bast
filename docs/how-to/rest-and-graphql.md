@@ -135,7 +135,7 @@ kebab-case (`order_items` becomes `order-items`).
 - Lists are paginated: `GET /api/notes?first=2` returns `{"items": [...], "next_cursor": "..."}`, and
   `?after=<next_cursor>` gives the next page. `next_cursor` is `null` on the last page. A model with
   `Meta.pagination = "offset"` takes `?page=2&page_size=25` instead and returns the page with `total_count`,
-  `page`, `page_size` and `has_next_page` ([numbered pages](../models.md#numbered-pages-page-and-metapagination)).
+  `page`, `page_size` and `has_next_page` ([numbered pages](../orm/long-lists.md)).
 
 ## How GraphQL fields are chosen
 
@@ -151,7 +151,7 @@ kebab-case (`order_items` becomes `order-items`).
   members' names. See [Enums](#enums).
 - A record parameter becomes `<param>Id` on an action (`pinNote(noteId: 1)`) and `id` on a model's `get`.
 - A string is `String`. One typed `bast.Id` (`member_id: Id`) is `ID`, and stays a string on REST and MCP. See
-  [Identifiers](../models.md#identifiers-id).
+  [Identifiers](../orm/reference-fields.md#id).
 - A `Decimal` is the `Decimal` scalar, sent as a decimal string (`"12.50"`); a variable for one is declared
   `Decimal!`, and a float is refused. A `BigInt` is the `BigInt` scalar, a string of digits. An `int` is `Int`,
   32 bits. See [Numbers on each door](../architecture/doors.md#numbers-on-each-door).
@@ -327,7 +327,7 @@ type](#the-value-must-match-its-declared-type).
 ### A page of rows
 
 `Page[Row]` and `OffsetPage[Row]`, where `Row` is a Pydantic model, a dataclass or a `TypedDict`, are typed too. Make
-one from a page of records with [`page.map`](../models.md#a-page-of-your-own-rows-map):
+one from a page of records with [`page.map`](../orm/long-lists.md#turn-a-page-of-records-into-something-else):
 
 <!-- skip: next "shown, not run" -->
 ```python
@@ -593,7 +593,7 @@ type Mutation {
 - **A result that is not one of the values** fails its field as `internal_error`, "The value of Query.myRole does
   not fit Role", logged with that coordinate only.
 - **What stays as it was:** an `IntEnum` or an enum with any value that is not a string is `JSON`, and a
-  `Literal` is `String`. A model field cannot be an `Enum` (see [Models](../models.md#field-types)).
+  `Literal` is `String`. A model field cannot be an `Enum` (see [Models](../orm/reference-fields.md#field-types)).
 
 ## Subscribe to changes over GraphQL
 

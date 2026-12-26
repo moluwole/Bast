@@ -325,7 +325,7 @@ MySQL's `only_full_group_by` mode satisfied on every database.
   [`UPGRADE.md`](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#sqlite-no-longer-hands-out-a-deleted-rows-id-again).
 - **SQLite keeps a decimal as a float.** It has no exact `NUMERIC` column, so a `Decimal` field is exact there
   only up to about 15 significant digits; the other supported databases store every digit the field declares.
-  See [Decimal digits and places](../models.md#decimal-digits-and-places) (ticket 17tnw2bvrbh).
+  See [Decimal digits and places](../orm/reference-fields.md#decimal) (ticket 17tnw2bvrbh).
 - **CockroachDB (best-effort)** can end a transaction with a serialization error (SQLSTATE `40001`)
   that the client is expected to retry. Bast does not retry it for you: the request fails, so retry it
   from the client. Jobs go through the usual job retries.
@@ -431,7 +431,10 @@ applies: a table it leaves out gets nothing.
 422 `validation_error`), like a unique field's. MySQL and MariaDB report a broken check as an error of another
 kind (3819, 4025); Bast reads it the same way. A trigger's own refusal is the database's error: on
 PostgreSQL raise it with `ERRCODE = 'restrict_violation'` (and on SQLite with `RAISE(ABORT, ...)`) to make it
-`InvalidInput` too; MySQL's `SIGNAL` and SQL Server's `THROW` come back as `internal_error`.
+`InvalidInput` too. On MySQL and MariaDB, a `SIGNAL` with the error number of a broken constraint does the same, such as
+`SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO = 1451`. A `SIGNAL` without one, and SQL Server's `THROW`, come back as
+`internal_error`. See the example in
+[`Meta.triggers`](../orm/reference-fields.md#metatriggers).
 
 **Built-in models.** Bast's own models declare their composite keys, indexes and column defaults with
 private class attributes (`_bast_unique_together`, `_bast_indexes`, `_bast_server_defaults`). They are

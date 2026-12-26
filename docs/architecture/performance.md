@@ -184,7 +184,7 @@ how far you have paged. A query asks for one more row than the page size to know
 - A bad or tampered cursor is `422` (`details.after`).
 
 A model with `Meta.pagination = "offset"`, and `Query.page(number, size)`, page by number instead
-([numbered pages](../models.md#numbered-pages-page-and-metapagination)). Each page is two statements: a `COUNT` of
+([numbered pages](../orm/long-lists.md)). Each page is two statements: a `COUNT` of
 every matching row, then the page with `LIMIT size OFFSET (number - 1) * size`. The select is skipped for a page
 past the last. This costs more than a cursor page in two ways:
 

@@ -31,6 +31,19 @@ nav:
       - 9. Attachments: tutorial/attachments.md
       - 10. Testing: tutorial/testing.md
       - 11. Shipping: tutorial/shipping.md
+  - Models and data:
+      - orm/index.md
+      - Your first models: orm/first-models.md
+      - Fields: orm/fields.md
+      - Table settings: orm/table-settings.md
+      - Saving and deleting: orm/saving.md
+      - Making queries: orm/queries.md
+      - Lookups: orm/lookups.md
+      - Long lists: orm/long-lists.md
+      - Counts and totals: orm/totals.md
+      - Relations: orm/relations.md
+      - "Reference: fields and Meta": orm/reference-fields.md
+      - "Reference: queries and records": orm/reference-queries.md
   - Features:
       - features/index.md
       - Database: features/database.md

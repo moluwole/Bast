@@ -801,6 +801,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Security
 
+- **GraphQL sends what a serializer writes, not the value it masks** (17tnw2bwhuc). It ignored a `field_serializer` or a
+  `model_serializer` in a standard dataclass, a mix-in or a `TypedDict`, and a `PlainSerializer`, a `WrapSerializer` or
+  `SerializeAsAny` behind a `type` alias, on a computed field or in the return type. It sent the real value, which the other
+  doors masked. Such a class is now `JSON` on GraphQL, as any class with a serializer: a query with a sub-selection on it is
+  refused. On the other doors, a naive datetime and a `Decimal` that the serializer of a standard dataclass or a `TypedDict`
+  returns are spelled as everywhere else (`2026-01-01T00:00:00Z`, `1000`). Treat a value that was sent as seen. See the [upgrade
+  guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **A `TypedDict`'s key marked `exclude=True` or `exclude_if` is hidden in more forms of return type** (17tnw2bwghf). It
   was sent on every door, and cached, when the class was generic (`Row[int]`), or sat behind a `NewType`, in a
   `NamedTuple`, or in a page of `Row | None` or inside another type. Such a result is now written by its declared type when

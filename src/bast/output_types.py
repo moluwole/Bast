@@ -23,6 +23,11 @@ from functools import partial
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, cast
 from uuid import UUID
 
+# Pydantic's own collector of a class's decorators (`serializes_itself`), the one private module of Pydantic that Bast takes.
+# Imported here, not on use: should a release of Pydantic move it, Bast does not start, where a later failure, or a rule of
+# our own that finds less than Pydantic, would send a value that a serializer masks.
+from pydantic._internal._decorators import DecoratorInfos
+
 from bast._lazy import is_model_class, offset_page_class, page_class
 from bast.errors import ConfigurationError
 
@@ -1316,9 +1321,14 @@ def reshapes(metadata: Any) -> bool:
 
 
 def serializes_itself(cls: type) -> bool:
-    """Whether the class `cls` has a `model_serializer` or a `field_serializer`: its dump is that code's."""
-    decorators = getattr(cls, "__pydantic_decorators__", None)
-    return decorators is not None and bool(decorators.model_serializers or decorators.field_serializers)
+    """Whether the class `cls` has a `model_serializer` or a `field_serializer`, its own or one it takes from a parent or a
+    mix-in: its dump is that code's. A Pydantic model or dataclass keeps a record of them. A standard dataclass or a
+    `TypedDict` has none (`getattr` may find one parent's, which does not know the others'): Pydantic collects them when it
+    builds the serializer, and this asks it the same way."""
+    decorators = cast("DecoratorInfos | None", vars(cls).get("__pydantic_decorators__"))
+    if decorators is None:
+        decorators = DecoratorInfos.build(cls, replace_wrapped_methods=False)
+    return bool(decorators.model_serializers or decorators.field_serializers)
 
 
 def dump_unforeseen(cls: type) -> bool:

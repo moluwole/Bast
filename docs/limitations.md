@@ -119,10 +119,9 @@ a generic dataclass.
 | A union with a loose type: `JsonValue \| CardRow`, `Any \| Card`, `Box[Any] \| Box[CardRow]` | The class alone |
 | `dict`, `Any`, and the payload of an event | A result class; leave the value out of an event |
 
-- **On GraphQL only, a serializer on a standard dataclass is ignored, and a value it masks is sent raw**
-  ([17tnw2bwhuc](https://app.clickup.com/t/17tnw2bwhuc)). This is a `@field_serializer` or a `@model_serializer` in a class
-  decorated with `@dataclasses.dataclass`. Decorate the class with `@pydantic.dataclasses.dataclass`, or write a Pydantic
-  model.
+- **On GraphQL only, a serializer set in `__get_pydantic_core_schema__` is ignored, and a value it masks is sent raw.** This
+  is a class, or an item in `Annotated`, with that method of its own. Write a `@field_serializer`, a `@model_serializer` or a
+  `PlainSerializer` instead.
 - **Your own serializer writes what it likes.** With a `model_serializer`, or a serializer on a field that holds the
   class, leave the value out yourself.
 

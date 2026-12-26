@@ -42,6 +42,13 @@ nav:
       - Long lists: orm/long-lists.md
       - Counts and totals: orm/totals.md
       - Relations: orm/relations.md
+      - Changing many rows, and locks: orm/bulk-and-locks.md
+      - "Contexts, transactions and errors": orm/contexts.md
+      - What a query leaves out: orm/hidden-rows.md
+      - Sharing and extending models: orm/extending.md
+      - Migrations and databases: orm/migrations.md
+      - Testing models: orm/testing.md
+      - Coming from Django: orm/coming-from-django.md
       - "Reference: fields and Meta": orm/reference-fields.md
       - "Reference: queries and records": orm/reference-queries.md
   - Features:

@@ -37,6 +37,7 @@ from bast.errors import ConfigurationError, MissingContextError
 from bast.models.base import Model
 from bast.models.query import Query
 from bast.models.soft_delete import is_soft_delete
+from bast.models.values import check_row
 
 NOTED: Final = "bast_changes"
 """The `session.info` key holding the changes the flush under way noted (`note_changes`), until `write_noted`."""
@@ -306,6 +307,8 @@ def write_noted(session: Session, flush_context: UOWTransaction) -> None:
     rows = rows_of(ctx, changes)
     if not rows:
         return
+    for row in rows:  # this insert never passes the flush's own check
+        check_row(model, row)
     session.connection().execute(insert(model.__table__), rows)
     for row in rows:
         log_entry(row)

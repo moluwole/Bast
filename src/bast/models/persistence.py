@@ -4,13 +4,15 @@ Write rules are enforced at one place, the flush boundary (ruling R10): a
 `before_flush` listener on every Bast session checks everything about to be
 written, however it got into the session (`save()`, an attribute changed without
 `save()` and then autoflushed or committed, a cascade, `session.add`). Tenant models exist only
-with the `organizations` feature; without it only the read-only rule applies.
+with the `organizations` feature; without it only the read-only rule and the check of values apply.
 
 - a new tenant row takes the context's organization (none in the context: PolicyDenied);
 - `organization_id` never changes and must equal the context's organization (else PolicyDenied),
   for inserts, updates and deletes alike;
 - nothing at all is written in a read-only context (an action declared `mutates = False`):
   ConfigurationError;
+- every value of a new record, and every changed value of a loaded one, is one its field holds (else InvalidInput
+  naming each wrong field: `bast.models.values`), so a wrong value is refused before any database sees it;
 - every new or changed belongs-to id pointing at a tenant model must exist in the context's
   organization, and not be soft-deleted (else InvalidInput naming the field); with no organization in the
   context such a reference is PolicyDenied, whichever model holds it;
@@ -61,6 +63,7 @@ from bast.models.extensions import organization_column
 from bast.models.on_delete import emulate_delete_actions, fix_up_after_flush, refuse_referenced_deletes, run_delete_actions
 from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]
 from bast.models.soft_delete import is_soft_delete
+from bast.models.values import check_values
 from bast.settings import get_settings
 from bast.subscriptions import record_change
 
@@ -524,7 +527,10 @@ def _chunks(distinct: list[Any], size: int) -> Iterable[list[Any]]:
 
 
 async def _undo_save(session: AsyncSession, obj: Model, was_attached: bool) -> None:
-    """Take back what a refused `save()` put into the session."""
+    """Take back what a refused `save()` put into the session. Nothing when the refusal came after the flush had begun to
+    write (a change log row's): the transaction is rolled back, and the context fails as a whole."""
+    if not session.is_active:
+        return
     state: InstanceState[Any] = sa_inspect(obj)
     if not was_attached or state.key is None:
         if obj in session:
@@ -551,20 +557,21 @@ def _before_flush(session: Session, flush_context: UOWTransaction, instances: It
             raise ctx.refuse_write()
         return
     tenants = registry.has_tenants()
-    deleted = set(session.deleted) if tenants else set[Any]()
+    deleted = set(session.deleted)
     if tenants:
         for obj in deleted:  # a foreign parent is refused before any delete action writes
             if isinstance(obj, Model) and type(obj).__bast__.tenant:
                 _check_organization(ctx, obj, sa_inspect(obj))
-    if tenants:  # without a tenant model no organization or reference check can apply
-        for obj in [*session.new, *session.dirty]:
-            if not isinstance(obj, Model) or obj in deleted:
-                continue
-            state: InstanceState[Any] = sa_inspect(obj)
-            if type(obj).__bast__.tenant:
-                org = _check_organization(ctx, obj, state)
-                if state.key is None and state.dict.get("organization_id") is None:
-                    setattr(obj, "organization_id", org)  # noqa: B010  (not declared on every model)
+    for obj in [*session.new, *session.dirty]:
+        if not isinstance(obj, Model) or obj in deleted:
+            continue
+        state: InstanceState[Any] = sa_inspect(obj)
+        if type(obj).__bast__.tenant:
+            org = _check_organization(ctx, obj, state)
+            if state.key is None and state.dict.get("organization_id") is None:
+                setattr(obj, "organization_id", org)  # noqa: B010  (not declared on every model)
+        check_values(obj, state)
+        if tenants:  # without a tenant model no reference check can apply
             _check_references(session, ctx, obj, state)
     _stamp(session, ctx)  # global and tenant models alike, once every check let the flush through
     if registry.has_change_logged():  # after the stamps, which it records; none mapped: nothing to look for

@@ -238,15 +238,13 @@ change; only Acme sees who made it. For a global record, `for_record` returns:
 
 An entry recorded in an organization (`organization_id`), such as an event it recorded about the plan, is whole to that
 organization and not returned to any other. "Anyone else" is another organization, a public action, and code with no
-organization. Without the person means:
+organization. Without the person means that `actor_id`, `client_address`, `user_agent` and `acting_organization_id` are
+`None`.
 
-- `actor_id`, `client_address`, `user_agent` and `acting_organization_id` are `None`;
-- the model's user stamps (`created_by` and `updated_by`, from
-  [`CreatedBy` and `UserStamps`](soft-delete-and-stamps.md#stamps)) are left out of
-  `changes`.
-
-A whole entry of a global record leaves out one thing: a stamp that names another user, such as the `updated_by_id` in
-`before`. That is whoever changed the record last, perhaps in another organization.
+The model's user stamps (`created_by` and `updated_by`, from
+[`CreatedBy` and `UserStamps`](soft-delete-and-stamps.md#stamps)) are left out of `changes` for everyone, in a whole
+entry too: the `updated_by_id` in `before` is whoever changed the record last, perhaps in another organization.
+`actor_id` says who made the change. An organization's own records (a tenant model) keep their stamps.
 
 The action, the time, the door (`via`), the kind of caller (`actor_type`), the other changed values and the metadata
 stay. Bast cannot tell whether those hold a name: list such keys in

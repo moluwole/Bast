@@ -83,10 +83,6 @@ def person_of(entry: ChangeEntry) -> tuple[Any, ...]:
     return (entry.actor_id, entry.client_address, entry.user_agent, entry.acting_organization_id)
 
 
-def _stamp(entry: ChangeEntry) -> Any:
-    return entry.changes["after"].get("updated_by_id")
-
-
 NOBODY: Final = (None, None, None, None)
 
 
@@ -110,8 +106,7 @@ async def test_the_organization_the_person_acted_in_reads_the_whole_entry(shop: 
     async with context(actor=SYSTEM, org=shop.acme):
         _, in_acme, in_none = await ChangeEntry.for_record(shop.plan).get()
     assert person_of(in_acme) == (str(shop.ann), "203.0.113.0", AGENT, shop.acme)
-    assert _stamp(in_acme) == shop.ann
-    assert in_acme.changes["before"] == {"updated_by_id": None, "name": "new"}  # made by no user: nobody to hide
+    assert in_acme.changes == {"before": {"name": "new"}, "after": {"name": "in acme"}}  # `actor_id` names the person
     assert person_of(in_none) == NOBODY  # Ann acted in no organization: nobody's, Acme's neither
 
 
@@ -130,22 +125,26 @@ async def test_everyone_else_reads_the_change_without_the_person(shop: Shop, rea
     assert not any(STAMPS & entry.changes[side].keys() for entry in (created, in_acme, in_none) for side in entry.changes)
 
 
-async def test_a_whole_entry_does_not_name_the_person_before(shop: Shop) -> None:
-    """Whoever changes or deletes a shared record next is not told who changed it last, in either direction."""
-    for caller, name in ((shop.in_acme, "acme"), (shop.in_globex, "globex"), (shop.in_acme, "acme again")):
-        (await caller.call("rename_plan", {"plan_id": shop.plan.id, "name": name}, via="rest")).ok()
-    for caller, name, person in ((shop.in_globex, "globex", shop.bob), (shop.in_acme, "acme again", shop.ann)):
+async def test_a_whole_entry_does_not_tell_who_changed_the_record_before(shop: Shop) -> None:
+    """Not another organization's user by id, nor, by a stamp that is or is not there, that it was the same person."""
+    bob = Actor(type="user", id=str(shop.bob))
+    seen: list[Any] = []
+    for before in (bob, shop.person()):
+        async with context(actor=bob, org=shop.globex):
+            plan = app_module().Plan(name="new")
+            await plan.save()
+        await _rename(before, shop.acme, plan.id, "hidden")
+        await _rename(bob, shop.globex, plan.id, "shown")
         for via in DOORS:
-            rows = (await caller.call("plan_history", {"plan_id": shop.plan.id}, via=via)).ok()
-            [changes] = [row["changes"] for row in rows if row["changes"]["after"]["name"] == name]
-            assert "updated_by_id" not in changes["before"], (via, name)
-            assert changes["after"]["updated_by_id"] == person, (via, name)
-    async with context(actor=Actor(type="user", id=str(shop.bob)), org=shop.globex):
-        await (await app_module().Plan.find_or_fail(shop.plan.id)).delete()
-        deleted = (await ChangeEntry.for_record(shop.plan).get())[-1]
-        assert (deleted.action, deleted.actor_id) == ("deleted", str(shop.bob))
-        assert deleted.changes["before"]["name"] == "acme again"
-        assert "updated_by_id" not in deleted.changes["before"]
+            rows = (await shop.in_globex.call("plan_history", {"plan_id": plan.id}, via=via)).ok()
+            seen.append([row["changes"] for row in rows])
+        async with context(actor=bob, org=shop.globex):
+            await (await app_module().Plan.find_or_fail(plan.id)).delete()
+            deleted = (await ChangeEntry.for_record(plan).get())[-1]
+        assert (deleted.action, deleted.actor_id, deleted.changes["before"]["name"]) == ("deleted", str(shop.bob), "shown")
+        assert not STAMPS & deleted.changes["before"].keys()
+    assert all(changes == {"before": {"name": "hidden"}, "after": {"name": "shown"}} for *_, changes in seen)
+    assert not any(STAMPS & side.keys() for entries in seen for changes in entries for side in changes.values())
 
 
 async def test_an_organizations_own_record_keeps_its_stamps(shop: Shop) -> None:

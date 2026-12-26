@@ -17,7 +17,7 @@ EVERY_DOOR = pytest.mark.parametrize("via", ["rest", "graphql", "tool", "websock
 CHILDREN = (
     "marked", "marked_by_field", "marked_default", "marked_field_default", "marked_standard_field", "marked_over_field",
     "marked_slots", "marked_frozen", "marked_keyword", "marked_box", "marked_by_mixin", "marked_grandchild", "grandchild",
-    "undecorated", "inherited", "hidden_none",
+    "undecorated", "inherited", "still_marked", "hidden_none",
 )  # fmt: skip
 OTHERS: dict[str, Any] = {
     "sometimes": {"value": 1},
@@ -28,6 +28,7 @@ OTHERS: dict[str, Any] = {
     "optional": {"value": 1},
     "paged": {"items": [{"value": 1}], "next_cursor": None},
 }
+SHOWN = ("shown", "shown_default", "shown_by_field", "shown_sometimes")
 SAFE: dict[str, Any] = {
     "pydantic_child": {"value": 1},
     "whole_type": {"value": 1},
@@ -77,7 +78,8 @@ def _graphql_types(client: TestClient) -> dict[str, str]:
 def test_every_form_is_tested(fresh_process: None) -> None:
     from tests.apps import hidden_dataclasses as app
 
-    assert (tuple(app.CHILDREN), tuple(app.OTHERS), tuple(app.SAFE)) == (CHILDREN, tuple(OTHERS), tuple(SAFE))
+    declared = tuple(tuple(forms) for forms in (app.CHILDREN, app.OTHERS, app.SHOWN, app.SAFE))
+    assert declared == (CHILDREN, tuple(OTHERS), SHOWN, tuple(SAFE))
 
 
 @EVERY_DOOR
@@ -114,6 +116,23 @@ async def test_a_class_that_hides_by_value_or_hides_all_is_json_on_graphql(clien
     types = _graphql_types(client)
     assert not {"MarkedSometimes", "OnlyHidden"} & set(types)
     assert "showSometimes: JSON\n" in types["Query"] and "showOnlyHidden: JSON\n" in types["Query"]
+
+
+@EVERY_DOOR
+async def test_a_field_the_child_shows_again_is_sent(client: TestClient, via: Via) -> None:
+    assert await _answers(client, SHOWN, via) == {form: {"value": 1, "token": "seen"} for form in SHOWN}
+
+
+async def test_and_it_is_in_the_graphql_type(client: TestClient) -> None:
+    types = _graphql_types(client)
+    for name in ("Shown", "ShownDefault", "ShownByField", "ShownSometimes"):
+        assert re.findall(r"^  (\w+: \S+)", types[name], re.MULTILINE) == ["value: Int!", "token: String!"], name
+
+
+@EVERY_DOOR
+async def test_and_a_value_its_type_does_not_allow_is_refused(client: TestClient, via: Via) -> None:
+    wrong = [f"wrong_{form}" for form in SHOWN]
+    assert await _answers(client, wrong, via) == dict.fromkeys(wrong, "internal_error")
 
 
 @EVERY_DOOR

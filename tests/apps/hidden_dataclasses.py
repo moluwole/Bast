@@ -71,6 +71,24 @@ class MarkedCard:
     token: Hidden
 
 
+@pydantic.dataclasses.dataclass
+class MarkedDefaultCard:
+    value: int = 1
+    token: Hidden = "none"
+
+
+@pydantic.dataclasses.dataclass
+class MarkedFieldCard:
+    value: int
+    token: str = Field(exclude=True)
+
+
+@pydantic.dataclasses.dataclass
+class SometimesCard:
+    value: int
+    token: Sometimes
+
+
 # --- their standard children, which hide `token` ----------------------------------------------------
 
 
@@ -169,6 +187,13 @@ class Holder:
 
 
 @dataclass
+class StillMarked(MarkedFieldCard):
+    """It has no default of its own, so it takes the parent's `Field`, and the mark in it."""
+
+    token: str
+
+
+@dataclass
 class OnlyHidden(Card):
     value: Annotated[int, Field(exclude=True)]
     token: Hidden
@@ -179,6 +204,29 @@ class HiddenNone(Card):
     """Its hidden field holds what its type does not allow: no door sends it, so none refuses it."""
 
     token: Hidden
+
+
+# --- standard children that show again the `token` their parent hides --------------------------------
+
+
+@dataclass
+class Shown(MarkedCard):
+    token: str
+
+
+@dataclass
+class ShownDefault(MarkedDefaultCard):
+    token: str = "new"
+
+
+@dataclass
+class ShownByField(MarkedFieldCard):
+    token: str = Field("new")
+
+
+@dataclass
+class ShownSometimes(SometimesCard):
+    token: str
 
 
 # --- the forms the docs tell readers to write -------------------------------------------------------
@@ -295,6 +343,7 @@ CHILDREN: dict[str, tuple[Any, Any]] = {
     "grandchild": (Grandchild, Grandchild(1, LEAK)),
     "undecorated": (Undecorated, Undecorated(1, LEAK)),
     "inherited": (Inherited, Inherited(1, LEAK)),
+    "still_marked": (StillMarked, StillMarked(1, LEAK)),
     "hidden_none": (HiddenNone, HiddenNone(1, None)),  # pyright: ignore[reportArgumentType]
 }
 OTHERS: dict[str, tuple[Any, Any]] = {
@@ -306,6 +355,13 @@ OTHERS: dict[str, tuple[Any, Any]] = {
     "optional": (Marked | None, Marked(1, LEAK)),
     "paged": (Page[Marked], Page([Marked(1, LEAK)], None)),
 }
+SHOWN: dict[str, tuple[Any, Any]] = {
+    "shown": (Shown, Shown(1, "seen")),
+    "shown_default": (ShownDefault, ShownDefault(1, "seen")),
+    "shown_by_field": (ShownByField, ShownByField(1, "seen")),
+    "shown_sometimes": (ShownSometimes, ShownSometimes(1, "seen")),
+}
+WRONG: dict[str, tuple[Any, Any]] = {name: (declared, declared(1, None)) for name, (declared, _) in SHOWN.items()}
 SAFE: dict[str, tuple[Any, Any]] = {
     "pydantic_child": (PydanticChild, PydanticChild(1, LEAK)),
     "whole_type": (WholeType, WholeType(1, LEAK)),
@@ -340,5 +396,7 @@ def _declare(name: str, declared: Any, value: Any) -> None:
     globals()[cls] = type(cls, (Action,), body)
 
 
-for _name, (_declared, _value) in {**CHILDREN, **OTHERS, **SAFE}.items():
+for _name, (_declared, _value) in {**CHILDREN, **OTHERS, **SHOWN, **SAFE}.items():
     _declare(_name, _declared, _value)
+for _name, (_declared, _value) in WRONG.items():
+    _declare(f"wrong_{_name}", _declared, _value)

@@ -857,7 +857,8 @@ GraphQL had `token` in the schema and sent it. REST, MCP and the WebSocket did n
 
 - **A field the child marks `exclude=True` leaves the GraphQL type.** A query that selects it is refused (`bad_request`). Remove it from your clients' queries.
 - **The type becomes `JSON` when the child marks a field `exclude_if` or gives it an alias,** or hides every field. That is the rule for [any such class](docs/how-to/rest-and-graphql.md#what-stays-json). A query with a sub-selection on it is then refused: remove the sub-selection.
-- **On every door, a hidden field is no longer checked against its type.** A `None` in a hidden `str` field was `internal_error`. The result is now answered, without the field.
+- **A field the parent hides and the child shows again joins the GraphQL type, and GraphQL sends it.** An example is `token: str` in a child of a class that marks `token: Annotated[str, Field(exclude=True)]`. REST, MCP and the WebSocket already sent it. **Look for such a child before you upgrade:** if the field must stay hidden, mark it in the child too. A child that has no default of its own over a parent's `token: str = Field(exclude=True)` keeps the parent's `Field`, so its field stays hidden. If the parent used `exclude_if`, the type was `JSON` and is now an object type: a query must select its fields.
+- **On every door, a hidden field is no longer checked against its type, and a field shown again is.** A `None` in a hidden `str` field was `internal_error`. The result is now answered, without the field. A `None` in a `str` field that the child shows again was sent. It is now `internal_error`.
 - **If GraphQL sent a hidden value, treat it as seen.** Rotate a token or a password that such a result held.
 
 A serializer on a standard dataclass is still ignored on GraphQL: see [the limitations](docs/limitations.md#hidden-fields).

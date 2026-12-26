@@ -15,15 +15,12 @@ def assert_unique_refusal(error: InvalidInput, column: str) -> None:
 
 
 def assert_check_refusal(error: InvalidInput, name: str) -> None:
-    """The CHECK constraint `name`: PostgreSQL and SQLite name it, MySQL and MariaDB have a code of their own for a
-    CHECK (3819, 4025), and SQL Server gives the constraint violation's SQLSTATE only."""
+    """The CHECK constraint `name`: PostgreSQL and SQLite name it. MySQL and MariaDB do not, but an `OperationalError`
+    answered as a conflict is their CHECK violation and nothing else (`is_constraint_refusal`). SQL Server gives the
+    constraint violation's SQLSTATE only."""
     found = error.database
-    assert found is not None, error
+    assert found is not None and "conflicts with existing data" in error.message, error
     if found.constraint is not None:
         assert (found.error, found.constraint) == ("IntegrityError", name), found
     else:
-        assert (found.error, found.code) in (
-            ("OperationalError", "3819"),
-            ("OperationalError", "4025"),
-            ("IntegrityError", "23000"),
-        ), found
+        assert found.error == "OperationalError" or (found.error, found.code) == ("IntegrityError", "23000"), found

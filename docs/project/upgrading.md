@@ -102,9 +102,9 @@ note.body = body.replace("\0", "")  # after
 `error.database` is `None`, since the database is no longer asked.
 
 ```python
-except InvalidInput as error:
-    if error.database and error.database.code == "23502": ...  # before
-    if "title" in (error.details or {}): ...  # after
+def title_is_missing(error: InvalidInput) -> bool:
+    return error.database is not None and error.database.code == "23502"  # before
+    return "title" in (error.details or {})  # after
 ```
 
 **A default its field does not hold stops the app at start,** with a `ConfigurationError` naming the field.
@@ -128,8 +128,8 @@ A belongs-to id of the wrong type (`customer_id="7"`) is `int_type`, no longer `
 calling `save()`. It raised SQLAlchemy's error. A lock wait and a lost connection are raised as before.
 
 ```python
-except sqlalchemy.exc.IntegrityError: ...  # before
-except bast.InvalidInput: ...  # after
+REFUSED = sqlalchemy.exc.IntegrityError  # before: what to catch around `async with bast.context(...)`
+REFUSED = bast.InvalidInput  # after
 ```
 
 In an action, a value PostgreSQL or SQL Server refused could be a `500`. It is a `422` on every database.

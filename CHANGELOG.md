@@ -809,6 +809,15 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   read, so each cached action runs once more after the deploy. Other forms still send a hidden key: see
   [the limitations](https://github.com/moluwole/Bast/blob/main/docs/limitations.md#hidden-fields) and the
   [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
+- **GraphQL hides the fields of a child dataclass that the other doors hide** (17tnw2bwgqy). For a standard child of a
+  Pydantic dataclass, and for a field declared again in a class with no decorator or in one of two parents, GraphQL read
+  the mark of the wrong class. It had an `exclude=True` or `exclude_if` field in the schema and sent its value. The
+  field leaves the type, or the type becomes `JSON`: a query that selects the field is refused. **A field that the
+  parent hides and the child declares again without the mark, or that is marked only in a class with no decorator, is
+  now in the type, and GraphQL sends it,** as the other doors did: mark it in the decorated child if it must stay
+  hidden. On every door, the value of a hidden field is no longer checked against its type, and the value of a field
+  shown again is. Treat a value that was sent as seen. See the [upgrade
+  guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **Breaking: a record parameter of a global model whose rows belong to an organization is held to the caller's**
   (17tnw2bvq8r), as a tenant model's is and as the documentation said: `Membership`, `Invitation`, `ApiKey`, an app's
   global model with an `organization_id` or a belongs-to `Organization`. Another organization's row, a row of no

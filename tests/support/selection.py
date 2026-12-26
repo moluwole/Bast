@@ -2,7 +2,8 @@
 
 tests/conftest.py marks every test under a `SERIAL` path `serial` and, given `--shard K/N`, deselects the
 tests of every other shard. CI runs each shard as `pytest -n auto -m "not serial" --shard K/N` and then
-`pytest -m serial --shard K/N`, so a serial test runs on its own, with the CPU to itself."""
+`pytest -m serial --shard K/N`, so a serial test runs on its own, with the CPU to itself. The JSON cost tests touch no
+database, so those serial steps ignore them and the `json-cost` job runs them once on each Python."""
 
 import zlib
 from typing import Final

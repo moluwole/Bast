@@ -1229,7 +1229,8 @@ async def search(q: str, *, first: int | None = None, after: str | None = None, 
 ```
 
 Finds records by words, best match first. Each hit in `page.hits` has the `record` and a `snippet` of the text around the
-match.
+match. On SQL Server, a change is found a moment after it is saved, not at once: a test
+[waits for the index](../features/search.md#testing) first.
 
 ```python title="Query"
 page = await Note.search("bank")

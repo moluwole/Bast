@@ -230,7 +230,7 @@ async def _run(job: dict[str, Any]) -> list[str]:
     from bast.models import registry
     from bast.models.registry import _registry_snapshot  # pyright: ignore[reportPrivateUsage]
     from bast.search.tables import create_search_tables, drop_search_tables
-    from bast.testing.database import check_safe_to_empty, create_tables, drop_tables
+    from bast.testing.database import check_safe_to_empty, create_tables, drop_tables, wait_for_full_text
     from pydantic import SecretStr
     from sqlalchemy import event
     from sqlalchemy.exc import CompileError, ProgrammingError
@@ -356,6 +356,9 @@ async def _run(job: dict[str, Any]) -> list[str]:
                             record = names[name](**values)
                             await record.save()
                             assert record.id == want, f"{name} {record.id} is shown as {want}"
+                if "search" in example["features"]:  # SQL Server fills its search index after the commit
+                    async with bast.context(actor=bast.system("docs"), org=None) as ctx:
+                        await wait_for_full_text(ctx.session)
 
             try:
                 await fill()

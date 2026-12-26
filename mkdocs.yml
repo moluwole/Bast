@@ -38,6 +38,7 @@ nav:
       - Table settings: orm/table-settings.md
       - Saving and deleting: orm/saving.md
       - Making queries: orm/queries.md
+      - Lookups: orm/lookups.md
       - Long lists: orm/long-lists.md
       - Counts and totals: orm/totals.md
       - Relations: orm/relations.md

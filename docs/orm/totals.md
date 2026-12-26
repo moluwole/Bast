@@ -65,7 +65,7 @@ rows = await Note.query().aggregate(
 
 ```python title="Response"
 [
-    {"notes": 3, "total": 90, "average": 30, "shortest": 10, "longest": 50},
+    {"notes": 3, "total": 90, "average": 30.0, "shortest": 10, "longest": 50},
 ]
 ```
 
@@ -80,7 +80,7 @@ The result is a list of dicts, not of notes. With no groups there is always one 
 | `Min("words")`, `Max("words")` | the smallest and the largest. They work on dates and text too |
 
 !!! note "Number types can differ by database"
-    An average is a `float` on SQLite and a `Decimal` on PostgreSQL. A sum of an `int` field is an `int` on SQLite and a
+    An average of whole numbers is a `float` on SQLite and a `Decimal` on PostgreSQL. A sum of an `int` field is an `int` on SQLite and a
     `Decimal` on PostgreSQL. The values are equal. Wrap one in `int()` or `float()` when the type matters.
 
 ## One total per group
@@ -234,6 +234,7 @@ rows = await Note.query().aggregate(month=Month("due"), notes=Count()).get()
 
 - A `datetime` is grouped by its day in UTC.
 - A month with no records is not in the list.
+- Records with no date are counted together, in a group named `None`.
 - There is no week, because databases disagree on which day a week starts.
 
 ## Common mistakes

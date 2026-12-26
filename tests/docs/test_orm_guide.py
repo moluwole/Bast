@@ -7,8 +7,10 @@ How an example is written and run is in tests/docs/orm_examples.py. The examples
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 from typing import Any, cast
 
@@ -27,6 +29,7 @@ PAGES = (
     "table-settings.md",
     "saving.md",
     "queries.md",
+    "lookups.md",
     "long-lists.md",
     "totals.md",
     "relations.md",
@@ -155,26 +158,33 @@ def _without_times(value: Any) -> Any:
     return value
 
 
-PROJECTS = ("first-models.md", "queries.md")
+PROJECTS = ("first-models.md",)
 """The pages with a project of their own."""
 
 
 @pytest.mark.parametrize("name", sorted(set(PAGES) - set(PROJECTS)))
 def test_only_a_project_page_shows_files(name: str) -> None:
     """A block titled with a file name runs only as part of a project, so elsewhere it would go untested."""
-    assert parse((GUIDE / name).read_text(encoding="utf-8")).files == {}
+    page = parse((GUIDE / name).read_text(encoding="utf-8"))
+    assert page.files == {} and page.requests == []
+
+
+def _project(text: str, folder: Path) -> PageExamples:
+    """The page, with its files written to `folder`."""
+    page = parse(text)
+    for path, body in page.files.items():
+        file = folder / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(body, encoding="utf-8")
+    return page
 
 
 @pytest.mark.parametrize("name", PROJECTS)
 def test_the_pages_project_runs_as_shown(name: str, tmp_path: Path) -> None:
     """The files of the page make an app: `panther` creates its tables, and its scripts and requests answer as shown."""
     text = (GUIDE / name).read_text(encoding="utf-8")
-    page = parse(text)
+    page = _project(text, tmp_path)
     assert page.files and page.outputs
-    for path, body in page.files.items():
-        file = tmp_path / path
-        file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_text(body, encoding="utf-8")
     _child(["-c", PANTHER, "migration:create"], tmp_path)
     _child(["-c", PANTHER, "migration:run"], tmp_path)
     refused = _child(["-c", SEED, json.dumps(page.rows)], tmp_path).strip()
@@ -184,6 +194,31 @@ def test_the_pages_project_runs_as_shown(name: str, tmp_path: Path) -> None:
     for request, answer in page.requests:
         status, got = json.loads(_child(["-c", CALL, request], tmp_path).splitlines()[-1])
         assert (status, _without_times(got)) == (200, _without_times(json.loads(answer)))
+
+
+def test_a_field_can_be_added_later_as_shown(tmp_path: Path) -> None:
+    """first-models.md, "Add a field later": the warning, the edit to the migration, and the way out when it failed."""
+    text = (GUIDE / "first-models.md").read_text(encoding="utf-8")
+    page = _project(text, tmp_path)
+    _child(["-c", PANTHER, "migration:create"], tmp_path)
+    _child(["-c", PANTHER, "migration:run"], tmp_path)
+    _child(["-c", SEED, json.dumps([("Notebook", [{"name": "Home"}]), ("Note", [{"notebook_id": 1, "title": "a"}])])], tmp_path)
+    before = "    pinned: bool = False\n"
+    assert before in page.files["models/notes.py"]
+    changed = page.files["models/notes.py"].replace(before, before + "    done: bool = False\n")
+    (tmp_path / "models" / "notes.py").write_text(changed, encoding="utf-8")
+    old = set((tmp_path / "migrations" / "versions").glob("*.py"))
+    _child(["-c", PANTHER, "migration:create"], tmp_path)
+    with pytest.raises(AssertionError, match="Cannot add a NOT NULL column"):
+        _child(["-c", PANTHER, "migration:run"], tmp_path)
+    [revision] = set((tmp_path / "migrations" / "versions").glob("*.py")) - old
+    shown = re.search(r"^```diff\n- (.+)\n\+ (.+)\n```", text, re.MULTILINE)
+    assert shown is not None
+    written = revision.read_text(encoding="utf-8")
+    assert written.count(shown[1]) == 1
+    revision.write_text(written.replace(shown[1], shown[2]), encoding="utf-8")
+    _child(["-c", PANTHER, "migration:run"], tmp_path)
+    assert "No changes detected" in _child(["-c", PANTHER, "migration:create"], tmp_path)
 
 
 def test_every_old_heading_of_the_models_page_is_still_there() -> None:
@@ -241,3 +276,30 @@ def test_a_block_that_would_not_be_tested_is_refused() -> None:
         parse(GOOD + "\n```python\nNote.nope()\n```\n")
     with pytest.raises(BadPage, match="a Query with no Response"):
         parse(GOOD + '\n```python title="Query"\nNote.query()\n```\n')
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        "!!! note\n\n    ```python\n    Note.nope()\n    ```\n",
+        "```py\nNote.nope()\n```\n",
+        "<!-- statements: 9 -->\n\n```python title=\"Query\"\nnotes = 1\n```\n\n```python title=\"Response\"\n1\n```\n",
+    ],
+)
+def test_a_block_the_checker_would_miss_is_refused(block: str) -> None:
+    with pytest.raises(BadPage, match="not tested"):
+        parse(GOOD + "\n" + block)
+
+
+def test_the_runner_leaves_a_database_that_is_not_for_tests_alone(tmp_path: Path) -> None:
+    """The search tables too: they are dropped before the model tables, whose own check would come too late."""
+    database = tmp_path / "real.db"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE search_entries (id INTEGER)")
+        connection.commit()
+    page = parse((GUIDE / "index.md").read_text())
+    with pytest.raises(AssertionError, match="Refusing to empty"):
+        _child([str(CHILD)], tmp_path, job(page.examples, f"sqlite+aiosqlite:///{database}"))
+    with closing(sqlite3.connect(database)) as connection:
+        kept = connection.execute("SELECT name FROM sqlite_master WHERE name = 'search_entries'").fetchall()
+    assert kept == [("search_entries",)]

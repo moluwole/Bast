@@ -36,14 +36,15 @@ notes = await Note.where(pinned=True).get()
 ```
 
 Most examples in this section have these parts: the model, the rows in its table, the query, and the response. A record
-in a response is written with its field values. Every record also has `created_at` and `updated_at`, left out to keep the
+in a response is written with its field values, to show you what is in it. `print(note)` does not look like that: print the
+fields you want, such as `note.title`. Every record also has `created_at` and `updated_at`, left out to keep the
 examples short.
 
 ## One rule to know first
 
 Every query and every save runs inside a **context**, which tells Bast who is asking. In an [action](../actions.md), Bast
 has already opened one, so you write the query and nothing else. In a script, you open it yourself with `bast.context`.
-Without a context, a query raises `MissingContextError`. [Making queries](queries.md#where-to-write-a-query) shows both.
+Without a context, a query raises `MissingContextError`. [Contexts](first-models.md#contexts) shows both.
 
 ## The pages
 
@@ -56,6 +57,7 @@ Read them in order, or go to the one you need.
 | [Table settings](table-settings.md) | name the table, add indexes, and set rules the database keeps |
 | [Saving and deleting](saving.md) | create, change and delete records |
 | [Making queries](queries.md) | find records: filter, sort, limit and count them |
+| [Lookups](lookups.md) | filter by greater than, one of a list, part of a text, or no value |
 | [Long lists](long-lists.md) | read a big table a page at a time |
 | [Counts and totals](totals.md) | count, add up and average, for the whole table or per group |
 | [Relations](relations.md) | link models together, and load what they link to |

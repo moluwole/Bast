@@ -194,8 +194,7 @@ await note.save()
 Note(id=1, title="Groceries", extra={"shop": "corner", "bags": 2})
 ```
 
-You can store anything JSON can hold. You cannot filter on what is inside, only ask whether the field has a value, and
-you cannot sort by it. When you want to search something, give it a field of its own.
+You can store anything JSON can hold. You cannot filter or sort by the field. When you want to search something, give it a field of its own.
 
 To change it, set a new dict: `note.extra = {**note.extra, "bags": 3}`.
 
@@ -310,7 +309,8 @@ Mark every password hash, key and token `hidden`. A hidden field also cannot be 
 up.
 
 `hidden` protects the field only on a record that Bast turns into JSON. If your action copies the value into its own
-result, the client sees it.
+result, the client sees it. The same goes for a [page cursor](long-lists.md) sorted by a hidden field: the cursor holds the
+value.
 
 ## What is checked, and when
 
@@ -319,11 +319,12 @@ A field's rules are not checked everywhere:
 | Where the value comes from | What Bast checks |
 |---|---|
 | A client, through the API | the type, `max_length`, digits, choices, required fields, `read_only` and `hidden` |
-| [`update()`](../models.md#updating-many-rows-at-once-update) in your code | the type, `max_length`, digits, choices and required fields |
+| [`update()`](../models.md#updating-many-rows-at-once-update) in your code | the type, `max_length`, digits, choices and required fields, but not `read_only` or `hidden` |
 | `Note(...)`, `note.title = ...` and `save()` in your code | nothing. The value goes to the database as it is |
 
 So for a value your own code saves, the database decides, and databases differ. Text longer than `max_length` is stored
-whole by SQLite and refused by PostgreSQL. A missing required value and a duplicate are refused by all of them.
+whole by SQLite and refused by PostgreSQL. A missing required value and a duplicate are refused by all of them, except
+that a required `dict` field accepts `None`.
 
 Your type checker catches many of these mistakes before you run the code. When the value comes from outside, such as a
 file or another service, check it first. A model's `input_model()` has the same rules as the API:

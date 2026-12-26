@@ -115,6 +115,8 @@ await note.save()
 InvalidInput: This Note conflicts with existing data or is missing a required value
 ```
 
+Two rows with no value in one of the fields do not count as the same, so both are accepted.
+
 For a name that must be unique in upper and lower case alike, or only among some rows, see
 [`Meta.indexes`](reference-fields.md#metaindexes).
 

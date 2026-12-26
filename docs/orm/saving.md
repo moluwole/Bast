@@ -3,7 +3,7 @@
 After this page you can create records, change them and delete them, and you know what happens when the database refuses.
 
 The examples show only the call. Write it in an action, or inside `bast.context` in a script
-([Where to write a query](queries.md#where-to-write-a-query)).
+([Contexts](first-models.md#contexts)).
 
 ## Create a record
 
@@ -215,6 +215,10 @@ InvalidInput: This Notebook conflicts with existing data or is missing a require
 
 A required field with no value gives the same error. In an action, let it pass: the client gets a `422` answer. The
 message never contains the data in the database.
+
+!!! warning "After a refused save, the context cannot be used again"
+    Every query and save after it in the same context fails too. In an action, let the error end the action. In a script,
+    put the `try` [around the whole context](first-models.md#catch-an-error).
 
 If two people may create the same thing at once, do not rely on looking first. Both can look, find nothing and save.
 Mark the field `unique=True`, and the database refuses the second one.

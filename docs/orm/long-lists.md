@@ -84,11 +84,14 @@ titles = sorted(titles)
 ["Book a table", "Call the bank", "Groceries", "Holiday ideas", "Plan the week"]
 ```
 
-- Filters and `order_by()` work as usual. Use the same ones for every page, or the cursor is refused.
+- Filters and `order_by()` work as usual. Use the same ones for every page. Bast does not always notice
+  a change, and you would then get the wrong records.
 - `first` is 25 when you leave it out, and never more than 100. A larger number gives you 100. The settings
   `DEFAULT_PAGE_SIZE` and `MAX_PAGE_SIZE` change both.
 - `limit()` and `offset()` on the query are ignored.
 - Do not read or build a cursor yourself. What is inside may change.
+- A cursor holds the values of the fields you sort by, and anyone can read them. Never sort a page you send to clients by a
+  `hidden` field.
 
 ## Page 3 of 12: `page()`
 
@@ -268,7 +271,8 @@ Rows in `Note`:
 | 2 | Holiday ideas |
 | 3 | Call the bank |
 
-**Changing the order between pages.** A cursor works only for the order it was made with:
+**Changing the order between pages.** A cursor works only for the filters and the order it was made with. Sometimes Bast can tell, as
+here. When it cannot, you get the wrong records and no error:
 
 ```python title="Query"
 page = await Note.query().paginate(first=2)

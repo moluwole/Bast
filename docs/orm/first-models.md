@@ -17,7 +17,7 @@ from bast import Model, field
 
 
 class Notebook(Model):
-    name: str = field(max_length=100)
+    name: str = field(max_length=100, unique=True)
 
 
 class Note(Model):
@@ -30,6 +30,7 @@ class Note(Model):
 Each line with a type is a **field**, and becomes a column of the table:
 
 - `title: str` is text. `field(max_length=200)` gives it a longest length.
+- `unique=True` on a notebook's name means that no two notebooks can have the same name.
 - `pinned: bool = False` has a default, so you may leave it out.
 - `due: date | None = None` may have no value. Without `| None`, a field must have one.
 - `notebook: Notebook` links each note to a notebook. The column is called `notebook_id` and holds the notebook's id.
@@ -38,13 +39,13 @@ You do not declare `id`, `created_at` or `updated_at`. Every model has them, and
 
 ## Make the app
 
-The app says where the models are and which database to use:
+The app says where your code is and which database to use. `actions` is for later on this page:
 
 ```python title="app.py"
 from bast import Bast, Settings
 
 app = Bast(
-    modules=["models"],
+    modules=["models", "actions"],
     features=["database"],
     settings=Settings(database_url="sqlite+aiosqlite:///notes.db"),
 )
@@ -61,7 +62,7 @@ panther migration:run
 
 The first command compares your models with the database and writes a file under `migrations/versions/`. The second runs
 it. The database is now a file called `notes.db`, with a `notebooks` table and a `notes` table. Do the same two steps
-each time you change a model.
+each time you change a model. [Add a field later](#add-a-field-later) shows the one case that needs more.
 
 ## Save records
 
@@ -103,9 +104,7 @@ Run `python add_notes.py`:
 
 A record has no `id` until it is saved. `save()` adds the row, and the database gives it one.
 
-`bast.context` tells Bast who is doing the work: here, a script. When the block ends without an error, the changes are
-kept. If it raises, none of them are. You need it in a script, but not in an [action](../actions.md), where Bast opens
-it for you.
+Everything happens inside `bast.context`. [Contexts](#contexts) below says what that is for.
 
 ## Read them back
 
@@ -140,6 +139,8 @@ Run `python read_notes.py`:
 Pinned: ['Groceries']
 Total: 2
 ```
+
+Print the fields you want to see. `print(note)` shows only something like `<models.notes.Note object at 0x10cefa030>`.
 
 `Note.query()` means every note, and `Note.where(...)` means the notes that match. Neither reads anything until you
 `await` a method such as `get()` or `count()`.
@@ -176,6 +177,137 @@ Run `python change_notes.py`:
 1 Weekly shop
 ```
 
+## Add a field later
+
+You can add a field that may have no value, such as `color: str | None = None`, with the same two commands.
+
+A field that must have a value needs one more step. The rows already in the table have no value for it, and a default in
+Python is only for new records. Say you add `done: bool = False` to `Note`. `panther migration:create` warns you:
+
+```text
+WARNING: existing rows need a value for column notes.done: give it a database default or fill it in the revision
+```
+
+Before you run the migration, open the new file in `migrations/versions/` and add a `server_default`, the value for the
+rows already there:
+
+```diff
+- batch_op.add_column(sa.Column('done', sa.Boolean(), nullable=False))
++ batch_op.add_column(sa.Column('done', sa.Boolean(), nullable=False, server_default=sa.false()))
+```
+
+For a number or a text, write the value as a string: `server_default="0"`. Then run `panther migration:run`.
+
+If you ran it without this change, it failed with `Cannot add a NOT NULL column`, and nothing was changed. Edit the file
+and run it again.
+
+## Contexts
+
+Every query and every save runs inside a **context**. It tells Bast who is asking, and for which organization, so that
+Bast can decide which rows they may see. It also keeps your changes together: when the context ends without an error,
+they are all stored, and if your code raises, none of them are.
+
+Where the context comes from depends on where your code is.
+
+### In a script
+
+You open it yourself, as the three scripts above do:
+
+- `actor` is who is asking. `bast.system("script")` is a trusted actor for your own scripts: it may see every row.
+- `org` is the organization to read from and write to, or `None` in an app without organizations.
+
+!!! warning "Do not use `bast.system` to answer a user's request"
+    A system actor skips the [scopes](../policies.md#scopes) that hide rows from a user, and has every role. Opening one in
+    an action would show that user rows they may not see. Use the context Bast has opened.
+
+### In an action
+
+An [action](../actions.md) is one thing your API can do. Bast opens the context before it calls `handle`, with the user
+who made the request, so you write the query and nothing else:
+
+```python title="actions/pinned_notes.py"
+from bast import Action, Context
+
+from models.notes import Note
+
+
+class PinnedNotes(Action):
+    """The pinned notes."""
+
+    policy = "public"
+    mutates = False
+
+    async def handle(self, ctx: Context) -> list[Note]:
+        return await Note.where(pinned=True).limit(100).get()
+```
+
+Start the app with `panther run`. In another terminal, call the action with
+`curl -X POST localhost:8000/api/pinned-notes`. The records come back as JSON:
+
+```http title="Request"
+POST /api/pinned-notes
+```
+
+```json title="Answer"
+[
+  {
+    "id": 1,
+    "notebook_id": 1,
+    "title": "Weekly shop",
+    "pinned": true,
+    "due": null,
+    "created_at": "2026-03-01T09:00:00Z",
+    "updated_at": "2026-03-01T09:05:00Z"
+  }
+]
+```
+
+- `policy = "public"` lets anyone call it, signed in or not. It is here to keep the example short.
+  [Policies](../policies.md) shows how to choose who may.
+- `mutates = False` says that the action only reads.
+- `limit(100)` caps the answer, so that nobody can make the server load a whole table.
+
+### Anywhere else
+
+A query outside a context raises an error:
+
+```text
+MissingContextError: No active Bast context; wrap the call in `async with context(...)`
+```
+
+The other pages of this section show only the query. Write it in an action, or inside `bast.context` in a script.
+
+## Catch an error
+
+When the database refuses a save, Bast raises `InvalidInput`. The context cannot be used after that, so put the `try`
+around the whole `async with`, not inside it. There is a notebook called "Home" already, and names are unique:
+
+```python title="add_home_again.py"
+import asyncio
+
+import bast
+from app import app
+from bast import InvalidInput
+from models.notes import Notebook
+
+
+async def main() -> None:
+    try:
+        async with bast.context(actor=bast.system("script"), org=None):
+            await Notebook(name="Home").save()
+    except InvalidInput as error:
+        print("Not saved:", error)
+
+
+asyncio.run(main())
+```
+
+```text title="Output"
+Not saved: This Notebook conflicts with existing data or is missing a required value
+```
+
+In an action, do not catch it. Bast stores nothing and gives the client a `422` answer.
+
 ## When something goes wrong
 
 | You see | Do this |
@@ -183,7 +315,9 @@ Run `python change_notes.py`:
 | `no such table: notes` | Run `panther migration:create` and `panther migration:run` |
 | `MissingContextError: No active Bast context` | Put the code inside `async with bast.context(...)` |
 | `A model named 'Note' is already declared` | Two classes have the same name. Rename or remove one |
-| Nothing is printed, with a warning that a coroutine `was never awaited` | Add `await` before the call |
+| `<coroutine object Query.get ...>`, or a warning that a coroutine `was never awaited` | Add `await` before the call |
+| `This Notebook conflicts with existing data` when you run `add_notes.py` again | "Home" is saved already. To start again, delete `notes.db` and run `panther migration:run` |
+| `Cannot add a NOT NULL column` | Give the rows already there a value: [Add a field later](#add-a-field-later) |
 
 ## Next
 

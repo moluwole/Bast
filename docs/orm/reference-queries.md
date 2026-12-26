@@ -4,8 +4,13 @@ Every lookup and method for reading and writing records. To learn them in order,
 [Making queries](queries.md).
 
 `Model` stands for a model of yours, such as `Note`. Methods marked `async` need `await`, and run inside a
-[context](queries.md#where-to-write-a-query). Every query sees only the rows the caller may see: those of its
-organization, that its [scopes](../policies.md#scopes) allow, and that are not soft-deleted.
+[context](first-models.md#contexts).
+
+A query leaves out soft-deleted rows, rows of other organizations, and rows the caller's
+[scopes](../policies.md#scopes) hide. There are two exceptions:
+
+- A system actor, such as `bast.system("script")`, skips the scopes.
+- A [global model](reference-fields.md#metaglobal_model) belongs to no organization, so its rows are not limited to one.
 
 ## Starting a query and finding records
 
@@ -170,7 +175,7 @@ notes = await Note.query().order_by("-priority").get()
 def limit(n: int) -> Query
 ```
 
-At most `n` records from `get()`. `paginate()` and `page()` ignore it.
+At most `n` records. `count()` then counts no more than `n`. `paginate()` and `page()` ignore it.
 
 ```python title="Query"
 notes = await Note.query().limit(1).get()
@@ -188,7 +193,8 @@ notes = await Note.query().limit(1).get()
 def offset(n: int) -> Query
 ```
 
-Skips the first `n` records. The database still reads them, so a large number is slow.
+Skips the first `n` records, in `get()`, `first()` and `count()`. The database still reads them, so a large number is
+slow. `paginate()` and `page()` ignore it.
 
 ```python title="Query"
 notes = await Note.query().offset(2).get()
@@ -249,7 +255,8 @@ Rows in `Note`:
 async def get() -> list[Model]
 ```
 
-Every match, as a list. There is no limit unless you set one. One statement.
+Every match, as a list. There is no limit unless you set one, and no `all()`: this is it. One
+statement.
 
 ```python title="Query"
 notes = await Note.where(pinned=True).get()
@@ -359,6 +366,7 @@ def aggregate(**outputs: str | Measure | Bucket) -> Aggregate
 
 Counts and totals instead of records. Each name is one value in the result: a field's name to group by, a
 [measure or a date group](#measures-and-date-groups). See [Counts and totals](totals.md).
+The query may not have `order_by()`, `limit()` or `offset()`: put them on the result.
 
 ```python title="Query"
 from bast.models.aggregate import Count
@@ -376,8 +384,10 @@ rows = await Note.query().aggregate(pinned="pinned", notes=Count()).get()
 async def update(**values) -> int
 ```
 
-Sets the values on every match, and returns how many records changed. One statement, however many match. Values are
-checked like a client's. A query with `order_by()` or `limit()` is refused. See
+Sets the values on every match, and returns how many records changed. One statement, however many match. A
+value must have the field's type already (`Decimal("3.50")`, not `"3.50"`) and fit its length and choices. `read_only`
+and `hidden` are not checked, so never pass it a request body as it came. A query with `order_by()`, `limit()` or
+`offset()` is refused. See
 [Updating many rows at once](../models.md#updating-many-rows-at-once-update).
 
 ```python title="Query"
@@ -492,7 +502,7 @@ Notebook(id=1, name="Home")
 ## Lookups
 
 Add one to a field's name with two underscores: `priority__gte=2`. Without a lookup, the field must equal the value, and
-`None` means "has no value". An equals test on text is exact, so "groceries" does not find "Groceries" on most databases.
+`None` means "has no value". An equals test on text is exact, so "groceries" does not find "Groceries".
 
 ```python title="Model"
 from datetime import date
@@ -606,7 +616,8 @@ notes = await Note.where(title__contains="BANK").get()
 
 ### `isnull`
 
-`True`: the field has no value. `False`: it has one. This and `=None` are the only filters for a `dict` field.
+`True`: the field has no value. `False`: it has one. Do not use it on a `dict` field: it
+does not find a saved [`None`](reference-fields.md#dictstr-any).
 
 ```python title="Query"
 notes = await Note.where(due__isnull=False).get()
@@ -682,7 +693,7 @@ rows = await Note.query().aggregate(words=Avg("words")).get()
 ```
 
 ```python title="Response"
-[{"words": 30}]
+[{"words": 30.0}]
 ```
 
 ### `Min`
@@ -1047,7 +1058,7 @@ notes = await Note.only_deleted().get()
 def alive() -> Query
 ```
 
-Only the records that are not hidden. This is what a query does anyway; it undoes the other two.
+Only the records that are not hidden. This is what `query()` gives you anyway.
 
 ```python title="Query"
 note = await Note.find_or_fail(1)
@@ -1253,8 +1264,10 @@ Rows in `Note`:
 def input_model(partial: bool = False) -> type[BaseModel]
 ```
 
-The class that checks what a client sends to create a record, without read-only and hidden fields. With `partial=True`, the
-class for an update, where every field may be left out.
+The class that checks what a client sends to create a record, without read-only fields. A `hidden` field is
+read-only unless you set `read_only=False`. With `partial=True`, the
+class for an update, where every field may be left out. Then use `model_dump(exclude_unset=True)`: without it, the fields
+the client left out come back as `None`, and saving them would clear what is stored.
 
 ```python title="Query"
 values = Note.input_model()(title="Tea").model_dump()

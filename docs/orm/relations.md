@@ -56,6 +56,12 @@ await note.save()
 Note(id=4, notebook_id=2, title="Write the report")
 ```
 
+A notebook you have made but not saved yet is saved together with the note.
+
+!!! warning "SQLite does not check that the notebook exists"
+    `Note(notebook_id=999, title="...")` is stored on SQLite, and refused with `InvalidInput` on PostgreSQL. Setting the
+    relation with a record avoids this.
+
 ### Load the record it links to
 
 A query for notes does not load their notebooks. Ask for one with `related()`:
@@ -103,7 +109,7 @@ result = [(note.title, names[note.notebook_id]) for note in notes]
 ```
 
 It is two statements for three notes, and still two for a thousand. GraphQL does this for you when a client asks for
-`notes { notebook { name } }`.
+`notes { notebook { name } }` and `Notebook` exposes `get` or `list`.
 
 ## The other side: `HasMany`
 
@@ -153,7 +159,7 @@ notes = await home.related("notes")
 ```
 
 !!! warning "`related()` gives at most 100 records of a list"
-    It stops at `MAX_PAGE_SIZE` (100) and does not say that there are more. When there can be more, or when you want to
+    It gives the first `MAX_PAGE_SIZE` (100), in the order of their ids, and does not say that there are more. When there can be more, or when you want to
     filter or sort, use a query: `Note.where(notebook_id=home.id)`, with [`paginate()`](long-lists.md) for a long list.
 
 ## A link that may be empty
@@ -305,6 +311,35 @@ notes = await Note.where(id__in=[link.note_id for link in links]).get()
 [
     Note(id=1, title="Groceries"),
     Note(id=2, title="Holiday ideas"),
+]
+```
+
+To find the tags on a note, go the other way:
+
+<!-- statements: 2 -->
+```python title="Query"
+links = await NoteTag.where(note_id=1).get()
+tags = await Tag.where(id__in=[link.tag_id for link in links]).get()
+```
+
+```python title="Response"
+[
+    Tag(id=2, name="family"),
+]
+```
+
+To take a tag off a note, delete the link. The note and the tag stay:
+
+```python title="Query"
+link = await NoteTag.where(note_id=1, tag_id=2).first_or_fail()
+await link.delete()
+left = await NoteTag.query().get()
+```
+
+```python title="Response"
+[
+    NoteTag(id=2, note_id=2, tag_id=2),
+    NoteTag(id=3, note_id=3, tag_id=1),
 ]
 ```
 

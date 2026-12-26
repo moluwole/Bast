@@ -37,6 +37,11 @@ BLOCK = re.compile(
     r"|^Rows in `(?P<model>\w+)`(?P<now> now)?:\n\n(?P<table>(?:\|[^\n]*\n)+)",
     re.MULTILINE | re.DOTALL,
 )
+MISSED = re.compile(
+    r"^[ \t]+```py(?:thon)?\b.*$|^```py\b.*$|^[ \t]*<!-- (?:statements|features):[^\n]*\n(?!```|<!-- (?:statements|features):)",
+    re.MULTILINE,
+)
+"""What `BLOCK` would pass over without a word: an indented or `py` block, and a note that is not right above its block."""
 
 
 @dataclass
@@ -90,6 +95,8 @@ def _table(text: str) -> list[dict[str, str]]:
 def parse(text: str) -> PageExamples:
     """The page's examples; `BadPage` when a block would not be tested."""
     page = PageExamples([], {}, [], {}, [])
+    for missed in MISSED.finditer(text):
+        raise BadPage(f"line {text.count(chr(10), 0, missed.start()) + 1}: not tested: {missed[0].strip()!r}")
     script = request = None
     for found in BLOCK.finditer(text):
         line = text.count("\n", 0, found.start()) + 1 + (found["notes"] or "").count("\n")
@@ -200,10 +207,11 @@ async def _run(job: dict[str, Any]) -> list[str]:
     from bast.models import registry
     from bast.models.registry import _registry_snapshot  # pyright: ignore[reportPrivateUsage]
     from bast.search.tables import create_search_tables, drop_search_tables
-    from bast.testing.database import create_tables, drop_tables
+    from bast.testing.database import check_safe_to_empty, create_tables, drop_tables
     from pydantic import SecretStr
     from sqlalchemy import event
 
+    check_safe_to_empty(job["url"])  # first: the search tables are dropped before drop_tables makes its own check
     problems: list[str] = []
     settings = Settings(
         database_url=job["url"], app_env="test", app_key=SecretStr("docs-example-key-at-least-32-bytes"),

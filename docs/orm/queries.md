@@ -16,128 +16,8 @@ Each example on this page has the same parts:
 
 ## Where to write a query
 
-A query runs inside a **context**, which tells Bast who is asking. Bast needs to know that to decide which rows they
-may see. In an action, Bast has already opened the context. In a script, you open it yourself.
-
-Here is one query written in both places. The model:
-
-```python title="models/notes.py"
-from bast import Model, field
-
-
-class Note(Model):
-    title: str = field(max_length=200)
-    pinned: bool = False
-```
-
-The app:
-
-```python title="app.py"
-from bast import Bast, Settings
-
-app = Bast(
-    modules=["models", "actions"],
-    features=["database"],
-    settings=Settings(database_url="sqlite+aiosqlite:///notes.db"),
-)
-```
-
-Create the table with `panther migration:create` and `panther migration:run`
-([Migrations](../models.md#migrations)). Suppose it has these rows:
-
-Rows in `Note`:
-
-| id | title | pinned |
-|---|---|---|
-| 1 | Groceries | True |
-| 2 | Holiday ideas | False |
-| 3 | Call the bank | True |
-
-### In an action
-
-An [action](../actions.md) is one thing your API can do. Write the query straight into its `handle` method:
-
-```python title="actions/pinned_notes.py"
-from bast import Action, Context
-
-from models.notes import Note
-
-
-class PinnedNotes(Action):
-    """The pinned notes."""
-
-    policy = "public"
-    mutates = False
-
-    async def handle(self, ctx: Context) -> list[Note]:
-        return await Note.where(pinned=True).get()
-```
-
-Call it, and the records come back as JSON:
-
-```http title="Request"
-POST /api/pinned-notes
-```
-
-```json title="Answer"
-[
-  {
-    "id": 1,
-    "title": "Groceries",
-    "pinned": true,
-    "created_at": "2026-03-01T09:00:00Z",
-    "updated_at": "2026-03-01T09:00:00Z"
-  },
-  {
-    "id": 3,
-    "title": "Call the bank",
-    "pinned": true,
-    "created_at": "2026-03-01T09:00:00Z",
-    "updated_at": "2026-03-01T09:00:00Z"
-  }
-]
-```
-
-`"public"` lets anyone call it. [Policies](../policies.md) shows how to choose who may.
-
-### In a script
-
-Open a context with `bast.context`, and run the query inside it:
-
-```python title="pinned_notes.py"
-import asyncio
-
-import bast
-from app import app  # building the app connects the database
-from models.notes import Note
-
-
-async def main() -> None:
-    async with bast.context(actor=bast.system("script"), org=None):
-        notes = await Note.where(pinned=True).get()
-        for note in notes:
-            print(note.id, note.title)
-
-
-asyncio.run(main())
-```
-
-Run `python pinned_notes.py`:
-
-```text title="Output"
-1 Groceries
-3 Call the bank
-```
-
-`actor` is who is asking: here, a script. `org` is the organization to read from, or `None` in an app without
-organizations.
-
-!!! warning "A query outside a context raises an error"
-    ```text
-    MissingContextError: No active Bast context; wrap the call in `async with context(...)`
-    ```
-
-The rest of this page shows only the query. Write it in an action, or inside `bast.context` in a script.
+Write a query in an action, or inside `bast.context` in a script. Anywhere else it raises `MissingContextError`.
+[Contexts](first-models.md#contexts) explains why, with a full example of each.
 
 ## Get every record
 
@@ -227,35 +107,13 @@ notes = await Note.where(pinned=True, priority=3).get()
 ]
 ```
 
-### Lookups
+### Other tests than "equals"
 
-For any test other than "equals", add two underscores and the name of a **lookup** to the field:
+Add two underscores and the name of a **lookup** to the field. This finds the notes with a priority above 1:
 
-| Lookup | Matches when the field is | Example |
-|---|---|---|
-| none | equal to the value | `pinned=True` |
-| `gt` | greater than | `priority__gt=1` |
-| `gte` | greater than or equal to | `priority__gte=2` |
-| `lt` | less than, or before for a date | `due__lt=date(2026, 3, 1)` |
-| `lte` | less than or equal to | `due__lte=date(2026, 3, 1)` |
-| `in` | one of a list of values | `priority__in=[0, 3]` |
-| `contains` | text with the value inside it, in upper or lower case | `title__contains="bank"` |
-| `isnull` | empty (`True`) or not empty (`False`) | `due__isnull=True` |
-
-Numbers greater than a value, then the same with the value itself included:
-
+<!-- statements: 1 -->
 ```python title="Query"
-notes = await Note.where(priority__gt=2).get()
-```
-
-```python title="Response"
-[
-    Note(id=3, title="Call the bank", pinned=True, priority=3, due=date(2026, 2, 10)),
-]
-```
-
-```python title="Query"
-notes = await Note.where(priority__gte=2).get()
+notes = await Note.where(priority__gt=1).get()
 ```
 
 ```python title="Response"
@@ -265,81 +123,8 @@ notes = await Note.where(priority__gte=2).get()
 ]
 ```
 
-Dates before a day, then the same with the day itself included:
-
-```python title="Query"
-from datetime import date
-
-notes = await Note.where(due__lt=date(2026, 3, 1)).get()
-```
-
-```python title="Response"
-[
-    Note(id=3, title="Call the bank", pinned=True, priority=3, due=date(2026, 2, 10)),
-]
-```
-
-```python title="Query"
-from datetime import date
-
-notes = await Note.where(due__lte=date(2026, 3, 1)).get()
-```
-
-```python title="Response"
-[
-    Note(id=1, title="Groceries", pinned=True, priority=1, due=date(2026, 3, 1)),
-    Note(id=3, title="Call the bank", pinned=True, priority=3, due=date(2026, 2, 10)),
-]
-```
-
-"Holiday ideas" is in neither: it has no due date, so there is nothing to compare.
-
-One of a list of values:
-
-```python title="Query"
-notes = await Note.where(priority__in=[0, 3]).get()
-```
-
-```python title="Response"
-[
-    Note(id=2, title="Holiday ideas", pinned=False, priority=0, due=None),
-    Note(id=3, title="Call the bank", pinned=True, priority=3, due=date(2026, 2, 10)),
-]
-```
-
-An empty list is allowed, and matches nothing.
-
-Text that contains a word:
-
-```python title="Query"
-notes = await Note.where(title__contains="bank").get()
-```
-
-```python title="Response"
-[
-    Note(id=3, title="Call the bank", pinned=True, priority=3, due=date(2026, 2, 10)),
-    Note(id=4, title="Bank forms", pinned=False, priority=2, due=date(2026, 4, 15)),
-]
-```
-
-`contains` finds "Bank" as well as "bank". On SQLite, that is only so for the letters A to Z.
-
-### Fields with no value
-
-`None` means "has no value":
-
-```python title="Query"
-notes = await Note.where(due__isnull=True).get()
-```
-
-```python title="Response"
-[
-    Note(id=2, title="Holiday ideas", pinned=False, priority=0, due=None),
-]
-```
-
-`Note.where(due=None)` is the same query. So `None` never means "skip this filter": when a filter is optional, add it
-only when you have a value, as in [Build a query in steps](#build-a-query-in-steps).
+There are lookups for less than, one of a list, text that contains a word, and no value. [Lookups](lookups.md) shows each
+one.
 
 ## Filter by a relation
 
@@ -495,6 +280,7 @@ A `-` puts the largest first. Notes with the same priority are then sorted by ti
 
 - Without `order_by()`, records come in `id` order, which is the order they were created.
 - Records with no value in the field come last, with or without the `-`.
+- Records that are still equal are put in `id` order, so the order is the same every time.
 - A second `order_by()` replaces the first. To sort by two fields, name both in one call.
 
 ## Take only some
@@ -749,7 +535,7 @@ notes = await Note.where(notebook__name="Home").get()
 InvalidInput: Cannot filter on 'notebook__name'
 ```
 
-**Using a lookup that does not exist.** Use one from [the table](#lookups):
+**Using a lookup that does not exist.** Use one from [the table](lookups.md):
 
 ```python title="Query"
 notes = await Note.where(title__startswith="Gro").get()
@@ -783,7 +569,7 @@ notes = await Note.where(status="finished").get()
 If a query is empty when you expect records, check the spelling of the value first.
 
 **Running a query outside a context.** It raises `MissingContextError`. See
-[Where to write a query](#where-to-write-a-query).
+[Contexts](first-models.md#contexts).
 
 ## Next
 

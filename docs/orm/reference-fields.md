@@ -455,7 +455,8 @@ Item(id=1, status="final")
 
 ### `dict[str, Any]`
 
-Any JSON object. It can be filtered only with `isnull` or `=None`, and cannot be sorted by.
+Any JSON object. You cannot filter or sort by it. Saving `None` stores the JSON value `null`, which the database counts as
+a value: `isnull` and `=None` do not find it, and a field without `| None` accepts it.
 
 ```python title="Model"
 from typing import Any
@@ -712,11 +713,12 @@ fields = list(Note.input_model().model_fields)
 
 ### `hidden`
 
-`hidden=True`: the field is never sent to clients, and they cannot set it, filter by it or
+`hidden=True`: the field is left out of every record sent to clients, and they cannot set it, filter by it or
 [search](../features/search.md#declaring-what-is-searched) it. It is left out of [audit](../features/audit.md) records,
 and [encrypted](../features/jobs.md#secret-inputs) when a job takes it, which needs `APP_KEY`. Your code can read and
 write it.
 
+- Do not sort a page you send to clients by a hidden field: the [cursor](long-lists.md) holds the value.
 - For a value the client sends and must never read back, such as a PIN, use `hidden=True, read_only=False`. Then everyone
   who may update the record may replace the value.
 - When the model exposes `create`, a hidden field needs a default or `| None`, because the client cannot send one. The app
@@ -1163,7 +1165,8 @@ InvalidInput: This Note conflicts with existing data or is missing a required va
 ### `Meta.triggers`
 
 SQL the database runs by itself when a row changes: a list of `Trigger(name, create=..., drop=...)`. Give the SQL for each
-database you use. This one refuses every change to a saved row:
+database you use. A migration creates it once: to change it later, give it a new name, and drop the old one yourself.
+This one refuses every update of a saved row. It does not stop a delete:
 
 ```python title="Model"
 from bast import Model, Trigger, field

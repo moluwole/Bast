@@ -28,11 +28,10 @@ DATABASE_JOBS = (
     "test-mariadb",
     "test-mssql",
 )
-SHARDED_JOBS = ("test-mysql", "test-mssql")
+SHARDED_JOBS = ("test-mysql", "test-mariadb", "test-mssql")
 """The slowest suites, split across two runners; the others take about as long whole, so they stay one job each."""
-EXPLICIT_JOBS = ("test-sqlite-312", "test-sqlite-313", "test-postgres-312", "test-postgres-313")
+WHOLE_JOBS = ("test-sqlite-312", "test-sqlite-313", "test-postgres-312", "test-postgres-313")
 """One job per Python, not a matrix: a job skipped by its `if` keeps its required name (tests/test_ci_workflow.py)."""
-WHOLE_JOBS = (*EXPLICIT_JOBS, "test-mariadb")
 
 
 @pytest.mark.parametrize(
@@ -165,14 +164,11 @@ def test_each_sharded_job_runs_its_shard_in_parallel_then_its_serial_tests(name:
 @pytest.mark.parametrize("name", WHOLE_JOBS)
 def test_each_unsharded_job_runs_the_suite_in_parallel_then_its_serial_tests(name: str) -> None:
     """Branch protection requires `test-sqlite (3.12)`, `test-postgres (3.13)` and so on by name: the SQLite and
-    Postgres legs are explicit jobs carrying those names, and MariaDB's matrix has no shard, so no gate job, which
-    would queue for a runner of its own, is needed."""
+    Postgres legs are explicit jobs carrying those names, so no gate job, which would queue for a runner of its own,
+    is needed."""
     job = _ci_jobs()[name]
-    if name in EXPLICIT_JOBS:
-        database, version = name.rsplit("-", 1)
-        assert "strategy" not in job and job["name"] == f"{database} ({version[0]}.{version[1:]})"
-    else:
-        assert "name" not in job and set(job["strategy"]["matrix"]) == {"python-version"}
+    database, version = name.rsplit("-", 1)
+    assert "strategy" not in job and job["name"] == f"{database} ({version[0]}.{version[1:]})"
     runs = [" ".join(run.split()) for run in _pytest_runs(job)]
     assert runs == ['uv run pytest -n auto -m "not serial"', "uv run pytest -m serial"], runs
     _assert_serial_step_runs_after_a_failure(job)

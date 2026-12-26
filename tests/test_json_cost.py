@@ -3,14 +3,18 @@ costs without it (Shadow, review rounds 2 and 3; the owner asked for the forced 
 
 Ratios of best-of-N CPU times in one process, so the load on the host mostly cancels out. The bounds are loose:
 these tests catch a return to work for each value of the body, not a few percent. The exact call counts are pinned in
-`tests/test_json.py`.
+`tests/test_json.py`, and the exact read's Python steps are counted here, with no clock (`_steps`).
 """
 
 import gc
+import json
+import sys
+import threading
 import time
 import timeit
 from collections.abc import Callable, Iterator
-from typing import Final
+from types import SimpleNamespace
+from typing import Any, Final
 
 import pytest
 
@@ -232,17 +236,118 @@ def test_the_costliest_body_read_exactly_is_well_within_the_bound(unit: bytes) -
     _assert_at_most(CEILING / 2, lambda: _json.loads(body, exact_fractions=True), lambda: _json.loads(nested))
 
 
-@pytest.mark.parametrize(
-    "unit",
-    [b'"1.10",', b'["0.5"],', b'{"a": "0.5"},', b'"0.5", 0.5,', b'"[[[[1.5",', b'["",""],', b'{"":""},', b'"a",0.5,'],
-)
+STRINGS: Final = [
+    b'"1.10",',
+    b'["0.5"],',
+    b'{"a": "0.5"},',
+    b'"0.5", 0.5,',
+    b'"[[[[1.5",',
+    b'["",""],',
+    b'{"":""},',
+    b'"a",0.5,',
+]
+"""What fills a 1 MiB body of strings past the count on the raw text."""
+AT_THE_CAP: Final = b'["0.5"],'
+"""The one of `STRINGS` that holds as many containers as `_EXACT_MOST` admits, with a string in each: the costliest."""
+
+
+@pytest.mark.parametrize("unit", STRINGS)
 def test_a_body_of_strings_past_the_raw_count_costs_well_within_the_bound(unit: bytes) -> None:
     """Strings that look like decimals past the count on the raw text are counted again outside the strings (fix round
     3): a body that then needs no exact read is what `loads` reads, and one within the cap is read by the standard
-    library, beside every string it holds; at most about half the ceiling here, as the bodies read within the cap."""
+    library, beside every string it holds; at most about half the ceiling here, as the bodies read within the cap.
+
+    `AT_THE_CAP` alone is held to the whole ceiling, which is what is promised of any body. Half of it is room for a
+    CPU where the standard library is slower, and some of CI's x86 runners are that CPU: there this body, the costliest
+    of its kind, costs 0.88 to 0.96 (0.71 to 0.82 on others, about 0.64 on an arm64 host), so half the ceiling failed
+    on its true cost, by the runner CI was given (17tnw2bwh40). Work for each value is caught by the test below,
+    whatever the CPU. What neither catches: more work in C that keeps the body under its bound here, such
+    as decoding it twice."""
     body, nested = _body(MiB, unit, b"1.5"), _body(MiB, CHUNK, b"1")
     _json.loads(body, exact_fractions=True)
-    _assert_at_most(CEILING / 2, lambda: _json.loads(body, exact_fractions=True), lambda: _json.loads(nested))
+    bound = CEILING if unit == AT_THE_CAP else CEILING / 2
+    _assert_at_most(bound, lambda: _json.loads(body, exact_fractions=True), lambda: _json.loads(nested))
+
+
+MOST_STEPS: Final = 1000
+"""The most Python steps a 1 MiB body may take: 99 to 132 measured, and more than 100,000 for one step a value."""
+
+
+def _steps(run: Callable[[], object]) -> int:
+    """How many steps `run` takes in Python: each function started (one that C calls back is seen only there), line,
+    call and jump (a comprehension's loop is a jump for each item, with no call). Counted, not timed: the same on any
+    CPU, however loaded. Only this thread's, and with the garbage collector off, so that no other thread and no
+    finalizer of what other tests left is counted."""
+    monitoring = sys.monitoring
+    events = monitoring.events
+    counted = (events.PY_START, events.LINE, events.CALL, events.JUMP)
+    tool, steps = 4, 0  # an id no debugger, coverage or profiler takes by convention
+    ours, collecting = threading.get_ident(), gc.isenabled()
+
+    def count(*_: object) -> None:
+        nonlocal steps
+        steps += threading.get_ident() == ours
+
+    monitoring.use_tool_id(tool, "bast-json-cost")
+    gc.disable()
+    try:
+        for event in counted:
+            monitoring.register_callback(tool, event, count)
+        monitoring.set_events(tool, sum(counted))
+        run()
+    finally:
+        monitoring.set_events(tool, 0)
+        for event in counted:
+            monitoring.register_callback(tool, event, None)
+        monitoring.free_tool_id(tool)
+        if collecting:
+            gc.enable()
+    return steps
+
+
+@pytest.mark.parametrize("unit", STRINGS)
+def test_a_body_of_strings_past_the_raw_count_takes_no_python_step_for_each_value(unit: bytes) -> None:
+    """Every string and value of the body is handled in C: Python takes the same few steps however many there are. It
+    does not see how long the work in C takes: that is the test above."""
+    body = _body(MiB, unit, b"1.5")
+    _json.loads(body, exact_fractions=True)  # what is imported or cached on a first read is not counted
+    assert 0 < _steps(lambda: _json.loads(body, exact_fractions=True)) < MOST_STEPS
+
+
+def _strings_cut_one_by_one(text: bytes) -> bytes:
+    return b" ".join([part for at, part in enumerate(text.split(b'"')) if at % 2 == 0])
+
+
+def _object_by_object(text: str, **_: object) -> object:
+    def same(made: dict[str, object]) -> dict[str, object]:
+        return made
+
+    return json.loads(text, object_hook=same)
+
+
+def _number_by_number(text: str, **_: object) -> object:
+    def kept(number: str) -> _json.NumberText:
+        return _json.NumberText(number)
+
+    return json.loads(text, parse_float=kept)
+
+
+@pytest.mark.parametrize(
+    ("unit", "place", "slow"),
+    [
+        (AT_THE_CAP, "_outside_strings", _strings_cut_one_by_one),
+        (b'{"a": "0.5"},', "json", SimpleNamespace(loads=_object_by_object)),
+        (b'"a",0.5,', "json", SimpleNamespace(loads=_number_by_number)),
+    ],
+    ids=["strings", "objects", "numbers"],
+)
+def test_the_step_count_sees_work_for_each_value(
+    unit: bytes, place: str, slow: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The count above would fail for a step in Python for each string, object or number: each is put back here."""
+    body = _body(MiB, unit, b"1.5")
+    monkeypatch.setattr(_json, place, slow)
+    assert _steps(lambda: _json.loads(body, exact_fractions=True)) > 100 * MOST_STEPS
 
 
 WORST: Final = [
@@ -292,7 +397,6 @@ def test_the_worst_body_the_cap_admits_costs_no_more_than_the_costliest_ordinary
     leaves room for that CPU and a loaded host. Against the costliest request of only the same size (half a MiB) it
     is about 1, reported here and not bounded."""
     from decimal import Decimal
-    from typing import Any
 
     from pydantic import create_model
 
@@ -327,7 +431,6 @@ def test_numbers_read_exactly_for_a_float_cost_well_within_the_bound(first: byte
     the ceiling, as every body read exactly is (`test_the_costliest_body_read_exactly_is_well_within_the_bound`),
     so that a CPU where the standard library is twice as slow stays under it."""
     from decimal import Decimal
-    from typing import Any
 
     from pydantic import create_model
 
@@ -367,7 +470,7 @@ def test_the_worst_body_for_a_union_or_a_validator_costs_no_more_than_the_costli
     the worst body holds that many, and one more is refused (tests/test_exact_input.py). Measured about 0.1 to 0.2 on an
     arm64 host, against CEILING."""
     from decimal import Decimal
-    from typing import Annotated, Any
+    from typing import Annotated
 
     from pydantic import BeforeValidator, create_model
 
@@ -401,7 +504,6 @@ def test_the_worst_mixed_body_costs_no_more_than_the_costliest_ordinary_request(
     Vera M1: 1.43 to 1.57 with a budget of 32,768; 1.21 to 1.31 here). Measured about 0.7 with `2e-308`, 0.9 with
     `9e307` (each a candidate for the float-range check), on an arm64 host, against CEILING."""
     from decimal import Decimal
-    from typing import Any
 
     from pydantic import create_model
 

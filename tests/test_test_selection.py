@@ -25,6 +25,7 @@ SPLIT_JOBS = ("test-sqlite-312", "test-sqlite-313", "test-postgres-312", "test-p
 """The first of two shards, one job per Python, each under its required name; `<job>-2` is the second. Not a matrix: a
 job skipped by its `if` keeps its name (tests/test_ci_workflow.py)."""
 JSON_COST = "tests/test_json_cost.py"
+PROOFS_ELSEWHERE = '"${proofs[@]/#/--deselect=}"'  # SQL Server's live proofs have a step of their own
 """Times the JSON codec and touches no database, so it runs once per Python, in the `json-cost` job, not in every
 database job."""
 
@@ -153,6 +154,8 @@ def test_each_matrix_job_runs_its_shard_in_parallel_then_its_serial_tests(name: 
     assert len(parallel) == 1 and '-m "not serial"' in parallel[0] and shard in parallel[0], runs
     assert len(serial) == 1 and "-n " not in serial[0] and shard in serial[0], runs
     assert all(shard in run for run in runs), "every pytest step of a shard runs only its shard"
+    left_out = [re.findall(r"--(?:ignore|deselect)\S*|-k\b.*", run.replace(PROOFS_ELSEWHERE, "")) for run in (*parallel, *serial)]
+    assert left_out == [[], [f"--ignore={JSON_COST}"]], "nothing else is left out"
     _assert_serial_step_runs_after_a_failure(job)
 
 

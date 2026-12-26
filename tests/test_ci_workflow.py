@@ -4,8 +4,8 @@ The repository is public on the free plan, so at most 20 jobs run at once. A ``p
 request's changed files (scripts/ci_plan.py) and the other jobs read its outputs:
 
 - A pull request runs each database on one Python (``PR_PYTHON``); push to main, the weekly schedule and a manual
-  run take the whole ``PYTHONS`` matrix. A pull request that only touches docs runs typecheck, ``checks`` and the
-  SQLite leg alone; one that also changes the benchmark's code adds the Postgres leg, where its parity tests run.
+  run take the whole ``PYTHONS`` matrix. A pull request that only touches docs runs typecheck, ``checks``,
+  ``json-cost`` and the SQLite leg alone; one that also changes the benchmark's code adds the Postgres leg, where its parity tests run.
 - Branch protection requires five checks by name. The SQLite and Postgres legs are explicit jobs, not a matrix,
   because GitHub reports a job skipped by a job-level ``if`` as passing under its ``name:``, while a skipped
   matrix leg loses its expanded name. Workflow-level ``paths`` would leave required checks "Expected" forever.
@@ -253,14 +253,14 @@ def test_the_data_is_on_a_memory_disk_and_a_full_one_fails_the_job(database: str
 
 
 def _room_step(tmp_path: Path, docker: str) -> subprocess.CompletedProcess[str]:
-    """The memory disk step's script, run as GitHub runs it, with `docker` standing in for the real one."""
+    """The memory disk step's script, run as GitHub runs a step with no `shell`, with `docker` standing in for the real one."""
     fake = tmp_path / "docker"
     fake.write_text(f"#!/bin/sh\n{docker}\n")
     fake.chmod(0o755)
     env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}", "SERVER": "abc"}
     script = _jobs()["test-mysql"]["steps"][-1]["run"]
     assert script == _jobs()["test-mariadb"]["steps"][-1]["run"]
-    return subprocess.run(["bash", "-eo", "pipefail", "-c", script], env=env, capture_output=True, text=True, check=False)
+    return subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True, check=False)
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
@@ -275,6 +275,22 @@ def test_the_memory_disk_step_fails_on_a_full_disk_or_a_dead_server(tmp_path: Pa
     result = _room_step(tmp_path, docker)
     assert (result.returncode == 0) is passes, result.stdout + result.stderr
     assert ("::error" in result.stdout) is not passes
+
+
+MAY_FAIL = {
+    ("checks", "Remind about feature pages a PR's code changes did not touch (warns, never fails)"),
+    ("test-mssql", "Load the cached SQL Server image"),
+    ("test-mssql", "Export the built SQL Server image for the cache"),
+    ("test-mssql", "Save the SQL Server image to the cache"),
+}
+
+
+def test_only_the_reminder_and_the_image_cache_may_fail_quietly() -> None:
+    """`continue-on-error` on a job, a test step or the memory disk step would turn a failure green."""
+    jobs = _jobs()
+    assert [key for key, job in jobs.items() if "continue-on-error" in job] == []
+    quiet = {(key, step.get("name")) for key, job in jobs.items() for step in job["steps"] if "continue-on-error" in step}
+    assert quiet == MAY_FAIL
 
 
 @pytest.mark.parametrize("database", sorted(MATRIX_JOBS))

@@ -11,7 +11,9 @@ PROBE = """
 import gc
 
 def pytest_runtestloop(session):
-    print(f"FROZEN {gc.get_freeze_count()} ENABLED {gc.isenabled()}")
+    test = session.items[0].function
+    late = not any(thing is test for thing in gc.get_objects())  # which leaves out what is frozen
+    print(f"FROZEN {gc.get_freeze_count()} LATE {late} ENABLED {gc.isenabled()}")
 """
 
 
@@ -28,6 +30,7 @@ def test_what_collection_loaded_is_frozen_and_the_collector_stays_on(tmp_path: P
     )
     assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
     (line,) = [line for line in result.stdout.splitlines() if line.startswith("FROZEN ")]
-    _, frozen, _, enabled = line.split()
+    _, frozen, _, late, _, enabled = line.split()
     assert int(frozen) > 100_000, line  # Bast, SQLAlchemy and the rest: several hundred thousand objects
+    assert late == "True", "frozen after the test modules load, not before"
     assert enabled == "True", "tests still collect what they make"

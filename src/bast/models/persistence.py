@@ -42,7 +42,7 @@ from sqlalchemy.orm.exc import StaleDataError
 from sqlalchemy.sql import visitors
 from sqlalchemy.sql.elements import BindParameter, ColumnClause
 
-from bast._context import Context, current_context
+from bast._context import Context, current_context, current_context_or_none
 from bast._missing_organization import refuse
 from bast.database.dialect import dialect_name
 from bast.database.engine import BastSession
@@ -409,6 +409,13 @@ async def set_deleted(obj: Model, deleted: bool) -> None:
     await save(obj)  # a refused save puts the flag back (`_undo_save`)
 
 
+def _refuse_unlinked(target: type[Model]) -> None:
+    """A door's call that names no organization is refused a relation to `target`'s records even where the row points
+    at none: whether it does is not told."""
+    if target.__bast__.tenant and (ctx := current_context_or_none()) is not None:
+        refuse(ctx)
+
+
 async def related(obj: Model, name: str) -> Any:
     """Load a relation through the scoped query API.
 
@@ -425,11 +432,13 @@ async def related(obj: Model, name: str) -> Any:
         assert relation.column is not None
         target_id = getattr(obj, relation.column)
         if target_id is None:
+            _refuse_unlinked(target)
             return None
         return await target.find(target_id)
     assert relation.remote_column is not None
     own_id = getattr(obj, "id", None)
     if own_id is None:
+        _refuse_unlinked(target)
         return []
     cap = get_settings().max_page_size
     return await target.query().where(**{relation.remote_column: own_id}).order_by("id").limit(cap).get()

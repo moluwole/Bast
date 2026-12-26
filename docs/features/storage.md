@@ -801,8 +801,9 @@ raises `PolicyDenied` (a `403` in an action) instead of handing out the whole di
 - with no context at all: an event handler (handlers run after the commit, with no context) or a
   bare script;
 - in a context that came through a door (REST, GraphQL, WebSocket) without an organization, such as a
-  public action or a request with no organization header (a request is then answered
-  [`organization_required`](organizations.md#a-call-that-names-no-organization));
+  public action or a request with no organization header. Such a request is answered
+  [`organization_required`](organizations.md#a-call-that-names-no-organization), or `401` when signed out; a public
+  action, or one with `needs_organization = False`, keeps the `PolicyDenied`;
 - in any context acting as the anonymous actor without an organization: `bast.context(actor=ANONYMOUS)`,
   or a job queued anonymously (from a public action, say) with no organization.
 

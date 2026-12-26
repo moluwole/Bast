@@ -213,6 +213,12 @@ disk, and the action fails with a 403 (`organization_required`):
 This action needs an organization: send the X-Organization header
 ```
 
+A public action, or one with `needs_organization = False`, is not told to send one. It fails with a 403 (`forbidden`):
+
+```text
+This needs an organization: files belong to one, and this request names none
+```
+
 Send the organization header (`X-Organization` by default) with a member's token. In a script or an
 event handler, outside a request:
 

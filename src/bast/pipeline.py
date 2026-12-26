@@ -315,9 +315,9 @@ async def run_action(
         raise
     except BaseException as exc:  # CancelledError too: a mutating action never goes unaudited
         asked_to_sign_in = missing is not None and missing.asked_to_sign_in(exc, actor)
-        if kept_refusal or (asked_to_sign_in and actor.credential_refusal is not None):
-            # A credential a step kept as refused (`refusal_is_anonymous`), answered by the policy or because the call
-            # reached an organization's records: audited as the doors audit a refused credential
+        if kept_refusal or (phase == "load" and asked_to_sign_in and actor.credential_refusal is not None):
+            # A credential a step kept as refused (`refusal_is_anonymous`), answered by the policy or because a
+            # record the action takes is an organization's: audited as the doors audit a refused credential
             # (`bast.doors.audit_refused_caller`), none of the inputs recorded.
             async def audit_refused() -> None:
                 if headers is not None and "authorization" not in headers and "x-api-key" not in headers:

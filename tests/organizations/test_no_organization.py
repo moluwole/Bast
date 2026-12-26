@@ -155,6 +155,7 @@ NEEDING: Final[dict[str, tuple[str, dict[str, Any], Any]]] = {
     "change log": ("note_event", {}, ("forbidden", NO_SWATCH)),
     "audit log": ("count_audit", {}, 0),
     "change log entries": ("count_changes", {}, 0),
+    "relation, no row linked": ("read_unlinked_badge", {}, True),
     "owned record": ("open_locker", {"locker_id": 1}, ("not_found", "Locker not found")),
     "owned record, unknown": ("open_locker", {"locker_id": UNKNOWN}, ("not_found", "Locker not found")),
     "optional record": ("peek_swatch", {"swatch_id": 1}, ("not_found", "Swatch not found")),
@@ -325,17 +326,22 @@ async def test_the_apps_own_request_to_sign_in_is_audited(shop: Shop) -> None:
     ]  # fmt: skip
 
 
-async def test_a_refused_credential_is_the_answer_and_is_audited_as_one(shop: Shop) -> None:
-    """As a policy that refuses the caller answers it (`refusal_is_anonymous`)."""
+async def test_a_refused_credential_is_the_answer_and_a_run_action_is_still_audited(shop: Shop) -> None:
+    """Before the action runs it is audited as a refused credential, as a policy's refusal is (`refusal_is_anonymous`):
+    one from a header of the app's own is not. Once the action has run, it always leaves its entry."""
     expired = CredentialExpired("The session has run out", credential="ann's session")
     caller = Actor(type="anonymous", id=None, credential_refusal=expired)
     for action, inputs in {"delete_palette": {"palette_id": shop.palette}, "store_file": {}}.items():
         with pytest.raises(CredentialExpired, match="The session has run out"):
             await run_action(registry[action], inputs, actor=caller, organization_id=None, via="rest")
+        with pytest.raises(CredentialExpired, match="The session has run out"):
+            await run_action(registry[action], inputs, actor=caller, organization_id=None, via="rest", headers={})
     async with context(actor=SYSTEM, org=None):
         entries = await AuditEntry.where(via="rest").order_by("id").get()
     assert [(e.action, e.outcome, e.record_id, e.inputs) for e in entries] == [
-        (action, "denied", None, {"claimed_organization": None}) for action in ("delete_palette", "store_file")
+        ("delete_palette", "denied", None, {"claimed_organization": None}),
+        ("store_file", "failed", None, {}),
+        ("store_file", "failed", None, {}),
     ]
 
 

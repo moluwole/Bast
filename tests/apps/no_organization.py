@@ -361,6 +361,15 @@ class EitherWayHues(_Read):
         return await Hue.query().get()
 
 
+class ReadUnlinkedBadge(_Read):
+    """The relation of a global row that points at nothing."""
+
+    tool = True
+
+    async def handle(self, ctx: Context) -> bool:
+        return await Badge(label="free").related("swatch") is None
+
+
 class CountAsSystem(_Read):
     """Through an action run as the system."""
 

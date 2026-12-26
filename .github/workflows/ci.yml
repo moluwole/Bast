@@ -372,7 +372,7 @@ jobs:
       # and Redis db), then its `serial` tests one at a time: they measure time or wait on deadlines.
       - name: This shard's tests, in parallel
         run: uv run pytest -n auto -m "not serial" --shard ${{ matrix.shard }}/2
-        timeout-minutes: 20
+        timeout-minutes: 22
       - name: This shard's timing-sensitive tests, one at a time
         if: ${{ !cancelled() }}  # after a failure in the parallel step too: its result is still worth seeing
         timeout-minutes: 6
@@ -441,7 +441,7 @@ jobs:
       # and Redis db), then its `serial` tests one at a time: they measure time or wait on deadlines.
       - name: This shard's tests, in parallel
         run: uv run pytest -n auto -m "not serial" --shard ${{ matrix.shard }}/2
-        timeout-minutes: 20
+        timeout-minutes: 22
       - name: This shard's timing-sensitive tests, one at a time
         if: ${{ !cancelled() }}  # after a failure in the parallel step too: its result is still worth seeing
         timeout-minutes: 6

@@ -40,7 +40,7 @@ pip install -e ".[dev,postgres]"
 
 ## Running the checks
 
-CI runs these on a pull request: the tests on SQLite, Postgres, MySQL, MariaDB and SQL Server, pyright on 3.12 (its configured `pythonVersion`), and the repository checks (the lockfile, the architecture rules, the docs build and its examples, known advisories). Each test job runs the suite with `-n auto`, then its `serial` tests one at a time; MySQL and SQL Server, the slowest, are split into two shards on two runners (see [Running the suite the way CI does](#running-the-suite-the-way-ci-does)).
+CI runs these on a pull request: the tests on SQLite, Postgres, MySQL, MariaDB and SQL Server, pyright on 3.12 (its configured `pythonVersion`), and the repository checks (the lockfile, the architecture rules, the docs build and its examples, known advisories). Each test job runs the suite with `-n auto`, then its `serial` tests one at a time; MySQL, MariaDB and SQL Server, the slowest, are each split into two shards on two runners (see [Running the suite the way CI does](#running-the-suite-the-way-ci-does)).
 
 **What a pull request runs.** Each database runs on one Python, not both: SQLite on 3.13, Postgres on 3.12, MySQL on 3.12, MariaDB on 3.13 and SQL Server on 3.12, so both versions are covered. A push to `main`, the Sunday schedule and a manual run (Actions > CI > Run workflow, on any branch) run both Pythons on every database. Run it by hand on your branch when you want the full matrix before merging.
 
@@ -109,7 +109,7 @@ uv run pytest -n auto -m "not serial"   # the tests across every CPU
 uv run pytest -m serial                 # then the timing-sensitive tests, one at a time
 ```
 
-MySQL and SQL Server split that into two shards, each on its own runner, with `--shard 1/2` and `--shard 2/2` (an option of `tests/conftest.py`) on both steps. A test's shard is a hash of its id, so the shards never overlap and together hold every test. Leave `--shard` out to run the whole suite. A `serial` test measures time or waits on a deadline, so beside other workers it can fail without a bug. The files listed in `tests/support/selection.py` are `serial`, each with its reason, and so is any test marked `@pytest.mark.serial`. Mark a test `serial` only for that reason: anything else belongs in the parallel run. Plain `uv run pytest -n auto` still runs every test, the serial ones among the rest, which is fine on a quiet machine.
+MySQL, MariaDB and SQL Server split that into two shards, each on its own runner, with `--shard 1/2` and `--shard 2/2` (an option of `tests/conftest.py`) on both steps. A test's shard is a hash of its id, so the shards never overlap and together hold every test. Leave `--shard` out to run the whole suite. A `serial` test measures time or waits on a deadline, so beside other workers it can fail without a bug. The files listed in `tests/support/selection.py` are `serial`, each with its reason, and so is any test marked `@pytest.mark.serial`. Mark a test `serial` only for that reason: anything else belongs in the parallel run. Plain `uv run pytest -n auto` still runs every test, the serial ones among the rest, which is fine on a quiet machine.
 
 The S3 storage tests (`tests/storage/test_s3_server.py`, marked `s3`) are skipped unless `TEST_S3_URL` is set. `scripts/test-s3` starts a throwaway SeaweedFS server in Docker and prints the line that sets it:
 

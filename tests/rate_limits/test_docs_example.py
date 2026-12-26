@@ -11,6 +11,8 @@ from pathlib import Path
 import pytest
 
 from bast import Bast, Settings
+from bast.rate_limits import store
+from bast.rate_limits.store import MemoryStore
 from bast.testing import TestClient
 
 PAGE = Path(__file__).resolve().parents[2] / "docs" / "features" / "rate-limiting.md"
@@ -52,7 +54,16 @@ def example(fresh_process: None) -> Iterator[None]:
 
 
 @pytest.fixture
-async def client(example: None, settings: Settings, tmp_path: Path) -> AsyncIterator[TestClient]:
+def clock_stands_still(fresh_process: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The app's limits read a time that never moves: the page shows the wait when the limit is reached at once, and a
+    second passing between two calls on a busy host would make it 1199."""
+    monkeypatch.setattr(store, "MemoryStore", lambda: MemoryStore(clock=lambda: 1000.0))
+
+
+@pytest.fixture
+async def client(
+    example: None, clock_stands_still: None, settings: Settings, tmp_path: Path
+) -> AsyncIterator[TestClient]:
     app = Bast(
         features=("database", "rate_limits"),
         settings=settings.model_copy(

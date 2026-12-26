@@ -823,14 +823,16 @@ Testing helpers follow: `client.call(..., via="graphql")` selects a typed result
 | A field of a `NamedTuple` | `class Pair(NamedTuple): row: Row` |
 | A page of a generic one, of `Row \| None` or of lists, and a page inside another type | `Page[Row[int]]`, `Page[Row \| None]`, `list[Page[Row]]` |
 
-- **This holds only when everything else in the result is a plain value** (text, a number, a date, a UUID) or one of these forms. With an `Any`, a `Literal`, an enum, a dataclass, a model or a record in it, the key is still sent. Check your result classes against [the list](docs/limitations.md#hidden-fields).
+- **This holds only when everything else in the result is a plain value** (text, a number, a date, a UUID) or one of these forms. With an `Any`, a `Literal`, an enum, a dataclass, a model or a record in it, the key may still be sent. Check your result classes against [the list](docs/limitations.md#hidden-fields).
 - **If a hidden key was sent, treat its value as seen.** Rotate a token or a password that such a result held.
 
 In the results that change, and only there:
 
 - **Keys the class does not declare are no longer sent.** Declare every key a client reads.
 - **A value that does not match its declared type is `internal_error`, and a mutation saves nothing.** Before, a `str` in `Row[int]` was sent and the write was kept. A missing key and a `None` the type does not allow are still sent as they are.
+- **A union is stricter,** except one with only `None`. In `Row[int] | Other[str]`, a missing key is `internal_error`. An `int` is not a `float` there either: the value `3` in `Row[float | str]` or `Row[float] | Other[str]` is refused. Return `3.0`.
 - **The container must match too.** A tuple returned as `list[Row[int]]` and a list returned as `tuple[Row[int], ...]` are `internal_error`. Declare the type you return.
+- **The app does not start if Pydantic cannot build the type.** The error names the action and says "cannot be rendered as JSON". One cause is a generic `TypedDict` with a look-ahead in `Field(pattern=r"^(?=.*\d).+$")`, which Pydantic's default pattern engine does not support.
 
 The GraphQL schema and the MCP tools do not change.
 

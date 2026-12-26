@@ -366,6 +366,19 @@ class QualifiedRow(typing_extensions.TypedDict, Generic[T], total=False):
     code: Annotated[typing_extensions.NotRequired[str], Field(exclude=True)]
 
 
+class RefilledRow(Row[int], Generic[T]):
+    # `T` is two variables here: `Row`'s own, already filled, and this class's
+    extra: T
+
+
+class PassedOnRow(Row[T], Generic[T]):
+    extra: T
+
+
+class RefilledChild(RefilledRow[T], Generic[T]):
+    more: T
+
+
 class TaggedRow(TypedDict, Generic[T]):
     value: T
     tagged: Annotated[TaggedA | TaggedB, Field(discriminator="kind")]
@@ -398,7 +411,7 @@ TYPED: list[Any] = [
     Page[Plain], Page[Row[int]], Page[Plain | None], Page[list[Plain]], Page[Pair], OffsetPage[Row[int]],
     OffsetPage[Plain | None], list[Page[Plain]], dict[str, Page[Row[int]]], Page[Plain] | OffsetPage[Plain],
     list[dict[str, tuple[AliasOf[int], ...]]], LaterRow[int], BareRow[LaterRow[int]], NewType("Extends", ExtendsPlain),
-    QualifiedRow[int], list[QualifiedRow[Row[int]]],
+    QualifiedRow[int], list[QualifiedRow[Row[int]]], PassedOnRow[int],
 ]  # fmt: skip
 UNTYPED: list[Any] = [
     # nothing in it is hidden by its declared type alone
@@ -422,7 +435,7 @@ UNTYPED: list[Any] = [
     ConfiguredRow[int], ExtraRow[int], ClosedRow[int], tuple[OpenPair, Row[int]], OwnSchemaPair, UnreadableRow[int], Unknowable,
     CloakedHeldChild, NewType("Extended", ExtendsRow),
     tuple[NewType("LostOne", Lost), Row[int]], tuple[ListOf, Row[int]], VariadicRow[int, str], Row[Annotated[int, 5]],
-    TaggedRow[int],
+    TaggedRow[int], RefilledRow[str], RefilledChild[str],
 ]  # fmt: skip
 """What is written as it always was."""
 

@@ -106,8 +106,8 @@ a generic dataclass.
 | A generic class or alias used bare, as a return type or a field: `-> Box`, `box: Box`, `-> Page` | `Box[CardRow]`, `Page[CardRow]` |
 | A generic base action whose `handle` returns its own type variable (`-> T`) | `handle` again in the concrete action: `-> CardRow` |
 | A generic `TypedDict` with anything but [plain types](#what-hides-the-key-of-a-generic-typeddict) in it or beside it: `Row[Any]`, `Row[Color]`, `Box[Row[int]]`, `Sequence[Row[int]]` | A Pydantic model in place of the `TypedDict`; or a `TypedDict` that is not generic |
-| A `TypedDict` in a `NamedTuple`, behind a `NewType`, or in a page of `CardRow \| None` or of lists, with anything but plain types in it or beside it | A Pydantic model in place of the `TypedDict` |
-| A generic `TypedDict`, or one in a `NamedTuple`, with a key that a serializer masks | A Pydantic model |
+| A `TypedDict` in a `NamedTuple`, behind a `NewType` or an alias made by `typing_extensions`, or in a page of `CardRow \| None` or of lists, with anything but plain types in it or beside it | A Pydantic model in place of the `TypedDict` |
+| A `TypedDict` in any form of the two rows above, with a key that a serializer masks | A Pydantic model |
 | A generic dataclass with a hidden field, inside another generic dataclass: `Box[Data[int]]` | A Pydantic model for the inner class |
 | A record or a `BigInt` in a union with a `TypedDict` or a standard dataclass: `Note \| CardRow`, `BigInt \| Card` | A Pydantic model for the class |
 | A child class that hides a field, returned where its parent is declared: `-> Card`, returning `HiddenCard` | The child as the return type |
@@ -127,14 +127,14 @@ a generic dataclass.
 ### What hides the key of a generic `TypedDict`
 
 The value of a `TypedDict` is a plain dict, so only the declared type can hide its key. When a hidden key sits in one that is
-generic, or is behind a `NewType`, in a `NamedTuple` or in such a page, Bast writes the result by its type only if every part
-of it is one of these. Otherwise it could show what another class hides:
+generic, or is behind a `NewType` or an alias made by `typing_extensions`, in a `NamedTuple` or in such a page, Bast is sure
+to write the result by its type only if every part of it is one of these. Otherwise it could show what another class hides:
 
 - `str`, `int`, `float`, `bool`, `bytes`, `None`, `date`, `datetime`, `time`, `timedelta`, `Decimal` and `UUID`, but not a
   subclass of one;
 - `list`, `tuple`, `dict`, `Mapping`, a union, a `Page` or an `OffsetPage`, each with its types given;
 - a `type` alias, a `NewType`, a `NamedTuple` or another `TypedDict` made of these, with no settings or methods for
-  Pydantic. `Annotated` may add a `Field(...)`, a limit from `annotated_types` or a text.
+  Pydantic, and not a generic child of a filled one (`class Wide(Row[int], Generic[T])`). `Annotated` may add a `Field(...)`, a limit from `annotated_types` or a text.
 
 ## Realtime
 

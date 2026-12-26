@@ -208,15 +208,19 @@ def _is_named_tuple(tp: Any) -> bool:
 
 def _is_customized(cls: Any) -> bool:
     """Whether the `TypedDict` `cls`, or one it extends, holds anything but its keys (a setting or a serializer for
-    Pydantic, a method), or takes keys that it does not declare."""
+    Pydantic, a method), takes keys that it does not declare, or extends a generic one by another type than its own
+    variables (`Row[int]`): the keys it inherits then name a variable that is filled already."""
     from typing_extensions import NoExtraItems  # lazy: comes with Pydantic, which the kernel imports on use
 
     if getattr(cls, "__closed__", None) or getattr(cls, "__extra_items__", NoExtraItems) is not NoExtraItems:
         return True
     if any(name.startswith("__pydantic") or not name.startswith("__") for name in cast(dict[str, Any], vars(cls))):
         return True
-    parents = [typing.get_origin(base) or base for base in types.get_original_bases(cls)]
-    return any(_is_customized(parent) for parent in parents if is_typeddict(parent))
+    for base in types.get_original_bases(cls):
+        parent, args = typing.get_origin(base) or base, typing.get_args(base)
+        if is_typeddict(parent) and (args and args != parent.__parameters__ or _is_customized(parent)):
+            return True
+    return False
 
 
 def _hides_a_key(cls: Any) -> bool:

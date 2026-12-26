@@ -386,7 +386,8 @@ class CardRow(TypedDict):
 
 REST, GraphQL, MCP, the WebSocket and page templates then leave `token` out. The class can be a Pydantic model, a
 dataclass or a `TypedDict`, in a list, in a page or behind a type alias. If it is generic, make it a Pydantic model: a
-generic `TypedDict` hides the field [only beside plain types](../limitations.md#what-hides-the-key-of-a-generic-typeddict).
+generic `TypedDict` is sure to hide the field
+[only beside plain types](../limitations.md#what-hides-the-key-of-a-generic-typeddict).
 
 `Field(exclude_if=...)` hides the field only when the function you give says so of its value.
 

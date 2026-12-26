@@ -10,7 +10,7 @@ import re
 from collections.abc import Callable, Iterable
 from typing import Final, TypeGuard
 
-from sqlalchemy.exc import DataError, DBAPIError, IntegrityError, OperationalError, StatementError
+from sqlalchemy.exc import DataError, DBAPIError, IntegrityError, OperationalError, ProgrammingError, StatementError
 
 from bast.errors import DatabaseRefusal, InvalidInput
 
@@ -56,10 +56,54 @@ def is_constraint_refusal(exc: BaseException) -> TypeGuard[DBAPIError]:
     return bool(args) and args[0] in (MYSQL_CHECK_VIOLATED, MARIADB_CONSTRAINT_FAILED)
 
 
-def is_refused_value(exc: BaseException) -> TypeGuard[DBAPIError]:
-    """Whether `exc` is the database refusing a row or a value: `is_constraint_refusal`, or a `DataError` (a value
-    the column cannot hold)."""
-    return isinstance(exc, DataError) or is_constraint_refusal(exc)
+MYSQL_WRONG_VALUES: Final = frozenset({1292, 3140})
+"""A wrong value MySQL's and MariaDB's driver raises as an `OperationalError`: a text that is not the date or number it
+is converted to (1292), and JSON the server cannot parse (3140, a NaN in it)."""
+
+_SQLSERVER_WRONG_VALUE: Final = re.compile(r"\((?:2628|8152|8114|8023)\) \(SQL[A-Za-z]{1,40}\)\Z")
+"""The end of SQL Server's message for a wrong value it gives the SQLSTATE of a syntax error (42000): a text too long
+(2628, 8152 on older servers), one that is not a number (8114), a float that is not finite (8023). The driver writes the
+number and its own function's name last, after any value the message quotes, so only that end is read."""
+
+_SQLITE_UNBOUND: Final = "Error binding parameter "
+"""The start of SQLite's driver's message for a Python value of a type it cannot store."""
+
+
+def is_refused_value(exc: BaseException) -> TypeGuard[StatementError]:
+    """Whether `exc` is the database refusing a row or a value: `is_constraint_refusal`, a value the column cannot
+    hold, or one that cannot be sent to it at all.
+
+    The drivers share no class for a wrong value: SQLAlchemy's `DataError` is one of them, asyncpg's is a bare
+    `DBAPIError`, pyodbc's can be a `ProgrammingError`. So the SQLSTATE's class (22, "data exception") decides, or the
+    server's own number. A lost connection never is one, whatever it says."""
+    if not isinstance(exc, StatementError):
+        return False
+    if not isinstance(exc, DBAPIError):  # refused before it was sent: a column type could not write the value
+        return isinstance(exc.orig, (TypeError, ValueError, AttributeError, ArithmeticError))
+    if exc.connection_invalidated:
+        return False
+    if isinstance(exc, DataError) or is_constraint_refusal(exc):
+        return True
+    sqlstate = getattr(exc.orig, "sqlstate", None)  # PostgreSQL
+    if isinstance(sqlstate, str):
+        return sqlstate.startswith("22")
+    args = getattr(exc.orig, "args", ())
+    if not args:
+        return False
+    if isinstance(exc, OperationalError):
+        return args[0] in MYSQL_WRONG_VALUES
+    if not isinstance(exc, ProgrammingError):
+        return False
+    if len(args) > 1 and isinstance(args[1], str):  # SQL Server (pyodbc): (sqlstate, message)
+        return _SQLSERVER_WRONG_VALUE.search(args[1]) is not None
+    return isinstance(args[0], str) and args[0].startswith(_SQLITE_UNBOUND)
+
+
+def refused_write(subject: str, exc: StatementError) -> InvalidInput:
+    """The InvalidInput for `exc` (`is_refused_value`), refusing the write `subject` names ("This Order"). Raise it
+    outside the `except` block that caught `exc` (`refused_input`)."""
+    said = "conflicts with existing data or is missing a required value" if is_constraint_refusal(exc) else "holds a value the database cannot store"
+    return refused_input(f"{subject} {said}", refusal_of(exc))
 
 
 def refusal_of(exc: StatementError) -> DatabaseRefusal:

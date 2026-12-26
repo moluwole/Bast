@@ -41,13 +41,13 @@ from sqlalchemy import (
     select,
     true,
 )
-from sqlalchemy.exc import DataError, DBAPIError, StatementError
+from sqlalchemy.exc import DBAPIError, StatementError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bast._context import Context, current_context
 from bast.database.dialect import _LIKE_ESCAPE, _ContainsPattern, dialect_name, nulls_last  # pyright: ignore[reportPrivateUsage]
 from bast.database.dialect import _locked, _sqlite_write_lock  # pyright: ignore[reportPrivateUsage]
-from bast.database.refusal import refused_input, refusal_of
+from bast.database.refusal import is_constraint_refusal, is_refused_value, refused_input, refused_write, refusal_of
 from bast.errors import ConfigurationError, FieldError, InvalidInput, NotFound
 from bast.json_depth import too_deep
 from bast.models.fields import as_uuid, is_json_dict, literal_values
@@ -728,14 +728,17 @@ async def _execute(session: AsyncSession, statement: Executable, params: Mapping
     input error, not a crash."""
     try:
         return await session.execute(statement, params)
-    except DataError as exc:
-        refused = refusal_of(exc)
-    except DBAPIError:
-        raise
-    except StatementError as exc:  # a value could not be bound
-        refused = refusal_of(exc)
+    except StatementError as exc:
+        if isinstance(exc, DBAPIError) and not is_refused_value(exc):
+            raise
+        if any("autoflush" in detail for detail in exc.detail):  # a pending change, written before the statement
+            refused = refused_write("A change made in this context", exc)
+        elif is_constraint_refusal(exc):  # the statement's own row: `update()` answers it
+            raise
+        else:
+            refused = refused_input("Invalid query value", refusal_of(exc))
     # Raised outside the `except`: no __cause__ or __context__ (the error holds the values the query compared).
-    raise refused_input("Invalid query value", refused)
+    raise refused
 
 
 async def _sqlite_lock(session: AsyncSession, table: Any, *, nowait: bool) -> None:

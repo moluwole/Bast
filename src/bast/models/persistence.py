@@ -32,7 +32,7 @@ from typing import Any, Final, Literal, cast
 
 from sqlalchemy import ColumnElement, column, event, false, select, union_all
 from sqlalchemy import inspect as sa_inspect
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, StatementError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstanceState, Session, UOWTransaction
 from sqlalchemy.orm.attributes import set_committed_value
@@ -43,12 +43,11 @@ from sqlalchemy.sql.elements import BindParameter, ColumnClause
 from bast._context import Context, current_context
 from bast.database.dialect import dialect_name
 from bast.database.engine import BastSession
-from bast.database.refusal import is_constraint_refusal, refused_input, refusal_of
+from bast.database.refusal import is_constraint_refusal, is_refused_value, refused_input, refused_write, refusal_of
 from bast.database.session import SESSION_CONTEXT_KEY
 from bast.errors import (
     BastError,
     ConfigurationError,
-    DatabaseRefusal,
     FieldError,
     InvalidInput,
     MissingContextError,
@@ -125,7 +124,7 @@ async def save(obj: Model) -> None:
     change = _change(obj) if watched else None  # read before the flush, which forgets what changed
     flip = _flip(obj)
     hook = getattr(type(obj), flip, None) if flip is not None else None
-    refused: DatabaseRefusal | None = None
+    refused: InvalidInput | None = None
     gone = False
     try:
         if type(obj).__bast__.tenant:
@@ -141,16 +140,16 @@ async def save(obj: Model) -> None:
     except BastError:
         await _undo_save(session, obj, was_attached)
         raise
-    except DBAPIError as exc:  # a refused row: the transaction is rolled back; the context fails as a whole
-        if not is_constraint_refusal(exc):
+    except StatementError as exc:  # a refused row: the transaction is rolled back; the context fails as a whole
+        if not is_refused_value(exc):
             raise
-        refused = refusal_of(exc)
+        refused = refused_write(f"This {type(obj).__name__}", exc)
     except StaleDataError:  # a row it writes is gone: deleted since it was loaded (an ON DELETE cascade, say)
         gone = True
     if gone:
         raise NotFound("A record this save writes no longer exists")
     if refused is not None:  # raised outside the `except`: no __cause__ or __context__ (the row's values)
-        raise refused_input(f"This {type(obj).__name__} conflicts with existing data or is missing a required value", refused)
+        raise refused
     if change is not None:
         record_change(obj, change)
 
@@ -365,19 +364,23 @@ async def delete(obj: Model) -> None:
     announced = is_soft_delete(type(obj)) and _saved_deleted(state)
     record_id = obj.id if type(obj).__bast__.subscriptions and not announced else None
     await session.delete(obj)
-    refused: DatabaseRefusal | None = None
+    refused: InvalidInput | None = None
+    name = type(obj).__name__
     try:
         await session.flush()
     except BastError:
         if not was_attached and obj in session:
             session.expunge(obj)
         raise
-    except DBAPIError as exc:
-        if not is_constraint_refusal(exc):
+    except StatementError as exc:
+        if is_constraint_refusal(exc):
+            refused = refused_input(f"This {name} is still referenced by other records", refusal_of(exc))
+        elif is_refused_value(exc):  # another record's pending change, which the same flush writes
+            refused = refused_write(f"A change written while deleting this {name}", exc)
+        else:
             raise
-        refused = refusal_of(exc)
     if refused is not None:  # raised outside the `except`: no __cause__ or __context__ (the row's values)
-        raise refused_input(f"This {type(obj).__name__} is still referenced by other records", refused)
+        raise refused
     if record_id is not None:
         record_change(obj, "deleted", record_id=record_id)
 

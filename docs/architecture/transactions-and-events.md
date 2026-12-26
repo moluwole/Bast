@@ -25,7 +25,8 @@ statement, and a deadlock drops everything on all but PostgreSQL. A listener on 
 transaction, and the session rolls it back before it is used again
 ([`database/rolled_back.py`](https://github.com/moluwole/Bast/blob/main/src/bast/database/rolled_back.py)).
 
-A savepoint, `async with ctx.session.begin_nested():`, takes a refusal for itself: only the block is undone. Open it on
+A savepoint, `async with ctx.session.begin_nested():`, takes a refusal for itself: only the block is undone, and a block that
+caught the refusal itself raises as it ends. Open it on
 the session, as here: one your code writes in SQL (`SAVEPOINT x`) is unknown to the session, and a refusal inside it
 finishes the whole transaction. A value that Bast's own check refuses never reaches the database, and finishes nothing.
 

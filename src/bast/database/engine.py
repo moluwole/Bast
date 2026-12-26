@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 
 from bast._dialects import MYSQL_FAMILY
 from bast.database.dialect import _lock_timeout_statements, _require_server_settings  # pyright: ignore[reportPrivateUsage]
-from bast.database.rolled_back import guarded
+from bast.database.rolled_back import begin, guarded
 from bast.errors import ConfigurationError
 from bast.settings import Settings, get_settings
 
@@ -414,7 +414,7 @@ class BastSession(Session):
     connection = guarded(Session.connection)
     flush = guarded(Session.flush)
     commit = guarded(Session.commit)
-    begin_nested = guarded(Session.begin_nested)
+    begin = guarded(begin)
 
 
 class Database:

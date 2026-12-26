@@ -377,6 +377,39 @@ async def test_a_refused_row_fails_the_context_as_a_whole_with_or_without_a_hook
         assert sorted((r.code, r.is_deleted) for r in await model.with_deleted().get()) == [("a", False), ("taken", False)]
 
 
+async def test_a_hook_that_catches_a_refusal_fails_the_save_and_the_context(database: Database) -> None:
+    """The hook's savepoint was rolled back, the flip with it: the save cannot answer as if it had worked."""
+    with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+
+        class CatchingHook(SoftDelete):
+            code: str = field(unique=True, max_length=20)
+
+            class Meta:
+                global_model = True
+
+            async def _bast_soft_deleted(self, ctx: Context) -> None:
+                with pytest.raises(InvalidInput):
+                    await type(self)(code="taken").save()
+
+        registry.configure(features=frozenset(ALL_FEATURES))
+        async with database.engine.begin() as conn:
+            await conn.run_sync(registry.metadata.create_all)
+        async with context(actor=SYSTEM, org=None):
+            await CatchingHook(code="taken").save()
+            await CatchingHook(code="a").save()
+        with pytest.raises(TransactionRolledBack):
+            async with context(actor=SYSTEM, org=None) as ctx:
+                await CatchingHook(code="before").save()
+                thing = await CatchingHook.where(code="a").first_or_fail()
+                with pytest.raises(TransactionRolledBack):
+                    await thing.soft_delete()
+                assert ctx.session.get_nested_transaction() is None
+        async with context(actor=SYSTEM, org=None):
+            assert {row.code for row in await CatchingHook.query().get()} == {"a", "taken"}
+        async with database.engine.begin() as conn:
+            await conn.run_sync(registry.metadata.drop_all)
+
+
 @pytest.mark.parametrize("expired", [True, False], ids=["flag-on-an-expired-attribute", "loaded-flag"])
 async def test_a_flip_of_a_vanished_row_is_not_found_and_fails_the_context(
     failing: tuple[type[Any], type[Any], type[Any]], database: Database, expired: bool

@@ -170,8 +170,6 @@ async def _flush_with_hook(ctx: Context, obj: Model, hook: Any) -> None:
       and belongs-to assignments are set back to their saved ones for that moment, and put again inside the
       savepoint: they go or stay with the hook. A value set on an expired attribute has no saved value in memory:
       those are read first (one query).
-    - SQLite's driver sends no BEGIN until the first write, and a SAVEPOINT outside a transaction opens one that its
-      RELEASE commits: the transaction is begun explicitly first (`_begin_sqlite`).
     - After a failed hook, every other record written inside the savepoint is expired, not read back: read it
       again (`find`) before using it in the same context. A record the hook added is no longer in the session.
     - The events the hook emitted and the realtime changes recorded inside the savepoint go or stay with it
@@ -207,8 +205,6 @@ async def _flush_with_hook(ctx: Context, obj: Model, hook: Any) -> None:
     if relations:
         session.expire(obj, relations)
     connection = await session.connection()
-    if connection.dialect.name == "sqlite":
-        await connection.run_sync(_begin_sqlite)
     nested = await session.begin_nested()
     undo_buffers = _buffer_marks(ctx)
     try:
@@ -216,6 +212,7 @@ async def _flush_with_hook(ctx: Context, obj: Model, hook: Any) -> None:
             setattr(obj, key, value)
         await session.flush()
         await hook(obj, ctx)
+        await session.flush()  # raises when the hook caught a refusal, which undid the flip too
     except BaseException as exc:
         # A database error, raised as one or turned into a Bast error by a `save()` inside the hook (whose failed
         # flush deactivated the savepoint), fails the context as a whole, as on a save without a hook.
@@ -281,13 +278,6 @@ async def _load_unsaved_originals(
         current = state.dict.get(key)
         set_committed_value(obj, key, value)
         setattr(obj, key, current)
-
-
-def _begin_sqlite(connection: Any) -> None:
-    """Begin the transaction SQLite's driver has not begun yet (it waits for the first write), so a savepoint is
-    inside it. A plain `BEGIN` is not a write (`bast.database._writes`)."""
-    if not connection.connection.driver_connection.in_transaction:
-        connection.exec_driver_sql("BEGIN")
 
 
 def _saved_deleted(state: InstanceState[Any]) -> bool:

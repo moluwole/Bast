@@ -657,6 +657,9 @@ Any statement the database refuses rolls back everything the context did, on eve
 `update()`, a query, a lock that was not free (`for_update(nowait=True)`), or SQL of your own on `ctx.session`. A value
 Bast's own check refuses does not: it never reached the database, and the context stays usable.
 
+What was committed before stays: the [chunks](../features/jobs.md) a job finished, or work before your own
+`ctx.session.commit()`.
+
 Let the error leave the context, or open a new one. If your code catches it and goes on, the next use of the
 context raises `TransactionRolledBack`. So does the end of the context, even if nothing used it in between, so a refusal
 that was caught never looks like a success:
@@ -668,6 +671,9 @@ The error's `database` says what the first refusal was. It is `None` when nothin
 [cancelled](../features/database.md#cancelled-statements), or a record that was gone when it was saved. The error never
 quotes a value, and chains nothing.
 
+Only your own `await ctx.session.rollback()` makes the context usable again. The work before it is gone, but events emitted
+before it are still sent, so prefer a savepoint.
+
 To try something and go on when it is refused, run it in a savepoint. Only what is inside the block is undone:
 
 ```python
@@ -678,7 +684,11 @@ except InvalidInput:
     pass  # the tag exists already, and the context goes on
 ```
 
-Put the `try` around the block, not inside it. A deadlock is the exception: MySQL, MariaDB and SQL Server
+Put the `try` around the block, not inside it. If your code catches the refusal inside, the block raises
+`TransactionRolledBack` as it ends, because its work is gone. Emit events after the block: one emitted inside it is still
+sent when the block is undone.
+
+A deadlock is the exception: MySQL, MariaDB and SQL Server
 undo the whole transaction then, savepoints included, so the context is finished. SQL Server does the same for some
 errors in the SQL itself, such as text it cannot convert to a number.
 

@@ -405,7 +405,8 @@ async def _check_savepoint(ctx: Context) -> AsyncGenerator[None]:
     connection = await session.connection()
     await connection.run_sync(lambda c: c.dialect.do_savepoint(c, CHECK_SAVEPOINT))
     try:
-        session.info[OWN_SAVEPOINT_KEY] = True  # a statement refused here is undone here, not the context's end
+        # A statement this task has refused here is undone here, and does not finish the context.
+        session.info[OWN_SAVEPOINT_KEY] = asyncio.current_task()
         try:
             yield
         finally:

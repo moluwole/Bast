@@ -48,6 +48,7 @@ directly (`bast.context()`) let the original error escape.
 
 import asyncio
 import logging
+import re
 import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -77,7 +78,7 @@ from bast.database.dialect import (
 )
 from bast.database.engine import BastSession, get_database
 from bast.database.refusal import is_refused_value, refused_input, refused_pending_change, refused_write, refusal_of
-from bast.database.rolled_back import forget_ended, note_refusal, refuse_marked
+from bast.database.rolled_back import forget_ended, make_bast_transaction, note_refusal, refuse_failed, root_has_failed
 from bast.errors import BastError, Busy
 from bast.hooks import audit_record, get_hooks
 
@@ -606,6 +607,10 @@ _TRANSACTION_CONTROL: Final = (SavepointClause, RollbackToSavepointClause, Relea
 _DIALECT_CONTROL: Final = frozenset({"IF @@TRANCOUNT = 0 BEGIN TRANSACTION"})
 """Statements a dialect itself sends around a savepoint (SQL Server's, before `SAVE TRANSACTION`)."""
 
+_BUSY_TIMEOUT_SQL: Final = re.compile(r"PRAGMA busy_timeout = \d+")
+"""Puts SQLite's lock wait back after a `nowait` lock (`bast.models.query`). Sent after a refusal too: the setting is
+the pooled connection's, not the transaction's, and would otherwise stay 0 for whoever gets the connection next."""
+
 
 _LONG_STATEMENT: Final = 1024
 """Statements longer than this, compiled by SQLAlchemy, are read in their compiled form. It differs
@@ -613,12 +618,23 @@ from the text sent only by expanded parameters, unless an app's own `before_curs
 listener (`retval=True`) rewrites the text: app code, trusted as the app's own SQL is."""
 
 
-def _controls_a_savepoint(statement: str, context: DefaultExecutionContext | None) -> bool:
-    """Whether SQLAlchemy sent `statement` to set, release or roll back to a savepoint."""
+def _is_control(statement: str, context: DefaultExecutionContext | None) -> bool:
+    """Whether `statement` is SQLAlchemy's to set, release or roll back to a savepoint, or puts a setting back."""
     compiled = None if context is None else context.compiled
-    return statement in _DIALECT_CONTROL or (
-        compiled is not None and isinstance(compiled.statement, _TRANSACTION_CONTROL)
+    return (
+        statement in _DIALECT_CONTROL
+        or (compiled is not None and isinstance(compiled.statement, _TRANSACTION_CONTROL))
+        or _BUSY_TIMEOUT_SQL.fullmatch(statement) is not None
     )
+
+
+def _before_savepoint(conn: Connection, name: str) -> None:
+    """Begin the transaction SQLite's driver has not begun yet (it waits for the first write). A savepoint outside a
+    transaction opens one that the savepoint's end commits, so nothing could undo it with its context."""
+    if conn.dialect.name == "sqlite" and _session_of(conn) is not None:
+        driver: Any = conn.connection.driver_connection
+        if not driver.in_transaction:
+            conn.exec_driver_sql("BEGIN")
 
 
 def _statement_writes(statement: str, context: DefaultExecutionContext | None, dialect: str) -> bool:
@@ -643,15 +659,15 @@ def _before_cursor_execute(
     executemany: bool,
 ) -> tuple[str, Any]:
     """Every statement sent on a context's connection, whatever sent it (the ORM, `session.execute`,
-    the session's connection): refused once the database has refused one (`refuse_marked`); a write is
+    the session's connection): refused once the database has refused one (`refuse_failed`); a write is
     refused in a read-only context, else noted (`ctx.wrote`). On MySQL
     and MariaDB a SELECT of a context that bounds its statements is sent bounded (`_bounded_statement`)."""
     session = _session_of(conn)
     if session is None:
         return statement, parameters
-    control = _controls_a_savepoint(statement, context)
-    if not control:
-        refuse_marked(session)
+    control = _is_control(statement, context)
+    if not control or root_has_failed(session):
+        refuse_failed(session, conn)
     ctx = owning_context(session)
     if ctx is None or statement == _SET_READ_ONLY or (
         conn.info.get(_SENDING_BOUND) and _STATEMENT_TIMEOUT_SQL.fullmatch(statement) is not None
@@ -669,9 +685,11 @@ def _before_cursor_execute(
 
 event.listen(BastSession, "after_flush", _after_flush)
 event.listen(BastSession, "after_begin", _after_begin)
-event.listen(BastSession, "before_commit", refuse_marked)
+event.listen(BastSession, "before_commit", refuse_failed)
+event.listen(BastSession, "after_transaction_create", make_bast_transaction)
 event.listen(BastSession, "after_transaction_end", forget_ended)
 event.listen(Engine, "before_cursor_execute", _before_cursor_execute, retval=True)
 event.listen(Engine, "begin", _on_begin)
+event.listen(Engine, "savepoint", _before_savepoint)
 event.listen(Engine, "handle_error", _handle_error)
 event.listen(Pool, "checkin", _on_checkin)

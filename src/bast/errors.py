@@ -601,9 +601,10 @@ class ConfigurationError(BastError):
 class TransactionRolledBack(BastError):
     """The context was used, or ended normally, after a statement in it had failed (500, `internal_error`).
 
-    When the database refuses a statement, everything the context did is rolled back, and nothing it does afterwards can
-    be stored. Let the first error leave the context, or open a new one. To try something and go on when it is refused,
-    run it in a savepoint: `async with ctx.session.begin_nested():`.
+    When the database refuses a statement, everything the context did is rolled back, and it cannot be used again until
+    `ctx.session.rollback()`. Let the first error leave the context, or open a new one. To try something and go on when
+    it is refused, run it in a savepoint: `async with ctx.session.begin_nested():`. A block that catches the refusal
+    itself raises this as it ends.
 
     `database` says what the first refusal was, with no values; it is None when the failure was not a refusal (a
     statement that was cancelled)."""

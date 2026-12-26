@@ -160,6 +160,7 @@ except InvalidInput:
 ```
 
 - An action that catches a refusal without a savepoint and returns now answers `500` and is audited as `failed`. A job fails and is retried.
+- Put the `try` around the savepoint. A block that catches the refusal inside now raises `TransactionRolledBack` as it ends.
 - `except PendingRollbackError` becomes `except bast.TransactionRolledBack`. A context whose statement was cancelled raises it too.
 - See [After a refusal, the context is finished](../reference/errors.md#after-a-refusal-the-context-is-finished).
 

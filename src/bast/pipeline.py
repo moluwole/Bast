@@ -314,9 +314,11 @@ async def run_action(
         await _finish_failed(exc, spec.name, leaving.follow_ups, via, deadline, audit_denied, client_address, user_agent)
         raise
     except BaseException as exc:  # CancelledError too: a mutating action never goes unaudited
-        if kept_refusal:
-            # A credential a step kept as refused (`refusal_is_anonymous`), answered by the policy: audited as the
-            # doors audit a refused credential (`bast.doors.audit_refused_caller`), none of the inputs recorded.
+        asked_to_sign_in = missing is not None and missing.asked_to_sign_in(exc, actor)
+        if kept_refusal or (asked_to_sign_in and actor.credential_refusal is not None):
+            # A credential a step kept as refused (`refusal_is_anonymous`), answered by the policy or because the call
+            # reached an organization's records: audited as the doors audit a refused credential
+            # (`bast.doors.audit_refused_caller`), none of the inputs recorded.
             async def audit_refused() -> None:
                 if headers is not None and "authorization" not in headers and "x-api-key" not in headers:
                     return  # as `audit_refused_caller`: a credential from another header is not audited
@@ -330,8 +332,8 @@ async def run_action(
         name = type(exc).__name__
         # A job's every attempt is audited, a record gone by the time it runs included.
         audited = phase == "run" or via == "job" or not isinstance(exc, NotFound | InvalidInput)
-        if phase == "load" and missing is not None and isinstance(exc, Unauthenticated):
-            audited = False  # an anonymous caller asked to sign in: as a record not found, or anyone could fill the log
+        if phase == "load" and asked_to_sign_in:
+            audited = False  # as a record not found is not, or anyone could fill the log
         # A read-only action that tried to write is audited too, whatever its audit settings.
         attempted = opened is not None and opened.write_refused
         chunks = None if opened is None else opened.chunks_committed

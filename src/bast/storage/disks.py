@@ -70,6 +70,7 @@ from urllib.parse import urlsplit
 
 from pydantic import SecretStr
 
+from bast._missing_organization import refuse
 from bast._net import endpoint_allowed, endpoint_refusal
 from bast.errors import ConfigurationError, MissingContextError, PolicyDenied
 from bast.settings import DEFAULT_APP_URL, Settings
@@ -320,6 +321,7 @@ def disk(name: str | None = None, *, unscoped: bool = False) -> DiskView:
     if ctx.organization_id is not None:
         return chosen.for_organization(ctx.organization_id)
     if organizations and (ctx.via in DOORS or ctx.actor.type == "anonymous"):
+        refuse(ctx)
         raise PolicyDenied("This needs an organization: files belong to one, and this request names none")
     return chosen
 

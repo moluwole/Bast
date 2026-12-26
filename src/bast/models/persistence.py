@@ -457,6 +457,8 @@ async def load_related(records: Sequence[Model], name: str) -> list[Any]:
         raise InvalidInput(f"{model.__name__} has no relation {name!r}", details={name: FieldError(code="unknown_relation", message="Unknown relation")})
     ctx = current_context()
     target = _target(relation.target)
+    if target.__bast__.tenant and ctx.organization_id is None:
+        refuse(ctx)  # before looking at the keys: whether a row points at a record is not told
     if relation.kind == "belongs_to":
         assert relation.column is not None
         keys = [getattr(record, relation.column) for record in records]

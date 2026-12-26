@@ -180,9 +180,12 @@ class ChangeEntry(AppendOnly):
 
     @classmethod
     def for_current_org(cls) -> Query[Self]:
-        """Entries of the current context's organization; with no organization, no entries at all."""
-        org = current_context().organization_id
+        """Entries of the current context's organization; with no organization, no entries at all (a door's call is
+        refused: `organization_required`)."""
+        ctx = current_context()
+        org = ctx.organization_id
         if org is None:
+            refuse(ctx)
             return cls.query().where(id__in=[])
         return cls.query().where(organization_id=org)
 

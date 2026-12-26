@@ -109,7 +109,8 @@ authenticates" on the WebSocket, and "Choose an organization first" on a [page](
 - runs a generated action of a tenant model (`list`, `get`, `create`, `update`, `delete`);
 - is given a record that belongs to an organization, unless the parameter is in
   [`across_organizations`](../actions.md#records-that-belong-to-an-organization);
-- reads, searches or saves a tenant model in its own code, however deep;
+- reads, searches or saves a tenant model in its own code, however deep, reads the organization's audit or change log
+  (`for_current_org()`), or opens its files (`disk()`);
 - is refused by its policy with a plain "You are not allowed to do this" and no record. A user holds no role outside
   an organization, so the missing organization is the likelier reason. A policy that raises its own error or message
   keeps it.
@@ -118,9 +119,9 @@ An action that touches only global models (users, organizations, `my_organizatio
 field is judged on its own: a global field in the same query still answers, and a relation to a tenant model is an
 error on that relation.
 
-**Signed out.** Without credentials the policy answers first, as for any call. If the policy lets the caller in and the
-action then reaches an organization's records, the answer is `401` "Authentication is required to act in an
-organization".
+**Signed out.** Without credentials nothing is refused up front: the call runs as usual, and answers `401`
+"Authentication is required to act in an organization" when it reaches an organization's records. An action that takes
+such a record reaches it before its policy is asked. For any other action the policy answers first.
 
 **Say it yourself.** Set `needs_organization` on an action, or on a base class to cover a group of them:
 
@@ -145,10 +146,13 @@ class CloseStore(Action):
 ```
 
 Use `False` for such "staff only" actions: without it, a user who is not staff is told to send an organization, which
-would not help them.
+would not help them. A generated action has nowhere to set it: for a global model only staff may change, have the policy
+raise a message of its own.
 
 **Not affected:** public actions, jobs, scripts, `bast.context(...)` and system actors. With no organization, a query on
-a tenant model there still finds nothing.
+a tenant model there still finds nothing. Three answers also stay as they are: `job_status` is `404` for a job queued in
+an organization when the call names none, and a [realtime](realtime.md) channel or a GraphQL subscription to a JSON event
+gives its policy's own refusal.
 
 ## The organization as an argument
 

@@ -125,7 +125,8 @@ questions:
     row (a plan, a user) can have events recorded about it by several organizations; each sees its own and none of
     the others'. Entries with no organization are seen by every organization: those of a global `ChangeLogged` row,
     and events recorded with `organization=None`, actor, address and `User-Agent` included. In a context with no
-    organization `for_record` returns them all. `for_current_org` returns nothing without an organization.
+    organization `for_record` returns them all. `for_current_org` returns nothing without an
+    organization, and refuses a request that names none.
 
     Use `for_record` and `for_current_org` to show entries to tenant users. `ChangeEntry` is a global model, so
     `ChangeEntry.query()` reads every organization's entries.

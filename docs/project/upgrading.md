@@ -190,13 +190,15 @@ entries become prunable, but **nothing is deleted on its own**: they stay until 
 **Likelihood of impact: high** for an app with `organizations` whose clients do not always send the organization header.
 None for any other app.
 
-Such a call used to find nothing: an empty list, or a `404`. A signed-in caller now gets **`403`
-`organization_required`** on every door, and a signed-out one `401`. In GraphQL that includes a relation to an
+Such a call used to get an empty list, a `404`, or `403` `forbidden` when a role or a save was involved. A signed-in
+caller now gets **`403` `organization_required`** on every door. A signed-out one gets `401` where the call reaches an
+organization's records. In GraphQL that includes a relation to an
 organization's records; on a page, a user who has not chosen an organization sees "Choose an organization first". Jobs,
 scripts and public actions do not change.
 
 - **Send the organization header** from every client.
-- **For an action that also works without an organization,** set `needs_organization = False`.
+- **For an action that also works without an organization,** or is for your own staff, set `needs_organization = False`.
+- **A client that checks for `forbidden`** may need to check for `organization_required` too.
 - See [A call that names no organization](../features/organizations.md#a-call-that-names-no-organization).
 
 ### An action's record of another organization is refused for global models too

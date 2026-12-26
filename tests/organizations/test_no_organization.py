@@ -12,10 +12,11 @@ import pytest
 
 from bast import Action, Bast, ConfigurationError, Context, Settings, run_action
 from bast._context import Actor, context, system
-from bast.actions import registry
+from bast.actions import registry, spec_for
 from bast.audit import AuditEntry
+from bast import change_log as _change_log  # noqa: F401  # pyright: ignore[reportUnusedImport]  # as `_tokens` below
 from bast.auth import issue_access_token
-from bast.errors import BAST_ERROR_CODES, OrganizationRequired, PolicyDenied
+from bast.errors import BAST_ERROR_CODES, CredentialExpired, OrganizationRequired, PolicyDenied
 from bast.jobs import run_pending
 from bast.mcp import tokens as _tokens  # noqa: F401  # pyright: ignore[reportUnusedImport]  # registered once, outside any `fresh_process`
 from bast.search.tables import create_search_tables, drop_search_tables
@@ -23,7 +24,7 @@ from bast.testing import TestClient, Via
 from tests.testing.conftest import built_app
 
 MODULE: Final = "tests.apps.no_organization"
-FEATURES: Final = ("database", "auth", "organizations", "mcp", "realtime", "audit", "mail", "jobs", "cache", "search")
+FEATURES: Final = ("database", "auth", "organizations", "mcp", "realtime", "audit", "mail", "jobs", "cache", "search", "storage")
 SYSTEM: Final = system("test")
 UNKNOWN: Final = 987654
 DOORS: Final[tuple[Via, ...]] = ("rest", "graphql", "tool", "websocket")
@@ -76,7 +77,7 @@ async def search_tables(built: Bast) -> AsyncIterator[None]:
 
 @asynccontextmanager
 async def opened(tmp_path: Path, settings: Settings, **values: Any) -> AsyncIterator[Shop]:
-    drivers = {"queue_driver": "memory", "realtime_broker": "memory", "rate_limit_store": "memory", "cache_store": "memory"}
+    drivers = {"queue_driver": "memory", "realtime_broker": "memory", "rate_limit_store": "memory", "cache_store": "memory", "storage_root": str(tmp_path / "files")}
     configured = settings.model_copy(update={**drivers, **values})
     async with built_app(MODULE, FEATURES, tmp_path, configured) as built, search_tables(built), TestClient(built) as client:
         app = app_module()
@@ -152,6 +153,8 @@ NEEDING: Final[dict[str, tuple[str, dict[str, Any], Any]]] = {
     "search": ("find_swatches", {}, []),
     "search across models": ("find_across", {}, 0),
     "change log": ("note_event", {}, ("forbidden", NO_SWATCH)),
+    "audit log": ("count_audit", {}, 0),
+    "change log entries": ("count_changes", {}, 0),
     "owned record": ("open_locker", {"locker_id": 1}, ("not_found", "Locker not found")),
     "owned record, unknown": ("open_locker", {"locker_id": UNKNOWN}, ("not_found", "Locker not found")),
     "optional record": ("peek_swatch", {"swatch_id": 1}, ("not_found", "Swatch not found")),
@@ -168,6 +171,8 @@ NEEDING_NONE: Final[dict[str, tuple[str, dict[str, Any], Any]]] = {
     "either way": ("count_either_way", {}, 0),
     "either way, nested": ("count_either_way_nested", {}, 0),
     "staff only": ("staff_only", {}, DENIED),
+    "as the system": ("count_as_system", {}, 0),
+    "as the system, generated": ("list_as_system", {}, 0),
     "own context": ("count_in_own_context", {}, 0),
     "any locker": ("open_any_locker", {"locker_id": 1}, "A1"),
     "optional record, absent": ("peek_swatch", {}, "none"),
@@ -239,6 +244,7 @@ ANONYMOUS: Final[dict[str, tuple[str, dict[str, Any], Any]]] = {
     "get": ("get_swatch", {"swatch_id": 1}, SIGN_IN),
     "get, unknown": ("get_swatch", {"swatch_id": UNKNOWN}, SIGN_IN),
     "owned record": ("open_locker", {"locker_id": 1}, SIGN_IN),
+    "file": ("store_file", {}, SIGN_IN),
     "global list": ("list_hues", {}, 1),
     "public": ("count_public", {}, 0),
 }
@@ -303,6 +309,36 @@ async def test_an_anonymous_caller_asked_to_sign_in_leaves_no_audit_entry(shop: 
         assert await AuditEntry.where(via="rest").count() == 0
 
 
+async def test_a_file_needs_an_organization_too(shop: Shop) -> None:
+    assert await everywhere(shop.nowhere, "store_file", {}) == {via: required(via) for via in DOORS}
+    assert await everywhere(shop.ann, "store_file", {}) == dict.fromkeys(DOORS, "stored")
+
+
+async def test_the_apps_own_request_to_sign_in_is_audited(shop: Shop) -> None:
+    for caller in (shop.nowhere, shop.nobody):
+        result = await caller.call("open_vault", {"vault_id": 1}, via="rest")
+        assert shown(result) == ("unauthenticated", "Sign in again to open a vault")
+    async with context(actor=SYSTEM, org=None):
+        entries = await AuditEntry.where(via="rest").order_by("id").get()
+    assert [(e.action, e.error, e.actor_type) for e in entries] == [
+        ("open_vault", "Unauthenticated", "user"), ("open_vault", "Unauthenticated", "anonymous"),
+    ]  # fmt: skip
+
+
+async def test_a_refused_credential_is_the_answer_and_is_audited_as_one(shop: Shop) -> None:
+    """As a policy that refuses the caller answers it (`refusal_is_anonymous`)."""
+    expired = CredentialExpired("The session has run out", credential="ann's session")
+    caller = Actor(type="anonymous", id=None, credential_refusal=expired)
+    for action, inputs in {"delete_palette": {"palette_id": shop.palette}, "store_file": {}}.items():
+        with pytest.raises(CredentialExpired, match="The session has run out"):
+            await run_action(registry[action], inputs, actor=caller, organization_id=None, via="rest")
+    async with context(actor=SYSTEM, org=None):
+        entries = await AuditEntry.where(via="rest").order_by("id").get()
+    assert [(e.action, e.outcome, e.record_id, e.inputs) for e in entries] == [
+        (action, "denied", None, {"claimed_organization": None}) for action in ("delete_palette", "store_file")
+    ]
+
+
 async def test_an_answer_cached_outside_a_call_is_not_served_to_one(shop: Shop) -> None:
     ran = await run_action(registry["count_cached"], {}, actor=shop.actor(), organization_id=None, via="internal")
     assert ran == 0
@@ -330,6 +366,23 @@ async def test_a_graphql_relation_to_an_organizations_records_is_refused(shop: S
     assert graphql_error(await shop.nobody.graphql(RELATION)) == SIGN_IN
     hues = (await shop.ann.graphql(RELATION))["data"]["listHues"]["items"]
     assert hues == [{"name": "red", "swatches": [{"text": "t"}]}]
+
+
+@pytest.mark.parametrize("linked", [(True, False), (False, False)], ids=["one row linked", "no row linked"])
+async def test_a_graphql_relation_is_refused_on_every_row_alike(shop: Shop, linked: tuple[bool, ...]) -> None:
+    """Whether or not a row points at an organization's record."""
+    async with context(actor=SYSTEM, org=shop.mine):
+        for points in linked:
+            await app_module().Badge(label="b", swatch_id=shop.swatch if points else None).save()
+    for caller, answer in {"nowhere": REQUIRED, "nobody": SIGN_IN}.items():
+        refused = await getattr(shop, caller).graphql("{ badges { items { label swatch { text } } } }")
+        found = {tuple(error["path"]): (error["extensions"]["code"], error["message"]) for error in refused["errors"]}
+        assert found == {("badges", "items", row, "swatch"): answer for row in (0, 1)}
+
+
+async def test_a_graphql_relation_under_an_action_that_needs_none_is_empty(shop: Shop) -> None:
+    answer = await shop.nowhere.graphql("{ eitherWayHues { name swatches { text } } }")
+    assert answer == {"data": {"eitherWayHues": [{"name": "red", "swatches": []}]}}
 
 
 async def test_the_other_fields_of_a_graphql_query_still_answer(shop: Shop) -> None:
@@ -365,6 +418,21 @@ async def test_a_record_channel_is_refused_the_same_for_any_record(shop: Shop, r
 def test_the_code_may_be_renamed() -> None:
     assert OrganizationRequired.code in BAST_ERROR_CODES
     assert issubclass(OrganizationRequired, PolicyDenied)
+
+
+def test_the_declaration_is_inherited(fresh_process: None) -> None:
+    class Base(Action, abstract=True):
+        needs_organization = False
+
+    class Child(Base):
+        """Inherits it."""
+
+        policy = "authenticated"
+
+        async def handle(self, ctx: Context) -> None:
+            """Nothing."""
+
+    assert spec_for(Child).needs_organization is False
 
 
 def _declare(value: Any, named: str = "authenticated") -> None:

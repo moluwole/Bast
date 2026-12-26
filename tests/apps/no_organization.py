@@ -4,14 +4,16 @@ rows belong to an organization (`Locker`), with actions that reach them in every
 
 from typing import Any, ClassVar
 
-from bast import Action, Context, HasMany, Job, Model, field, policy, run_action
+from bast import Action, Context, HasMany, Job, Model, Query, Unauthenticated, field, policy, run_action, scope
 from bast._context import Actor, context, system
-from bast.actions import spec_for
+from bast.actions import registry, spec_for
+from bast.audit import AuditEntry
 from bast.cache import Cached
-from bast.change_log import record_event
+from bast.change_log import ChangeEntry, record_event
 from bast.errors import PolicyDenied
 from bast.organizations.models import Membership
 from bast.search import search
+from bast.storage import disk
 
 
 class Hue(Model):
@@ -61,6 +63,16 @@ class Badge(Model):
 
     class Meta:
         global_model = True
+        expose = ["list"]
+
+
+class Vault(Model):
+    """A global row the app asks its callers to sign in again for."""
+
+    label: str = field(max_length=40)
+
+    class Meta:
+        global_model = True
 
 
 class SignInFirst(PolicyDenied):
@@ -95,10 +107,18 @@ for _op in ("list", "get", "create", "delete"):
     policy(f"palettes.{_op}")(_member)
 for _op in ("list", "get"):
     policy(f"hues.{_op}")(_anyone)
+policy("badges.list")(_anyone)
 policy("desk.member")(_member)
 policy("desk.anyone")(_anyone)
 policy("desk.own_error")(_own_words)
 policy("desk.own_message")(_own_message)
+
+
+@scope(Vault)
+def _sign_in_again(actor: Actor, query: Query[Vault]) -> Query[Vault]:
+    if actor.type == "system":
+        return query
+    raise Unauthenticated("Sign in again to open a vault")
 
 
 class _Read(Action, abstract=True):
@@ -329,6 +349,73 @@ class MyOrganizations(_Read):
 
     async def handle(self, ctx: Context) -> int:
         return await Membership.where(user_id=int(ctx.actor.id or 0)).count()
+
+
+class EitherWayHues(_Read):
+    """Global rows, whose relations are empty without an organization."""
+
+    tool = True
+    needs_organization = False
+
+    async def handle(self, ctx: Context) -> list[Hue]:
+        return await Hue.query().get()
+
+
+class CountAsSystem(_Read):
+    """Through an action run as the system."""
+
+    tool = True
+
+    async def handle(self, ctx: Context) -> int:
+        return await run_action(spec_for(CountSwatches), {}, actor=system("desk"), organization_id=None, via="internal")
+
+
+class ListAsSystem(_Read):
+    """Through a generated action run as the system."""
+
+    tool = True
+
+    async def handle(self, ctx: Context) -> int:
+        page = await run_action(registry["list_swatches"], {}, actor=system("desk"), organization_id=None, via="internal")
+        return len(page.items)
+
+
+class CountAudit(_Read):
+    """The organization's audit entries."""
+
+    tool = True
+
+    async def handle(self, ctx: Context) -> int:
+        return await AuditEntry.for_current_org().count()
+
+
+class CountChanges(_Read):
+    """The organization's change log entries."""
+
+    tool = True
+
+    async def handle(self, ctx: Context) -> int:
+        return await ChangeEntry.for_current_org().count()
+
+
+class StoreFile(Action):
+    """Keep a file, for anyone."""
+
+    policy = "desk.anyone"
+    tool = True
+
+    async def handle(self, ctx: Context) -> str:
+        await disk().put("a.txt", b"x")
+        return "stored"
+
+
+class OpenVault(Action):
+    """Takes a record the app asks to sign in again for."""
+
+    policy = "authenticated"
+
+    async def handle(self, ctx: Context, vault: Vault) -> str:
+        return vault.label
 
 
 class PinBadge(Action):

@@ -540,7 +540,7 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 - **Breaking: a call that needs an organization and names none is refused** (17tnw2bwj59). With `organizations` on, a
   signed-in call through REST, GraphQL, MCP, the WebSocket or a page gets 403 `organization_required`
-  (`bast.errors.OrganizationRequired`) where it found nothing before; a signed-out one that reaches an organization's
+  (`bast.errors.OrganizationRequired`) where it found nothing, or got a plain `forbidden`, before; a signed-out one that reaches an organization's
   records gets 401. `Action.needs_organization` (`True`, `False`) overrides what Bast works out. See the
   [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **Breaking: `save()` refuses a value its field does not hold, the same way on every database** (17tnw2bvkjp). A record

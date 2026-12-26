@@ -201,6 +201,30 @@ scripts and public actions do not change.
 - **A client that checks for `forbidden`** may need to check for `organization_required` too.
 - See [A call that names no organization](../features/organizations.md#a-call-that-names-no-organization).
 
+### A global record's history hides other organizations' entries and people: run a migration
+
+**Likelihood of impact: high** for every app with the `audit` feature: `bast_changes` has a new nullable column,
+`acting_organization_id`. Run `panther migration:create` and `panther migration:run`. Until it has run, saving a
+`ChangeLogged` record, `record_event()` and reading `ChangeEntry` fail.
+
+The rest is for an app with `organizations` that reads the change log.
+
+`for_record()` used to return every organization's entries when there was no organization. A signed-in call that names
+none now gets `403` `organization_required`. A public action, an action with `needs_organization = False`, a script and
+a job get the entries that belong to no organization, and nothing for a tenant model's record.
+
+- **A script or support tool that needs every organization's entries** asks for them:
+    `ChangeEntry.where(target_type="plans", target_id=plan.id).order_by("id")`. Keep it to your own staff.
+- **An entry of a global record shows the person only to the organization they acted in.** For anyone else `actor_id`,
+    `client_address` and `user_agent` are `None`. The user stamps are left out of `changes` for everyone. Entries of no
+    organization from before the migration do not say where the person acted, so `for_record()` hides the person from
+    everyone. An organization's own entries (`organization_id`) stay whole to it.
+- **`aggregate()`, `for_update()` and ordering by a hidden field** are refused on a `for_record()` query. Use
+    `ChangeEntry.where(...)`.
+- **If an action showed `for_record()` of a global record,** treat what it sent as seen by other organizations.
+- See [Read the log](../how-to/change-log.md#read-the-log) and
+    [Who sees the person](../how-to/change-log.md#who-sees-the-person).
+
 ### An action's record of another organization is refused for global models too
 
 **Likelihood of impact: medium** for an app with `organizations` whose actions or jobs take a record parameter of a

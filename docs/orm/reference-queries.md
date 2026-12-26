@@ -387,7 +387,8 @@ async def update(**values) -> int
 
 Sets the values on every match, and returns how many records changed. One statement, however many match, or two on MySQL and MariaDB, where Bast
 reads the ids of the matches first. A
-value must have the field's type already (`Decimal("3.50")`, not `"3.50"`) and fit its length and choices. `read_only`
+value must have the field's type already (`Decimal("3.50")`, not `"3.50"`) and fit its length, digits and choices, as
+for `save()`. `read_only`
 and `hidden` are not checked, so never pass it a request body as it came. A query with `order_by()`, `limit()` or
 `offset()` is refused. See
 [Updating many rows at once](../models.md#updating-many-rows-at-once-update).
@@ -427,7 +428,8 @@ async def save() -> None
 ```
 
 Adds a new record, or writes the changed fields of one you loaded. Sets `id`, `created_at` and `updated_at`. Raises
-`InvalidInput` when the database refuses. One statement, or none when nothing changed. See
+`InvalidInput` when a value [does not fit its field](saving.md#when-a-value-does-not-fit-its-field), before anything is
+sent, and when the database refuses. One statement, or none when nothing changed. See
 [Saving and deleting](saving.md).
 
 ```python title="Query"

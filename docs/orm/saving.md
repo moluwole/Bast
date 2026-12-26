@@ -1,6 +1,6 @@
 # Saving and deleting
 
-After this page you can create records, change them and delete them, and you know what happens when the database refuses.
+After this page you can create records, change them and delete them, and you know what happens when a save is refused.
 
 The examples show only the call. Write it in an action, or inside `bast.context` in a script
 ([Contexts](first-models.md#contexts)).
@@ -187,7 +187,69 @@ Rows in `Note` now:
 "Groceries" was saved, but the error undid it. An action is one context, so an action that fails leaves nothing half
 done. See [Transactions and events](../architecture/transactions-and-events.md).
 
+## When a value does not fit its field
+
+`save()` checks each value against its field before anything is sent to the database, so a wrong value gives the same
+error on every database:
+
+```python title="Model"
+from decimal import Decimal
+
+from bast import Model, field
+
+
+class Expense(Model):
+    label: str = field(max_length=10)
+    price: Decimal = field(max_digits=10, decimal_places=2)
+```
+
+<!-- statements: 0 -->
+```python title="Query"
+from decimal import Decimal
+
+expense = Expense(label="Tea, milk and bread", price=Decimal("3.505"))
+await expense.save()
+```
+
+```text title="Response"
+InvalidInput: This Expense has invalid values: label, price
+```
+
+The message names every wrong field, and never the values. In an action, let the error pass: the client gets a `422`
+answer that says what is wrong with each field.
+
+Nothing is converted or rounded. `"3.50"` is not a `Decimal`, and `Decimal("3.505")` has too many places. Round an amount
+you worked out yourself before you save it.
+
+You can go on using the context after this error. Correct the value and save again:
+
+```python title="Query"
+from decimal import Decimal
+
+from bast import InvalidInput
+
+expense = Expense(label="Tea, milk and bread", price=Decimal("3.50"))
+try:
+    await expense.save()
+except InvalidInput:
+    expense.label = "Shopping"
+await expense.save()
+```
+
+```python title="Response"
+Expense(id=1, label="Shopping", price=Decimal("3.50"))
+```
+
+- **A record you loaded goes back to its stored values** when its save is refused. Set all your changes again, not only the
+  wrong one.
+- **Only the fields you changed are checked** on a record you loaded.
+- **A change you did not save is checked too**, when Bast writes it: at the next query, or as the context ends.
+
+[What `save()` checks](../models.md#what-save-checks) lists what each type holds and refuses.
+
 ## When the database refuses
+
+Some rules only the database can check, such as `unique` and the checks in [`Meta.checks`](reference-fields.md#metachecks).
 
 ```python title="Model"
 from bast import Model, field
@@ -203,7 +265,7 @@ Rows in `Notebook`:
 |---|---|
 | 1 | Home |
 
-A save that breaks a rule of the table raises `InvalidInput`. Here the name is already taken:
+A save that breaks such a rule raises `InvalidInput` too. Here the name is already taken:
 
 ```python title="Query"
 notebook = Notebook(name="Home")
@@ -214,18 +276,14 @@ await notebook.save()
 InvalidInput: This Notebook conflicts with existing data or is missing a required value
 ```
 
-A required field with no value gives the same error. In an action, let it pass: the client gets a `422` answer. The
-message never contains the data in the database.
+In an action, let it pass: the client gets a `422` answer. The message never contains the data in the database.
 
-!!! warning "After a refused save, the context cannot be used again"
+!!! warning "After the database refuses, the context cannot be used again"
     Every query and save after it in the same context fails too. In an action, let the error end the action. In a script,
     put the `try` [around the whole context](first-models.md#catch-an-error).
 
 If two people may create the same thing at once, do not rely on looking first. Both can look, find nothing and save.
 Mark the field `unique=True`, and the database refuses the second one.
-
-`save()` does not check every rule you put on a field. [What is checked, and when](fields.md#what-is-checked-and-when)
-says which.
 
 ## Common mistakes
 

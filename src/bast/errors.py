@@ -36,7 +36,8 @@ class DatabaseRefusal:
     (`.params`), and the driver's own error can quote the conflicting key."""
 
     error: str
-    """SQLAlchemy's class for it: `IntegrityError`, `DataError`, `OperationalError`, `StatementError`."""
+    """SQLAlchemy's class for it: `IntegrityError`, `DataError`, `OperationalError`, `ProgrammingError`, `DBAPIError`,
+    `StatementError`. The drivers differ in which they raise for the same mistake."""
     code: str | None = None
     """The driver's code: the SQLSTATE (PostgreSQL, SQL Server), the extended result code's name (SQLite,
     `SQLITE_CONSTRAINT_UNIQUE`) or the error number (MySQL, `1062`); None if it gives none."""

@@ -253,7 +253,18 @@ class DatabaseSessions:
                         raise
         except BaseException as exc:
             if audit_writes and ctx.wrote:
-                await _audit_exit(ctx, type(exc).__name__)
+                try:
+                    await _audit_exit(ctx, type(exc).__name__)
+                except Exception:
+                    if isinstance(exc, Exception):
+                        raise  # auditing fails closed
+                    # A cancellation always propagates, as from an action (`bast.pipeline._finish_failed`).
+                    logger.exception(
+                        "Could not audit the cancelled context %r (organization %s); %s propagates",
+                        ctx.label,
+                        ctx.organization_id,
+                        type(exc).__name__,
+                    )
             raise
         if audit_writes and ctx.wrote:
             await _audit_exit(ctx, None)

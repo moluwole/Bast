@@ -220,6 +220,7 @@ work that must happen.
 | Commit rejected | Rollback; a data error becomes `InvalidInput` | `failed` |
 | Time limit (jobs only) | Cancelled, rollback, `TimeoutError` | `failed` |
 | Cancellation | Rollback, `CancelledError` propagates | `failed`, shielded |
+| Cancellation during the commit | `CancelledError` propagates; the change [may be stored](../features/database.md#cancelled-statements) | `failed`, shielded |
 
 In every failure after validation, the request session is released after the audit step, whatever
 the audit write did. The "Audited" column applies when the action mutates or sets `audit_reads`.

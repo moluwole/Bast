@@ -1,10 +1,8 @@
 """A write that is never cancelled inside the database driver (17tnw2btr75, for the AI usage store's writes).
 
-Cancelling a coroutine while its driver call runs tears the connection down instead of rolling it back.
-SQLAlchemy invalidates the connection on the cancel and closes it, but aiosqlite's thread is still running the
-statement (in SQLite's busy wait, say): when that statement then gets the file's write lock, nothing ever ends
-its transaction, and the lock stays held by a connection nobody can reach. Every later write gets "database is
-locked".
+Cancelling a coroutine while its driver call runs tears the connection down: SQLAlchemy invalidates it and closes it.
+On SQLite that close releases the write lock (`bast.database.sqlite`, 17tnw2btraz), but only once the statement
+running on aiosqlite's thread has ended, its wait for the lock included.
 
 `cancel_safely(work)` runs `work` in a task of its own and keeps the caller's cancel out of it. Cancelled, it
 waits while a statement, a commit or a rollback runs, then cuts `work` off: by cancelling its task, where it
@@ -23,8 +21,8 @@ running to take a lock later. The connection is replaced when next checked out o
 wait never reaches another write. MySQL and MariaDB count whole seconds: there the wait is rounded down, and
 under a second left is no time at all.
 
-Narrow on purpose: only the usage store's writes go through it. The audit of every other place a database call
-can be cancelled is ticket 17tnw2btraz.
+Narrow on purpose: only the usage store's writes go through it, for the deadline. Any other database call may be
+cancelled inside the driver: its connection rolls back as it closes.
 """
 
 import asyncio

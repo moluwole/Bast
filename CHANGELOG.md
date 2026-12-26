@@ -681,6 +681,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **A cancelled statement no longer leaves a SQLite database locked** (17tnw2btraz). A deadline, a disconnect or a
+  shutdown that cancelled a write closed its connection with the transaction still open, and every later write failed
+  with "database is locked" until Python freed the statement's cursor. The connection now closes its cursors and rolls
+  back first. A second cancellation during that close no longer leaves a task that never ends, or stops the event loop
+  from closing. On every database, `bast.context()` now raises the cancellation when its failure audit entry cannot be
+  written, as actions already did, and so does a soft delete or restore cancelled inside its hook. See
+  [Cancelled statements](https://bast.readthedocs.io/en/latest/features/database/#cancelled-statements).
 - **SQLite refuses deleting a record other rows still point at, as the other databases do** (17tnw2buwg0). Bast leaves
   SQLite's foreign keys off, so such a delete went through and left those rows pointing at nothing. `delete()`,
   `force_delete()` and the generated deletes now answer "This X is still referenced by other records", and removing a

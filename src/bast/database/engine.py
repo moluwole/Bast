@@ -157,7 +157,11 @@ def create_engine(url: "str | URL", **options: Any) -> AsyncEngine:
     URL it cannot use refused as a ConfigurationError that names the scheme and what to change, never the URL.
 
     `hide_parameters` is on unless `options` says otherwise: SQLAlchemy then leaves statement parameters
-    (action inputs, hidden fields, hashes) out of its SQL log and out of the text of the errors it raises."""
+    (action inputs, hidden fields, hashes) out of its SQL log and out of the text of the errors it raises.
+
+    A `sqlite+aiosqlite` engine opens Bast's own connections (`bast.database.sqlite`), which release the database's
+    write lock when a statement is cancelled, unless `options` bring their own `creator`, `async_creator` or
+    `connect_args["async_creator_fn"]`."""
     target = connection_url(url)
     scheme = target.drivername
     backend = target.get_backend_name()
@@ -169,6 +173,10 @@ def create_engine(url: "str | URL", **options: Any) -> AsyncEngine:
         )
     options.setdefault("hide_parameters", True)
     try:
+        if scheme == ASYNC_SCHEMES["sqlite"]:
+            from bast.database.sqlite import connect_sqlite  # needs aiosqlite
+
+            options["connect_args"] = {"async_creator_fn": connect_sqlite, **options.get("connect_args", {})}
         return create_async_engine(target, **options)
     except NoSuchModuleError:
         package = DIALECT_PACKAGES.get(backend)

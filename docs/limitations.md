@@ -236,6 +236,12 @@ re-check. Beyond those:
   spaces and sort order follow each database's own rules in a few places, DDL is not transactional on
   MySQL, MariaDB and Oracle, and an existing database needs a few hand steps to move to this release:
   see [Database](features/database.md).
+- A cancellation that arrives while the database is committing can find the change already stored. The caller
+  still gets the cancellation, the action is audited as `failed`, and its events are not dispatched. This is so on
+  every database, and is tracked as 17tnw2bwgrd. See
+  [cancelled statements](features/database.md#cancelled-statements).
+- An in-memory SQLite database is lost when a statement on it is cancelled
+  ([configuring in code](configuration.md#configuring-in-code)).
 - Turning `organizations` on in a project that already has rows needs
   `panther organizations:backfill --name NAME` (`panther migration:create` refuses and says so);
   it puts every row and user in one organization.

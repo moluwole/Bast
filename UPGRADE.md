@@ -48,6 +48,35 @@ entries become prunable, but **nothing is deleted on its own**: they stay until 
 - See [Personal data](docs/features/audit.md#personal-data) and
   [Retention and pruning](docs/features/audit.md#retention-and-pruning).
 
+### A call that needs an organization and names none is refused
+
+**Likelihood of impact: high** for an app with `organizations` that has clients which do not always send the organization
+header. None for any other app.
+
+Such a call used to find nothing: a list was `200` with no items, a record by id was `404`, and a role-guarded action was
+`403 forbidden`. A signed-in caller now gets **`403` `organization_required`**, "This action needs an organization: send
+the X-Organization header", on REST, GraphQL, MCP and the WebSocket. What changes for clients:
+
+- **Lists and records:** `200` with no items, and `404`, become `403`. For a signed-out caller whom the policy lets in,
+  they become `401`.
+- **Policies:** a plain "You are not allowed to do this" with no record becomes the new error when the user names no
+  organization. An error or message of the policy's own is kept.
+- **GraphQL:** a relation to an organization's records is now an error on that field. If the field is not nullable, the
+  parent becomes `null` too, so a query that used to answer in part may lose more. Subscribing to an organization's
+  records without one is refused, where it was accepted and never sent anything.
+- **Pages:** a user in several organizations who has not chosen one, or in none, sees a `403` page, "Choose an
+  organization first". A user in exactly one is not affected.
+
+Jobs, scripts, `bast.context(...)` and public actions answer as before. What to do:
+
+- **Send the header** from every client (or use `organization_argument`). This is the fix for most apps.
+- **Actions meant to run without an organization,** such as "staff only" ones, or a dashboard that is empty until the
+  user joins one: set `needs_organization = False` on them.
+- **Actions Bast cannot see into** (raw SQL, code that only reads `ctx.organization_id`): set
+  `needs_organization = True` to have them refused too.
+- **To keep the old answers,** set `ORGANIZATION_MISSING=empty`.
+- See [A call that names no organization](docs/features/organizations.md#a-call-that-names-no-organization).
+
 ### An action's record of another organization is refused for global models too
 
 **Likelihood of impact: medium** for an app with `organizations` whose actions or jobs take a record parameter of a

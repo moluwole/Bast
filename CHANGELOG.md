@@ -538,6 +538,12 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
+- **Breaking: a call that needs an organization and names none is refused** (17tnw2bwj59). With `organizations` on, a
+  signed-in call through REST, GraphQL, MCP, the WebSocket or a page gets 403 `organization_required`
+  (`bast.errors.OrganizationRequired`) where it found nothing before; a signed-out one that reaches an organization's
+  records gets 401. `Action.needs_organization` (`True`, `False`) overrides what Bast works out, and
+  `ORGANIZATION_MISSING=empty` keeps the old answers. See the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **Breaking: a page of a result class is typed and checked** (17tnw2bwetg). An action returning `Page[Row]` or
   `OffsetPage[Row]`, where `Row` is a Pydantic model, a dataclass or a `TypedDict`, answers an object type on GraphQL
   (`<Row>Page`, `<Row>OffsetPage`) instead of `JSON`, and each row is checked and written as in `list[Row]` on every

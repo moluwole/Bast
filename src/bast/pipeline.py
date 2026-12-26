@@ -1,6 +1,7 @@
 """The single action pipeline: every door (REST, GraphQL, tools, internal calls) runs actions here.
 
-Order: validate the input, open a context (read-only for an action declared `mutates = False`;
+Order: validate the input, refuse a door's call that needs an organization and names none
+(`bast._missing_organization`), open a context (read-only for an action declared `mutates = False`;
 with a session when the `database` feature is on), load the record parameters (org-scoped, through
 the record hook), resolve the upload parameters into `Upload`s (`bast.uploads.resolve`), check the policy against the first record parameter's record, run `handle`,
 check a typed result against its declared type (`serialization.declared_check`), render the result (when
@@ -37,7 +38,7 @@ import logging
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from decimal import Decimal
-from typing import Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from pydantic import BaseModel, ValidationError
 from pydantic_core import ErrorDetails
@@ -55,6 +56,9 @@ from bast.hooks import OrganizationNotFound, audit_record, get_hooks
 from bast.uploads.resolve import audit_forms, resolve_uploads, stored_audit_forms
 from bast.uploads.upload import JOB_CONTEXT
 
+if TYPE_CHECKING:
+    from bast._missing_organization import MissingOrganization
+
 
 def cached_form(spec: ActionSpec, render: Callable[[Any], Any] | None) -> str | None:
     from bast.cache.actions import form_for
@@ -62,10 +66,18 @@ def cached_form(spec: ActionSpec, render: Callable[[Any], Any] | None) -> str | 
     return form_for(spec, render)
 
 
+def missing_organization(spec: ActionSpec, via: Via, actor: Actor, running: Context | None) -> "MissingOrganization | None":
+    """The mark of a run in no organization (`bast._missing_organization`): asked only with `organizations` on."""
+    from bast._missing_organization import for_action
+
+    return for_action(spec, via, actor, running)
+
+
 async def run_cached(*args: Any) -> Any:
     from bast.cache.actions import run_cached as run
 
     return await run(*args)
+
 
 type _Phase = Literal["load", "run"]
 
@@ -128,7 +140,8 @@ async def run_action(
     `dict[str, Any]` comes back a plain `str`)."""
     hooks = get_hooks()
     _ensure_available(spec, hooks.features, register_user_only=hooks.register_user_only)
-    if (running := current_context_or_none()) is not None and running.parent is not None:
+    running = current_context_or_none()
+    if running is not None and running.parent is not None:
         raise ConfigurationError(
             f"{spec.name} cannot run inside a hook's child context (an override's `accepted`): write the rows directly"
         )
@@ -174,9 +187,15 @@ async def run_action(
     opened: Context | None = None
     leaving = _LeavingFollowUps()
     kept_refusal = False
+    missing = None  # the mark of a door's call that names no organization
+    if organization_id is None and "organizations" in hooks.features:
+        missing = missing_organization(spec, via, actor, running)
     try:
         translated: BastError | None = None
         try:
+            if missing is not None and missing.refuses and actor.type != "anonymous" and missing.needed_by(spec, validated):
+                record_id = None  # nothing was looked up
+                raise missing.refusal(actor)
             # A non-mutating action runs read-only: it cannot write unaudited. The pipeline audits
             # the action itself, so the context does not record an entry of its own. Inside a REST
             # request it runs on the request's session, in the caller lookup's transaction, and
@@ -192,6 +211,7 @@ async def run_action(
                     read_only=not spec.mutates,
                     audit_writes=False,
                     join_request="finish",
+                    missing_organization=missing,
                 ) as ctx,
                 owned_by_job(ctx, via == "job"),  # the job's own context: the one its chunked loop may run in
                 leaving,  # exits first: sees the error leaving the action, before the rollback
@@ -224,6 +244,12 @@ async def run_action(
                 except Unauthenticated:
                     kept_refusal = actor.credential_refusal is not None  # `bast.policies.check` answered it
                     raise
+                except PolicyDenied as denied:
+                    if missing is not None and first is None and missing.replaces(denied, actor):
+                        raise missing.refusal(actor) from None
+                    raise
+                if missing is not None and spec.needs_organization:  # an anonymous caller the policy let in
+                    raise missing.refusal(actor)
                 instance = spec.action_cls()
                 if spec.overrides is None:
                     handle = getattr(instance, "handle")
@@ -304,6 +330,8 @@ async def run_action(
         name = type(exc).__name__
         # A job's every attempt is audited, a record gone by the time it runs included.
         audited = phase == "run" or via == "job" or not isinstance(exc, NotFound | InvalidInput)
+        if phase == "load" and missing is not None and isinstance(exc, Unauthenticated):
+            audited = False  # an anonymous caller asked to sign in: as a record not found, or anyone could fill the log
         # A read-only action that tried to write is audited too, whatever its audit settings.
         attempted = opened is not None and opened.write_refused
         chunks = None if opened is None else opened.chunks_committed

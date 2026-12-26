@@ -53,13 +53,19 @@ When the context has no organization, the condition is `false`: the query return
 `system` actor opened with `org=None` sees no tenant rows. It must name an organization to work on
 tenant data.
 
+A call that came through a door is refused at that point instead: `403` `organization_required`, or `401` for a
+signed-out caller. Finding nothing is safe, but it hides the client's mistake. `ORGANIZATION_MISSING=empty` and
+`needs_organization = False` bring the empty result back. See
+[A call that names no organization](../features/organizations.md#a-call-that-names-no-organization).
+
 ### Other organizations' records are `not_found`
 
 A record outside the organization is invisible to the query, so loading it is `NotFound`
 (`404 not_found`), exactly as for an id that never existed. A client cannot tell the two apart. That
 is deliberate: a `403` would confirm the record exists.
 
-The one `403` in this area is the organization step: a **user** who sends an organization header
+A `403` in this area never depends on a record. A call that names no organization gets `organization_required`,
+whether or not the record exists. And in the organization step, a **user** who sends an organization header
 naming an organization they are not a member of gets `403 forbidden`. An organization that does not
 exist answers the same, so it reveals nothing about which organizations exist, and nothing in one.
 `ORGANIZATION_REFUSAL=not_found` makes it `404` `organization_not_found`, "Organization not found", instead.

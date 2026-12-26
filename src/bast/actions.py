@@ -108,6 +108,8 @@ class ActionSpec:
     None: the organization header does."""
     across_organizations: tuple[str, ...] = ()
     """The record parameters loaded from any organization (see `Action.across_organizations`)."""
+    needs_organization: bool | None = None
+    """Whether the action needs an organization (see `Action.needs_organization`); None: worked out per call."""
     switch: str | None = None
     """The switch name (`auth_actions` or `organization_actions`) that turns this built-in off (Bast's own actions
     only); None: not switchable."""
@@ -182,6 +184,12 @@ class Action:
     belongs-to `Organization`). Such a record is otherwise loaded in the caller's organization only, as a tenant
     model's is. The action then says itself who may reach the record: the policy sees the first one only. Needed by
     a public action, which runs in no organization. Not inherited."""
+    needs_organization: ClassVar[bool | None] = None
+    """What a call that names no organization gets, with the `organizations` feature on. None, the default: Bast works it
+    out, and refuses (`organization_required`) a call that reaches an organization's records. True: always refuse, for
+    an action Bast cannot see into (raw SQL, code that only reads `ctx.organization_id`); not with a "public" policy.
+    False: never refuse, for an action meant to run without one too: an organization's records are then empty, and a
+    policy's refusal is the policy's own (a "staff only" action). Inherited."""
     name: ClassVar[str | None] = None
     crud_op: ClassVar[CrudOp | None] = None
     resource: ClassVar[type[Model] | None] = None
@@ -239,8 +247,8 @@ class ExtraInput(BaseModel):
 _SEALED: Final = (
     "handle", "__init__", "__new__", "__getattribute__", "__getattr__", "__setattr__", "__delattr__",
     "policy", "mutates", "audit_reads", "path", "internal", "requires", "excluded_by", "tool", "tool_description",
-    "rate_limits", "cached", "invalidates", "graphql_name", "organization_argument", "across_organizations", "name",
-    "crud_op", "resource",
+    "rate_limits", "cached", "invalidates", "graphql_name", "organization_argument", "across_organizations",
+    "needs_organization", "name", "crud_op", "resource",
 )  # fmt: skip
 """What an override can never replace (besides every `__bast_*__` name): `handle`, the instance machinery the
 pipeline relies on, and every attribute the spec is read from. Checked across the whole MRO (`inspect.getattr_static`),
@@ -557,6 +565,7 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
         cached=_cached(cls, label, policy, resource, record_params, bool(cls.mutates), upload_params),
         organization_argument=organization_argument,
         across_organizations=_across_organizations(cls, label, record_params),
+        needs_organization=_needs_organization(cls, label, policy),
         switch=_switch(cls, label),
         takes_decimal=_holds_decimal(input_model.__pydantic_core_schema__),
     )
@@ -622,6 +631,16 @@ def _across_organizations(cls: type[Action], label: str, records: dict[str, type
         if each not in records:
             raise ConfigurationError(f"{where}: {label}.handle has no record parameter {each!r}")
     return names
+
+
+def _needs_organization(cls: type[Action], label: str, policy: str) -> bool | None:
+    declared: object = getattr(cls, "needs_organization", None)
+    where = f"Action {label}: needs_organization"
+    if declared is not None and not isinstance(declared, bool):
+        raise ConfigurationError(f"{where} must be True, False or None, got {declared!r}")
+    if declared and policy == "public":
+        raise ConfigurationError(f"{where}: a public action runs in no organization, so it cannot need one")
+    return declared
 
 
 def _cached(

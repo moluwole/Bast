@@ -25,6 +25,7 @@ from uuid import UUID
 
 from bast._context import USER_AGENT_LENGTH as _USER_AGENT_LENGTH
 from bast._context import Context, current_context
+from bast._missing_organization import refuse
 from bast._redaction import REDACTED, hidden_names_of_class, is_sensitive_name, redact_personal, stored_address, stored_user_agent
 from bast.audit import _clean  # pyright: ignore[reportPrivateUsage]  # the audit log's JSON cleaning, shared
 from bast.errors import InvalidInput, PolicyDenied
@@ -339,6 +340,7 @@ def _event_organization(ctx: Context, target: Model | None, organization: int | 
     if target is not None and type(target).__bast__.tenant:
         name = type(target).__name__
         if current is None:
+            refuse(ctx)
             raise PolicyDenied(f"A {name} belongs to an organization, and this context has none")
         if getattr(target, "organization_id") != current:  # noqa: B009  (declared on every tenant model)
             raise PolicyDenied(f"This {name} belongs to another organization")

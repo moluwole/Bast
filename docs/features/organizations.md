@@ -81,17 +81,78 @@ GET /api/customers     with  X-Organization: abc ->  422 validation_error   "X-O
   header. A user must be an active member of that organization and gets *that membership's role*; an
   API key must name its own organization. A [suspended](#suspending-members) member is refused exactly as
   a non-member is. The role is what policies see (`actor.has_role("manager")`).
-- **No header.** A user with no header acts in no organization, and every query on a tenant model finds
-  nothing: a list is `200` with no items, and a record by id is `404`, so an action on an existing
-  record (a record parameter) is `404` too. A role-guarded action is `403`, since the user holds no
-  role outside an organization, and so is saving a new tenant row (`PolicyDenied`: the row belongs to
-  an organization and the context has none). Public actions still work.
+- **No header.** A signed-in call that needs an organization and names none is refused: `403`
+  `organization_required`, "This action needs an organization: send the X-Organization header". See
+  [A call that names no organization](#a-call-that-names-no-organization). Public actions still work.
 - **Built-in models are global.** Users, organizations, memberships, invitations, the audit log and
   API keys carry no automatic `organization_id` (they are read before an organization is known).
 - **Registering** creates the user, a new organization with a slug made from its name, and an `owner`
   membership, and returns tokens plus `organization_id`.
 - **Jobs** run in the organization they were queued in; scheduled jobs in the organization of their
   entry ([scheduling](scheduling.md)). **Storage** is scoped per organization ([storage](storage.md#organization-scoping)).
+
+## A call that names no organization
+
+A client that forgets the header is told so, instead of getting an empty list:
+
+```text
+GET /api/customers     with no X-Organization  ->  403 organization_required
+                       "This action needs an organization: send the X-Organization header"
+```
+
+The answer is the same on every door, and it never says whether a record exists. The message says what that door
+needs: the header on REST, GraphQL and MCP (with your `ORGANIZATION_HEADER`), "name it when the connection
+authenticates" on the WebSocket, and "Choose an organization first" on a [page](views.md).
+
+**What needs an organization.** Bast works it out per call. A signed-in call is refused when it:
+
+- runs a generated action of a tenant model (`list`, `get`, `create`, `update`, `delete`);
+- is given a record that belongs to an organization, unless the parameter is in
+  [`across_organizations`](../actions.md#records-that-belong-to-an-organization);
+- reads, searches or saves a tenant model in its own code, however deep;
+- is refused by its policy with a plain "You are not allowed to do this" and no record. A user holds no role outside
+  an organization, so the missing organization is the likelier reason. A policy that raises its own error or message
+  keeps it.
+
+An action that touches only global models (users, organizations, `my_organizations`) runs without one. In GraphQL each
+field is judged on its own: a global field in the same query still answers, and a relation to a tenant model is an
+error on that relation.
+
+**Signed out.** Without credentials the policy answers first, as for any call. If the policy lets the caller in and the
+action then reaches an organization's records, the answer is `401` "Authentication is required to act in an
+organization".
+
+**Say it yourself.** Set `needs_organization` on an action, or on a base class to cover a group of them:
+
+| Value | What a call with no organization gets |
+|---|---|
+| `None` (default) | Bast works it out, as above |
+| `True` | Always refused. For code Bast cannot see into, such as raw SQL or a `handle` that only reads `ctx.organization_id`. Not allowed with a `"public"` policy |
+| `False` | Never refused. Queries on tenant models find nothing, and the policy's own answer is kept |
+
+```python title="app/actions.py"
+from bast import Action, Context
+
+
+class CloseStore(Action):
+    """For the platform's own staff, who belong to no organization."""
+
+    policy = "staff.only"
+    needs_organization = False  # a refusal stays "You are not allowed to do this"
+
+    async def handle(self, ctx: Context) -> str:
+        return "closed"
+```
+
+Use `False` for such "staff only" actions: without it, a user who is not staff is told to send an organization, which
+would not help them.
+
+**Not affected:** public actions, jobs, scripts, `bast.context(...)` and system actors. With no organization, a query on
+a tenant model there still finds nothing.
+
+**The old answers.** `ORGANIZATION_MISSING=empty` answers as Bast did before this rule: a list is `200` with no items, a
+record by id is `404`, a role-guarded action and saving a tenant row are `403 forbidden`. An action with
+`needs_organization = True` still refuses.
 
 ## The organization as an argument
 
@@ -956,6 +1017,9 @@ app = Bast(membership_check=membership_check)
 | Message | Status | Cause and fix |
 |---|---|---|
 | `You are not a member of this organization` | 403 | the header names an organization the user is not in, is suspended in, or that your membership check refuses |
+| `This action needs an organization: ...` (`organization_required`) | 403 | the call names no organization: send the header ([A call that names no organization](#a-call-that-names-no-organization)) |
+| `Choose an organization first` (`organization_required`) | 403 | a page was opened by a user who is in no organization, or in several and has not chosen one |
+| `Authentication is required to act in an organization` (`unauthenticated`) | 401 | a signed-out call names an organization, or reaches an organization's records |
 | `Organization not found` (`organization_not_found`) | 404 | an organization argument (or, with `ORGANIZATION_REFUSAL=not_found`, the header) names an organization that does not exist or is not the caller's |
 | `X-Organization and organization_id name different organizations` | 422 | the header and the organization argument disagree |
 | `organization_id must be an organization id` | 422 | the organization argument is missing or not an integer |
@@ -1007,6 +1071,7 @@ app = Bast(membership_check=membership_check)
 | `INVITATION_RECEIPT_TIMEOUT` | unset | seconds after a delivery before a missing receipt reads as `failed` (`stale`); unset, `MAIL_JOB_MAX_AGE` plus 600 with `jobs`, 3600 without |
 | `ORGANIZATION_OWNERS` | `many` | how many owners an organization may have: `many`, any number; `one`, at most one, kept by the database ([one owner](#one-owner-per-organization)); make a migration after changing it |
 | `ORGANIZATION_REFUSAL` | `forbidden` | how the header refuses an organization that is not the caller's: `forbidden` (the default) keeps `403` "You are not a member of this organization"; `not_found` answers `404` `organization_not_found`, "Organization not found", as an organization argument always does |
+| `ORGANIZATION_MISSING` | `refuse` | a call that needs an organization and names none: `refuse`, `403` `organization_required`; `empty`, the answers before that rule, such as an empty list ([details](#a-call-that-names-no-organization)) |
 
 ## Related
 

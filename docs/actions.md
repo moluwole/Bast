@@ -393,6 +393,7 @@ REST still calls it with `POST`.
 | `requires` | `()` | Features the action needs; without them it is not served |
 | `excluded_by` | `()` | Features that switch the action off |
 | `across_organizations` | `()` | The record parameters that may be any organization's, for a [global model whose rows belong to one](#records-that-belong-to-an-organization) |
+| `needs_organization` | `None` | What a call that names no organization gets: `None`, Bast works it out; `True`, always `403` `organization_required`; `False`, never, and the policy's own refusal is kept (use it for "staff only" actions). Inherited. See [A call that names no organization](features/organizations.md#a-call-that-names-no-organization) |
 
 Marking is not inherited: a subclass of an action marked `tool = True` is not a tool unless it sets
 `tool = True` itself, and it does not take its parent's `tool_description` (it falls back to its own

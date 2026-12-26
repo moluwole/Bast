@@ -142,6 +142,17 @@ class PolicyDenied(BastError):
     default_message = "You are not allowed to do this"
 
 
+class OrganizationRequired(PolicyDenied):
+    """The call needs an organization and names none (403, `organization_required`).
+
+    Raised for a signed-in caller of a door (REST, GraphQL, MCP, the WebSocket, a page) whose call reaches an
+    organization's records; it depends only on the missing organization, never on whether a record exists. See
+    `Action.needs_organization` and `ORGANIZATION_MISSING`."""
+
+    code = "organization_required"
+    default_message = "This action needs an organization"
+
+
 class NotFound(BastError):
     """The record does not exist, or the caller cannot see it (404, `not_found`)."""
 
@@ -613,6 +624,7 @@ BAST_ERROR_CODES: Final = frozenset(
         "forbidden",
         "not_found",
         "organization_not_found",
+        "organization_required",
         "validation_error",
         "too_large",
         "unsupported_media_type",

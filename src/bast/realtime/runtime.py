@@ -15,6 +15,7 @@ from starlette.websockets import WebSocket
 from bast import policies
 from bast._client import ClientAddresses, address_bucket
 from bast._context import Actor, open_context
+from bast._missing_organization import at_door
 from bast.actions import ActionSpec
 from bast.cors import CorsConfig, parse_origin, url_origin
 from bast.doors import audit_refused_caller, has_organization, organizations_disabled, run_caller_steps
@@ -206,6 +207,7 @@ class Realtime:
         async with open_context(
             actor=actor, org=organization_id, via="websocket", label="realtime.subscribe",
             defer_events=True, read_only=True, audit_writes=False,
+            missing_organization=at_door("websocket", actor, organization_id),
         ):
             try:
                 record = await load_record(spec.resource, value)

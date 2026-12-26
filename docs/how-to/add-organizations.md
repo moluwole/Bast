@@ -65,8 +65,9 @@ page runs it from start to finish. A project whose tables hold no rows yet needs
 
 6. **Update what talks to the app.**
 
-    - Clients send `X-Organization: <id>` with each request, or the call acts in no organization and sees
-      no organization data.
+    - Clients send `X-Organization: <id>` with each request. A call that needs an organization and names none is
+      `403` `organization_required`. To roll the header out to clients gradually, set `ORGANIZATION_MISSING=empty`:
+      such calls then find nothing instead.
     - A user who registers from now on creates their own organization, as its `owner`. They send
       `organization_name` to `POST /api/auth/register`.
     - Scripts and seeds name the organization: `bast.context(actor=bast.system("seed"), org=1)`.
@@ -139,7 +140,7 @@ sqlite3 notes.db "select id, name, slug from organizations; select id, title, or
 
 Use `psql` or `mysql` the same way on those databases. Every existing row has `organization_id` 1.
 Then call the API with a token and `X-Organization: 1`, and check that the old data is there. Without the
-header the same call returns an empty list.
+header the same call is `403` `organization_required`.
 
 ## Troubleshooting
 
@@ -148,7 +149,8 @@ header the same call returns an empty list.
 | `migration:create` exits with code 2 and names the backfill | Expected when a table has rows. Run `panther organizations:backfill` instead |
 | `migration:run` stops with `Tables with rows: ...` | The revision was written for empty tables, and this database has rows. Delete it and run the backfill |
 | `Target database is not up to date. Run panther migration:run first.` | Apply the earlier migrations before writing the backfill |
-| The data is there but the API returns nothing | The request has no `X-Organization` header, or names another organization |
+| `403` `organization_required` | The request has no `X-Organization` header |
+| The data is there but the API returns nothing | The request names another organization, or has no header under `ORGANIZATION_MISSING=empty` |
 | 403 `You are not a member of this organization` | The user is not a member of the organization in the header |
 | You want to go back | Undoing the backfill (`migration:rollback`) refuses if other organizations already hold rows. Restore your backup instead |
 

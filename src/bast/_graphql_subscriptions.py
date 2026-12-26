@@ -54,6 +54,7 @@ from strawberry.types.field import StrawberryField
 
 from bast import policies, _json
 from bast._context import Via, open_context
+from bast._missing_organization import at_door, refuse
 from bast._naming import camel, snake_case
 from bast.actions import ActionSpec
 from bast.errors import ConfigurationError, NotFound
@@ -167,7 +168,8 @@ async def check_subscribe(field: SubscriptionField, arguments: dict[str, Any], c
             defer_events=True,
             read_only=True,
             audit_writes=False,
-        ):
+            missing_organization=at_door("websocket", caller.actor, caller.organization_id),
+        ) as ctx:
             record_id = arguments.get("id")
             if record_id is not None:
                 assert field.model is not None and field.get_spec is not None  # only model fields take `id`
@@ -184,7 +186,13 @@ async def check_subscribe(field: SubscriptionField, arguments: dict[str, Any], c
             if policy is None:
                 assert field.list_spec is not None  # a JSON event always has a policy
                 policy = field.list_spec.policy
+            # An organization's records reach no subscriber outside it: said now, not left silent for ever.
+            unreachable = field.model is not None and field.model.__bast__.tenant and caller.organization_id is None
+            if unreachable and caller.actor.type != "anonymous":
+                refuse(ctx)
             await policies.check(policy, caller.actor, None)
+            if unreachable:
+                refuse(ctx)
     except Exception as exc:
         raise _as_graphql_error(exc, f"subscription {field.name}") from None
 
@@ -537,6 +545,7 @@ async def _primary_key(field: SubscriptionField, named: str, caller: _Caller) ->
             defer_events=True,
             read_only=True,
             audit_writes=False,
+            missing_organization=at_door("websocket", caller.actor, caller.organization_id),
         ):
             try:
                 record = await load_record(field.model, parse_path_id(field.model, named))

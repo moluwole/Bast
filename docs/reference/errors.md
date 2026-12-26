@@ -2,7 +2,7 @@
 
 Every error Bast raises on purpose is a subclass of `BastError`, with a stable `code` and an HTTP
 `status`. Import them from `bast.errors`. `Busy`, `RateLimitUnavailable`, `TooLarge`,
-`UnsupportedMediaType` and `NotRetryable` are only available there. `OrganizationNotFound` is in `bast.hooks`. The others are also exported from `bast`.
+`UnsupportedMediaType`, `OrganizationRequired` and `NotRetryable` are only available there. `OrganizationNotFound` is in `bast.hooks`. The others are also exported from `bast`.
 
 Raise one from `handle` to answer a client with that status and code. Anything that is not a `BastError`
 is a `500` with a generic message.
@@ -17,6 +17,7 @@ as a user error with an UPPER_CASE code. See [Two kinds of error](#two-kinds-of-
 | `Unauthenticated` | 401 | `unauthenticated` | Missing or bad credentials, a credential signed out of, or an inactive account | Yes, if raised by `handle`. A stored actor that fails the look-up when the job starts parks the job as `denied` |
 | `CredentialExpired` | 401 | `session_expired` | An access token or personal MCP token that was valid and has expired, or an expired session of your own [credential step](../features/auth.md#your-own-credentials). An `Unauthenticated`, so a job treats it the same way | Same as `Unauthenticated` |
 | `PolicyDenied` | 403 | `forbidden` | A policy said no, or a user named an organization they are not in. Also the flush checks of [tenant isolation](../architecture/tenant-isolation.md) | No: parked as `denied` |
+| `OrganizationRequired` | 403 | `organization_required` | A signed-in call through a door needs an organization and names none. See [Organizations](../features/organizations.md#a-call-that-names-no-organization). A `PolicyDenied`, so code that catches that catches this | No: a job has no door, so it never meets it |
 | `NotFound` | 404 | `not_found` | The record does not exist, or the caller cannot see it. Also a URL id that is malformed | No: parked as `failed` |
 | `OrganizationNotFound` | 404 | `organization_not_found` | The organization a caller named is not theirs: it does not exist, they are not a member, or it is not their API key's. See [Organizations](../features/organizations.md#one-answer-for-not-yours). A `NotFound`, so a job treats it the same way | No: parked as `failed` |
 | `InvalidInput` | 422 | `validation_error` | Input refused: validation, a body that is not a JSON object, an organization header on an app without `organizations`, a database constraint or a bad value | No: parked as `failed` |
@@ -323,7 +324,7 @@ door:
 ```
 
 - **Keys** are Bast's own error codes; the [detail codes](#detail-codes) in `details` are never renamed. These are all of them: `unauthenticated`, `session_expired`, `forbidden`,
-  `not_found`, `organization_not_found`, `validation_error`, `too_large`, `unsupported_media_type`, `busy`,
+  `not_found`, `organization_not_found`, `organization_required`, `validation_error`, `too_large`, `unsupported_media_type`, `busy`,
   `rate_limited`, `login_locked`, `invitation_mail_limit`, `ai_limit_reached`, `ai_unavailable`, `ai_refused`, `ai_invalid_answer`, `internal_error`,
   `bad_request`, `method_not_allowed`, `unavailable`, `too_many_connections`, `conflict` and
   `request_timeout`. Any other key stops the app at start-up, with a message that names the codes it can

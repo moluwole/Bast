@@ -33,7 +33,8 @@ a `dict`.
 
 ### `str`
 
-Text. Without `max_length` it can be any length.
+Text. Without `max_length` it can be any length. Longer text than `max_length` is refused, never cut short, and so are a
+number and text with a NUL character.
 
 ```python title="Model"
 from bast import Model, field
@@ -147,9 +148,9 @@ class Ledger(Model):
   holds what clients send to that: a value outside -2,147,483,648 to 2,147,483,647 sent through REST, MCP, the
   WebSocket or a job, or passed to an action from code, is refused (`validation_error`, repeating no value), on
   a model field and an action parameter alike. GraphQL refuses it at its `Int` type, with `bad_request`, as any
-  GraphQL type error. A value the app sets on a model itself and saves (`Model(...).save()`), or writes with
-  SQL, is not checked: past the range, it fails that field on GraphQL. It is a number on the wire, as an `int`
-  is; its JSON Schema adds `minimum` and `maximum`.
+  GraphQL type error. A value the app sets on a model itself and saves (`Model(...).save()`) is held
+  to 64 bits only, and one written with SQL is not checked: past 32 bits, it fails that field on GraphQL. It is a
+  number on the wire, as an `int` is; its JSON Schema adds `minimum` and `maximum`.
 - **`Annotated[Decimal, AsString]`** shows a `Decimal` as a GraphQL `String` instead of the `Decimal`
   scalar, for a client whose tooling has no custom scalars: in the field, in create and update, and in the list
   filter alike (the action still gets a `Decimal`). REST, MCP and the WebSocket send it as they send any `Decimal`.
@@ -253,7 +254,7 @@ Item(id=1, score=0.25)
 
 ### `Decimal`
 
-An exact number.
+An exact number. Your code gives a `Decimal` or a whole number. A `float` or text is refused.
 
 ```python title="Model"
 from decimal import Decimal
@@ -298,13 +299,14 @@ class StockLevel(Model):
 - **The limits are what every supported database holds**: `max_digits` from 1 to 38 (SQL Server's most),
   `decimal_places` from 0 to 30 (MySQL and MariaDB's most) and never more than `max_digits`. Outside them, or on a
   field that is not a `Decimal`, the model is refused when it is defined (`ConfigurationError`, naming the field).
-  So is a `default` that does not fit.
+  So is a `default` that does not fit, or that is not a `Decimal` or a whole number.
 - **A value that does not fit is refused, never rounded**, on REST, GraphQL, MCP and the WebSocket alike, as a
   `validation_error` whose detail under the field has one of Pydantic's codes:
   `decimal_max_places` (`"1.23456"` for `qty`: "Decimal input should have no more than 4 decimal places"),
   `decimal_whole_digits` (`"1000"` for `tax_rate`, which holds 3 whole digits) or `decimal_max_digits`. Trailing
   zeros do not count: `"1.23450"` fits 4 places. A bulk [`update()`](../models.md#updating-many-rows-at-once-update) refuses such a
-  value too (`invalid_value`). A list filter takes any decimal, since comparing with more places (`>= 9.995`)
+  value too, and so does [`save()`](../models.md#what-save-checks), with the same codes. A list filter takes any
+  decimal, since comparing with more places (`>= 9.995`)
   is meaningful.
 - **Every door sends the value at its field's places**: `1.2` saved to `qty` comes back as `"1.2000"`.
 
@@ -455,8 +457,8 @@ Item(id=1, status="final")
 
 ### `dict[str, Any]`
 
-Any JSON object. You cannot filter or sort by it. Saving `None` stores the JSON value `null`, which the database counts as
-a value: `isnull` and `=None` do not find it, and a field without `| None` accepts it.
+Any JSON object. You cannot filter or sort by it. A field without `| None` refuses `None`. With `| None`, saving `None`
+stores the JSON value `null`, which the database counts as a value: `isnull` and `=None` do not find it.
 
 ```python title="Model"
 from typing import Any
@@ -576,6 +578,20 @@ await note.save()
 Note(id=1, title="Untitled")
 ```
 
+A default its own field cannot hold stops the app when it starts:
+
+```python title="Model"
+from bast import Model, field
+
+
+class Note(Model):
+    title: str = field(default="Untitled", max_length=5)
+```
+
+```text title="Error"
+ConfigurationError: Note.title: default 'Untitled' is not a value this field holds: String should have at most 5 characters
+```
+
 ### `unique`
 
 `unique=True`: no two records may have the same value. Several may have no value at all. In an app with organizations, the
@@ -616,8 +632,8 @@ class Note(Model):
 
 ### `max_length`
 
-The most characters a `str` may have. It is needed for `unique` and `index`, where it can be at most 768, or 766 for a
-`unique` field of a model that belongs to an organization. See
+The most characters a `str` may have. Longer text is refused on every database. It is needed for `unique` and `index`,
+where it can be at most 768, or 766 for a `unique` field of a model that belongs to an organization. See
 [why](../features/database.md#a-unique-or-indexed-string-needs-max_length).
 
 ```python title="Model"
@@ -629,12 +645,12 @@ class Note(Model):
 ```
 
 ```python title="Query"
-await Note(title="Tea").save()
-changed = await Note.query().update(title="Groceries")
+note = Note(title="Groceries")
+await note.save()
 ```
 
 ```text title="Response"
-InvalidInput: Invalid value for 'title'
+InvalidInput: This Note has an invalid value: title
 ```
 
 ### `max_digits`
@@ -655,12 +671,12 @@ class Expense(Model):
 ```python title="Query"
 from decimal import Decimal
 
-await Expense(price=Decimal("3.50")).save()
-changed = await Expense.query().update(price=Decimal("1000.00"))
+expense = Expense(price=Decimal("1000.00"))
+await expense.save()
 ```
 
 ```text title="Response"
-InvalidInput: Invalid value for 'price'
+InvalidInput: This Expense has an invalid value: price
 ```
 
 ### `decimal_places`
@@ -687,6 +703,19 @@ await stock.save()
 
 ```python title="Response"
 Stock(id=1, weight=Decimal("1.125"))
+```
+
+A value with more places is refused, not rounded:
+
+```python title="Query"
+from decimal import Decimal
+
+stock = Stock(weight=Decimal("1.1255"))
+await stock.save()
+```
+
+```text title="Response"
+InvalidInput: This Stock has an invalid value: weight
 ```
 
 ### `read_only`

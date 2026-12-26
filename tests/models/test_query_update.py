@@ -307,7 +307,7 @@ async def test_a_bad_value_is_invalid_input(database: Database) -> None:
     async with context(actor=SYSTEM, org=org):
         with pytest.raises(InvalidInput) as caught:
             await Order.query().update(total="lots")
-    assert caught.value.details == {"total": [{"code": "invalid_value", "message": "Invalid value"}]}
+    assert caught.value.details == {"total": [{"code": "decimal_type", "message": "Input should be a Decimal or a whole number"}]}
     async with context(actor=SYSTEM, org=org):
         with pytest.raises(InvalidInput):
             await Order.query().update(status="lost")
@@ -320,7 +320,7 @@ async def test_none_is_refused_for_a_required_field(database: Database) -> None:
     async with context(actor=SYSTEM, org=org):
         with pytest.raises(InvalidInput) as caught:
             await Order.query().update(total=None)
-    assert caught.value.details == {"total": [{"code": "invalid_value", "message": "Invalid value"}]}
+    assert caught.value.details == {"total": [{"code": "missing", "message": "A value is required"}]}
 
 
 async def test_none_clears_a_nullable_field(models: dict[str, Any], database: Database) -> None:
@@ -484,28 +484,28 @@ async def test_a_row_set_to_its_own_value_still_counts(database: Database) -> No
 
 
 @pytest.mark.parametrize(
-    ("values", "field_name"),
+    ("values", "field_name", "code"),
     [
-        ({"step": "5"}, "step"),
-        ({"step": True}, "step"),
-        ({"step": 2**63}, "step"),
-        ({"title": "x" * 51}, "title"),
-        ({"score": float("nan")}, "score"),
-        ({"score": float("inf")}, "score"),
-        ({"score": 10**400}, "score"),
-        ({"due_on": datetime(2026, 1, 1)}, "due_on"),
-        ({"completed_at": date(2026, 1, 1)}, "completed_at"),
+        ({"step": "5"}, "step", "int_type"),
+        ({"step": True}, "step", "int_type"),
+        ({"step": 2**63}, "step", "bigint_range"),
+        ({"title": "x" * 51}, "title", "string_too_long"),
+        ({"score": float("nan")}, "score", "finite_number"),
+        ({"score": float("inf")}, "score", "finite_number"),
+        ({"score": 10**400}, "score", "bigint_range"),
+        ({"due_on": datetime(2026, 1, 1)}, "due_on", "date_type"),
+        ({"completed_at": date(2026, 1, 1)}, "completed_at", "datetime_type"),
     ],
 )
 async def test_a_value_the_field_does_not_hold_is_invalid_input(
-    models: dict[str, Any], database: Database, values: dict[str, Any], field_name: str
+    models: dict[str, Any], database: Database, values: dict[str, Any], field_name: str, code: str
 ) -> None:
     ticket = models["ticket"]
     await tickets(ticket, "one")
     async with context(actor=SYSTEM, org=None):
         with pytest.raises(InvalidInput) as caught:
             await ticket.query().update(**values)
-    assert caught.value.details == {field_name: [{"code": "invalid_value", "message": "Invalid value"}]}
+    assert {name: [entry["code"] for entry in found] for name, found in (caught.value.details or {}).items()} == {field_name: [code]}
 
 
 async def test_an_int_is_a_float_and_a_decimal_as_for_a_save(models: dict[str, Any], database: Database) -> None:
@@ -527,7 +527,9 @@ async def test_a_decimal_past_the_column_precision_is_invalid_input(database: Da
     async with context(actor=SYSTEM, org=org):
         with pytest.raises(InvalidInput) as caught:
             await Order.query().update(total=Decimal("1e40"))
-    assert caught.value.details == {"total": [{"code": "invalid_value", "message": "Invalid value"}]}
+    assert caught.value.details == {
+        "total": [{"code": "decimal_whole_digits", "message": "Decimal input should have no more than 16 digits before the decimal point"}]
+    }
 
 
 async def test_an_or_naming_another_organization_s_row_never_writes_it(database: Database) -> None:
@@ -599,7 +601,9 @@ async def test_a_decimal_with_more_places_than_its_field_is_refused_not_rounded(
     async with context(actor=SYSTEM, org=org):
         with pytest.raises(InvalidInput) as caught:
             await Order.query().update(total=Decimal("1.234"))
-    assert caught.value.details == {"total": [{"code": "invalid_value", "message": "Invalid value"}]}
+    assert caught.value.details == {
+        "total": [{"code": "decimal_max_places", "message": "Decimal input should have no more than 2 decimal places"}]
+    }
     async with context(actor=SYSTEM, org=org):
         assert await Order.query().update(total=Decimal("1.230")) == 1  # trailing zeros fit two places
         assert (await Order.find(order)).total == Decimal("1.23")

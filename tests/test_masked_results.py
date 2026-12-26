@@ -80,6 +80,33 @@ async def test_a_number_beside_a_serializer_is_sent_as_its_type_says(client: Tes
     }
 
 
+@EVERY_DOOR
+async def test_what_a_wrap_serializer_puts_under_a_declared_field_follows_its_type(client: TestClient, via: Via) -> None:
+    from tests.apps.masked_results import PUT
+
+    assert await _answers(client, PUT, via) == {form: sent for form, (_, _, sent) in PUT.items()}
+
+
+@EVERY_DOOR
+async def test_a_number_past_64_bits_from_a_serializer_is_an_error_that_does_not_name_it(
+    client: TestClient, via: Via, caplog: pytest.LogCaptureFixture
+) -> None:
+    from tests.apps.masked_results import SECRET, TOO_BIG
+
+    for form in TOO_BIG:
+        result = await client.call(f"show_{form}", {}, via=via)
+        assert result.error == "internal_error", form
+        for value in (2**70, SECRET):
+            assert str(value) not in repr(result) + repr(result.data) + caplog.text, form
+
+
+async def test_a_bigint_marked_only_with_serialize_as_any_stays_a_bigint_on_graphql(client: TestClient) -> None:
+    from tests.apps.masked_results import BIG
+
+    assert _graphql_types(client)[1]["AsAnyBig"] == "BigInt"
+    assert (await client.call("show_as_any_big", {}, via="graphql")).data == str(BIG)
+
+
 async def test_such_a_class_is_json_in_the_graphql_schema(client: TestClient) -> None:
     from tests.apps.masked_results import CLASSES, MARKED
 

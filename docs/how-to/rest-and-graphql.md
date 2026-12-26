@@ -436,8 +436,14 @@ sub-selection. A `JSON` result is whole: the client cannot choose its fields.
 
 - A class with a custom serializer: a `model_serializer` or a `field_serializer`, its own or from a parent or a
   mix-in, or a `PlainSerializer` or `WrapSerializer` in the type of a field or a computed field. This holds for a model,
-  a dataclass and a `TypedDict`. The class is `JSON` as a whole.
-  A `BigInt` that no serializer writes is still a string of digits there, on every door.
+  a dataclass and a `TypedDict`. The class is `JSON` as a whole. When the serializer sits behind a generic or recursive
+  `type` alias or a `NewType`, only that field is `JSON`.
+
+  Every door sends the same values for such a class. What a `field_serializer`, or a `model_serializer` that does not wrap,
+  returns is sent as returned. A `model_serializer(mode="wrap")` returns Bast's values and your own in one dict, and
+  Bast cannot tell them apart. So a key that is a declared field follows its type: a `BigInt` is a string of digits, and your
+  own `5` under it is sent as `"5"`. A number past 64 bits there is an `internal_error`. Text such as `"***"`, `None` and
+  undeclared keys are sent as returned.
 - A result with a `PlainSerializer`, a `WrapSerializer` or `SerializeAsAny` in its return type, when the type holds a
   result class or a `BigInt` (`list[Annotated[Card, PlainSerializer(public)]]`). The whole result is `JSON`.
   Around another plain value or a Bast model (`Annotated[str, PlainSerializer(mask)]`) in a return type, no door runs the
@@ -540,9 +546,11 @@ the rest of the object is answered.
   written as Pydantic writes it, not by a declared type, so a `Decimal` in it may keep an exponent
   (`"1E+3"`). Declare the return type (`-> Invoice`) and it is written as `"1000"`, as on every other path.
 - A `BigInt` in a union, a dict or a tuple is sent as a string on every door, GraphQL included, where such a
-  value is `JSON` (`-> BigInt | str`, `-> dict[str, BigInt]`, or a field of a result class typed so). The one
+  value is `JSON` (`-> BigInt | str`, `-> dict[str, BigInt]`, or a field of a result class typed so). An
   exception, on every door alike: a `BigInt` inside one of two union members that both dump to an object. Bast
   cannot tell which member the value is, and a `BigInt` there may be sent as a number.
+- Two more places send a `BigInt` as a number, on every door: a dataclass or a `TypedDict` that renames its keys with an
+  alias, and a field that only the child has when a class with `polymorphic_serialization=True` returns a child.
 - A serializer that runs only in JSON mode, and a `ser_json_*` setting, are refused in a result class (see
   above), not applied.
 

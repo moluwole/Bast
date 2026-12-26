@@ -667,6 +667,33 @@ _poly = NUMBERS["polymorphic_numbers"][0]
 NUMBERS["polymorphic_numbers"] = (_poly, _number_values(_poly), NUMBERS["numbers_model"][2])
 
 
+# --- values a wrap `model_serializer` puts in place of the declared fields' ---------------------------------
+
+PUT: dict[str, tuple[Any, Any, Any]] = {}
+"""A declared field follows its type (an app's number under a `BigInt` is digits); the rest is sent as returned."""
+TOO_BIG: dict[str, tuple[Any, Any]] = {}
+"""The same, with a number past 64 bits under a `BigInt`."""
+PUT_FIELDS = {"id": BigInt, "text": BigInt, "none": BigInt, "number": BigInt}
+REAL = {"text": SECRET, "none": SECRET, "number": SECRET}
+
+
+def _put(self: Any, handler: Any) -> Any:
+    return {**handler(self), "text": "***", "none": None, "number": 5, "more": 7}
+
+
+def _too_big(self: Any, handler: Any) -> Any:
+    return {**handler(self), "number": 2**70}
+
+
+for _kind, _make in {"standard": _standard, "pydantic": _pydantic, "model": _model, "row": _row}.items():
+    _cls = _numbers(f"Put{_kind.title()}", model_serializer(mode="wrap")(_put), _make, __annotations__=PUT_FIELDS)
+    PUT[f"put_{_kind}"] = (
+        _cls, _cls(id=BIG, **REAL), {"id": str(BIG), "text": "***", "none": None, "number": "5", "more": 7},
+    )  # fmt: skip
+    _cls = _numbers(f"Big{_kind.title()}", model_serializer(mode="wrap")(_too_big), _make, __annotations__=PUT_FIELDS)
+    TOO_BIG[f"too_big_{_kind}"] = (_cls, _cls(id=BIG, **REAL))
+
+
 # --- what a serializer returns, and a class without one -------------------------------------------------
 
 
@@ -716,7 +743,9 @@ def _card(cls: type) -> Any:
 
 ANSWERS: dict[str, tuple[Any, Any]] = {
     **{name: (cls, _card(cls)) for name, (cls, _) in {**CLASSES, **MARKED}.items()},
-    **{name: (declared, value) for name, (declared, value, _) in {**FORMS, **NUMBERS}.items()},
+    **{name: (declared, value) for name, (declared, value, _) in {**FORMS, **NUMBERS, **PUT}.items()},
+    **TOO_BIG,
+    "as_any_big": (SerializeAsAny[BigInt], BIG),
     "standard_stamp": (StandardStamp, StandardStamp("x", "x")),
     "pydantic_stamp": (PydanticStamp, PydanticStamp("x", "x")),
     "no_serializer": (NoSerializer, NoSerializer(1, ["a"], [None])),

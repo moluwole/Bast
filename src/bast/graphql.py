@@ -2915,8 +2915,8 @@ class _Builder:
         if found is not None:
             typed = self.typed_page_type(found) or (JSON, _declared_values(tp))
             return _nullable(typed[0], nullable), _Output("typed", typed[1])
-        if _serializes_as_any(annotation) and (contains_object_output(tp) or holds_bigint(tp)):
-            # A serializer (or `SerializeAsAny`) in the return type of a result REST writes by it: what it writes, whole.
+        marked = _serializes_as_any(annotation) if contains_object_output(tp) else holds_bigint(tp) and _custom_serializer(annotation)
+        if marked:  # a serializer (or `SerializeAsAny` around a class) in a return type REST writes by it: what it writes, whole
             return JSON, _Output("whole", _declared_values(annotation))
         if contains_object_output(tp):
             graphql_type, present = self.output_type(tp)

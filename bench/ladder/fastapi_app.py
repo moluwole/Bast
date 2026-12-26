@@ -109,6 +109,12 @@ def forbidden(message: str = "You are not allowed to do this") -> ApiError:
     return ApiError(403, "forbidden", message)
 
 
+def organization_required() -> ApiError:
+    return ApiError(
+        403, "organization_required", f"This action needs an organization: send the {ORGANIZATION_HEADER} header"
+    )
+
+
 def not_found(message: str = "Not found") -> ApiError:
     return ApiError(404, "not_found", message)
 
@@ -462,6 +468,8 @@ def add_orders_rung_4(
         caller: Caller = Depends(current_membership),
         session: AsyncSession = Depends(get_session),
     ) -> dict[str, Any]:
+        if caller.user_id is not None and caller.organization_id is None:
+            raise organization_required()
         if not is_staff(caller):
             raise forbidden()
         size = page_size(first)
@@ -493,6 +501,20 @@ def add_orders_rung_4(
     async def approve_order(
         order_id: int, caller: Caller = Depends(approving_membership), session: AsyncSession = Depends(get_session)
     ) -> TenantOrder:
+        if caller.organization_id is None:
+            if caller.user_id is None:
+                raise unauthenticated("Authentication is required to act in an organization")
+            if audit:
+                await write_audit(
+                    sessions,
+                    caller=caller,
+                    organization_id=None,
+                    record_id=None,
+                    inputs={"order_id": order_id},
+                    outcome="denied",
+                    error="OrganizationRequired",
+                )
+            raise organization_required()
         query = select(TenantOrder).where(TenantOrder.id == order_id, TenantOrder.organization_id == caller.organization_id)
         if sees_only_small_orders(caller):
             query = query.where(TenantOrder.total < common.CLERK_ORDER_LIMIT)
@@ -651,6 +673,8 @@ def add_orders_page(app: FastAPI, sessions: Sessions, idle_timeout: int) -> None
         session: AsyncSession = Depends(get_session),
     ) -> Response:
         caller = viewer.caller
+        if caller.organization_id is None:
+            return page_error(403, "Choose an organization first")
         if not is_staff(caller):
             return page_error(403, "You are not allowed to do this")
         try:

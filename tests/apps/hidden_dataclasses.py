@@ -17,6 +17,7 @@ from bast import Action, BigInt, Context, Model, Page
 T = TypeVar("T")
 Hidden = Annotated[str, Field(exclude=True)]
 Sometimes = Annotated[str, Field(exclude_if=lambda value: value == "LEAK")]
+Token = str  # some classes below have a `Token` of their own, which is hidden
 LEAK: Any = "LEAK"
 
 
@@ -316,6 +317,54 @@ class ShownInStandard(StandardCard):
     token: Hidden
 
 
+@pydantic.dataclasses.dataclass
+class OwnName:
+    """`Token` is the name in the class body, not the module's: Pydantic reads it so."""
+
+    Token = Hidden
+    value: int
+    token: "Token"
+
+
+@dataclass
+class OwnNameChild(OwnName):
+    pass
+
+
+class OwnNameUndecorated(OwnName):
+    pass
+
+
+@dataclass
+class OwnNameMarked(Card):
+    Token = Hidden
+    token: "Token"
+
+
+@pydantic.dataclasses.dataclass
+class FactoryCard:
+    value: int
+    token: str = Field(default_factory=str, exclude=True)
+
+
+@dataclass
+class HiddenByFactory(FactoryCard):
+    """A `Field` with a factory carries over to the child. One with a plain default does not: `ShownOverDefault`."""
+
+    token: str
+
+
+@pydantic.dataclasses.dataclass
+class DefaultFieldCard:
+    value: int
+    token: str = Field("none", exclude=True)
+
+
+@dataclass
+class ShownOverDefault(DefaultFieldCard):
+    token: str
+
+
 # --- standard children that show again the `token` their parent hides --------------------------------
 
 
@@ -461,6 +510,10 @@ CHILDREN: dict[str, tuple[Any, Any]] = {
     "standard_behind_mixin": (StandardBehindMixin, StandardBehindMixin(1, LEAK)),
     "standard_undecorated": (StandardUndecorated, StandardUndecorated(1, LEAK)),
     "standard_diamond": (StandardDiamond, StandardDiamond(1, LEAK)),
+    "own_name_child": (OwnNameChild, OwnNameChild(1, LEAK)),
+    "own_name_undecorated": (OwnNameUndecorated, OwnNameUndecorated(1, LEAK)),
+    "own_name_marked": (OwnNameMarked, OwnNameMarked(1, LEAK)),
+    "hidden_by_factory": (HiddenByFactory, HiddenByFactory(1, LEAK)),
     "hidden_none": (HiddenNone, HiddenNone(1, None)),  # pyright: ignore[reportArgumentType]
 }
 OTHERS: dict[str, tuple[Any, Any]] = {
@@ -482,6 +535,7 @@ SHOWN: dict[str, tuple[Any, Any]] = {
     "shown_in_undecorated": (ShownInUndecorated, ShownInUndecorated(1, "seen")),
     "shown_diamond": (ShownDiamond, ShownDiamond(1, "seen")),
     "shown_in_standard": (ShownInStandard, ShownInStandard(1, "seen")),
+    "shown_over_default": (ShownOverDefault, ShownOverDefault(1, "seen")),
 }
 WRONG: dict[str, tuple[Any, Any]] = {name: (declared, declared(1, "seen")) for name, (declared, _) in SHOWN.items()}
 for _, _value in WRONG.values():

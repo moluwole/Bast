@@ -21,7 +21,8 @@ CHILDREN = (
     "marked", "marked_by_field", "marked_default", "marked_field_default", "marked_standard_field", "marked_over_field",
     "marked_slots", "marked_frozen", "marked_keyword", "marked_box", "marked_by_mixin", "marked_grandchild", "grandchild",
     "undecorated", "inherited", "still_marked", "hidden_behind_mixin", "hidden_in_undecorated", "hidden_diamond",
-    "hidden_pydantic_diamond", "standard_behind_mixin", "standard_undecorated", "standard_diamond", "hidden_none",
+    "hidden_pydantic_diamond", "standard_behind_mixin", "standard_undecorated", "standard_diamond", "own_name_child",
+    "own_name_undecorated", "own_name_marked", "hidden_by_factory", "hidden_none",
 )  # fmt: skip
 OTHERS: dict[str, Any] = {
     "sometimes": {"value": 1},
@@ -35,7 +36,7 @@ OTHERS: dict[str, Any] = {
 }
 SHOWN = (
     "shown", "shown_default", "shown_by_field", "shown_sometimes", "shown_behind_mixin", "shown_in_undecorated",
-    "shown_diamond", "shown_in_standard",
+    "shown_diamond", "shown_in_standard", "shown_over_default",
 )  # fmt: skip
 SAFE: dict[str, Any] = {
     "pydantic_child": {"value": 1},

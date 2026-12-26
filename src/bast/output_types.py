@@ -335,8 +335,11 @@ def _dataclass_types(cls: type) -> dict[str, Any]:
             holder = type(base.__name__, (), {"__annotations__": own, "__module__": base.__module__})
             names = {**vars(base), **{param.__name__: param for param in getattr(base, "__type_params__", ())}}
             module = getattr(sys.modules.get(base.__module__), "__dict__", {})
-            # The module's names win, as in `get_type_hints(base)`: a field may be named as its type (`date: date`).
-            found |= typing.get_type_hints(holder, names, module, include_extras=True)
+            # The names of the class body win, as for Pydantic, but not a field's default: a field may be named as its
+            # type (`date: "date | None" = None`).
+            known = getattr(base, "__dataclass_fields__")  # with the parents': a child with no decorator has none
+            body = {name: value for name, value in names.items() if name not in known}
+            found |= typing.get_type_hints(holder, names, {**module, **body}, include_extras=True)
     return {**left, **found}
 
 

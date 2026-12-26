@@ -102,8 +102,9 @@ await expense.save()
 Expense(id=1, label="Tea", quantity=2, price=Decimal("3.50"))
 ```
 
-Write a `Decimal` from text, as `Decimal("3.50")`. `Decimal(3.1)` already carries the rounding error of the `float`.
-Leave the options out and you get 18 digits, 2 of them after the point.
+Write a `Decimal` from text, as `Decimal("3.50")`. `Decimal(3.1)` already carries the rounding error of the `float`, and
+`save()` refuses it: a price with more places than its field is never rounded for you. Leave the options out
+and you get 18 digits, 2 of them after the point.
 
 ### Days and moments
 
@@ -170,7 +171,7 @@ await note.save()
 Note(id=1, title="Groceries", status="final")
 ```
 
-Your type checker knows the choices, and a client that sends another word is refused.
+Your type checker knows the choices, and any other word is refused, from a client or from your own code.
 
 ### Data with no fixed shape
 
@@ -324,14 +325,10 @@ A field's rules are not checked everywhere:
 |---|---|
 | A client, through the API | the type, `max_length`, digits, choices, required fields, `read_only` and `hidden` |
 | [`update()`](../models.md#updating-many-rows-at-once-update) in your code | the type, `max_length`, digits, choices and required fields, but not `read_only` or `hidden` |
-| `Note(...)`, `note.title = ...` and `save()` in your code | nothing. The value goes to the database as it is |
+| `save()` in your code | the type, `max_length`, digits, choices and required fields, but not `read_only` or `hidden` |
+| `Note(...)` and `note.title = ...` in your code | only that the field exists. The value is checked when it is saved |
 
-So for a value your own code saves, the database decides, and databases differ. Text longer than `max_length` is stored
-whole by SQLite and refused by PostgreSQL. A missing required value and a duplicate are refused by all of them, except
-that a required `dict` field accepts `None`.
-
-Your type checker catches many of these mistakes before you run the code. When the value comes from outside, such as a
-file or another service, check it first. A model's `input_model()` has the same rules as the API:
+A wrong value is refused before it reaches the database, so the answer is the same on every database:
 
 ```python title="Model"
 from bast import Model, field
@@ -340,6 +337,32 @@ from bast import Model, field
 class Tag(Model):
     name: str = field(max_length=10)
 ```
+
+```python title="Query"
+tag = Tag(name="grandparents")
+await tag.save()
+```
+
+```text title="Response"
+InvalidInput: This Tag has an invalid value: name
+```
+
+A required field you leave out gives the same error:
+
+```python title="Query"
+tag = Tag()
+await tag.save()
+```
+
+```text title="Response"
+InvalidInput: This Tag has an invalid value: name
+```
+
+[Saving](saving.md#when-a-value-does-not-fit-its-field) shows how to correct the value and go on. The database still
+checks the rest, such as `unique`.
+
+`save()` never converts: `"5"` is refused for an `int`. When the values come from outside as text, such as from a file or
+another service, let the model's `input_model()` read them. It has the same rules as the API, so it turns `"5"` into `5`:
 
 ```python title="Query"
 values = Tag.input_model()(name="family").model_dump()

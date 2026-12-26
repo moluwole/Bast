@@ -175,6 +175,15 @@ The change log sees what goes through Bast's ORM flush, and nothing else:
   runs it or Bast emulates it, get no entry. The deleted parent does.
 - Bast's own `User`, `Organization` and `Membership` are not logged yet.
 
+## When an entry is refused
+
+Bast writes a change's entry just after the change itself, in the same transaction. If the entry is refused, nothing is
+written: neither the record nor its entry.
+
+The context is not usable after that, even if you catch the error, as after any
+[refusal by the database](../reference/errors.md#a-database-refusal). This differs from a wrong value in the record itself,
+which [`save()` refuses](../models.md#what-save-checks) before it writes anything, so you can correct it and save again.
+
 ## Append-only, and database roles
 
 Entries are append-only twice. Bast refuses to change or delete a saved entry (`save()`, `delete()`, and an

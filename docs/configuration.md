@@ -112,7 +112,7 @@ echo 'DATABASE_URL=sqlite+aiosqlite:///notes.db' >> .env
 ```
 
 The `auth` feature brings its own tables: users, refresh tokens, API keys and roles (and, with `mcp` on too, personal MCP tokens). Create them
-with a migration ([Models](models.md#migrations) explains migrations), and start the server:
+with a migration ([Migrations and databases](orm/migrations.md) explains migrations), and start the server:
 
 ```sh
 panther migration:create -m initial

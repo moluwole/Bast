@@ -528,6 +528,6 @@ mean.
 ## Next
 
 - [Reference: queries and records](reference-queries.md): every method in one place.
-- [Linking to an organization's records](../models.md#linking-to-an-organizations-records): when the app has
+- [Linking to an organization's records](extending.md#link-a-member-to-some-of-an-organizations-records): when the app has
   organizations.
 - [Soft delete](../how-to/soft-delete-and-stamps.md): hide records instead of deleting them.

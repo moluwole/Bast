@@ -293,8 +293,8 @@ The other pages of this section show only the query. Write it in an action, or i
 
 ## Catch an error
 
-When the database refuses a save, Bast raises `InvalidInput`. The context cannot be used after that, so put the `try`
-around the whole `async with`, not inside it. There is a notebook called "Home" already, and names are unique:
+A refused save raises `InvalidInput`. When it was the database that refused, the context cannot be used after that, so put
+the `try` around the whole `async with`, not inside it. There is a notebook called "Home" already, and names are unique:
 
 ```python title="add_home_again.py"
 import asyncio

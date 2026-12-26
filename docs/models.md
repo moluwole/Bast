@@ -225,430 +225,104 @@ See [Table settings](orm/table-settings.md), and the [reference](orm/reference-f
 
 ## Sharing fields: abstract models
 
-Models that repeat the same fields can inherit them from an **abstract model**: a class declared with
-`abstract=True`. It holds fields, relations and `Meta` defaults. It has no table and no API of its own.
-Every concrete model that subclasses it is its own table with all of those columns.
-
-```python
-import uuid
-
-from bast import Model, field
-
-
-class Staff(Model):
-    name: str = field(max_length=50)
-
-    class Meta:
-        global_model = True
-
-
-class SoftDeleteBase(Model, abstract=True):
-    uid: uuid.UUID = field(unique=True, default=uuid.uuid4, read_only=True)
-    is_deleted: bool = False
-    is_test: bool = False
-
-
-class TenantBase(SoftDeleteBase, abstract=True):
-    organization_id: int  # typing only: Bast generates this column
-
-
-class AuditStamps(Model, abstract=True):
-    created_by: Staff | None
-    updated_by: Staff | None
-
-
-class Product(TenantBase, AuditStamps):
-    name: str = field(max_length=100)
-```
-
-`Product` has these columns: `uid`, `is_deleted`, `is_test`, `created_by_id`, `updated_by_id` and `name`, plus the
-columns every model gets. Inherited fields come first, in the order Python's dataclasses use: along the bases from
-the last to the first, so here the stamps come before the fields of `SoftDeleteBase` (`TenantBase` adds only a typing
-annotation), and then the class's own
-fields. Each child has its own columns: two models that share a base share no table and no row.
-
-An abstract model is checked when you declare it, so a mistake is reported on the base. It is not
-registered, is on no door, and cannot be used as a model: `Base.query()`, `Base()` and `Base.output_model()`
-raise `ConfigurationError: SoftDeleteBase is an abstract model: it has no table; declare a concrete
-subclass`. A relation that points at an abstract model, `HasMany` included, is refused: point it at a concrete one.
+Models that repeat the same fields can inherit them from an **abstract model**, a class declared with `abstract=True`. It
+has no table and no API of its own. [Give several models the same fields](orm/extending.md#give-several-models-the-same-fields)
+teaches it with examples.
 
 ### The rules
 
-- **Subclassing a concrete model is refused.** An abstract base may extend other abstract bases, and a
-  concrete model may use several.
-- **A plain mixin cannot declare fields.** A class that is not a `Model` and has annotated fields would
-  have them silently dropped, so Bast refuses it: `Product: mixin Stamps declares field(s) created_by, which
-  would not become columns: declare it as class Stamps(Model, abstract=True)`. A mixin with only
-  methods, private names or `ClassVar`s is fine. A `Meta` on a plain mixin is refused too, because it would
-  not be read: declare the mixin as an abstract model instead.
-- **A field is declared once.** Declaring an inherited field again, with the same type and options, is
-  allowed. A different type or option is refused: `Product.uid: declared differently by SoftDeleteBase
-  and Product; a field is declared once`. There is no overriding.
-- **Bast's own names stay Bast's.** `id`, `created_at` and `updated_at` cannot be declared on a base, and
-  `organization_id` only as the typing annotation shown above. A global model cannot inherit it:
-  `Country.organization_id (inherited from TenantBase): only a tenant model has organization_id`. A global
-  abstract base cannot declare it at all. A message about an inherited field names the base it came from.
+[What is refused, and when](orm/extending.md#what-is-refused-and-when) shows the errors. In full:
+
+- A concrete model cannot be subclassed. It may use several abstract models.
+- A plain mixin cannot declare fields or a `Meta`. One with only methods, private names or `ClassVar`s is fine.
+- A field is declared once. Declaring it again in the same way is allowed, a different type or option is refused.
+- `id`, `created_at` and `updated_at` cannot be declared on a base. `organization_id: int` can, as a type hint for your
+  editor: Bast makes the column. A global model cannot inherit it.
 
 ### `Meta` on an abstract model
 
-Each `Meta` option is inherited on its own, and the nearest class that sets it wins, the model's own
-`Meta` first. So a base can set `global_model`, `expose`, `tools`, `requires`, `excluded_by`, `cached`,
-`subscriptions`, `search` and `public_id` once for every child, and a child changes only what it names.
-An option Bast does not know is refused.
+Each option is inherited on its own, and `indexes` and `checks` add up. See
+[Share the settings too](orm/extending.md#share-the-settings-too).
 
-!!! warning
-    `global_model` is inherited like any option. A base that sets `global_model = True` makes every child
-    global: no `organization_id`, and rows shared across organizations. That includes multiple inheritance.
-    A child that mixes in such a base and should stay a tenant model sets `global_model = False` in its own
-    `Meta`.
-
-- `table` and `plural` are per model. On an abstract `Meta` they are refused, because two children would
-  share a table: `SoftDeleteBase.Meta.table: a table name is per model; set it on each concrete model`.
-- `indexes` and `checks` **add up**, base first: a child cannot drop a constraint its base promises. Their
-  names are made per table (`ck_products_rate_positive`, `ix_products_organization_id_rate`), so
-  siblings never collide. Two checks that end up with one name are refused. An abstract base's indexes,
-  checks and `search` can name only fields the base itself has.
-- An `Index` with an explicit `name=`, `triggers` and `external` name objects on one table, so they are
-  refused on an abstract `Meta`. Set them on each concrete model.
+- A `global_model = True` on a base makes every child global, so its rows are shared by all organizations. A child that
+  should not be sets `global_model = False`.
+- `table`, `plural`, `triggers`, `external` and an `Index` with a `name=` belong to one table, so a base cannot set them.
+- A base's indexes, checks and `search` can name only its own fields. Names are made for each table
+  (`ck_products_rate_positive`), so two children never clash.
 
 ### Relations on a base
 
-A belongs-to on an abstract base, like `created_by: Staff | None` above, gives each concrete child its own
-`created_by_id` column and foreign key. A `HasMany` on a base is resolved for each child, and each child
-needs its own back-reference.
+A belongs-to on a base gives each child its own column and foreign key. A `HasMany` on a base is resolved for each child,
+and each child needs its own back-reference.
 
 ### Public ids
 
-A public id declared on a base is inherited like any field: declare
-`uid: UUID = field(unique=True, default=uuid.uuid4, read_only=True)` and, to name it for every child,
-`Meta.public_id = "uid"` on the same base. With the app-wide `public_ids="uid"`, Bast uses the inherited
-`uid` instead of generating one. Other unique fields of a tenant model are unique per organization,
-but a public id is unique across the whole table; see [Public ids](#public-ids).
+A public id on a base is inherited like any field: declare the field and `Meta.public_id` on the same base. With the
+app-wide `public_ids="uid"`, Bast uses an inherited `uid` in place of a generated one. See [Public ids](#public-ids).
 
 ## Adding fields to Bast's own models
 
-`User` (the [`auth`](features/auth.md) feature), `Organization`, `Membership` and `Invitation` (the
-[`organizations`](features/organizations.md) feature) are Bast's models, and you cannot subclass them. You can
-add columns to their tables: declare the fields on an abstract model, and attach it with
-`Bast(model_extensions=...)`.
+`User`, `Organization`, `Membership` and `Invitation` are Bast's models. Declare your own fields for them on an abstract
+model, and attach it with `Bast(model_extensions={User: AccountFields})`. A value can also be a list of abstract models.
+[Add fields to `User`](orm/extending.md#add-fields-to-user) teaches it with examples.
 
-```python
-# models/accounts.py
-from datetime import datetime
-
-from bast import Check, Model, field
-from bast.auth.models import User
-
-
-class AccountFields(Model, abstract=True):
-    is_test: bool = False
-    phone_number: str | None = field(default=None, max_length=32)
-
-
-class OrganizationFields(Model, abstract=True):
-    created_by: User | None = field(on_delete="set_null")
-    seats: int = 5
-
-    class Meta:
-        checks = [Check("seats >= 1", name="seats_positive")]
-
-
-class MembershipFields(Model, abstract=True):
-    all_projects: bool = True
-    last_active_at: datetime | None = None
-```
-
-<!-- skip: next "needs the project's models, policies and actions packages" -->
-```python
-# app.py
-from bast import Bast
-from bast.auth.models import User
-from bast.organizations.models import Membership, Organization
-from models.accounts import AccountFields, MembershipFields, OrganizationFields
-
-app = Bast(
-    modules=["models", "policies", "actions"],
-    model_extensions={User: AccountFields, Organization: OrganizationFields, Membership: MembershipFields},
-)
-```
-
-The `users` table now has `is_test` and `phone_number`, `organizations` has `created_by_id` and
-`seats`, and `memberships` has `all_projects` and `last_active_at`. Run `panther migration:create`
-to add them.
-
-`Invitation` takes an extension the same way, for what your app records about an invitation before it is
-accepted:
-
-```python
-from bast import Model, field
-
-
-class InvitationFields(Model, abstract=True):
-    all_projects: bool = True
-    note: str | None = field(default=None, hidden=True, max_length=200)
-```
-
-Attach it with `model_extensions={..., Invitation: InvitationFields}`, `Invitation` imported from
-`bast.organizations.models`. `invite_member` saves each new invitation with these defaults; set the fields in your
-own action afterwards. To link an invitation to many records (the projects the new member will work on), see
-[Linking to an organization's records](#linking-to-an-organizations-records).
-
-A value of `model_extensions` can also be a tuple or list of abstract models: their fields come after the
-model's own, in that order.
-
-There is no `config/app.py` setting for this: that file is read before your models are imported. Pass the
-argument to `Bast()`; `panther run` and the migrations load that app, so both see it.
+There is no `config/app.py` setting for this, because that file is read before your models are imported.
 
 ### Rules for extension fields
 
-- **The keys are `User`, `Organization`, `Membership` and `Invitation` themselves**, imported from
-  `bast.auth.models` and `bast.organizations.models`. Any other key is refused. `User` needs the `auth` feature,
-  `Organization`, `Membership` and `Invitation` need `organizations`, and all of them need `database`:
-  `model_extensions: User needs the 'auth' feature, which is off`.
-- **A value is an abstract model** (`class X(Model, abstract=True)`). A concrete model, a plain class, or one
-  model attached twice to the same key is refused.
-- **An extension adds new names only.** A name the model already has (a field, a relation, a `<relation>_id`
-  column), or that another of its extensions already added, is refused, even when declared the same way:
-  `User.email (from AccountFields): User already has email; an extension adds new fields only`.
-- **Every field is nullable or has a default.** Bast creates these rows itself, and knows nothing of your
-  fields: `register` (a user, and with `organizations` an organization and a membership), `accept_invitation`
-  (a user, and a membership), `invite_member` (an invitation), `panther users:grant` (a membership) and the test
-  seed `client.users.create`. A
-  `NOT NULL` field without a default, such as `phone: str`, is refused, and so is a belongs-to without `| None`:
-  `User.phone (from AccountFields): an extension field must be nullable or have a default, because Bast creates
-  User rows itself`.
-- **`Meta` holds only `indexes` and `checks`.** They are added after the model's own, and their names are made
-  from its table (`ck_organizations_seats_positive`). Any other option belongs to the model:
-  `AccountFields.Meta.expose: an extension can set only indexes and checks; User owns expose`.
-- **A check names only your fields.** A check on one of the model's own columns would refuse rows Bast's own
-  actions write, so it is refused: `OnlyActive.Meta.checks: the check only_active names status, a column of
-  Membership that Bast writes; an extension check may name only extension fields`. The model's public id
-  column counts as its own. The check is best effort: its SQL is read word by word, outside quoted strings
-  (with and without backslash escapes), so `status` in `tier <> 'status'` is fine, but a function or keyword
-  spelled like one of the model's columns is refused too, and SQL it cannot read as words is not checked.
-- **No `organization_id`.** `User` and `Organization` are shared by every organization, and `Membership` and
-  `Invitation` already have one, so it is refused.
-- **A belongs-to can point at a global model or another of Bast's models** (`created_by: User | None` above),
-  but not at a model whose rows belong to one organization: a tenant model, or a global model with an
-  `organization_id` or a belongs-to `Organization` (`Membership`, `ApiKey`, `Invitation`, or one of yours). See
-  [Linking to an organization's records](#linking-to-an-organizations-records). The check looks only at the
-  target's own declaration: a direct `organization_id` or belongs-to `Organization`. A target that reaches one
-  organization only through another model (a global `Badge` with `membership: Membership`, say) is not refused, so
-  check such links yourself.
-- **No `on_delete="cascade"`.** Deleting one row it points at would delete rows of these tables, which every
-  organization shares: `Organization.created_by (from OrganizationFields):
-  on_delete='cascade' is refused: deleting one User would delete Organization rows, which every organization
-  shares; use on_delete='set_null' or on_delete='restrict'`. Use `set_null` or `restrict`.
-- **A plain `<name>_id: int` column is not checked.** It is a number with no foreign key, so none of the
-  belongs-to rules above apply to it, and nothing keeps it pointing at a row.
+- `User` needs the `auth` feature. The other three need `organizations`. No other model can be a key.
+- A field needs a default or `| None`, because Bast creates these rows itself: `register`, `accept_invitation`,
+  `invite_member`, `panther users:grant` and the test helpers.
+- A field's name must be new, and `organization_id` is refused.
+- `Meta` holds only `indexes` and `checks`. A check may name only your own fields. Bast reads its SQL word by word, so a
+  function spelled like one of the model's columns is refused too.
+- A belongs-to can point at a global model, but not at one whose rows belong to an organization. Bast looks only at the
+  target itself: a global model that reaches one organization through another model is not noticed.
+- `on_delete="cascade"` is refused. Use `set_null` or `restrict`.
+- A plain `<name>_id: int` is a number with no foreign key, so nothing keeps it pointing at a row.
 
 ### Defaults and migrations
 
-`panther migration:create` adds the columns to the existing tables. A `NOT NULL` field whose default is a
-constant also gets that value as its database default, so the migration fills the rows already there: every
-existing user gets `is_test` false. That holds for a `bool`, an `int`, a `str` with `max_length` and a `Literal`, and for an enum member
-whose value is an `int` or a `str` (`kind: str = field(default=Kind.RETAIL, max_length=16)`).
+`panther migration:create` adds the columns. A default that is a `bool`, an `int`, a `str` with a `max_length`, a `Literal`
+or an enum member of those types also becomes the column's database default, so rows already there get it. Any other
+required field needs [a value for those rows](orm/migrations.md#add-a-field-that-must-have-a-value).
 
-The other defaults are not written to the database: a `str` with no `max_length` (a `TEXT` column, on which
-MySQL and MariaDB refuse a default), a factory such as `uuid4`, a `Decimal`, a `float`, a date and JSON. Bast
-still fills them on the rows it creates. But adding such a `NOT NULL` column to a table that has rows fails, so
-the migration needs a data step: add the column nullable, fill it, then make it `NOT NULL`. The last step goes
-through `batch_alter_table`, because SQLite cannot change a column in place; the other databases run it as a
-plain `ALTER`.
-
-```python
-# migrations/versions/..._add_organization_notes.py, edited by hand
-import sqlalchemy as sa
-from alembic import op
-
-
-def upgrade() -> None:
-    op.add_column("organizations", sa.Column("notes", sa.Text(), nullable=True))
-    op.execute("UPDATE organizations SET notes = ''")
-    with op.batch_alter_table("organizations") as batch:
-        batch.alter_column("notes", existing_type=sa.Text(), nullable=False)
-```
-
-`panther migration:create` warns when the revision adds such a column with nothing to fill the rows already
-there: `WARNING: existing rows need a value for column organizations.notes: give it a database default or fill
-it in the revision`. Every project gets it, whatever its `migrations/env.py`.
-
-Changing an extension's constant default later writes no migration: autogenerate does not compare database
-defaults. Change the column's database default by hand in a revision
-(`op.alter_column("users", "is_test", server_default="1")`), or leave it: Bast fills the new default on the rows
-it creates either way.
-
-If a `User` extension links to `Organization` and an `Organization` extension links to `User` (as
-`created_by` above does), the two tables point at each other. A migration that creates both tables (a new
-project's first) then has a foreign-key cycle, and SQLAlchemy warns that it cannot sort them. Move one of the two
-foreign keys out of its `create_table` into an `op.create_foreign_key` after both tables by hand (what
-`use_alter=True` does), or add one of the links in a later migration. Adding the links to tables that already
-exist has no cycle: each is its own `add_column` and foreign key.
-
-**Turning `organizations` on later.** [`panther organizations:backfill`](features/organizations.md) writes the migration that inserts the
-first organization and a membership for every user. A `NOT NULL` extension field of `Organization` or
-`Membership` with no database default gets its Python default in those rows, written into the migration as a
-constant: a `bool`, an `int`, a `float`, a `str`, None or an enum member's value. Any other default (a factory, a
-`Decimal`, a date, JSON) is refused when the migration is written:
-`Membership.token (from MembershipFields): the backfill inserts Membership rows and must write this NOT NULL
-field's default as a constant; give it a constant default the database can store, or make it nullable`.
-
-Taking an extension or a field away drops its column at the next `migration:create`, with the usual warning.
+- **A changed default writes no migration.** Bast fills the new one on the rows it creates. To change the database's own,
+  use `op.alter_column("users", "is_test", server_default="1")` in a migration.
+- **Two extensions that point at each other** (`User` at `Organization`, and back) make a cycle when one migration creates
+  both tables, and SQLAlchemy warns that it cannot sort them. Add one of the links in a later migration.
+- **[`panther organizations:backfill`](features/organizations.md)** writes the default of a required field without a
+  database default as a constant. A factory, a `Decimal`, a date or JSON is refused there, with an error that names the
+  field.
 
 ### Reading the fields
 
-The fields are fields of the model, in code and on every door:
+They are fields like any other, in queries and in what your actions return. `hidden=True` keeps one out of every answer.
+Bast's own actions, such as `login` and `list_members`, never show them. Your type checker does not know them, so write
+`cast(AccountFields, user).is_test`.
 
-- **As attributes.** `user.is_test` works on any loaded `User`. Your type checker does not know about it, so
-  write `cast(AccountFields, user).is_test` for pyright.
-- **In queries.** `User.query().where(is_test=True)`, `order_by("seats")` and the rest take them
-  like any field. `User`, `Organization`, `Membership` and `Invitation` are global models, so their queries
-  are not scoped to the caller's organization: an action must filter by `ctx.organization_id` itself, as below.
-- **In your actions' outputs.** An action that returns a `User`, a `Membership`, an `Invitation` or a list of them shows the
-  fields on REST, GraphQL and MCP. A field declared `hidden=True` is never shown.
-
-```python
-from typing import cast
-
-from bast import Action, Actor, Context, policy
-from bast.auth.models import User
-from bast.organizations.models import Membership
-
-
-@policy("users.test_accounts")
-def see_test_accounts(actor: Actor, record: object | None = None) -> bool:
-    return actor.has_role("owner")
-
-
-class TestAccounts(Action):
-    """The members of the caller's organization marked as test accounts, oldest first."""
-
-    policy = "users.test_accounts"
-    mutates = False
-
-    async def handle(self, ctx: Context) -> list[User]:
-        members = await Membership.where(organization_id=ctx.organization_id).get()
-        member_ids = [member.user_id for member in members]
-        return await User.query().where(id__in=member_ids, is_test=True).order_by("id").get()
-
-
-def is_test_account(user: User) -> bool:
-    return cast(AccountFields, user).is_test
-```
-
-Bast's own outputs keep their shape: `list_members`, what `invite_member` answers, the tokens `register` and `login` answer, and the API-key
-listings show none of your fields. Loading your fields with the caller (`ctx.user`, `ctx.membership`), and a
-`membership_check` that receives the `Membership`, come in a later release. Until then, load the row in your
-action: `await User.find_or_fail(int(ctx.actor.id))`.
+`User`, `Organization`, `Membership` and `Invitation` are global models: filter by `ctx.organization_id` yourself.
 
 ### Linking to an organization's records
 
-Bast has no many-to-many relation. To link a membership to many records of its organization (the projects a
-member may work on, say), declare a tenant model with two belongs-tos and a unique pair. Put the "all of them"
-switch on the `Membership` extension: `all_projects` above.
+To link a membership or an invitation to records of its organization, such as the projects a member works on, make a tenant
+model with two belongs-tos and a unique pair.
+[Link a member to some of an organization's records](orm/extending.md#link-a-member-to-some-of-an-organizations-records)
+shows it. The other direction, a `project: Project | None` on the `Membership` extension, is refused when the app starts:
+every organization shares that table, so nothing would keep the link inside one.
 
-```python
-from bast import Index, Model, field
-from bast.organizations.models import Membership
+**A link stays inside its organization.** When a tenant row is saved, Bast checks that the row it points at belongs to the
+same organization. Another organization's row is refused as if it did not exist: `InvalidInput`,
+`invitation_id: no Invitation with id 7`.
 
-
-class Project(Model):
-    name: str = field(max_length=100)
-
-
-class MemberProject(Model):
-    membership: Membership | None = field(on_delete="set_null")
-    project: Project
-
-    class Meta:
-        indexes = [Index("membership_id", "project_id", unique=True, name="uq_member_projects_pair")]
-```
-
-`MemberProject` is a tenant model, so Bast scopes it to the caller's organization like any other, and
-puts `organization_id` first in the index. `name=` is optional: a generated name is `uq_<table>_<columns>`, and
-one over 63 characters is refused, so a long one needs a name. A tenant model may point at `Membership`, which
-is global. Make that link `| None` with `on_delete="set_null"`: `remove_member` deletes the membership, and a
-link that must point at a row (the default, which refuses the delete) would make the removal fail on the
-databases that enforce foreign keys. With
-`set_null` the link is emptied instead, on every database (Bast runs the action where the database does not).
-A tenant model cannot `cascade` to a global model. An action reads it like this:
-
-```python
-from typing import cast
-
-from bast import Action, Actor, Context, policy
-from bast.errors import PolicyDenied
-
-
-@policy("projects.open")
-def open_project(actor: Actor, record: object | None = None) -> bool:
-    return actor.type == "user"
-
-
-class OpenProject(Action):
-    """Open a project the caller may work on."""
-
-    policy = "projects.open"
-    mutates = False
-
-    async def handle(self, ctx: Context, project: Project) -> Project:
-        assert ctx.actor.id is not None
-        member = await Membership.where(user_id=int(ctx.actor.id), organization_id=ctx.organization_id).first_or_fail()
-        if cast(MembershipFields, member).all_projects:
-            return project
-        if await MemberProject.where(membership_id=member.id, project_id=project.id).count() == 0:
-            raise PolicyDenied("You do not work on this project")
-        return project
-```
-
-An invitation links the same way, so the projects are chosen when the member is invited. Removing a member
-cancels the unaccepted invitations sent to them or by them, and suspending one cancels those they sent: the rows
-stay, with `cancelled_at` set, and so do their links. `set_null` is for when an invitation row is deleted, by
-code of yours or with its organization.
-
-```python
-from bast import Index, Model, field
-from bast.organizations.models import Invitation
-
-
-class InvitationProject(Model):
-    invitation: Invitation | None = field(on_delete="set_null")
-    project: Project
-
-    class Meta:
-        indexes = [Index("invitation_id", "project_id", unique=True, name="uq_invitation_projects_pair")]
-```
-
-**A link stays inside its organization.** `Membership` and `Invitation` are global models, but each row belongs
-to one organization (its `organization_id`). When a tenant row such as a `MemberProject` or an
-`InvitationProject` is saved, Bast checks that the membership or invitation it points at is of the row's own
-organization, the caller's. A link to another organization's membership or invitation is refused as if that
-row did not exist: `InvalidInput`, `invitation_id: no Invitation with id 7`, and nothing is written.
-
-- **When it runs:** when the row is created and whenever the link changes, on `save()` and on any other flush of
-  the session, whether you set the id or assign the record. A record you build in the same save
-  (`InvitationProject(invitation=Invitation(...))`) must be of the caller's organization too. It costs one
-  indexed read per link written.
-- **What it covers:** any global model of yours that declares an `organization_id` or a belongs-to
-  `Organization` (whatever its name: `home: Organization` is checked by `home_id`), not only Bast's. A row whose
-  organization is NULL (a record every organization shares) is no row of the caller's organization, so a tenant
-  row cannot link to it.
-- **What it does not cover:** a global row's own links (it belongs to no organization to compare); a target
-  moved to another organization after the link was written (nothing re-checks the link; Bast's own actions never
-  move a membership or an invitation); and, like the tenant scope itself, what does not go through Bast's model
-  API: raw SQL and statements you build on the session write what you give them (see
+- **When it runs:** when the row is created and when the link changes. It costs one indexed read per link.
+- **What it covers:** any global model with an `organization_id` or a belongs-to `Organization`, yours included. A row whose
+  organization is `NULL` cannot be linked to.
+- **What it does not cover:** a global row's own links, a target moved to another organization afterwards, and raw SQL (see
   [Limitations](limitations.md)).
 
-The other direction, a `project: Project | None` on the `Membership` extension, is refused when the app
-starts. `Membership` is shared by every organization, so nothing would keep the link inside one: a membership of
-Acme could point at another organization's project. Bast says so, and points here:
-
-```text
-ConfigurationError: Membership.project (from MembershipFields): Project belongs to one organization, and
-Membership is shared by all of them, so nothing would keep this link inside one organization. Link them the
-other way: a tenant model with membership: Membership and project: Project (see "Linking to an
-organization's records" in docs/models.md)
-```
+Removing a member cancels the invitations sent to them or by them, and suspending one cancels those they sent. The
+rows stay, with `cancelled_at` set, and so do their links.
 
 ## Exposing a model over the API
 
@@ -746,6 +420,9 @@ curl -s localhost:8000/graphql "${AUTH[@]}" -d '{"query":"{ notebooks { items { 
 ```
 
 ## Public ids
+
+[An id that says nothing](orm/hidden-rows.md#an-id-that-says-nothing) introduces public ids with examples. This section
+says what each door shows.
 
 By default a client names a record by its integer `id`: `GET /api/orders/42`. Integers are easy to guess
 and count (order 42 tells anyone you have had 42 orders). A public id is a field that clients name the
@@ -929,191 +606,49 @@ chooses which one a model's generated list uses. See [Long lists](orm/long-lists
 
 ### Updating many rows at once: `update()`
 
-`update(**values)` sets the values on every row the query matches, in one `UPDATE` statement, and returns how
-many rows it changed. MySQL and MariaDB cannot say which rows an `UPDATE` changed, so there Bast reads the ids of the
-matches first, with a second statement:
+`update(**values)` sets the values on every row the query matches and returns how many it changed. See
+[Change every match](orm/bulk-and-locks.md#change-every-match), and
+[what it refuses](orm/bulk-and-locks.md#what-is-refused).
 
-<!-- skip: next "inside an action: needs a built app and the notes database" -->
-```python
-changed = await Note.where(notebook_id=1).update(pinned=False)        # every note of notebook 1
-
-# A conditional update: only while the condition still holds, so a concurrent change wins.
-done = await Note.where(id=note.id, pinned=False).update(title="Archived")
-if done == 0:
-    ...  # someone pinned it first
-```
-
-Because the condition is part of the one statement, a filter on a value that must still hold is a
-compare-and-set. Two contexts can't both see the old value and both write: the second matches nothing and
-gets 0.
-
-`update()` changes the same rows `get()` would return. On a model that belongs to an organization it applies the
-organization filter. It applies the actor's scopes, and leaves out soft-deleted rows unless the query has
-`with_deleted()` or `only_deleted()`.
-
-A global model whose rows still belong to an organization through a column gets no organization filter, for
-`get()` as for `update()`. Examples are `Membership`, `Invitation`, and a model of yours with a belongs-to
-`Organization`. So on such a model `update()` is refused with `ConfigurationError`, naming the model and the
-column, unless the query filters that column itself: `Membership.where(organization_id=org_id, user_id=uid)`.
-The filter must be `=` or `__in`, and outside any `Q(...) | Q(...)`. This holds in every context, a system
-job's too. Queries that read are unchanged, but an action's record parameter of such a model is
-[held to the caller's organization](actions.md#records-that-belong-to-an-organization). A model with two belongs-to `Organization` relations is guarded through the
-first one declared only.
-
-`update()` also keeps the rules a save keeps:
-
-- It needs a context. A read-only context (an action with `mutates = False`) refuses it with
-  `ConfigurationError`.
-- A model that belongs to an organization needs one in the context, otherwise `PolicyDenied`, as for a save.
-- `updated_at` moves on every changed row. A model with `updated_by` ([`UserStamps`](how-to/soft-delete-and-stamps.md#stamps)) gets
-  the acting user, unless the values set it.
-- A `<relation>_id` value must name a row in the context's organization, otherwise `InvalidInput`, as for a
-  save.
-- Each value is checked as [`save()` checks it](#what-save-checks), and refused with the same detail codes.
-- A value the database refuses, such as a duplicate unique value, becomes `422 validation_error`.
-
-Pass `update()` values your code chose, never a request body as it came. Like a constructor and `save()`, it
-writes `read_only` and `hidden` fields, a public id and the `created_by`/`updated_by` stamps: only the doors
-enforce `read_only`.
-
-`update()` refuses some values with `InvalidInput`, naming the field:
-
-| Refused | Why |
-|---|---|
-| No values, or a name the model has no field for | Nothing, or nothing known, to set |
-| `id`, `created_at`, `updated_at`, `organization_id`, and the organization column of a global model whose rows belong to one | Bast sets these. A row never moves to another organization |
-| `is_deleted` | Use `soft_delete()` and `restore()`, which run the model's hooks |
-| A value its field does not hold: `"5"` for an `int`, text over `max_length`, a `Decimal` that would be rounded, `None` for a required field | Values are written as given, never converted: [the same rules as a save](#what-save-checks) |
-
-These are refused outright with `ConfigurationError`, because one statement can't say which rows it wrote:
-
-| Refused | Instead |
-|---|---|
-| A [`ChangeLogged`](how-to/change-log.md) model, or an append-only one | Save each record, so each change is recorded |
-| A model with realtime `subscriptions` | Save each record, so subscribers see each change |
-| A [searchable](features/search.md) model, when the values touch a searched, filter or facet field | Save each record, so its search entry is rewritten. Other fields update as usual |
-| A query with `order_by` or `limit` | Narrow it with filters |
-| A global model whose rows belong to an organization, when the query doesn't filter that column with `=` or `__in` | Filter that column, which the error names: `where(organization_id=...)` |
-
-Records already loaded in the context read the new values after the update. Changes you made to records but
-have not saved yet are written before it. There is no bulk delete: load the rows and delete each one.
+Records already loaded in the context read the new values after it. Changes you have not saved yet are written before it.
+There is no bulk delete: load the rows and delete each one.
 
 ### Locking rows: `for_update()`
 
-Two actions that read a row and then write it can race: both read the old value, and the last write wins. To
-make them take turns, lock the rows as you read them. `for_update()` is a query step like `where`: `get()`,
-`first()`, `first_or_fail()` and `paginate()` then read the rows with a row lock, held until the action's
-transaction ends. A second action that locks the same rows waits for the first to commit, and then reads what it
-wrote.
-
-<!-- skip: next "inside an action: needs a built app and the notes database" -->
-```python
-note = await Note.where(id=note_id).for_update().first_or_fail()
-note.body += "\n- tea"
-await note.save()   # no other action changed the body in between: it waited for this one
-```
-
-The locked read is scoped like any query: the organization filter, the actor's [scopes](policies.md#scopes) and
-the soft-delete filter apply, so a lock never reaches a row the query could not read. A row of another
-organization is not found, and not locked. Records the context already holds are refreshed from the locked read:
-the rows it returns are current. Other reads in the same transaction may not be, on MySQL and MariaDB (below).
-
-`for_update()` takes three options:
-
-| Option | Means |
-|---|---|
-| `key_share=True` | A lock that, on PostgreSQL and SQL Server, still lets other transactions insert rows that reference the locked one (PostgreSQL's `FOR NO KEY UPDATE`). On MySQL, MariaDB and SQLite it is the full lock: another transaction's insert of a child row waits for it. Your own transaction's inserts never wait for its own lock |
-| `nowait=True` | Don't wait: a row another transaction has locked makes the read fail at once with `Busy` (`503`, `Retry-After`) |
-| `skip_locked=True` | Leave out the rows other transactions have locked, and lock the rest: for work queues, where any free row will do |
-
-`nowait` and `skip_locked` can't be combined. A later `for_update()` on the same query replaces an earlier one.
+`for_update()` locks the rows a query reads until the context ends, so that actions that change the same row take turns.
+See [Take turns with a lock](orm/bulk-and-locks.md#take-turns-with-a-lock), and
+[when someone else has the lock](orm/bulk-and-locks.md#when-someone-else-has-the-lock) for `nowait` and `skip_locked`.
 
 #### On each database
 
+PostgreSQL and SQL Server lock the rows. MySQL and MariaDB also lock the gaps between them, and SQLite locks the whole
+database. [On each database](orm/bulk-and-locks.md#on-each-database) says what that means for your code. The statements are:
+
 | | Lock | `key_share` | `nowait` | `skip_locked` |
 |---|---|---|---|---|
-| PostgreSQL | `FOR UPDATE` | `FOR NO KEY UPDATE`: others may add child rows | `NOWAIT` | `SKIP LOCKED` |
-| MySQL, MariaDB | `FOR UPDATE` | the same lock as `FOR UPDATE`: others' child rows wait | `NOWAIT` | `SKIP LOCKED` |
-| SQL Server | `WITH (UPDLOCK, ROWLOCK)` | the same lock: others may add child rows | `NOWAIT` hint | `READPAST` hint |
-| SQLite | the database's write lock, taken first | the same lock: every other write waits | no wait for the write lock | waits for the write lock, then reads every row |
-
-- **SQLite has no row locks.** It has one write lock for the whole database. A locked read first takes it, so
-  every other locked read, and every write, waits for this transaction to end: lockers take turns as they do
-  elsewhere, one database-wide turn at a time. A wait longer than the busy timeout (`DATABASE_LOCK_TIMEOUT`) is
-  `Busy`.
-- **MySQL and MariaDB lock what they scan.** At their default isolation (`REPEATABLE READ`) a locking read locks
-  every index record it reads to find the rows, and the gaps between them. Without an index that narrows the
-  read to the organization and the filtered columns, a lock can block rows of another organization. It never
-  returns them. Give the columns you lock by an index.
-- **On MySQL and MariaDB, read what you decide on with a lock.** They run at `REPEATABLE READ`: every plain read
-  of a transaction sees the database as it was at the transaction's first read, which in an action may come before
-  the lock (a REST request reads its caller first). A locked read always sees the latest committed rows; a plain
-  read or `count()` after the lock may miss rows another action committed while this one waited. Ticket
-  17tnw2bw0fy considers running them at `READ COMMITTED`, as PostgreSQL and SQL Server do.
-- A lock wait is bounded by `DATABASE_LOCK_TIMEOUT` everywhere, and answered as `Busy` past it. Unset, PostgreSQL
-  and SQL Server wait forever; see [lock waits](features/database.md).
+| PostgreSQL | `FOR UPDATE` | `FOR NO KEY UPDATE` | `NOWAIT` | `SKIP LOCKED` |
+| MySQL, MariaDB | `FOR UPDATE` | the same lock | `NOWAIT` | `SKIP LOCKED` |
+| SQL Server | `WITH (UPDLOCK, ROWLOCK)` | the same lock | `NOWAIT` hint | `READPAST` hint |
+| SQLite | the database's write lock | the same lock | no wait for that lock | waits, then reads every row |
 
 #### Lock in a fixed order
 
-Two actions that lock the same rows in different orders can each hold one and wait for the other: a deadlock,
-which the database ends by failing one of them. Lock in one order everywhere: the parent row first, then its
-children, and several rows of one table in id order (`order_by("id")`).
-
-A common case is a limit per organization: lock the organization's row first, then read its rows with a lock and
-add one. Two actions that each add a row then take turns, and the second sees the first's row on every database:
-
-<!-- skip: next "inside an action: needs a built app and the notes database" -->
-```python
-from bast import Action, Context, InvalidInput
-from bast.organizations import Organization
-
-NOTEBOOK_LIMIT = 50
-
-
-class CreateNotebook(Action):
-    """Add a notebook, up to the organization's limit."""
-
-    policy = "notebooks.create"
-
-    async def handle(self, ctx: Context, name: str) -> Notebook:
-        await Organization.where(id=ctx.organization_id).for_update(key_share=True).first_or_fail()
-        notebooks = await Notebook.query().order_by("id").limit(NOTEBOOK_LIMIT).for_update().get()
-        if len(notebooks) >= NOTEBOOK_LIMIT:
-            raise InvalidInput("This organization has reached its notebook limit")
-        notebook = Notebook(name=name)
-        await notebook.save()
-        return notebook
-```
-
-`Organization` is a global model, so its query has no organization filter: lock it by the context's
-`organization_id`, never by an id from the request. On PostgreSQL and SQL Server, `key_share=True` lets other
-transactions that only add rows referencing the organization (and do not lock it) go ahead meanwhile; on MySQL,
-MariaDB and SQLite they wait for the lock as well.
-
-The notebooks are read with a lock rather than counted with `count()`: on MySQL and MariaDB a plain count after
-the lock can miss the notebook the other action just added. `limit(NOTEBOOK_LIMIT)` bounds what the check reads.
-
-On MySQL and MariaDB, that locked read also locks the gap where new notebooks would go. Two organizations that
-check and add at the same moment, typically when neither has a notebook yet, can then deadlock: the database fails
-one of them (error 1213), which today answers `500`, with nothing written. A client that retries normally
-succeeds. Ticket 17tnw2bw0h8 makes a deadlock a retryable `Busy` (`503`), and 17tnw2bw0fy considers running these
-databases at `READ COMMITTED`, which takes no such gap locks.
-
-A locked query takes `offset()`: `get()` and `first()` skip the rows as an unlocked query does and lock the rows
-they return. The database may lock the rows skipped too (PostgreSQL does), so keep a locked offset small.
+Lock the parent first, then its children, and several rows of one table with `order_by("id")`.
+[Keep a limit](orm/bulk-and-locks.md#keep-a-limit) shows it, and why the children are locked too.
 
 #### What a lock refuses
 
-These are refused with `ConfigurationError`:
+These are `ConfigurationError`:
 
-| Refused | Why |
-|---|---|
-| A locked query in a read-only context (an action with `mutates = False`) | A lock is a write, on every database |
-| `count()`, `aggregate()`, `page()` or `update()` of a locked query | They lock nothing you could hold (`page()`'s total is a `COUNT`): lock with `get()` or `first()`, with `offset()` and `limit()` for a numbered page |
-| `nowait=True` with `skip_locked=True` | Choose one |
-| A global model whose rows belong to an organization (`Membership`, `Invitation`, a model of yours with a belongs-to `Organization`), when the query doesn't filter that column with `=` or `__in` | Such a model gets no organization filter, so the lock would reach every organization's rows. Filter the column, which the error names, as for [`update()`](#updating-many-rows-at-once-update): `Membership.where(organization_id=ctx.organization_id, user_id=uid).for_update()` |
+- a locked query in an action with `mutates = False`: a lock is a write;
+- `count()`, `aggregate()`, `page()` or `update()` of a locked query;
+- `nowait=True` with `skip_locked=True`;
+- a global model whose rows belong to an organization, such as `Membership`, unless the query filters that column.
 
 ### The context rule
+
+[Contexts, transactions and errors](orm/contexts.md) teaches what a context keeps, what an error undoes, and when you can go
+on after one.
 
 Every query and save runs **inside a context**, which records who is acting and in which
 organization. An action always has one. Anywhere else, such as a script, a seed, a test or an
@@ -1173,11 +708,11 @@ Bast compares your models with the database and writes the difference as a migra
 
 Commit `migrations/` with your code, and run `panther migration:run` whenever you deploy.
 
-- **Read each generated file before running it.** `migration:create` warns on stderr when a
-  migration drops a table or column.
+- **Read each generated file before running it.** `migration:create` warns when a migration drops a table or a column.
 - It never drops a table it does not know about unless you pass `--allow-drop-tables`.
-- On MySQL, MariaDB and Oracle, each schema change commits on its own. A migration that fails part
-  way cannot be rolled back, so back up first. Bast prints a warning saying so.
+
+[Migrations and databases](orm/migrations.md) shows how to add a required field, rename one without losing data, and what to
+do when a migration fails half-way.
 
 ## Common errors
 

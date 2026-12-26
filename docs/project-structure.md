@@ -219,7 +219,7 @@ Some files are created by the command that first needs them:
 
 | Path | Created by | Holds |
 |---|---|---|
-| `migrations/` | `panther migration:create` | database migrations (see [Models](models.md#migrations)) |
+| `migrations/` | `panther migration:create` | database migrations (see [Migrations and databases](orm/migrations.md)) |
 | `actions/<name>.py`, `policies/<name>.py` | `panther create:action NAME` | a new action and its policy |
 | `models/<name>.py` | `panther create:model NAME` | a new model |
 | `policies/<name>.py` | `panther create:policy NAME` | a new policy |

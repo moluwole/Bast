@@ -150,6 +150,6 @@ environment is the one the app uses.
 ## Related
 
 - [Concepts: outside actions](../concepts.md#outside-actions-bastcontext)
-- [Models: the context rule](../models.md#the-context-rule)
+- [Contexts, transactions and errors](../orm/contexts.md)
 - [Add organizations to an existing app](add-organizations.md)
 - [Calling actions through every door](../testing/http.md#tips): seed through `bast.context` in tests

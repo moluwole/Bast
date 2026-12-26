@@ -782,7 +782,7 @@ apps on `required` or `off`.
 an abstract model and pass `Bast(model_extensions={User: AccountFields})`. Each field must be nullable or have a
 default, because `register` and accepting an invitation create users without knowing your fields (an override's
 `new_account` hook can set them: see [Extending sign-up](#extending-sign-up)). See
-[Adding fields to Bast's own models](../models.md#adding-fields-to-basts-own-models).
+[Adding fields to Bast's own models](../orm/extending.md#add-fields-to-user).
 
 ### Turning built-in actions off
 

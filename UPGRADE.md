@@ -19,6 +19,16 @@ the newest pre-release, uv refuses it unless you pass `--prerelease=allow`).
 
 These changes are on `main` after 2.0.0a1.
 
+### `roles.grant` and `members.act_on` are policies Bast asks
+
+**Likelihood of impact: very low.** Only for an app that already registers a policy named `roles.grant` or
+`members.act_on`.
+
+Bast now asks `roles.grant` before a role is handed out (invitations, API keys, assigned roles) and `members.act_on`
+before a member is removed, suspended or reinstated. An app's own policy under either name takes the place of Bast's
+default, so if yours means something else, rename it. See
+[Replacing Bast's own policies](docs/policies.md#replacing-basts-own-policies).
+
 ### `save()` refuses a value its field does not hold
 
 **Likelihood of impact: high** for every app that uses the `database` feature.

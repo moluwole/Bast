@@ -390,12 +390,36 @@ def test_create_says_nothing_for_a_policy_that_is_not_a_model_operations(new_pro
 
 @pytest.mark.parametrize("command", ["create:action", "create:policy"])
 @pytest.mark.parametrize(
-    "name", ["Public", "Authenticated", "InviteMember", "CreateApiKeys", "AssignRoles", "ViewJobs", "StatusJob"]
+    "name", ["Public", "Authenticated", "DeliverInvitation", "ViewJobs", "StatusJob"]
 )
 def test_create_refuses_a_built_in_policy_name(new_project: Path, command: str, name: str) -> None:
     result = runner.invoke(main, [command, name])
     assert result.exit_code != 0
     assert "built-in policy" in result.output
+    for folder in ("actions", "policies"):
+        assert [p.name for p in (new_project / folder).iterdir()] in ([], ["__init__.py"])
+
+
+@pytest.mark.parametrize("command", ["create:action", "create:policy"])
+@pytest.mark.parametrize(
+    ("name", "policy"),
+    [
+        ("InviteMember", "members.invite"),
+        ("ManageMembers", "members.manage"),
+        ("CreateApiKeys", "api_keys.create"),
+        ("ManageApiKeys", "api_keys.manage"),
+        ("AssignRoles", "roles.assign"),
+        ("GrantRole", "roles.grant"),
+    ],
+)
+def test_create_says_how_to_replace_a_policy_an_app_may_replace(
+    new_project: Path, command: str, name: str, policy: str
+) -> None:
+    """A generated stub lets any signed-in caller through: it must not quietly take the place of "owner or admin"."""
+    result = runner.invoke(main, [command, name])
+    assert result.exit_code != 0
+    assert f"{policy!r}, a policy Bast already has" in result.output
+    assert f'@policy("{policy}")' in result.output
     for folder in ("actions", "policies"):
         assert [p.name for p in (new_project / folder).iterdir()] in ([], ["__init__.py"])
 
@@ -407,10 +431,13 @@ def test_the_cli_knows_every_built_in_policy() -> None:
     import bast.mail.job  # noqa: F401
     import bast.mcp.actions  # noqa: F401
     import bast.search.reindex  # noqa: F401
-    from bast.cli import _BUILT_IN_POLICIES  # pyright: ignore[reportPrivateUsage]
-    from bast.policies import _BUILTINS  # pyright: ignore[reportPrivateUsage]
+    import bast.ai.actions  # noqa: F401
+    from bast.cli import _BUILT_IN_POLICIES, _REPLACEABLE_POLICIES  # pyright: ignore[reportPrivateUsage]
+    from bast.policies import _BUILTINS, _DEFAULTS  # pyright: ignore[reportPrivateUsage]
 
     assert _BUILT_IN_POLICIES == set(_BUILTINS)
+    # `ai_limits.set` denies everyone until the app writes it, so generating it takes nothing away.
+    assert _REPLACEABLE_POLICIES == set(_DEFAULTS) - {"ai_limits.set"}
 
 
 def test_create_rejects_unusable_names(new_project: Path) -> None:

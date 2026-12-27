@@ -66,9 +66,10 @@ caller. Read the `@policy("...")` line it writes, and tighten the rule before yo
 | `authenticated` | any caller who is not anonymous |
 | `email.verified` | a user whose email counts as verified, and a system actor. API keys, the anonymous actor, and an inactive or soft-deleted user are denied. A user whose `email_verified` is NULL counts as verified. See [email verification](features/auth.md#email-verification) |
 
-Features register a few more for their own actions, such as `api_keys.create`, `api_keys.manage` and
-`roles.assign` from `auth`, `jobs.view` from `jobs`, and `mcp_tokens.manage` (any signed-in user, for their own
-[personal MCP tokens](features/mcp-tokens.md)) from `mcp` with `auth`. You do not write those.
+Features register a few more for their own actions, such as `jobs.view` from `jobs` and `mcp_tokens.manage` (any
+signed-in user, for their own [personal MCP tokens](features/mcp-tokens.md)) from `mcp` with `auth`. You do not write
+those. The ones for members, invitations, API keys and roles have a default that you can
+[replace with your own](#replacing-basts-own-policies).
 
 ### Every name must exist
 
@@ -332,6 +333,85 @@ from bast import policies
 await policies.check("notebooks.get", ctx.actor, notebook)
 ```
 
+### Replacing Bast's own policies
+
+Bast's actions for members, invitations, API keys and app-wide roles let an **owner or admin** through. If your app
+has roles of its own, register your own policy under the same name and it takes the place of Bast's, on every door.
+Leave a name alone and it stays "owner or admin".
+
+| Name | Asked by |
+|---|---|
+| `members.invite` | inviting someone, and resending or cancelling an invitation |
+| `members.manage` | listing, removing, suspending and reinstating members, and listing invitations |
+| `api_keys.create` | creating an API key |
+| `api_keys.manage` | listing, revoking and rotating API keys |
+| `roles.assign` | assigning an app-wide role (without `organizations`) |
+
+These say who may use an action. Two more say **how far** that person may go, and you can replace them too:
+
+| Name | Record it gets | Question | Without your own |
+|---|---|---|---|
+| `roles.grant` | the role's name | May this caller hand out this role? | an owner or admin: any role. Anyone else: only a role they hold |
+| `members.act_on` | the `Membership` | May this caller remove, suspend or reinstate this person? | an owner or admin: anyone. Anyone else: only people with a role they hold |
+
+!!! warning "Replacing `members.invite` alone is not enough"
+    `roles.grant` still decides **which** roles an invitation may give. A team lead you let in with `members.invite`
+    can invite other team leads, and is refused everyone else (`403` `Your role cannot grant this role`), plain
+    members included, until your `roles.grant` says otherwise. Bast does not know how your app ranks its roles, so it
+    allows only what it can tell is not a step up. The same goes for `members.manage` and `members.act_on`.
+
+In this app a team lead may invite plain members, and remove or suspend them, but not touch an admin or another lead:
+
+```python title="policies/team.py"
+from bast import Actor, policy
+from bast.organizations import Membership
+
+
+def is_manager(actor: Actor) -> bool:
+    return actor.has_role("owner") or actor.has_role("admin")
+
+
+# Who may use the actions.
+@policy("members.invite")
+def may_invite(actor: Actor, record: object | None) -> bool:
+    return is_manager(actor) or actor.has_role("team_lead")
+
+
+@policy("members.manage")
+def may_manage(actor: Actor, record: object | None) -> bool:
+    return is_manager(actor) or actor.has_role("team_lead")
+
+
+# How far they may go.
+@policy("roles.grant")
+def may_grant(actor: Actor, role: str | None) -> bool:
+    return is_manager(actor) or (actor.has_role("team_lead") and role == "member")
+
+
+@policy("members.act_on")
+def may_act_on(actor: Actor, membership: Membership | None) -> bool:
+    if membership is None:
+        return False
+    return is_manager(actor) or (actor.has_role("team_lead") and membership.role == "member")
+```
+
+- **`roles.grant` is asked whenever a role changes hands:** an invitation, a resend, a cancel, a new, rotated or
+  revoked API key, and an assigned role. So someone who may not give a role cannot cancel an invitation to it or
+  revoke a key with it either.
+- **Both are asked about owners and admins too.** Return `False` for them to protect a role you rank above `admin`.
+- **The owner rules are not yours to change.** Whatever your policies answer, only an owner can grant `owner`, remove an
+  owner, or revoke or rotate an owner's key. No owner can be suspended, an organization keeps its last owner, and
+  nobody can remove or suspend themselves.
+- **The two lists are all or nothing.** `members.manage` opens the whole list of members and of invitations, with
+  every email address.
+- **An API key or an agent is asked the same way** as a person, by the roles it holds.
+- **They may be `async` and [refuse with a code of your own](#refusing-with-your-own-code).** `members.act_on` runs
+  while the organization and the membership are locked, so keep it to a quick query.
+- **`members.invite` alone reveals who is a member:** inviting an address that is already one says so.
+
+`email.verified`, `jobs.view` and the rest cannot be replaced. `panther create:policy InviteMember` refuses too: the
+stub it writes lets any signed-in caller through, so write these policies yourself.
+
 ## Testing policies
 
 A policy is a plain function, so test it as one. You need no server and no database. Build an
@@ -405,7 +485,7 @@ in an existing app.
 | Error | Cause and fix |
 |---|---|
 | `Unregistered policies: notes.get, ...` | A name used by an action or by `expose` has no `@policy`. Register it |
-| `Policy 'notes.pin' is already registered` | Two files register the same name, often a generated file and your own. Delete one |
+| `Policy 'notes.pin' is already registered` | Two files register the same name, often a generated file and your own. Delete one. For a name of Bast's, such as `email.verified`: only [some of them](#replacing-basts-own-policies) can be replaced |
 | A configuration error about the return value | The policy returned something other than `True` or `False`. Return a `bool` |
 | 404 where you expected 403 | A scope (or the organization) hides the record. That is intended: the caller cannot see it |
 | 403 on lists, creates and counts, 404 on every note | No token was sent, so the caller is anonymous. Send `Authorization: Bearer <token>` |

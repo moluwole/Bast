@@ -145,15 +145,23 @@ A **policy** is a named function `(actor, record) -> bool`, sync or async, regis
 |---|---|
 | `public` | Everyone, anonymous included |
 | `authenticated` | Any actor that is not anonymous |
-| `members.invite` | Owners and admins of the current organization |
-| `members.manage` | Owners and admins of the current organization |
-| `api_keys.create` | Owners and admins of the current organization (without `organizations`: global owners and admins) |
-| `api_keys.manage` | Owners and admins of the current organization (without `organizations`: global owners and admins). Lists, revokes and rotates API keys |
-| `roles.assign` | Global owners and admins (apps without `organizations`) |
+| `members.invite` (replaceable) | Owners and admins of the current organization |
+| `members.manage` (replaceable) | Owners and admins of the current organization |
+| `members.act_on` (replaceable) | Asked with the locked `Membership` before a member is removed, suspended or reinstated: owners and admins, or a caller who holds the member's role |
+| `api_keys.create` (replaceable) | Owners and admins of the current organization (without `organizations`: global owners and admins) |
+| `api_keys.manage` (replaceable) | Owners and admins of the current organization (without `organizations`: global owners and admins). Lists, revokes and rotates API keys |
+| `roles.assign` (replaceable) | Global owners and admins (apps without `organizations`) |
+| `roles.grant` (replaceable) | Asked with a role's name before it is handed out (an invitation, an API key, an assigned role) or taken back: owners and admins, or a caller who holds the role |
 | `mcp_tokens.manage` | Any signed-in user (actor type `"user"`), for their own [personal MCP tokens](../features/mcp-tokens.md); not an API key or an anonymous caller (`mcp` with `auth`) |
 
 "Owner or admin" is a role check on the actor, so it means the role in the organization the request
 acts in.
+
+An app [replaces](../policies.md#replacing-basts-own-policies) a *replaceable* one by registering its own policy under the name; the pipeline looks the
+policy up by name on every call, so every door sees the app's. The first checks (`members.invite`, say) open an
+action, and `roles.grant` and `members.act_on` are asked inside it, so opening an action to a lower role cannot by
+itself let that role give out, or act on, a higher one. The rules about owners are in the actions, not in a policy, so
+no app policy loosens them.
 
 There is no built-in policy for generated CRUD actions. Each has the name `<plural>.<operation>`
 (`notes.get`) and you register it.

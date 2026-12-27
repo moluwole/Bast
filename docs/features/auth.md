@@ -176,6 +176,9 @@ tokens are unchanged: a bad or expired one is `unauthenticated`.
   | rotate API key | `POST /api/auth/api-keys/rotate` (`{"id": 1}`; a new key with a new id, the old one refused) | `api_keys.manage`: owner or admin |
   | assign role | `POST /api/auth/roles` (only without `organizations`) | `roles.assign`: owner or admin |
 
+  "Owner or admin" is the default: an app can [open these policies to its own roles](../policies.md#replacing-basts-own-policies), and `roles.grant` then
+  says which roles they may give (by default, only one they hold).
+
   An owner may grant any role; an admin any role except `owner` (`Only an owner can grant the owner
   role`). A role name is a lower-case letter, then letters, digits, `_` or `-`, at most 64.
 

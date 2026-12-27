@@ -176,6 +176,9 @@ task = await Task.where(id=1).for_update(nowait=True).first()
 Busy: The database is busy; try again in a moment
 ```
 
+The database has refused a statement, so [the context is finished](contexts.md#a-refusal-by-the-database). To go on with
+something else, ask for the lock in a savepoint.
+
 **Take another one.** `skip_locked=True` leaves out what others have locked. Use it when several workers share a list
 of tasks and each needs any free one:
 

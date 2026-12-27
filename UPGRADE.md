@@ -128,6 +128,30 @@ In an action, a value PostgreSQL or SQL Server refused could be a `500`. It is a
 To find what is affected, run your test suite: the check gives the same answer on SQLite as on your production database. A few
 [limits of one database](docs/models.md#what-save-checks) still show only there.
 
+### After the database refuses a statement, the context is finished
+
+**Likelihood of impact: medium** for an app that catches a database error inside a context, an action or a job.
+
+Any statement the database refuses now rolls back everything its context did, on every database, and every later use of the
+context raises `bast.TransactionRolledBack`, its normal end included. Before, only a refused `save()` or `delete()` did. After a refused
+`update()`, a lock that was not free, a deadlock or SQL of your own, SQLite, MySQL, MariaDB and SQL Server stored the rest of the work, and
+PostgreSQL stored nothing but reported success.
+
+If the error leaves your context, action or job, nothing changes. If you catch it inside and go on, run the statement in a savepoint:
+
+```python
+try:
+    async with ctx.session.begin_nested():  # new: only this block is undone
+        await Product.where(id=1).update(code="new")
+except InvalidInput:
+    ...  # the context goes on
+```
+
+- An action that catches a refusal without a savepoint and returns now answers `500` and is audited as `failed`. A job fails and is retried.
+- Put the `try` around the savepoint. A block that catches the refusal inside now raises `TransactionRolledBack` as it ends.
+- `except PendingRollbackError` becomes `except bast.TransactionRolledBack`. A context whose statement was cancelled raises it too.
+- See [After a refusal, the context is finished](docs/reference/errors.md#after-a-refusal-the-context-is-finished).
+
 ### A `float` field refuses infinity and NaN
 
 **Likelihood of impact: low.** It affects PostgreSQL apps that store infinity or NaN in a `float` field, and SQLite apps that

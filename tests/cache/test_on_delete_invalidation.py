@@ -8,13 +8,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy.exc import PendingRollbackError
 
 from bast import Bast, Model, field
 from bast._context import context
 from bast.cache import cache
 from bast.database import engine as bast_db
-from bast.errors import InvalidInput
+from bast.errors import InvalidInput, TransactionRolledBack
 from bast.models import registry
 from tests.conftest import ALL_FEATURES
 from tests.support.cache_app import SYSTEM, make_org, settings_for
@@ -122,7 +121,7 @@ async def test_a_delete_refused_because_a_row_points_at_the_record_invalidates_n
         await book.save()
         await m.Slip(text="s", book_id=book.id).save()
     await remember_in(one, "books", (m.Book,))
-    with pytest.raises(PendingRollbackError):  # a caught refusal still needs the rollback
+    with pytest.raises(TransactionRolledBack):  # a caught refusal still needs the rollback
         async with context(actor=SYSTEM, org=one) as ctx:
             found = await m.Book.find_or_fail(book.id)
             with pytest.raises(InvalidInput, match="still referenced"):

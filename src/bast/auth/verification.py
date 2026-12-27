@@ -344,11 +344,12 @@ class RequestEmailVerification(Action):
         if user is None or not account_live(user) or email_verified(user):
             return {"ok": True}
         try:
-            await start_verification(user, user.email)  # the stored address, never the typed one
+            async with ctx.session.begin_nested():  # a refused statement undoes this alone, and the answer stays
+                await start_verification(user, user.email)  # the stored address, never the typed one
         except Exception as error:  # never told to the caller: it would say the account exists
             # A failure at the statement level (spending the earlier links, or writing the new row) after the
-            # mail was queued can leave a link that does not work, and the earlier ones may be spent. Caught all
-            # the same, so the answer stays identical; asking for another link recovers.
+            # mail was queued leaves a link that does not work; the earlier ones still do. Caught all the same, so
+            # the answer stays identical; asking for another link recovers.
             logger.error("Could not queue the verification mail: %s", type(error).__name__)
         return {"ok": True}
 

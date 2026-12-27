@@ -543,6 +543,14 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   (`bast.errors.OrganizationRequired`) where it found nothing, or got a plain `forbidden`, before; a signed-out one that reaches an organization's
   records gets 401. `Action.needs_organization` (`True`, `False`) overrides what Bast works out. See the
   [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
+- **Breaking: a statement the database refuses finishes its context, on every database** (17tnw2bwk0q). A refused
+  `update()`, query, lock or statement of your own rolls back everything the context did, as a refused `save()` does,
+  and every later use of the context raises the new `bast.TransactionRolledBack`, its normal end included, in place of
+  SQLAlchemy's `PendingRollbackError`. Before, some databases stored the rest of the work, and PostgreSQL stored nothing
+  while the action or job reported success. A savepoint (`ctx.session.begin_nested()`) undoes only itself, and raises as it ends if the
+  refusal was caught inside it. On SQLite, a savepoint that made the first write of its context was committed at once;
+  it is now undone with the context. See the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **Breaking: `save()` refuses a value its field does not hold, the same way on every database** (17tnw2bvkjp). A record
   is checked against its model before the database sees it: `InvalidInput` names every wrong field with a detail code
   (`string_too_long`, `int_type`, `decimal_max_places`, ...) and never the value, and the context stays usable. Nothing

@@ -337,8 +337,8 @@ async def test_a_unique_clash_is_invalid_input(models: dict[str, Any], database:
     async with context(actor=SYSTEM, org=None):
         await code(code="a").save()
         await code(code="b").save()
-    async with context(actor=SYSTEM, org=None):
-        with pytest.raises(InvalidInput, match="conflicts"):
+    with pytest.raises(InvalidInput, match="conflicts"):
+        async with context(actor=SYSTEM, org=None):
             await code.where(code="b").update(code="a")
 
 

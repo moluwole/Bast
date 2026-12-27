@@ -18,6 +18,8 @@ Listeners on `BastSession` watch what the session runs:
   These listeners are on SQLAlchemy's `Engine` and `Pool` classes: every engine in the process pays a
   dictionary lookup per statement, but only a connection a Bast session began a transaction on is
   checked, and only a flag Bast set is ever reset.
+- a statement the database refuses rolls the transaction back, its earlier work included, and every later use of the
+  session raises `TransactionRolledBack` (`bast.database.rolled_back`).
 - with `audit_writes`, a context that wrote records one audit entry once its transaction has ended
   (ruling R11), committed ("succeeded") or rolled back ("failed" with the error's class name).
 
@@ -46,6 +48,7 @@ directly (`bast.context()`) let the original error escape.
 
 import asyncio
 import logging
+import re
 import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -75,6 +78,7 @@ from bast.database.dialect import (
 )
 from bast.database.engine import BastSession, get_database
 from bast.database.refusal import is_refused_value, refused_input, refused_pending_change, refused_write, refusal_of
+from bast.database.rolled_back import forget_ended, make_bast_transaction, note_refusal, refuse_failed, root_has_failed
 from bast.errors import BastError, Busy
 from bast.hooks import audit_record, get_hooks
 
@@ -465,11 +469,10 @@ from it when a statement runs, since a request's session changes owner between c
 weakly: a pinned request session is bound to the very connection it is keyed by."""
 
 
-def _connection_context(conn: Connection) -> Context | None:
-    """The context owning the session whose transaction `conn` runs, if any."""
+def _session_of(conn: Connection) -> Session | None:
+    """The session whose transaction `conn` runs, if any."""
     ref = _sessions.get(conn)
-    session = None if ref is None else ref()
-    return None if session is None else owning_context(session)
+    return None if ref is None else ref()
 
 
 def _after_begin(session: Session, transaction: SessionTransaction, connection: Connection) -> None:
@@ -580,14 +583,20 @@ def _on_checkin(dbapi_connection: Any, connection_record: ConnectionPoolEntry) -
 
 
 def _handle_error(exception_context: ExceptionContext) -> None:
-    """PostgreSQL refused a write in a read-only transaction (SQLSTATE 25006): the same refusal as
+    """The database refused a statement: its transaction is rolled back before the session is used again
+    (`note_refusal`).
+
+    PostgreSQL refused a write in a read-only transaction (SQLSTATE 25006): the same refusal as
     Bast's own (ConfigurationError, recorded on the context), for a write no statement check can see
     (a function that writes, `SELECT nextval(...)`)."""
+    conn = exception_context.connection
+    session = None if conn is None else _session_of(conn)
+    if conn is not None and session is not None:
+        note_refusal(session, conn, exception_context)
     orig = exception_context.original_exception
     if READ_ONLY_TRANSACTION not in (getattr(orig, "pgcode", None), getattr(orig, "sqlstate", None)):
         return
-    conn = exception_context.connection
-    ctx = None if conn is None else _connection_context(conn)
+    ctx = None if session is None else owning_context(session)
     if ctx is not None and ctx.read_only:
         raise ctx.refuse_write() from orig
 
@@ -598,11 +607,32 @@ _TRANSACTION_CONTROL: Final = (SavepointClause, RollbackToSavepointClause, Relea
 _DIALECT_CONTROL: Final = frozenset({"IF @@TRANCOUNT = 0 BEGIN TRANSACTION"})
 """Statements a dialect itself sends around a savepoint (SQL Server's, before `SAVE TRANSACTION`)."""
 
+_BUSY_TIMEOUT_SQL: Final = re.compile(r"PRAGMA busy_timeout = \d+")
+"""Puts SQLite's lock wait back after a `nowait` lock (`bast.models.query`). Sent after a refusal too: the setting is
+the pooled connection's, not the transaction's, and would otherwise stay 0 for whoever gets the connection next."""
+
 
 _LONG_STATEMENT: Final = 1024
 """Statements longer than this, compiled by SQLAlchemy, are read in their compiled form. It differs
 from the text sent only by expanded parameters, unless an app's own `before_cursor_execute`
 listener (`retval=True`) rewrites the text: app code, trusted as the app's own SQL is."""
+
+
+def _controls_a_savepoint(statement: str, context: DefaultExecutionContext | None) -> bool:
+    """Whether `statement` is SQLAlchemy's to set, release or roll back to a savepoint."""
+    compiled = None if context is None else context.compiled
+    return statement in _DIALECT_CONTROL or (
+        compiled is not None and isinstance(compiled.statement, _TRANSACTION_CONTROL)
+    )
+
+
+def _before_savepoint(conn: Connection, name: str) -> None:
+    """Begin the transaction SQLite's driver has not begun yet (it waits for the first write). A savepoint outside a
+    transaction opens one that the savepoint's end commits, so nothing could undo it with its context."""
+    if conn.dialect.name == "sqlite" and _session_of(conn) is not None:
+        driver: Any = conn.connection.driver_connection
+        if not driver.in_transaction:
+            conn.exec_driver_sql("BEGIN")
 
 
 def _statement_writes(statement: str, context: DefaultExecutionContext | None, dialect: str) -> bool:
@@ -611,13 +641,11 @@ def _statement_writes(statement: str, context: DefaultExecutionContext | None, d
             return True
         compiled = context.compiled
         if compiled is not None:
-            if isinstance(compiled.statement, _TRANSACTION_CONTROL):
-                return False
             if len(statement) > _LONG_STATEMENT and compiled.string:
                 # An `IN` expanded at execution: a new long text per list size, never cached. Its
                 # compiled form (`POSTCOMPILE` placeholders) is one per shape and says the same.
                 statement = compiled.string
-    return statement not in _DIALECT_CONTROL and is_write_sql(statement, dialect)
+    return is_write_sql(statement, dialect)
 
 
 def _before_cursor_execute(
@@ -629,14 +657,21 @@ def _before_cursor_execute(
     executemany: bool,
 ) -> tuple[str, Any]:
     """Every statement sent on a context's connection, whatever sent it (the ORM, `session.execute`,
-    the session's connection): a write is refused in a read-only context, else noted (`ctx.wrote`). On MySQL
+    the session's connection): refused once the database has refused one (`refuse_failed`); a write is
+    refused in a read-only context, else noted (`ctx.wrote`). On MySQL
     and MariaDB a SELECT of a context that bounds its statements is sent bounded (`_bounded_statement`)."""
-    ctx = _connection_context(conn)
+    session = _session_of(conn)
+    if session is None:
+        return statement, parameters
+    control = _controls_a_savepoint(statement, context)
+    if root_has_failed(session) or not (control or _BUSY_TIMEOUT_SQL.fullmatch(statement)):
+        refuse_failed(session, conn)
+    ctx = owning_context(session)
     if ctx is None or statement == _SET_READ_ONLY or (
         conn.info.get(_SENDING_BOUND) and _STATEMENT_TIMEOUT_SQL.fullmatch(statement) is not None
     ):
         return statement, parameters  # Bast's own: they only make the transaction safer
-    if _statement_writes(statement, context, conn.dialect.name):
+    if not control and _statement_writes(statement, context, conn.dialect.name):
         if ctx.read_only:
             raise ctx.refuse_write()
         ctx.wrote = True
@@ -648,7 +683,11 @@ def _before_cursor_execute(
 
 event.listen(BastSession, "after_flush", _after_flush)
 event.listen(BastSession, "after_begin", _after_begin)
+event.listen(BastSession, "before_commit", refuse_failed)
+event.listen(BastSession, "after_transaction_create", make_bast_transaction)
+event.listen(BastSession, "after_transaction_end", forget_ended)
 event.listen(Engine, "before_cursor_execute", _before_cursor_execute, retval=True)
 event.listen(Engine, "begin", _on_begin)
+event.listen(Engine, "savepoint", _before_savepoint)
 event.listen(Engine, "handle_error", _handle_error)
 event.listen(Pool, "checkin", _on_checkin)

@@ -529,9 +529,12 @@ A rule should only read. What it writes through the current context is saved or 
 password, with two limits when that is accepting an invitation:
 
 - On MySQL and MariaDB, a rule that writes or locks rows makes the rest of the accept read other rows as they were when
-  the rule ran. The invitation, the organization and the account are always read as they are now.
+  the accept began. The invitation, the organization and an existing account are always read as they are now. If someone
+  registers the invited address meanwhile, the accept is refused with the general "conflicts with existing data" error
+  instead of `proof_required`.
 - A write Bast cannot see, such as a `SELECT` of a database function that writes, is undone even when the accept
-  succeeds.
+  succeeds. So is a setting such a function makes for the transaction only, such as the tenant that a PostgreSQL
+  row-security policy reads: set that as each transaction begins, not in a rule.
 
 Your own actions that set a password call the same check: `await check_new_password(password, user)` (from
 `bast.auth`; pass `field="..."` to name another input).

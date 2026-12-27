@@ -318,9 +318,11 @@ async def end_unwritten_transaction(ctx: Context) -> bool:
     3. The transaction belongs to someone else, such as a test suite that binds the session to a connection inside a
        transaction of its own: it stays open. The session's rollback would roll that one back too, its rows included.
        SQLAlchemy has no public way to ask; `SessionTransaction._connections` says whether the session began it
-       (pinned by tests/database/test_unwritten_transaction.py).
+       (pinned by tests/database/test_unwritten_transaction.py), except in `control_fully` mode, which ends an outer
+       transaction as if it were its own: in that mode it always stays open.
 
-    A write no statement shows (a `SELECT` of a function that writes) is not noticed, and case 1 undoes it. What was
+    A write no statement shows (a `SELECT` of a function that writes), or a setting such a function makes for the
+    transaction (`set_config(..., true)`), is not noticed, and case 1 undoes it. What was
     loaded is detached first: a rollback expires the session's objects, and reading one would then fail. A transaction
     a refused statement finished raises `TransactionRolledBack`, as any other use of it does."""
     session = ctx.session.sync_session
@@ -332,7 +334,7 @@ async def end_unwritten_transaction(ctx: Context) -> bool:
         return False
     held: Any = cast(Any, transaction)._connections.values()
     own = all(isinstance(entry[1], RootTransaction) and entry[2] for entry in held)  # [2]: the session is to commit it
-    if not own or session.in_nested_transaction():
+    if not own or session.join_transaction_mode == "control_fully" or session.in_nested_transaction():
         return False
     session.expunge_all()
     await ctx.session.rollback()

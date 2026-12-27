@@ -133,17 +133,18 @@ The built-in actions follow two lock orders, which never cross:
   KEY UPDATE` on PostgreSQL, so tenant rows that reference it are not blocked), then the invitation.
   `RemoveMember`, `SuspendMember` and `ReinstateMember` lock the organization row before the membership, so a
   removal and an invitation in one organization take turns. `AcceptInvitation` locks the organization, the
-  invitation and an existing account's user row, then writes the membership.
+  invitation and an existing account's user row, then writes the membership. One exception: soft-deleting a user
+  locks the user, then the invitations they sent, without the organization.
 - **Sign-in:** refresh token, then user. `Refresh` locks the token, then the user; `ChangePassword` revokes the
   tokens, then locks the user.
 
-Accepting an invitation is public and checks a password, so it does its slow and its refusable work before it locks
-anything: it reads the invitation, and verifies or hashes the password. An unknown, expired or cancelled token is
-refused there, without a lock. Under the locks it checks again what may have changed meanwhile: that the invitation
-is still open, that an existing account is still active, with the same address and password, and that nobody
-registered the address. It takes its locks in a new transaction, so that it reads what the wait was for. If a
-[password rule](../features/auth.md#password-policy) of yours wrote something first, the transaction stays the same,
-and the write is saved or undone with the accept.
+Accepting an invitation is public, so it checks the token, and verifies or hashes the password, before it
+locks anything. An unknown, expired or cancelled token is refused there, without a lock. Under the locks it
+checks again what may have changed meanwhile: that the invitation is still open, that an existing account is
+still active, with the same address and password, and that nobody registered the address. It takes the locks
+in a new transaction, so that it sees what other requests saved while it waited. If a [password
+rule](../features/auth.md#password-policy) of yours wrote something first, the transaction stays the same, and
+the write is saved or undone with the accept.
 
 An invitation hook of your own runs with the organization and the invitation already locked. It may lock that
 organization again (with `key_share=True`), then rows that come later in the order (a membership, your own tables),

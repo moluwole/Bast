@@ -162,7 +162,16 @@ async def client(_reading: None, tmp_path: Path, settings: Settings) -> AsyncIte
 
 
 @pytest.mark.parametrize("proof", ["session", "password", "new account"])
-async def test_no_hook_and_no_caller_meets_an_expired_object(client: httpx.AsyncClient, proof: str) -> None:
+async def test_no_hook_and_no_caller_meets_an_expired_object(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, proof: str
+) -> None:
+    real = organization_actions._locked_organization  # pyright: ignore[reportPrivateUsage]
+    open_at_the_lock: list[bool] = []
+
+    async def watched(ctx: Context, organization_id: int) -> Organization:
+        open_at_the_lock.append(ctx.session.in_transaction())
+        return await real(ctx, organization_id)
+
     async with context(actor=SYSTEM, org=None):
         org = Organization(name="Acme", slug="acme")
         await org.save()
@@ -182,7 +191,9 @@ async def test_no_hook_and_no_caller_meets_an_expired_object(client: httpx.Async
     else:
         payload |= {"password": PASSWORD, "name": "New"}
 
+    monkeypatch.setattr(organization_actions, "_locked_organization", watched)
     response = await client.post("/api/auth/invitations/accept", json=payload, headers=headers)
 
     assert response.status_code == 200, response.text
+    assert open_at_the_lock == [False]
     assert read == (["check", "new_account", "accepted"] if proof == "new account" else ["check", "accepted"])

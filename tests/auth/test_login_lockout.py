@@ -267,6 +267,21 @@ async def test_accepting_an_invitation_with_a_password_counts(
         accepted.assert_error("login_locked")
 
 
+async def test_accepting_an_invitation_forgets_the_count(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
+    async with _running(settings, tmp_path) as client:
+        org = await client.orgs.create("Acme")
+        owner = await client.users.create(email="owner@example.test", org=org, role="owner")
+        user = await _user(client)
+        (await client.as_user(owner, org).call("invite_member", {"email": user.email, "role": "member"})).ok()
+        token = token_in(outbox()[-1].text or "")
+        for _ in range(2):
+            wrong = await client.anonymous().call("accept_invitation", {"token": token, "password": WRONG})
+            wrong.assert_error("validation_error")
+        (await client.anonymous().call("accept_invitation", {"token": token, "password": PASSWORD})).ok()
+        for _ in range(3):  # the count starts again
+            (await _login(client, user.email, WRONG)).assert_error("unauthenticated")
+
+
 async def test_check_password_counts_and_a_success_forgets(
     settings: Settings, tmp_path: Path, fresh_process: None
 ) -> None:

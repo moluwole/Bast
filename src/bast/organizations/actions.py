@@ -6,7 +6,7 @@ with secrets redacted, events). Invitation tokens appear only in mail; the datab
 sha256 hashes.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import math
 from typing import TYPE_CHECKING, Any, ClassVar, Final, TypeGuard, cast
@@ -289,7 +289,7 @@ class _Proof:
     `_locked_account` to check again under the locks."""
 
     user_id: int
-    password_hash: str | None
+    password_hash: str | None = field(repr=False)
     """The hash the password was verified against; None when the proof is being signed in as the account."""
     lockout_keys: tuple[str, ...] = ()
 

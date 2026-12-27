@@ -7,9 +7,10 @@ from datetime import timedelta
 from typing import Any
 
 import pytest
-from sqlalchemy import event, update
+from sqlalchemy import delete, event, update
 
 from bast._context import Actor, Context, context, system
+from bast.audit import AuditEntry
 from bast.auth import User, hash_password
 from bast.auth import actions as auth_actions
 from bast.auth.actions import utcnow
@@ -187,6 +188,21 @@ async def test_accept_for_a_new_account_locks_the_organization_then_the_invitati
     assert locks == ["organizations", "invitations"]
 
 
+async def test_the_first_lock_begins_a_new_transaction(database: Database, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without one, MySQL and MariaDB answer the reads after the locks from before the wait. Checked on every database."""
+    _, token = await _invite()
+    real = organization_actions._locked_organization  # pyright: ignore[reportPrivateUsage]
+    open_at_the_lock: list[bool] = []
+
+    async def watched(ctx: Context, organization_id: int) -> Organization:
+        open_at_the_lock.append(ctx.session.in_transaction())
+        return await real(ctx, organization_id)
+
+    monkeypatch.setattr(organization_actions, "_locked_organization", watched)
+    await _accept(token)
+    assert open_at_the_lock == [False]
+
+
 # --- checked again under the locks -------------------------------------------------------------------------------
 
 
@@ -208,12 +224,19 @@ async def _nothing_written(org_id: int, accounts: int) -> None:
         assert await User.with_deleted().where(email__contains="new").count() == accounts
 
 
+async def _organization_gone() -> None:
+    async with context(actor=SYSTEM, org=None) as other:
+        for model in (AuditEntry, Invitation, Membership, Organization):
+            await other.session.execute(delete(model.__table__))
+
+
 CHANGES: dict[str, Callable[[], Awaitable[Any]]] = {
     "expired": lambda: _set(Invitation, expires_at=utcnow() - timedelta(seconds=1)),
     "held": lambda: _set(Invitation, delivery_status=DeliveryStatus.HELD),
     "cancelled": lambda: _set(Invitation, cancelled_at=utcnow()),
     "resent": lambda: _set(Invitation, token_hash="0" * 64),
     "organization deleted": lambda: _set(Organization, is_deleted=True),
+    "organization gone": lambda: _organization_gone(),
 }
 
 
@@ -229,7 +252,8 @@ async def test_an_invitation_closed_during_the_password_work_is_refused(
     with pytest.raises(InvalidInput) as raised:
         await _accept(token)
     _invalid(raised.value)
-    await _nothing_written(org_id, accounts=int(existing))
+    if change != "organization gone":
+        await _nothing_written(org_id, accounts=int(existing))
 
 
 async def test_an_account_registered_during_the_password_work_must_be_proven(

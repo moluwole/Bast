@@ -105,7 +105,7 @@ async def test_a_refused_statement_is_not_forgiven(database: Database) -> None:
             await end_unwritten_transaction(ctx)
 
 
-@pytest.mark.parametrize("mode", ["conditional_savepoint", "create_savepoint"])
+@pytest.mark.parametrize("mode", ["conditional_savepoint", "create_savepoint", "rollback_only", "control_fully"])
 async def test_an_outer_transaction_and_its_rows_stay(database: Database, mode: Any) -> None:
     """A test suite may bind the session to a connection whose transaction it opened itself and rolls back at the end.
     SQLAlchemy's own rollback would take that transaction, and the suite's rows, with it. This also pins

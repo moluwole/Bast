@@ -6,6 +6,8 @@ Import these from `bast.organizations` (the `organizations` feature).
 
 ::: bast.organizations.models.Invitation
 
+::: bast.organizations.mail_cap.InvitationMailLimit
+
 ::: bast.organizations.actions.InviteMember
 
 ::: bast.organizations.actions.ListMembers
@@ -17,3 +19,5 @@ Import these from `bast.organizations` (the `organizations` feature).
 ::: bast.organizations.actions.RemoveMember
 
 ::: bast.organizations.request.OrganizationStep
+
+::: bast.organizations.actions.cancel_invitations_sent_by

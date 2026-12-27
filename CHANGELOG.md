@@ -14,6 +14,12 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **Cancel the invitations a member sent, from your own action** (17tnw2bwm44):
+  `bast.organizations.cancel_invitations_sent_by(ctx, user_id)` cancels the open invitations that user sent in the
+  organization in context, as `suspend_member` does, and returns how many. See
+  [Cancelling the invitations a member sent](https://bast.readthedocs.io/en/latest/features/organizations/#cancelling-the-invitations-a-member-sent).
+- **`InvitationMailLimit` is exported from `bast.organizations`** (17tnw2bwm44), so an app can catch an invitation mail
+  over a cap by its type.
 - **A guide to models and queries** (17tnw2bwh4g): fields, table settings, saving, queries, lookups, long lists, totals
   and relations, each example with its model, its query and the response, and two reference pages that list every field
   option, `Meta` option, lookup and method. See [Models and data](https://bast.readthedocs.io/en/latest/orm/).

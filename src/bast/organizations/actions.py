@@ -999,13 +999,15 @@ async def _soft_delete_membership(ctx: Context, membership: Membership) -> None:
     await membership.soft_delete()
 
 
-async def _cancel_by_id(ctx: Context, ids: list[int]) -> None:
+async def _cancel_by_id(ctx: Context, ids: list[int]) -> int:
     """Cancel these invitations (set `cancelled_at`) by primary key, REVOKE_BATCH to a statement, and only those still
-    open (unaccepted, uncancelled): the ids were read without a lock. The rows stay, as history (`ListInvitations`)."""
+    open (unaccepted, uncancelled): the ids were read without a lock. The rows stay, as history (`ListInvitations`).
+    Returns how many it cancelled."""
     table = Invitation.__table__
     at = utcnow()
+    cancelled = 0
     for start in range(0, len(ids), REVOKE_BATCH):
-        await ctx.session.execute(
+        done = await ctx.session.execute(
             update(table)
             .where(
                 table.c.id.in_(ids[start : start + REVOKE_BATCH]),
@@ -1014,9 +1016,11 @@ async def _cancel_by_id(ctx: Context, ids: list[int]) -> None:
             )
             .values(cancelled_at=at)
         )
+        cancelled += cast(CursorResult[Any], done).rowcount
+    return cancelled
 
 
-async def cancel_sent_invitations(ctx: Context, user_id: int) -> None:
+async def cancel_sent_invitations_everywhere(ctx: Context, user_id: int) -> None:
     """Cancel the unaccepted invitations `user_id` sent, in every organization (expired or not); accepted ones are
     history and stay. Run when the user is soft-deleted or restored (`bast.auth.actions.revoke_deleted_account`):
     an invitation they handed out, to another mailbox of theirs say, is a way back in, so it is revoked with their
@@ -1064,10 +1068,30 @@ async def _cancel_invitations(ctx: Context, organization_id: int, email: str, us
     await _cancel_by_id(ctx, list(found.scalars().all()))
 
 
-async def _cancel_sent_invitations(ctx: Context, organization_id: int, user_id: int) -> None:
-    """Cancel the unaccepted invitations in this organization that `user_id` sent (by id, as `_cancel_invitations`
-    does): suspending someone takes away the ways back in they handed out, to another mailbox of theirs, say.
-    Those to their own address stay: accepting one never changes an existing membership's status."""
+async def cancel_invitations_sent_by(ctx: Context, user_id: int) -> int:
+    """Cancel the open invitations `user_id` sent in `ctx`'s organization, to any address; returns how many. For an
+    action of yours that takes a member's access away, as `SuspendMember` does (it calls this): an invitation they
+    handed out, to another mailbox of theirs say, is a way back in.
+
+    Open is unaccepted and uncancelled, expired and held ones included. Accepted ones stay, and so do those other
+    people sent (to the user's own address too), those an API key sent (it records no user) and every other
+    organization's. The rows are kept, with `cancelled_at` set.
+
+    `user_id` is the user's primary key (`user.id`), never the public id a client sends: anything but an int is a
+    `TypeError`. A user who sent none, is not a member here or does not exist gives 0. Without an organization in
+    `ctx` it is refused, as `SuspendMember` is. It does not check who is calling: the action that calls it authorises.
+
+    It runs in `ctx`'s transaction and locks the organization row first. An invitation the user is sending at that
+    moment is cancelled if it got that lock first; one still waiting for it is saved afterwards, and stays open. Lock
+    order: organization, invitation, user, membership. So call it before you lock or write a user or a membership;
+    holding the organization already is fine."""
+    given = cast(object, user_id)
+    if not isinstance(given, int) or isinstance(given, bool):
+        raise TypeError(
+            f"cancel_invitations_sent_by takes the user's primary key, an int (user.id), not {type(given).__name__}"
+        )
+    organization_id = require_organization(ctx)
+    await _locked_organization(ctx, organization_id)
     table = Invitation.__table__
     found = await ctx.session.execute(
         select(table.c.id)
@@ -1079,7 +1103,7 @@ async def _cancel_sent_invitations(ctx: Context, organization_id: int, user_id: 
         )
         .order_by(table.c.id)
     )
-    await _cancel_by_id(ctx, list(found.scalars().all()))
+    return await _cancel_by_id(ctx, list(found.scalars().all()))
 
 
 async def _delete_mcp_tokens(ctx: Context, organization_id: int, user_id: int) -> None:
@@ -1191,13 +1215,15 @@ async def _change_status(ctx: Context, user_id: int, status: str, event: str, *,
     organization_id = require_organization(ctx)
     await _locked_organization(ctx, organization_id)  # first: the order of every invitation and member flow
     scoped = await _scoped_membership(ctx, organization_id, user_id)
+    if suspending and scoped is not None:
+        # Every time, so a suspension made another way first is closed off too; before the membership is locked (the
+        # lock order). A refusal below rolls it back.
+        await cancel_invitations_sent_by(ctx, user_id)
     membership = None if scoped is None else await _locked_membership(ctx, organization_id, user_id, scoped[0])
     if membership is None:
         raise NotFound("Member not found")
     if suspending and membership.role == "owner":
         raise InvalidInput("An owner cannot be suspended", details={"user_id": FieldError(code="owner_not_suspendable", message="An owner cannot be suspended")})
-    if suspending:  # every time, so a suspension made another way first is closed off too
-        await _cancel_sent_invitations(ctx, organization_id, user_id)
     if membership.status != status:
         membership.status = status
         await membership.save()
@@ -1226,7 +1252,7 @@ class SuspendMember(Action):
     found". Suspending a suspended member succeeds and changes nothing.
 
     The unaccepted invitations they sent in this organization, to any address, are cancelled
-    (`_cancel_sent_invitations`), so they cannot come back in as another account; reinstating them does not
+    (`cancel_invitations_sent_by`), so they cannot come back in as another account; reinstating them does not
     restore those. API keys stay: they record no creator (revoke any the person knew).
 
     Emits "member.suspended" (`organization_id`, `user_id`, `role`): with the `realtime` feature, every process
@@ -1272,6 +1298,7 @@ __all__ = [
     "ReinstateMember",
     "RemoveMember",
     "SuspendMember",
+    "cancel_invitations_sent_by",
     "release_invitations",
 ]
 

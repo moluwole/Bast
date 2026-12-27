@@ -23,6 +23,11 @@ from functools import partial
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, cast
 from uuid import UUID
 
+# Pydantic's own collector of a class's decorators (`serializes_itself`), the one private module of Pydantic that Bast takes.
+# Imported here, not on use: should a release of Pydantic move it, Bast does not start, where a later failure, or a rule of
+# our own that finds less than Pydantic, would send a value that a serializer masks.
+from pydantic._internal._decorators import DecoratorInfos
+
 from bast._lazy import is_model_class, offset_page_class, page_class
 from bast.errors import ConfigurationError
 
@@ -1315,19 +1320,43 @@ def reshapes(metadata: Any) -> bool:
     return has_serializer(metadata) or isinstance(metadata, cast(type, SerializeAsAny))
 
 
+def _decorators(cls: type) -> DecoratorInfos:
+    """The Pydantic decorators of the class `cls`, its own and those it takes from a parent or a mix-in. A Pydantic model or
+    dataclass keeps a record of them. A standard dataclass or a `TypedDict` has none (`getattr` may find one parent's, which
+    does not know the others'): Pydantic collects them when it builds the serializer, and this asks it the same way."""
+    known = cast("DecoratorInfos | None", vars(cls).get("__pydantic_decorators__"))
+    return DecoratorInfos.build(cls, replace_wrapped_methods=False) if known is None else known
+
+
 def serializes_itself(cls: type) -> bool:
     """Whether the class `cls` has a `model_serializer` or a `field_serializer`: its dump is that code's."""
-    decorators = getattr(cls, "__pydantic_decorators__", None)
-    return decorators is not None and bool(decorators.model_serializers or decorators.field_serializers)
+    decorators = _decorators(cls)
+    return bool(decorators.model_serializers or decorators.field_serializers)
+
+
+def _config(cls: type) -> dict[str, Any]:
+    return cast(dict[str, Any], getattr(cls, "model_config", None) or getattr(cls, "__pydantic_config__", None) or {})
+
+
+def writes_children_whole(cls: type) -> bool:
+    """Whether a child of `cls` is dumped by its own class where `cls` is declared (`polymorphic_serialization=True`)."""
+    return _config(cls).get("polymorphic_serialization") is True
 
 
 def dump_unforeseen(cls: type) -> bool:
     """Whether the dump of the object class `cls` can hold what its fields' types do not say: a custom serializer's
-    output (`serializes_itself`) or extra fields (`extra="allow"`)."""
-    if serializes_itself(cls):
-        return True
-    config = cast(dict[str, Any], getattr(cls, "model_config", None) or getattr(cls, "__pydantic_config__", None) or {})
-    return config.get("extra") == "allow"
+    output (`serializes_itself`), a child's own fields (`writes_children_whole`) or extra fields (`extra="allow"`)."""
+    return serializes_itself(cls) or writes_children_whole(cls) or _config(cls).get("extra") == "allow"
+
+
+def serialized_fields(cls: type) -> frozenset[str] | None:
+    """The names of the fields of `cls` whose dump is a `field_serializer`'s (`"*"`: every field's). None when the whole dump
+    is code of the app: a `model_serializer` that does not wrap Pydantic's own."""
+    decorators = _decorators(cls)
+    writers = list(decorators.model_serializers.values())
+    if writers and writers[-1].info.mode != "wrap":  # Pydantic runs the last one
+        return None
+    return frozenset(name for each in decorators.field_serializers.values() for name in each.info.fields)
 
 
 def _holds(tp: Any, seen: set[int]) -> bool:  # noqa: C901  (one branch per kind of annotation)

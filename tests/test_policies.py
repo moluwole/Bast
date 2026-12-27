@@ -236,8 +236,12 @@ async def test_scope_applies_to_find_and_paginate(database: Database) -> None:
         assert [o.customer_id for o in page.items] == [ada]
 
 
-async def test_default_policy_denies_until_the_app_registers_its_own() -> None:
+async def test_default_policy_denies_until_the_app_registers_its_own(monkeypatch: pytest.MonkeyPatch) -> None:
     from bast.policies import register_default
+
+    # Copies: a default survives `_registry_snapshot`, so this one would stay for every later test.
+    for registry in ("_DEFAULTS", "_policies"):
+        monkeypatch.setattr(policies, registry, dict(getattr(policies, registry)))
 
     def nobody(actor: Actor, record: object | None) -> bool:
         return False

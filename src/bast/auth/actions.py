@@ -411,9 +411,9 @@ async def revoke_deleted_account(ctx: Context, user_id: int) -> None:
 
         await delete_user_tokens(ctx, user_id)
     if "organizations" in get_hooks().features:
-        from bast.organizations.actions import cancel_sent_invitations  # organizations imports this module
+        from bast.organizations.actions import cancel_sent_invitations_everywhere  # organizations imports this module
 
-        await cancel_sent_invitations(ctx, user_id)
+        await cancel_sent_invitations_everywhere(ctx, user_id)
     await _sign_out_everywhere(ctx, user_id)
 
 

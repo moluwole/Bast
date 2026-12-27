@@ -583,13 +583,67 @@ The `status` column holds any string, and only `"active"` lets a member act, so 
 (`"invited"`, say) is refused too until you set it back. In code, use `bast.organizations.MembershipStatus`
 (`ACTIVE`, `SUSPENDED`). Code that suspends a member another way, by saving `membership.status` itself,
 should emit `member.suspended` with the same payload, or the person's open connections close only at the
-next periodic re-check (`REALTIME_RECHECK_INTERVAL`, 30 seconds).
+next periodic re-check (`REALTIME_RECHECK_INTERVAL`, 30 seconds). It should also
+[cancel the invitations they sent](#cancelling-the-invitations-a-member-sent).
 
 | Message | Status | Cause |
 |---|---|---|
 | `You cannot suspend yourself` | 422 | `user_id` is the caller's own (details: `user_id`) |
 | `An owner cannot be suspended` | 422 | the target is an owner (details: `user_id`) |
 | `Member not found` | 404 | the user is not a member of this organization, or does not exist |
+
+### Cancelling the invitations a member sent
+
+An action of yours that takes a member's access away should also close the invitations they handed out, or the
+person can come back in as another account. `suspend_member` does this for you. In your own action, call
+`cancel_invitations_sent_by(ctx, user_id)`. It returns how many it cancelled:
+
+```python title="myapp/members.py"
+from bast import Action, Context
+from bast.errors import NotFound, PolicyDenied
+from bast.organizations import Membership, MembershipStatus, cancel_invitations_sent_by
+
+
+class PauseMember(Action):
+    """Pause a member: they cannot act here, and the invitations they sent stop working."""
+
+    policy = "members.manage"
+
+    async def handle(self, ctx: Context, user_id: int) -> dict:
+        cancelled = await cancel_invitations_sent_by(ctx, user_id)  # first: it locks the organization
+        member = await Membership.where(user_id=user_id, organization_id=ctx.organization_id).first()
+        if member is None:
+            raise NotFound("Member not found")
+        if member.role == "owner" or (ctx.actor.type == "user" and ctx.actor.id == str(user_id)):
+            raise PolicyDenied("You cannot pause an owner or yourself")  # the cancelling is rolled back too
+        member.status = MembershipStatus.SUSPENDED
+        await member.save()
+        ctx.emit(
+            "member.suspended",
+            {"organization_id": ctx.organization_id, "user_id": user_id, "role": member.role},
+        )
+        return {"ok": True, "cancelled": cancelled}
+```
+
+With [public ids](../models.md#public-ids) on, clients name people by their public id. Take that as the input, find the
+user's primary key first, and answer an unknown one with the same `Member not found`.
+
+- **What it cancels:** the invitations that user sent in the organization `ctx` acts in, to any address, that are
+  neither accepted nor cancelled. Expired and [held](#held-invitations) ones are included.
+- **What stays:** accepted invitations, the ones other people sent, the ones an API key sent (it records no sender),
+  and everything in other organizations.
+- **What it takes:** the user's primary key (`user.id`), not the public id a client sends. Anything but an
+  `int` is a `TypeError`. A user with no open invitation here gives `0`. They need not be a member any more: what they
+  sent is still cancelled.
+- **What it refuses:** a `ctx` with no organization, with the same `403` as `suspend_member`.
+- **What it does not check:** who is calling. Your action's policy does that.
+- **Call it first.** It locks the organization row, then the invitations. Call it before you lock or write a user or a
+  membership, to keep Bast's [lock order](../architecture/transactions-and-events.md#isolation-and-locking). It runs
+  in your action's transaction, so if the action fails, nothing is cancelled.
+- **An invitation the person sends at the same moment** can be missed and stay open. This happens when it was still
+  waiting for the organization lock, so it is saved after the cancelling. On MySQL and MariaDB it also happens when it
+  was saved after your action's first read of the database. If that matters, list the organization's invitations
+  once your action has committed (`POST /api/auth/invitations/list`) and cancel any you did not expect.
 
 ### Delivery, resend and cancel
 
@@ -649,7 +703,7 @@ Every invitation mail (an invite, a resend, a release) counts against two caps, 
 Cancelling and inviting again counts as another mail to the same address. The address cap is per organization: there
 is no cap across organizations, so an app that lets anyone create organizations should rate-limit that too. Over a cap, an invite or a resend is
 refused with `422` `invitation_mail_limit` on `email` and nothing is saved; in a release the invitation stays held
-with `delivery_failure` `limit`, and the others go on. The mail is counted after the app's `before_delivery` lets it
+with `delivery_failure` `limit`, and the others go on. In code, catch `bast.organizations.InvitationMailLimit`. The mail is counted after the app's `before_delivery` lets it
 go, and never refunded: a refusal by a later hook, or a failure after it, still counts.
 
 The caps count in the [rate-limit](rate-limiting.md) store (memory, or Redis for more than one process), keyed by an
@@ -867,7 +921,8 @@ refused at start-up while `rate_limits` is on, unless it declares its own `rate_
 has an entry for that name (the same rule as [`auth_actions`](auth.md#turning-built-in-actions-off)).
 
 A replacement of `remove_member` or `suspend_member` gives up what Bast's does besides changing the membership,
-unless it does it itself: cancelling the person's invitations (both), deleting their personal MCP tokens in the
+unless it does it itself: cancelling the person's invitations (both; `cancel_invitations_sent_by` cancels those
+they sent), deleting their personal MCP tokens in the
 organization (`remove_member`, with the `mcp` feature), and emitting `member.removed` or `member.suspended`, which
 is what closes their open realtime connections and what handlers of those events hear.
 
@@ -974,9 +1029,9 @@ app = Bast(membership_check=membership_check)
   (`{"organization_id", "user_id", "role"}`) when it changes, to close the person's connections at once.
 - It needs the `organizations` feature, and must be `async` (`ConfigurationError` otherwise).
 - It refuses the member, not what they handed out. Accepting an invitation does not ask the check about the
-  person who sent it, so when your check starts refusing someone, cancel the unaccepted invitations they sent
-  (set `cancelled_at` on `Invitation` rows with their `invited_by_id`) as [suspending](#suspending-members) does, or they can bring in
-  another account of theirs.
+  person who sent it, so when your check starts refusing someone,
+  [cancel the invitations they sent](#cancelling-the-invitations-a-member-sent), or they can bring in another account
+  of theirs.
 
 ## Security considerations
 

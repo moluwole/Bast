@@ -26,6 +26,7 @@ if TYPE_CHECKING:
         PolicyDenied,
         RateLimited,
         RelationNotLoaded,
+        TransactionRolledBack,
         Unauthenticated,
     )
     from bast.events import on
@@ -99,6 +100,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "Settings": "bast.settings",
     "SoftDelete": "bast.models",
     "ChangeLogged": "bast.models",
+    "TransactionRolledBack": "bast.errors",
     "Trigger": "bast.models",
     "Unauthenticated": "bast.errors",
     "Upload": "bast.uploads",
@@ -201,6 +203,7 @@ __all__ = [
     "Schedule",
     "Settings",
     "SoftDelete",
+    "TransactionRolledBack",
     "Trigger",
     "Unauthenticated",
     "Upload",

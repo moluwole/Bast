@@ -206,7 +206,8 @@ an audit entry that cannot be written still fails the job with the audit's own e
   cancellation, the action is audited as `failed` with `CancelledError`, and its events are not dispatched. Do not
   take a cancellation as proof that nothing was saved: make work that you retry safe to run twice.
 - **If you catch the cancellation inside a context** (an `asyncio.timeout` around one query), the context cannot
-  go on once a statement was cut off: its next use, or its commit, raises `PendingRollbackError`.
+  go on once a statement was cut off: its next use, or its commit, raises
+  [`TransactionRolledBack`](../reference/errors.md#after-a-refusal-the-context-is-finished).
 
 On SQLite, Bast opens its own kind of connection, which releases the database's lock as it closes. An engine you
 make with `create_engine` and your own `creator`, `async_creator` or `connect_args["async_creator_fn"]` opens

@@ -19,7 +19,7 @@ from bast import Model, field
 from bast._context import Actor, context, current_context, system
 from bast.change_log import ChangeEntry
 from bast.database import Database
-from bast.errors import ConfigurationError, InvalidInput
+from bast.errors import ConfigurationError, InvalidInput, TransactionRolledBack
 from bast.models import registry
 from bast.models.changes import set_writer
 from bast.organizations import Organization
@@ -526,9 +526,9 @@ async def test_nothing_is_written_when_the_app_catches_a_refused_change_log_row(
         async with context(actor=Actor(type="user", id="42"), org=None):
             with pytest.raises(InvalidInput):
                 await models["logged"](name="x").save()
-            with pytest.raises(sa.exc.PendingRollbackError):
+            with pytest.raises(TransactionRolledBack):
                 await models["item"](title="later").save()
-    except sa.exc.PendingRollbackError:
+    except TransactionRolledBack:
         pass
     finally:
         set_writer(ChangeEntry, _rows)

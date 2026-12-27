@@ -213,16 +213,43 @@ count = await Notebook.query().count()
 ```
 
 ```text title="Response"
-PendingRollbackError: This Session's transaction has been rolled back due to a previous exception during flush. ...
+TransactionRolledBack: An earlier statement failed, so its transaction was rolled back. Let the first error leave the context, or open a new one
 ```
 
 So let the error end the context. In an action, do not catch it. In a script, put the `try` [around the whole
 context](first-models.md#catch-an-error), and open a new one to go on.
 
-!!! warning "Never catch a refused `update()` inside the context"
-    After the database refuses [`update()`](bulk-and-locks.md#change-every-match), only PostgreSQL finishes the
-    context. The others would store the rest of your work. Let the error end the context, and everything is undone on
-    each of them.
+This is the same for everything the database refuses, on every database: `save()`, `delete()`,
+[`update()`](bulk-and-locks.md#change-every-match), and [a lock that is not free](bulk-and-locks.md#when-someone-else-has-the-lock).
+
+### Try something, and go on if it is refused
+
+Put the change in a **savepoint**. If the database refuses it, only that block is undone:
+
+```python title="Query"
+await Notebook(name="Work").save()
+try:
+    async with ctx.session.begin_nested():
+        await Notebook(name="Home").save()
+except InvalidInput:
+    pass
+count = await Notebook.query().count()
+```
+
+```python title="Response"
+2
+```
+
+Rows in `Notebook` now:
+
+| id | name |
+|---|---|
+| 1 | Home |
+| 2 | Work |
+
+The `try` goes around the block, not inside it: a block that catches the refusal itself raises `TransactionRolledBack` as it
+ends. After a deadlock, MySQL, MariaDB and SQL Server undo the whole context
+even so.
 
 To tell the two refusals apart in code, look at `error.database`. It is `None` when `save()` refused the value, and
 set when the database did.
@@ -309,7 +336,7 @@ Rows in `Price` now:
   never unless you set `DATABASE_LOCK_TIMEOUT`. On SQLite this happens with any two changes, and ends in `database is
   locked`.
 
-Bast has no way to undo only a part of one context.
+To undo only a part of one context, use [a savepoint](#try-something-and-go-on-if-it-is-refused).
 
 ## Do something after the work is stored
 
@@ -383,14 +410,14 @@ work that must not be lost, such as an email, use a [background job](../how-to/b
 | Error | What happened | The context | A client gets |
 |---|---|---|---|
 | `InvalidInput`, `error.database` is `None` | A value was refused before it was written | still works, but see [the exception](#a-wrong-value) | `422` |
-| `InvalidInput`, `error.database` is set | The database refused a change: a duplicate, a missing record | is finished; after `update()`, [end it yourself](#a-refusal-by-the-database) | `422` |
+| `InvalidInput`, `error.database` is set | The database refused a change: a duplicate, a missing record | [is finished](#a-refusal-by-the-database) | `422` |
 | `NotFound` | No such record, or the user may not see it | still works | `404` |
 | `PolicyDenied` | The record belongs to another organization, or the context has none | still works | `403` |
 | `OrganizationRequired`, a kind of `PolicyDenied` | A signed-in user's call needs [an organization and names none](../features/organizations.md#a-call-that-names-no-organization) | still works | `403` |
 | `Busy` | Somebody else held a lock for too long | is finished | `503`, try again |
 | `ConfigurationError` | Your code asked for something Bast refuses, such as a change in an action with `mutates = False` | fix the code | `500` |
 | `MissingContextError` | There is no context | open one | `500` |
-| `PendingRollbackError` | The code went on after the database had refused something | is finished | `500` |
+| `TransactionRolledBack` | The code went on, or ended normally, after the database had refused something | is finished | `500` |
 
 - In a context you open yourself, a lock wait raises the error of the database driver, not `Busy`. So does a lost
   connection.

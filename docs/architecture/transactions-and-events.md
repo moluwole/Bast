@@ -15,9 +15,20 @@ Source: [`database/session.py`](https://github.com/moluwole/Bast/blob/main/src/b
 
 An action runs in one `Context`. With the `database` feature on, the context holds one session and one
 transaction. It commits when `handle` (and the render step) finish without an error, and rolls back on
-any error, cancellation included. There is no nested transaction and no savepoint API: a `try` in
-`handle` that swallows a failed write does not undo it. The flush-time checks refuse a bad write and
-take it back from the session, so a caught refusal leaves nothing to commit.
+any error, cancellation included.
+
+A statement the database refuses finishes the transaction, whatever sent it and whichever database it is: the work
+before it is rolled back, and every later use of the session, its commit included, raises `TransactionRolledBack`.
+So a `try` in `handle` that swallows a refusal does not turn it into a success. The databases differ here if left alone:
+PostgreSQL fails the transaction and then answers its `COMMIT` with a silent rollback, the others drop only the
+statement, and a deadlock drops everything on all but PostgreSQL. A listener on the driver's errors marks the
+transaction, and the session rolls it back before it is used again
+([`database/rolled_back.py`](https://github.com/moluwole/Bast/blob/main/src/bast/database/rolled_back.py)).
+
+A savepoint, `async with ctx.session.begin_nested():`, takes a refusal for itself: only the block is undone, and a block that
+caught the refusal itself raises as it ends. Open it on
+the session, as here: one your code writes in SQL (`SAVEPOINT x`) is unknown to the session, and a refusal inside it
+finishes the whole transaction. A value that Bast's own check refuses never reaches the database, and finishes nothing.
 
 The one exception is a job that loops with [`ctx.chunks`](../features/jobs.md#chunked-commits): its
 context commits after each chunk, dispatches that chunk's events, and goes on in a new transaction on

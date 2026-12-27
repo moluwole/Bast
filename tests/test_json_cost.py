@@ -536,7 +536,7 @@ def _mixed(filler: bytes) -> tuple[bytes, Callable[[], None]]:
 @MIXED
 def test_the_worst_mixed_body_costs_a_bounded_multiple_of_the_costliest_ordinary_request(filler: bytes) -> None:
     """These bodies cost up to about 2 times an ordinary one on an AMD EPYC 7763, one of the CPUs CI is given (1.5 to
-    2.0 measured there, 0.9 to 1.4 on the others): over `CEILING`, and accepted (the owner's decision, 17tnw2bwk1d).
+    2.0 measured there, 0.9 to 1.5 on the others): over `CEILING`, and accepted (the owner's decision, 17tnw2bwk1d).
     Reading them is mostly Python steps, and the ordinary request is mostly making small lists; that CPU is slower at
     the first and not at the second. So the ratio moves with the CPU as much as with the code, and this bound is only
     a backstop: the two tests below are what notice a slowdown. What none of the three catches: more work in C after
@@ -587,6 +587,3 @@ def test_the_mixed_step_count_sees_work_for_each_number(
     monkeypatch.setattr(_json, place, slow)
     _, read = _mixed(b"2e-308")
     assert _steps(read) > MIXED_STEPS
-
-
-from tests.test_zz_cpu_probe import test_planted_in_each_shard  # noqa: E402, F401  # TEMPORARY (17tnw2bwk1d)

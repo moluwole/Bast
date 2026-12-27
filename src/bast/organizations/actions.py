@@ -1078,14 +1078,17 @@ async def cancel_invitations_sent_by(ctx: Context, user_id: int) -> int:
     organization's. The rows are kept, with `cancelled_at` set.
 
     `user_id` is the user's primary key (`user.id`), never the public id a client sends: anything but an int is a
-    `TypeError`. A user with no open invitation here gives 0; they need not be a member any more. Without an organization in
-    `ctx` it is refused, as `SuspendMember` is. It does not check who is calling: the action that calls it authorises.
+    `TypeError`. A user with no open invitation here gives 0; they need not be a member any more. Without an
+    organization in `ctx` it is refused, as `SuspendMember` is. It does not check who is calling: the action that
+    calls it authorises.
 
-    It runs in `ctx`'s transaction and locks the organization row first. An invitation the user is sending at that
-    moment can be missed: one still waiting for the lock is saved afterwards, and on MySQL and MariaDB one that got the
-    lock first is not seen if `ctx` had already read anything (their snapshot starts at the first read; a locking read
-    of the ids would lock other organizations' rows too). List the invitations afterwards if that matters. Lock order: organization, invitation, user, membership. So call it before you lock or write a user or a membership;
-    holding the organization already is fine."""
+    It runs in `ctx`'s transaction and locks the organization row first. Lock order: organization, invitation, user,
+    membership. So call it before you lock or write a user or a membership; holding the organization already is fine.
+
+    An invitation the user is sending at that moment can be missed. One still waiting for the lock is saved
+    afterwards; and on MySQL and MariaDB one that got the lock first is not seen if `ctx` had already read anything
+    (their snapshot starts at the first read, and a locking read of the ids can lock other organizations' rows). List
+    the invitations afterwards if that matters."""
     given = cast(object, user_id)
     if not isinstance(given, int) or isinstance(given, bool):
         raise TypeError(

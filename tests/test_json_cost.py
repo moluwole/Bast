@@ -8,7 +8,6 @@ these tests catch a return to work for each value of the body, not a few percent
 
 import gc
 import json
-import os
 import sys
 import threading
 import time
@@ -23,9 +22,9 @@ from bast import _json
 
 MiB = 1 << 20
 CEILING = 1.75
-"""What no 1 MiB body may cost, against the costliest ordinary 1 MiB body (10-deep chunks, untriggered): the owner's
-target is about 1.5 times (the coordinator's ruling, review round 4), measured 1.3-1.45 at the worst; the rest is room
-for a loaded host."""
+"""What no 1 MiB body may cost, but the worst mixed one (`MIXED_CEILING`), against the costliest ordinary 1 MiB body
+(10-deep chunks, untriggered): the owner's target is about 1.5 times (the coordinator's ruling, review round 4),
+measured 1.3-1.45 at the worst; the rest is room for a loaded host."""
 TRIGGER = b"-10000000000000000000"  # a 64-bit overflow: read as a float
 CHUNK = b"[" * 10 + b"0" + b"]" * 10 + b","  # Shadow's shape: many small, nested containers
 
@@ -56,7 +55,6 @@ def _ratio(run: Callable[[], object], against: Callable[[], object]) -> float:
     return min(ours) / min(theirs)
 
 
-_TEMPORARY: list[str] = []
 _record: list[Callable[[str, object], None]] = []
 """The running test's `record_property`, set by `_report_ratios`."""
 
@@ -75,7 +73,6 @@ def _report_ratios(record_property: Callable[[str, object], None]) -> Iterator[N
 def _report(ratios: list[float], bound: float) -> str:
     line = f"cost ratio {', '.join(f'{r:.2f}' for r in ratios)} (bound {bound})"
     print(line)
-    _TEMPORARY.append(f"{os.environ.get('PYTEST_CURRENT_TEST', '')} {line}")
     if _record:
         _record[-1]("cost_ratios", ", ".join(f"{r:.3f}" for r in ratios))
         _record[-1]("cost_bound", bound)
@@ -500,12 +497,20 @@ def test_the_worst_body_for_a_union_or_a_validator_costs_no_more_than_the_costli
     _assert_at_most(CEILING, read, lambda: ordinary.model_validate(_json.loads(nested)))
 
 
-@pytest.mark.parametrize("filler", [b"2e-308", b"9e307"], ids=["slow-parse", "9e307"])
-def test_the_worst_mixed_body_costs_no_more_than_the_costliest_ordinary_request(filler: bytes) -> None:
-    """The budget for numbers validation sees (`bast._json._KEEP_MOST`) sits inside the cap, not beside it: a
-    `list[Decimal | int]` of that many `2e-308`s, and a `list[Decimal]` filling the rest of the cap (review round 6,
-    Vera M1: 1.43 to 1.57 with a budget of 32,768; 1.21 to 1.31 here). Measured about 0.7 with `2e-308`, 0.9 with
-    `9e307` (each a candidate for the float-range check), on an arm64 host, against CEILING."""
+MIXED_CEILING: Final = 2.5
+"""What the worst mixed body may cost against the costliest ordinary request, in place of `CEILING` (the owner's
+decision, 17tnw2bwk1d): it costs up to about 2 times that request on some CPUs."""
+MIXED_STEPS: Final = 2_900_000
+"""The most Python steps the worst mixed body may take: 2,630,000 (`2e-308`) and 2,753,000 (`9e307`) measured, the same
+on any CPU, and 3,285,000 or more with one more Python call for each number."""
+MIXED: Final = pytest.mark.parametrize("filler", [b"2e-308", b"9e307"], ids=["slow-parse", "9e307"])
+
+
+def _mixed(filler: bytes) -> tuple[bytes, Callable[[], None]]:
+    """The worst mixed body, and what reads it from its text to the input's length walk. The budget for numbers
+    validation sees (`bast._json._KEEP_MOST`) sits inside the cap, not beside it: a `list[Decimal | int]` of that many
+    `2e-308`s, and a `list[Decimal]` of `filler` for the rest of the cap (review round 6, Vera M1). Each `9e307` is a
+    candidate for the float-range check too."""
     from decimal import Decimal
 
     from pydantic import create_model
@@ -519,21 +524,66 @@ def test_the_worst_mixed_body_costs_no_more_than_the_costliest_ordinary_request(
     )
     worst = numbers + b"a" * (MiB - len(numbers) - 2) + b'"}'
     model = create_model("Mixed", values=(list[Decimal | int], ...), other=(list[Decimal], ...), pad=(str, ...))
-    ordinary = create_model("Ordinary", t=(Any, ...), x=(Any, ...))
-    nested = _body(MiB, CHUNK, b"1")
 
     def read() -> None:
         validated: Any = model.model_validate(_json.exact_input(model, _json.loads(worst, exact_fractions=True)))
         assert _read_numbers(validated) is None
 
-    read()
-    _assert_at_most(CEILING, read, lambda: ordinary.model_validate(_json.loads(nested)))
+    read()  # what is imported or cached on a first read is not measured
+    return worst, read
 
 
-def test_temporary_probe(capfd: pytest.CaptureFixture[str]) -> None:
-    from tests.test_zz_cpu_probe import probe
+@MIXED
+def test_the_worst_mixed_body_costs_a_bounded_multiple_of_the_costliest_ordinary_request(filler: bytes) -> None:
+    """These bodies cost up to about 2 times an ordinary one on an AMD EPYC 7763, one of the CPUs CI is given (1.5 to
+    2.0 measured there, 0.9 to 1.4 on the others): over `CEILING`, and accepted (the owner's decision, 17tnw2bwk1d).
+    Reading them is mostly Python steps, and the ordinary request is mostly making small lists; that CPU is slower at
+    the first and not at the second. So the ratio moves with the CPU as much as with the code, and this bound is only
+    a backstop: the two tests below are what notice a slowdown. What none of the three catches: more work in C after
+    the decode (making each `Decimal`, validation) that keeps the whole under `MIXED_CEILING`."""
+    from pydantic import create_model
 
-    probe(capfd)
-    with capfd.disabled():
-        for line in _TEMPORARY:
-            print("PROBE ratio", line)
+    _, read = _mixed(filler)
+    ordinary = create_model("Ordinary", t=(Any, ...), x=(Any, ...))
+    nested = _body(MiB, CHUNK, b"1")
+    _assert_at_most(MIXED_CEILING, read, lambda: ordinary.model_validate(_json.loads(nested)))
+
+
+@MIXED
+def test_the_worst_mixed_body_takes_a_bounded_number_of_python_steps(filler: bytes) -> None:
+    """Counted, so the same on any CPU: more Python for each number, or a larger budget for numbers read in Python,
+    fails here."""
+    _, read = _mixed(filler)
+    steps = _steps(read)
+    assert 0 < steps <= MIXED_STEPS, f"{steps:,} Python steps, over {MIXED_STEPS:,}"
+
+
+@pytest.mark.parametrize(("filler", "bound"), [(b"2e-308", 2.0), (b"9e307", 2.9)], ids=["slow-parse", "9e307"])
+def test_the_worst_mixed_body_is_decoded_in_about_the_time_of_a_plain_decode(filler: bytes, bound: float) -> None:
+    """Against the standard library's decode of the same text, which is the same kind of work, so the CPU mostly
+    cancels out: 1.3 to 1.6 times with `2e-308`, and 1.8 to 2.3 with `9e307`, whose range is checked before the read.
+    A body decoded twice, which no Python step shows, costs twice that and fails here."""
+    worst, _ = _mixed(filler)
+    _assert_at_most(
+        bound,
+        lambda: _json.loads(worst, exact_fractions=True),
+        lambda: json.loads(worst.decode(), parse_float=_json.NumberText),
+    )
+
+
+def _one_by_one(_: list[Any]) -> bool:
+    return False
+
+
+@pytest.mark.parametrize(
+    ("place", "slow"),
+    [("_holders_only", _one_by_one), ("json", SimpleNamespace(loads=_number_by_number))],
+    ids=["settled-one-by-one", "decoded-through-python"],
+)
+def test_the_mixed_step_count_sees_work_for_each_number(
+    place: str, slow: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bound on steps would fail for more Python for each number, with the filler that takes the fewer steps."""
+    monkeypatch.setattr(_json, place, slow)
+    _, read = _mixed(b"2e-308")
+    assert _steps(read) > MIXED_STEPS

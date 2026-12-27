@@ -19,7 +19,7 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   takes the place of "owner or admin" on every door, and an app that replaces none sees no change. Two new policies
   keep a looser one safe, and can be replaced too: `roles.grant` (which roles a caller may hand out) and
   `members.act_on` (whom they may remove, suspend or reinstate). By default an owner or admin may as before, and anyone
-  else only for a role they hold. Only an owner grants `owner`, removes an owner or touches an owner's key, whatever an
+  else only for a role they hold; an app's own subclasses of these actions ask them too. Only an owner grants `owner`, removes an owner or touches an owner's key, whatever an
   app's policies say. See
   [Replacing Bast's own policies](https://bast.readthedocs.io/en/latest/policies/#replacing-basts-own-policies).
 - **A guide to models and queries** (17tnw2bwh4g): fields, table settings, saving, queries, lookups, long lists, totals

@@ -573,7 +573,7 @@ curl -s -X POST localhost:8000/api/auth/members/reinstate -H "Authorization: Bea
   Invitations to their own address stay: a suspended member who accepts a new invitation to the same
   organization stays suspended, because accepting never changes an existing membership.
 - API keys stay, as on removal: they belong to the organization and record no creator. Revoke any a
-  suspended admin knew ([manage API keys](../how-to/api-keys-and-roles.md#revoke-or-rotate-an-api-key)), or
+  suspended member knew ([manage API keys](../how-to/api-keys-and-roles.md#revoke-or-rotate-an-api-key)), or
   their suspension does not stop them.
 - The events `member.suspended` and `member.reinstated` are raised after the change commits, with the
   payload `{"organization_id": 1, "user_id": 2, "role": "member"}`. Suspending a suspended member raises
@@ -657,8 +657,9 @@ HMAC under a key derived from `APP_KEY`, so no address is stored there. They nee
 it the address cap is skipped, with a warning at start-up, and a non-zero organization cap stops the app. When the
 store cannot be reached, `RATE_LIMIT_FAIL` decides: `open` lets the mail go, `closed` refuses it with `503`.
 - **`cancel_invitation`** (`members.invite`) sets `cancelled_at`, so the token stops working. Cancelling one
-  already cancelled answers `{"ok": true}` again; an accepted one is refused (`422`). An owner or admin may cancel any
-  invitation; anyone else your `members.invite` lets in, only one to a role they may grant (`roles.grant`).
+  already cancelled answers `{"ok": true}` again; an accepted one is refused (`422`). `roles.grant` decides
+  which: by default an owner or admin may cancel any invitation, and anyone else your `members.invite` lets in, only one
+  to a role they hold.
 
 **Expiry.** `INVITATION_EXPIRY_STARTS=queued` (the default) starts the lifetime when the mail is handed over, which
 for an invitation that is not held is when it is created. `sent` starts it when the provider accepts the mail: until

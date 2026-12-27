@@ -322,3 +322,41 @@ async def test_no_app_rule_loosens_the_owner_rules(database: Database) -> None:
     for action, inputs in refused:
         with pytest.raises(PolicyDenied, match="Only an owner"):
             await run(action, inputs, actor=lead, org=org_id)
+
+
+# --- an app's own subclass, with a policy of its own ---------------------------------------------------------------
+
+
+async def test_an_apps_own_subclass_asks_both_policies_too(database: Database) -> None:
+    policy("support.act")(lambda actor, record: actor.has_role("support"))
+
+    class SupportInvite(InviteMember):
+        """Invite someone, for the support team."""
+
+        policy = "support.act"
+        path = "/support/invite"
+
+    class SupportSuspend(SuspendMember):
+        """Suspend someone, for the support team."""
+
+        policy = "support.act"
+        path = "/support/suspend"
+
+    _, org_id = await _owner_org()
+    support = user_actor(await _member(org_id, "sam", "support"), "support")
+    member = await _member(org_id, "mia", "member")
+    invite = {"email": "new@example.com", "role": "member"}
+
+    with pytest.raises(PolicyDenied, match=GRANT):
+        await run(SupportInvite, invite, actor=support, org=org_id)
+    with pytest.raises(PolicyDenied, match=ACT_ON):
+        await run(SupportSuspend, {"user_id": member}, actor=support, org=org_id)
+    assert await _open_invitations() == set()
+    assert await _status(member) == MembershipStatus.ACTIVE
+
+    policy("roles.grant")(lambda actor, role: actor.has_role("support") and role == "member")
+    policy("members.act_on")(lambda actor, target: actor.has_role("support"))
+    await run(SupportInvite, invite, actor=support, org=org_id)
+    await run(SupportSuspend, {"user_id": member}, actor=support, org=org_id)
+    assert await _open_invitations() == {"new@example.com"}
+    assert await _status(member) == MembershipStatus.SUSPENDED

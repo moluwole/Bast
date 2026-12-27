@@ -22,9 +22,10 @@ from bast import _json
 
 MiB = 1 << 20
 CEILING = 1.75
-"""What no 1 MiB body may cost, but the worst mixed one (`MIXED_CEILING`), against the costliest ordinary 1 MiB body
-(10-deep chunks, untriggered): the owner's target is about 1.5 times (the coordinator's ruling, review round 4),
-measured 1.3-1.45 at the worst; the rest is room for a loaded host."""
+"""What no 1 MiB body tested here may cost, but the worst mixed one (`MIXED_CEILING`), against the costliest ordinary
+1 MiB body (10-deep chunks, untriggered): the owner's target is about 1.5 times (the coordinator's ruling, review
+round 4), measured 1.3-1.45 at the worst; the rest is room for a loaded host. Known to be over it, and not tested yet:
+plain integers sent to a `list[Decimal]` (17tnw2bwk5z)."""
 TRIGGER = b"-10000000000000000000"  # a 64-bit overflow: read as a float
 CHUNK = b"[" * 10 + b"0" + b"]" * 10 + b","  # Shadow's shape: many small, nested containers
 
@@ -502,7 +503,7 @@ MIXED_CEILING: Final = 2.5
 decision, 17tnw2bwk1d): it costs up to about 2 times that request on some CPUs."""
 MIXED_STEPS: Final = 2_900_000
 """The most Python steps the worst mixed body may take: 2,630,000 (`2e-308`) and 2,753,000 (`9e307`) measured, the same
-on any CPU, and 3,285,000 or more with one more Python call for each number."""
+on any CPU. Two more steps for each number (a line that makes a call) are over it with `9e307`; one is not."""
 MIXED: Final = pytest.mark.parametrize("filler", [b"2e-308", b"9e307"], ids=["slow-parse", "9e307"])
 
 
@@ -539,8 +540,9 @@ def test_the_worst_mixed_body_costs_a_bounded_multiple_of_the_costliest_ordinary
     2.0 measured there, 0.9 to 1.5 on the others): over `CEILING`, and accepted (the owner's decision, 17tnw2bwk1d).
     Reading them is mostly Python steps, and the ordinary request is mostly making small lists; that CPU is slower at
     the first and not at the second. So the ratio moves with the CPU as much as with the code, and this bound is only
-    a backstop: the two tests below are what notice a slowdown. What none of the three catches: more work in C after
-    the decode (making each `Decimal`, validation) that keeps the whole under `MIXED_CEILING`."""
+    a backstop: the two tests below are what notice most slowdowns. What none of the three catches: more work in C,
+    after the decode (making each `Decimal`, validation) while the whole stays under `MIXED_CEILING`, or in the decode
+    while it stays under its own bound (up to about half as much again); and one more Python step for each number."""
     from pydantic import create_model
 
     _, read = _mixed(filler)
@@ -551,8 +553,9 @@ def test_the_worst_mixed_body_costs_a_bounded_multiple_of_the_costliest_ordinary
 
 @MIXED
 def test_the_worst_mixed_body_takes_a_bounded_number_of_python_steps(filler: bytes) -> None:
-    """Counted, so the same on any CPU: more Python for each number, or a larger budget for numbers read in Python,
-    fails here."""
+    """Counted, so the same on any CPU: one more line that makes a call for each number, or twice the budget for
+    numbers read in Python (`bast._json._KEEP_MOST`), fails here. One more step for each number does not, nor does a
+    budget half as large again."""
     _, read = _mixed(filler)
     steps = _steps(read)
     assert 0 < steps <= MIXED_STEPS, f"{steps:,} Python steps, over {MIXED_STEPS:,}"
@@ -562,7 +565,8 @@ def test_the_worst_mixed_body_takes_a_bounded_number_of_python_steps(filler: byt
 def test_the_worst_mixed_body_is_decoded_in_about_the_time_of_a_plain_decode(filler: bytes, bound: float) -> None:
     """Against the standard library's decode of the same text, which is the same kind of work, so the CPU mostly
     cancels out: 1.3 to 1.6 times with `2e-308`, and 1.8 to 2.3 with `9e307`, whose range is checked before the read.
-    A body decoded twice, which no Python step shows, costs twice that and fails here."""
+    A body read exactly twice, which no Python step shows, costs twice that and fails here. The standard library's part
+    alone done twice adds about 1, which `2e-308` is sure to catch and `9e307` may not."""
     worst, _ = _mixed(filler)
     _assert_at_most(
         bound,
@@ -583,7 +587,8 @@ def _one_by_one(_: list[Any]) -> bool:
 def test_the_mixed_step_count_sees_work_for_each_number(
     place: str, slow: object, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The bound on steps would fail for more Python for each number, with the filler that takes the fewer steps."""
+    """The bound on steps would fail for numbers settled, or decoded, one by one in Python: each is put back here, with
+    the filler that takes the fewer steps."""
     monkeypatch.setattr(_json, place, slow)
     _, read = _mixed(b"2e-308")
     assert _steps(read) > MIXED_STEPS

@@ -14,6 +14,14 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **An app replaces the policies of Bast's member, API key and role actions** (17tnw2bwm43). `members.invite`,
+  `members.manage`, `api_keys.create`, `api_keys.manage` and `roles.assign` are defaults: `@policy("members.invite")`
+  takes the place of "owner or admin" on every door, and an app that replaces none sees no change. Two new policies
+  keep a looser one safe, and can be replaced too: `roles.grant` (which roles a caller may hand out) and
+  `members.act_on` (whom they may remove, suspend or reinstate). By default an owner or admin may as before, and anyone
+  else only for a role they hold; an app's own subclasses that keep Bast's `handle` ask them too. Only an owner grants `owner`, removes an owner or touches an owner's key, whatever an
+  app's policies say. See
+  [Replacing Bast's own policies](https://bast.readthedocs.io/en/latest/policies/#replacing-basts-own-policies).
 - **Cancel the invitations a member sent, from your own action** (17tnw2bwm44):
   `bast.organizations.cancel_invitations_sent_by(ctx, user_id)` cancels the open invitations that user sent in the
   organization in context, as `suspend_member` does, and returns how many. See

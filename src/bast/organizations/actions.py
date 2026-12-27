@@ -17,6 +17,7 @@ from sqlalchemy import ColumnElement, CursorResult, case, delete, false, func, o
 from bast._context import Actor, Context, child_context, system
 from bast.actions import Action, ExtraInput, extra_of, override_of
 from bast.auth.actions import (
+    GRANT_POLICY,
     KeyId,
     REVOKE_BATCH,
     Email,
@@ -44,6 +45,7 @@ from bast.database.dialect import for_update
 from bast.database.refusal import name_refusal
 from bast.errors import Busy, ConfigurationError, FieldError, InvalidInput, NotFound, PolicyDenied
 from bast.hooks import get_hooks
+from bast.policies import check as check_policy
 from bast.policies import register_builtin as register_policy
 from bast.models.base import Model
 from bast.models.ids import key_of, model_ref, shown_column, shown_id, shown_key, shown_keys, shown_value
@@ -145,7 +147,7 @@ class InviteMember(Action):
 
     async def handle(self, ctx: Context, email: Email, role: Role) -> dict[str, Any]:
         organization_id = require_organization(ctx)
-        check_grantable(ctx, role)
+        await check_grantable(ctx, role)
         if role == "owner":  # with ORGANIZATION_OWNERS=one, such an invitation could never be accepted
             await check_owner_free(organization_id)
         # The address policy's async rules (none by default) before the lock: an app's lookup never holds it.
@@ -544,7 +546,7 @@ class ResendInvitation(Action):
         organization = await _locked_organization(ctx, organization_id)
         invitation = await _locked_invitation(ctx, organization_id, invitation_id)
         _refuse_closed(invitation)
-        check_grantable(ctx, invitation.role)
+        await check_grantable(ctx, invitation.role)
         if invitation.role == "owner":  # with ORGANIZATION_OWNERS=one, it could not be accepted
             await check_owner_free(organization_id)
         await _check_invitable(ctx, organization_id, invitation.email, besides=invitation.id)
@@ -585,6 +587,8 @@ class CancelInvitation(Action):
         invitation = await _locked_invitation(ctx, organization_id, invitation_id)
         if invitation.accepted_at is not None:
             raise InvalidInput("This invitation has been accepted", details={"invitation_id": FieldError(code="already_accepted", message="Already accepted")})
+        # The role as in a resend, but not Bast's owner rule: an admin may take an owner's invitation back.
+        await check_policy(GRANT_POLICY, ctx.actor, invitation.role)
         if invitation.cancelled_at is None:
             invitation.cancelled_at = utcnow()
             await invitation.save()
@@ -952,6 +956,11 @@ def _check_may_remove_owner(ctx: Context) -> None:
         raise PolicyDenied("Only an owner can remove an owner")
 
 
+async def _check_may_act_on(ctx: Context, membership: Membership) -> None:
+    """The policy "members.act_on" for this member, whose row is locked: the role judged is the one acted on."""
+    await check_policy("members.act_on", ctx.actor, membership)
+
+
 async def _delete_membership(ctx: Context, membership: Membership) -> None:
     """Delete this membership; NotFound (rolling the action back) unless exactly this row went.
 
@@ -1122,7 +1131,7 @@ async def _delete_mcp_tokens(ctx: Context, organization_id: int, user_id: int) -
 
 class RemoveMember(Action):
     """Remove a member from the current organization. Owners can remove anyone and admins anyone but an
-    owner; no user can remove themselves. An API key with the owner or admin role may too, by the same
+    owner (an app's own "members.manage" and "members.act_on" say who else may, and whom; never an owner); no user can remove themselves. An API key with the owner or admin role may too, by the same
     rules (it has no user id, so the rule about yourself does not apply to it).
 
     The membership is deleted (hard by default; soft-deleted under `DELETE_MODE=soft`, as `delete()` does, in which
@@ -1188,6 +1197,7 @@ class RemoveMember(Action):
             _check_may_remove_owner(ctx)
             if owners is None:  # made an owner since the first read; see "Lock order" above
                 raise Busy("The member changed while being removed; try again")
+        await _check_may_act_on(ctx, membership)
         # Only an owner the organization must keep (active, live, of a live user: `_lock_owners`) counts: removing
         # a suspended owner, or a soft-deleted user's owner membership, never leaves it without one.
         counted = owners is not None and membership.id in owners
@@ -1226,6 +1236,7 @@ async def _change_status(ctx: Context, user_id: int, status: str, event: str, *,
     membership = None if scoped is None else await _locked_membership(ctx, organization_id, user_id, scoped[0])
     if membership is None:
         raise NotFound("Member not found")
+    await _check_may_act_on(ctx, membership)
     if suspending and membership.role == "owner":
         raise InvalidInput("An owner cannot be suspended", details={"user_id": FieldError(code="owner_not_suspendable", message="An owner cannot be suspended")})
     if membership.status != status:
@@ -1250,7 +1261,7 @@ class SuspendMember(Action):
     someone who is not a member (see `bast.organizations.request`), so the suspension cannot be told apart from
     no membership.
 
-    Owners and admins may suspend anyone but an owner (an owner cannot be suspended, by anyone: there is no
+    Owners and admins (or whoever an app's own "members.manage" and "members.act_on" say) may suspend anyone but an owner (an owner cannot be suspended, by anyone: there is no
     demotion action, and it keeps an organization from losing its last active owner), and no user can suspend
     themselves. An API key with the owner or admin role may too. Someone who is not a member here is "Member not
     found". Suspending a suspended member succeeds and changes nothing.

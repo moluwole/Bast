@@ -268,6 +268,10 @@ address that already has an open invitation here (unaccepted, uncancelled, and u
 open`. Resend or cancel the open one instead. An app that gives `members.invite` to a role without
 `members.manage` lets that role learn who is a member this way.
 
+**To let other roles invite,** register your own `members.invite` policy. `roles.grant` still decides which roles they
+may give: until you replace it too, someone who is not an owner or admin can invite people only to a role they hold
+themselves. See [Replacing Bast's own policies](../policies.md#replacing-basts-own-policies) for a worked example.
+
 Bast records which user sent each invitation, so [removing that user](#members) cancels it. The
 sender is stored in the `invited_by_id` column, and `list_invitations` shows it as `invited_by`. An invitation sent with
 an API key, by an agent or by the system records no sender.
@@ -320,14 +324,15 @@ The token is stored only as a hash and appears only in the mail. An unknown, use
 and the token of an invitation that is held or not yet sent (see [delivery](#delivery-resend-and-cancel)), is
 refused with `Invalid or expired invitation`. A resend gives the invitation a new token, and the old one stops
 working. An invitation works once: if two accepts of the same
-invitation run at the same time, one succeeds and the other gets this error. The invitation role is checked like any grant: only an
-owner can invite an `owner`.
+invitation run at the same time, one succeeds and the other gets this error. The invitation role is checked like any
+grant (`roles.grant`): only an owner can invite an `owner`, whatever your policies say.
 
 ## Members
 
 An owner or admin can list the members of the current organization and remove one. Both actions use the
 `members.manage` policy and act in the organization named by the header. A plain member gets `403`, and so
-does a call with no organization.
+does a call with no organization. An app can open them to [its own roles](../policies.md#replacing-basts-own-policies): `members.manage` says who may
+use them, and `members.act_on` on whom.
 
 List the members, oldest membership first:
 
@@ -354,8 +359,10 @@ Who can remove whom:
 - An **owner** can remove anyone except the last owner. An organization always keeps at least one owner,
   even when two owners remove each other at the same moment. Only an owner whose account can sign in counts:
   an inactive or soft-deleted user's owner membership is not one.
-- An **admin** can remove anyone except an owner. As with granting a role, that includes
-  any role your app defines and ranks above `admin`: guard such a role with your own policy.
+- An **admin** can remove anyone except an owner. As with granting a role, that includes any role your app defines and
+  ranks above `admin`: guard such a role with your own [`members.act_on` and `roles.grant`](../policies.md#replacing-basts-own-policies).
+- **Anyone else** your own `members.manage` lets in can remove only members with a role they hold themselves, until
+  your `members.act_on` says otherwise. Suspending and reinstating follow the same rule.
 - **No user can remove themselves.** Leaving an organization voluntarily is not supported yet.
 - An **API key** with the `owner` or `admin` role passes `members.manage` too, and follows the same
   rules: an admin key can remove anyone but an owner, and an owner key can remove an owner, though not
@@ -413,7 +420,8 @@ What removal does:
 |---|---|---|
 | `You cannot remove yourself from the organization` | 422 | `user_id` is the caller's own (details: `user_id`) |
 | `An organization must keep at least one owner` | 422 | the target is the last owner (details: `user_id`) |
-| `Only an owner can remove an owner` | 403 | an admin tried to remove an owner |
+| `Only an owner can remove an owner` | 403 | someone who is not an owner tried to remove an owner |
+| `Your role cannot act on this member` | 403 | the caller is below admin and the member has a role they do not hold (the default `members.act_on`) |
 | `Member not found` | 404 | the user is not a member of this organization, or does not exist; the two look the same |
 | `The member changed while being removed; try again` | 503 `busy` | the member's role changed to owner while the request ran; nothing was changed, with a `Retry-After` header |
 
@@ -550,7 +558,8 @@ curl -s -X POST localhost:8000/api/auth/members/reinstate -H "Authorization: Bea
 # {"ok": true, "user_id": 2, "status": "active"}
 ```
 
-- Both use the `members.manage` policy, as removal does: an owner or admin, or an API key with either role.
+- Both use the `members.manage` and `members.act_on` policies, as removal does: by default an owner or admin, or an API
+  key with either role.
   Nothing records who suspended someone, so any admin can reinstate a member another admin, or an owner,
   suspended.
 - **An owner cannot be suspended**, by anyone. Bast has no action to demote an owner, and this keeps an
@@ -564,7 +573,7 @@ curl -s -X POST localhost:8000/api/auth/members/reinstate -H "Authorization: Bea
   Invitations to their own address stay: a suspended member who accepts a new invitation to the same
   organization stays suspended, because accepting never changes an existing membership.
 - API keys stay, as on removal: they belong to the organization and record no creator. Revoke any a
-  suspended admin knew ([manage API keys](../how-to/api-keys-and-roles.md#revoke-or-rotate-an-api-key)), or
+  suspended member knew ([manage API keys](../how-to/api-keys-and-roles.md#revoke-or-rotate-an-api-key)), or
   their suspension does not stop them.
 - The events `member.suspended` and `member.reinstated` are raised after the change commits, with the
   payload `{"organization_id": 1, "user_id": 2, "role": "member"}`. Suspending a suspended member raises
@@ -673,7 +682,7 @@ curl -s localhost:8000/api/auth/invitations/cancel -H "Authorization: Bearer $TO
   shows a token or its hash.
 - **`resend_invitation`** (`members.invite`) mails the invitation again with a new token, and restarts its
   lifetime. An expired invitation can be resent; an accepted or cancelled one cannot (`422`). It is refused as
-  `InviteMember` would refuse the invitation now: a role the caller may not grant (`403`, so an admin cannot
+  `InviteMember` would refuse the invitation now: a role the caller may not grant (`403`, `roles.grant`; an admin cannot
   revive an owner's invitation), an address that has become a member, or one that has another open invitation
   (`422` on `email`), and an override's `check` (its role ceiling or seat count) with the caller as the inviter. A held invitation is refused (`422`, `Held`) while the override's `hold` still answers
   `True`. Within `INVITATION_RESEND_COOLDOWN` seconds (60) of the last delivery it is refused with `503` and a
@@ -702,7 +711,9 @@ HMAC under a key derived from `APP_KEY`, so no address is stored there. They nee
 it the address cap is skipped, with a warning at start-up, and a non-zero organization cap stops the app. When the
 store cannot be reached, `RATE_LIMIT_FAIL` decides: `open` lets the mail go, `closed` refuses it with `503`.
 - **`cancel_invitation`** (`members.invite`) sets `cancelled_at`, so the token stops working. Cancelling one
-  already cancelled answers `{"ok": true}` again; an accepted one is refused (`422`).
+  already cancelled answers `{"ok": true}` again; an accepted one is refused (`422`). `roles.grant` decides
+  which: by default an owner or admin may cancel any invitation, and anyone else your `members.invite` lets in, only one
+  to a role they hold.
 
 **Expiry.** `INVITATION_EXPIRY_STARTS=queued` (the default) starts the lifetime when the mail is handed over, which
 for an invitation that is not held is when it is created. `sent` starts it when the provider accepts the mail: until

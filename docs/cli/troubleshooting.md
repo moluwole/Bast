@@ -402,11 +402,20 @@ Error: 'Public' would name its policy 'public', a built-in policy; pick another 
 Error: 'smtp' is a built-in transport name; pick another.
 ```
 
-**Fix.** Choose a different name. Built-in policies are `public`, `authenticated`,
-`members.invite`, `members.manage`, `api_keys.create`, `api_keys.manage`, `roles.assign`, `jobs.view`, `jobs.status`, `mail.send` and
-`mcp_tokens.manage`;
+**Fix.** Choose a different name. Built-in policies are `public`, `authenticated`, `jobs.view`, `jobs.status`,
+`mail.send` and `mcp_tokens.manage`;
 built-in mail transports are `console`, `memory`, `smtp`, `mailgun`, `resend`, `ses` and
 `failover`.
+
+### A policy name is one Bast already has
+
+```text
+Error: 'InviteMember' would name its policy 'members.invite', a policy Bast already has; pick another name. To replace Bast's rule with your own, write @policy("members.invite") in a file of policies/ yourself: a generated stub would let any signed-in caller through.
+```
+
+**Cause.** `members.invite`, `members.manage`, `api_keys.create`, `api_keys.manage`, `roles.assign` and `roles.grant`
+have a default (owner or admin). A stub would quietly replace it with "anyone signed in". **Fix.** Pick another name
+for your own action, or write the policy by hand: see [Replacing Bast's own policies](../policies.md#replacing-basts-own-policies).
 
 ### APP_KEY is already set
 

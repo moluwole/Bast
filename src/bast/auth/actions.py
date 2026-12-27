@@ -69,6 +69,7 @@ from bast.events import CREDENTIALS_CHANGED
 from bast.models.base import Model
 from bast.models.ids import key_of, model_ref, shown_id, shown_key
 from bast.models.query import BIGINT_MAX
+from bast.policies import check as check_policy
 from bast.settings import get_settings
 
 logger = logging.getLogger("bast.auth")
@@ -424,14 +425,18 @@ def require_organization(ctx: Context) -> int:
     return ctx.organization_id
 
 
-def check_grantable(ctx: Context, role: str) -> None:
-    """An owner may grant any role; an admin any role except "owner".
+GRANT_POLICY: Final = "roles.grant"
+"""Which roles a caller may hand out; its default is `bast.auth.policies.may_grant`."""
 
-    Roles are plain names (lower case, see `Role`), so the wildcard "*" can never be granted.
-    An app that defines roles ranking above "admin" must guard them with its own policy.
-    """
+
+async def check_grantable(ctx: Context, role: str) -> None:
+    """Refuse (`PolicyDenied`) a role the caller may not hand out: "owner" unless they are an owner, whatever the
+    app's policies say, then whatever the policy "roles.grant" refuses (`bast.auth.policies.may_grant` by default).
+
+    Roles are plain names (lower case, see `Role`), so the wildcard "*" can never be granted."""
     if role == "owner" and not ctx.actor.has_role("owner"):
         raise PolicyDenied("Only an owner can grant the owner role")
+    await check_policy(GRANT_POLICY, ctx.actor, role)
 
 
 async def _unique_slug(name: str) -> str:
@@ -1102,7 +1107,7 @@ class CreateApiKey(Action):
     path = "/auth/api-keys"
 
     async def handle(self, ctx: Context, name: Name, role: Role) -> dict[str, Any]:
-        check_grantable(ctx, role)
+        await check_grantable(ctx, role)
         organization_id = require_organization(ctx) if "organizations" in get_hooks().features else None
         return await _issue_api_key(name, role, organization_id)
 
@@ -1189,16 +1194,18 @@ async def _delete_api_key(ctx: Context, key: ApiKey) -> None:
     ctx.emit(CREDENTIALS_CHANGED, {"actor_type": "api_key", "actor_id": str(key.id)})
 
 
-def _check_owner_key(ctx: Context, key: ApiKey, verb: str) -> None:
-    """Only an owner may act on an owner's key: an admin must not be able to cut off, or replace, an owner."""
+async def _check_key_role(ctx: Context, key: ApiKey, verb: str) -> None:
+    """Only an owner may act on an owner's key: an admin must not be able to cut off, or replace, an owner. For any
+    other, the caller must be one who may hand out its role ("roles.grant"): a rotation gives them a key with it."""
     if key.role == "owner" and not ctx.actor.has_role("owner"):
         raise PolicyDenied(f"Only an owner can {verb} an owner key")
+    await check_policy(GRANT_POLICY, ctx.actor, key.role)
 
 
 class RevokeApiKey(Action):
     """Revoke an API key of the current organization: it is deleted, so the next request with it, and a
     job it queued before, are refused (on SQLite, a job only until a later key takes the freed id). An
-    owner's key can be revoked only by an owner."""
+    owner's key can be revoked only by an owner, any other only by a caller who may grant its role ("roles.grant")."""
 
     __bast_switch__ = "revoke_api_key"
 
@@ -1211,7 +1218,7 @@ class RevokeApiKey(Action):
         key = None if found is None else await locked_api_key(ctx, found)
         if key is None:
             raise NotFound("API key not found")
-        _check_owner_key(ctx, key, "revoke")
+        await _check_key_role(ctx, key, "revoke")
         await _delete_api_key(ctx, key)
         return {"ok": True}
 
@@ -1220,7 +1227,7 @@ class RotateApiKey(Action):
     """Replace an API key of the current organization with a new one of the same name and role: the old
     key is deleted, so it, and a job it queued, are refused from now on (on SQLite, a job only until a
     later key takes the freed id). The new key is shown only in this response. An owner's key can be
-    rotated only by an owner."""
+    rotated only by an owner, any other only by a caller who may grant its role ("roles.grant")."""
 
     __bast_switch__ = "rotate_api_key"
 
@@ -1233,7 +1240,7 @@ class RotateApiKey(Action):
         old = None if found is None else await locked_api_key(ctx, found)
         if old is None:
             raise NotFound("API key not found")
-        _check_owner_key(ctx, old, "rotate")
+        await _check_key_role(ctx, old, "rotate")
         organization_id: int | None = None
         if "organizations" in get_hooks().features:
             organization_id = cast(int, old.organization_id)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
@@ -1253,7 +1260,8 @@ class RotateApiKey(Action):
 class AssignRole(Action):
     """Give a user an app-wide role (apps without the `organizations` feature; assigning twice is fine).
 
-    An owner may assign any role, an admin any role except "owner".
+    By default an owner may assign any role and an admin any role except "owner"; an app's own "roles.assign" and
+    "roles.grant" say who else may, and which roles. Only an owner ever assigns "owner".
     """
 
     __bast_switch__ = "assign_role"
@@ -1264,7 +1272,7 @@ class AssignRole(Action):
     path = "/auth/roles"
 
     async def handle(self, ctx: Context, user_id: AnyUserId, role: Role) -> dict[str, Any]:
-        check_grantable(ctx, role)
+        await check_grantable(ctx, role)
         key = await key_of(User, user_id)
         user = None if key is None else await User.find(key)
         if user is None:

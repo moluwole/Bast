@@ -1415,18 +1415,14 @@ def _pascal_case(name: str, reserved: frozenset[str] | set[str] = frozenset(_TEM
     return pascal
 
 
-# Every built-in policy (bast.policies._BUILTINS once every feature is imported), listed here because the
-# CLI must not import the features; tests/test_scaffold.py fails if the two ever differ.
+# Every built-in policy (bast.policies._BUILTINS once every feature is imported), and below it every one an app may
+# replace (`_DEFAULTS`), listed here because the CLI must not import the features; tests/test_scaffold.py fails if
+# they ever differ.
 _BUILT_IN_POLICIES = frozenset(
     {
         "public",
         "authenticated",
-        "members.invite",
-        "members.manage",
         "invitations.deliver",
-        "api_keys.create",
-        "api_keys.manage",
-        "roles.assign",
         "email.verified",
         "jobs.view",
         "jobs.status",
@@ -1435,6 +1431,18 @@ _BUILT_IN_POLICIES = frozenset(
         "mcp_tokens.manage",
         "notifications.own",
         "search.reindex",
+    }
+)
+# Not generated either: the stub lets any signed-in caller through, and would replace Bast's rule with that.
+_REPLACEABLE_POLICIES = frozenset(
+    {
+        "members.invite",
+        "members.manage",
+        "members.act_on",
+        "api_keys.create",
+        "api_keys.manage",
+        "roles.assign",
+        "roles.grant",
     }
 )
 _CRUD_OPERATIONS = ("list", "get", "create", "update", "delete")
@@ -1461,6 +1469,12 @@ def _create(kind: str, name: str, *, keep_existing: bool = False) -> None:
     policy_name = "" if kind == "model" else _policy_name(snake)  # a model has no one policy
     if policy_name in _BUILT_IN_POLICIES:
         raise click.UsageError(f"{name!r} would name its policy {policy_name!r}, a built-in policy; pick another name.")
+    if policy_name in _REPLACEABLE_POLICIES:
+        raise click.UsageError(
+            f"{name!r} would name its policy {policy_name!r}, a policy Bast already has; pick another name. To replace "
+            f"Bast's rule with your own, write @policy(\"{policy_name}\") in a file of policies/ yourself: a generated "
+            "stub would let any signed-in caller through."
+        )
     directory = Path.cwd() / _CREATE_DIRECTORIES[kind]
     target = directory / f"{snake}.py"
     relative = target.relative_to(Path.cwd())
@@ -1520,9 +1534,10 @@ def create_action(name: str) -> None:
     "orders.list" (a last word ending in -s, other than -ss, -us or -is, is taken as already plural;
     a model named like a plural, such as Series, needs Meta.plural set to match). A one-word NAME has no
     noun and names the policy after itself: Ping is "ping". A name that would be a built-in policy's
-    (public, authenticated, members.invite, members.manage, api_keys.create, api_keys.manage, roles.assign, jobs.view,
-    jobs.status, mail.send, mcp_tokens.manage) is refused, and a name that is also a model operation's
-    policy (orders.list) is pointed out.
+    (public, authenticated, jobs.view, jobs.status, mail.send, mcp_tokens.manage) is refused, and so is one of
+    those an app may replace (members.invite, members.manage, api_keys.create, api_keys.manage, roles.assign,
+    roles.grant): write that policy yourself, as the stub lets any signed-in caller through. A name that is also
+    a model operation's policy (orders.list) is pointed out.
     """
     _create("action", name)
     _create("policy", name, keep_existing=True)
@@ -1538,9 +1553,10 @@ def create_policy(name: str) -> None:
     "orders.list" (a last word ending in -s, other than -ss, -us or -is, is taken as already plural;
     a model named like a plural, such as Series, needs Meta.plural set to match). A one-word NAME has no
     noun and names the policy after itself: Ping is "ping". A name that would be a built-in policy's
-    (public, authenticated, members.invite, members.manage, api_keys.create, api_keys.manage, roles.assign, jobs.view,
-    jobs.status, mail.send, mcp_tokens.manage) is refused, and a name that is also a model operation's
-    policy (orders.list) is pointed out.
+    (public, authenticated, jobs.view, jobs.status, mail.send, mcp_tokens.manage) is refused, and so is one of
+    those an app may replace (members.invite, members.manage, api_keys.create, api_keys.manage, roles.assign,
+    roles.grant): write that policy yourself, as the stub lets any signed-in caller through. A name that is also
+    a model operation's policy (orders.list) is pointed out.
     """
     _create("policy", name)
 

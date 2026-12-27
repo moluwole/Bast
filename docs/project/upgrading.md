@@ -31,6 +31,22 @@ for where the notes are.
 
 These changes are on `main` after 2.0.0a1.
 
+### `roles.grant` and `members.act_on` are policies Bast asks
+
+**Likelihood of impact: low.** Only for an app that already registers a policy named `roles.grant` or
+`members.act_on`, or whose own subclass of a Bast member, invitation, API key or role action has a `policy` that lets in
+someone who is not an owner or admin.
+
+Bast now asks `roles.grant` before a role is handed out (invitations, API keys, assigned roles) or taken back (a
+cancelled invitation, a revoked key), and `members.act_on` before a member is removed, suspended or reinstated. An app's
+own policy under either name takes the place of Bast's default, so if yours means something else, rename it.
+
+Your subclasses ask them too, whatever `policy` they have, unless they replace Bast's `handle`. For example,
+`class SupportInvite(InviteMember)` with `policy = "support.act"` let a `support` user invite a plain `member`; now it answers `403`
+`Your role cannot grant this role`, because by default someone below admin hands out only a role they hold, and acts only
+on people with one. Register your own `roles.grant` and `members.act_on` that allow what those callers may do. See
+[Replacing Bast's own policies](../policies.md#replacing-basts-own-policies).
+
 ### `save()` refuses a value its field does not hold
 
 **Likelihood of impact: high** for every app that uses the `database` feature.

@@ -142,3 +142,49 @@ def test_second_autogenerate_is_empty(project: Path) -> None:
     ok("migration:run")
     again = ok("migration:create", "-m", "nothing changed")
     assert "No changes detected" in again.output, [path.read_text() for path in _revisions(project)[1:]]
+
+
+COLUMN = "acting_organization_id"
+
+
+def _without_the_column(project: Path) -> None:
+    """The first migration as an app has it from before the column (17tnw2bwjaj)."""
+    ok("migration:create", "-m", "initial")
+    [revision] = _revisions(project)
+    lines = revision.read_text().splitlines(keepends=True)
+    kept = [line for line in lines if COLUMN not in line]
+    assert len(lines) - len(kept) == 1
+    revision.write_text("".join(kept))
+
+
+def test_the_acting_organization_is_added_to_a_table_with_entries(project: Path) -> None:
+    url = os.environ["DATABASE_URL"]
+    _without_the_column(project)
+    ok("migration:run")
+    _on_database(url, lambda conn: conn.execute(text(INSERT)))
+    ok("migration:create", "-m", "acting organization")
+    [added] = [path.read_text() for path in _revisions(project) if "initial" not in path.name]
+    assert COLUMN in added
+    ok("migration:run")
+    kept = _on_database(url, lambda conn: conn.execute(text(f"SELECT target_type, {COLUMN} FROM bast_changes")).all())
+    assert [tuple(row) for row in kept] == [("products", None)]
+    assert _refuses(url, f"UPDATE bast_changes SET {COLUMN} = 1")
+    assert _refuses(url, "DELETE FROM bast_changes")
+    _on_database(url, lambda conn: conn.execute(text(INSERT)))
+    assert _count(url) == 2
+    assert "No changes detected" in ok("migration:create", "-m", "nothing changed").output
+
+
+def test_the_acting_organization_rolls_back(project: Path) -> None:
+    url = os.environ["DATABASE_URL"]
+    _without_the_column(project)
+    ok("migration:run")
+    ok("migration:create", "-m", "acting organization")
+    ok("migration:run")
+    _on_database(url, lambda conn: conn.execute(text(INSERT)))
+    ok("migration:rollback")
+    assert _count(url) == 1
+    assert _refuses(url, "UPDATE bast_changes SET actor_id = NULL")
+    assert _refuses(url, "DELETE FROM bast_changes")
+    ok("migration:run")
+    assert _refuses(url, "DELETE FROM bast_changes")

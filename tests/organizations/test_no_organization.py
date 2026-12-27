@@ -14,7 +14,7 @@ from bast import Action, Bast, ConfigurationError, Context, Settings, run_action
 from bast._context import Actor, context, system
 from bast.actions import registry, spec_for
 from bast.audit import AuditEntry
-from bast import change_log as _change_log  # noqa: F401  # pyright: ignore[reportUnusedImport]  # as `_tokens` below
+from bast.change_log import ChangeEntry, record_event
 from bast.auth import issue_access_token
 from bast.errors import BAST_ERROR_CODES, CredentialExpired, OrganizationRequired, PolicyDenied
 from bast.jobs import run_pending
@@ -157,6 +157,7 @@ NEEDING: Final[dict[str, tuple[str, dict[str, Any], Any]]] = {
     "change log": ("note_event", {}, ("forbidden", NO_SWATCH)),
     "audit log": ("count_audit", {}, 0),
     "change log entries": ("count_changes", {}, 0),
+    "a record's change log entries": ("read_history", {"hue_id": 1}, []),
     "relation, no row linked": ("read_unlinked_badge", {}, True),
     "owned record": ("open_locker", {"locker_id": 1}, ("not_found", "Locker not found")),
     "owned record, unknown": ("open_locker", {"locker_id": UNKNOWN}, ("not_found", "Locker not found")),
@@ -310,6 +311,71 @@ async def test_an_anonymous_caller_asked_to_sign_in_leaves_no_audit_entry(shop: 
     assert shown(result) == SIGN_IN
     async with context(actor=SYSTEM, org=None):
         assert await AuditEntry.where(via="rest").count() == 0
+
+
+# --- the change log of a global record -----------------------------------------------------------------------------
+
+
+@pytest.fixture
+async def history(shop: Shop) -> Shop:
+    """`shop`, its hue with an event of each organization's and one of none."""
+    hue = await _hue(shop)
+    theirs = await shop.client.orgs.create("Globex")
+    for org, action in ((shop.mine, "ours"), (theirs.id, "theirs"), (None, "nobodys")):
+        async with context(actor=SYSTEM, org=org):
+            await record_event(action, hue)
+    return shop
+
+
+async def _hue(shop: Shop) -> Any:
+    async with context(actor=SYSTEM, org=None):
+        return await app_module().Hue.find_or_fail(shop.hue)
+
+
+HISTORY: Final[dict[str, dict[str, Any]]] = {
+    "read_history": {"ann": ["ours", "nobodys"], "key": ["ours", "nobodys"], "nowhere": REQUIRED, "nobody": DENIED},
+    "read_history_either_way": {"ann": ["ours", "nobodys"], "key": ["ours", "nobodys"], "nowhere": ["nobodys"], "nobody": DENIED},
+    "read_history_public": {"ann": ["nobodys"], "key": ["nobodys"], "nowhere": ["nobodys"], "nobody": ["nobodys"]},
+    "read_history_for_anyone": {"ann": ["ours", "nobodys"], "key": ["ours", "nobodys"], "nowhere": REQUIRED, "nobody": SIGN_IN},
+}
+"""What `ChangeEntry.for_record()` of a global record answers, by action and caller: never another organization's."""
+
+
+@pytest.mark.parametrize("action", HISTORY)
+async def test_a_global_records_history_never_shows_another_organizations_entries(history: Shop, action: str) -> None:
+    for who, answer in HISTORY[action].items():
+        expected = {via: required(via) if answer == REQUIRED else answer for via in DOORS}
+        assert await everywhere(getattr(history, who), action, {"hue_id": history.hue}) == expected, who
+
+
+async def test_code_in_no_organization_reads_a_global_records_entries_of_none(history: Shop) -> None:
+    hue = await _hue(history)
+    for actor in (SYSTEM, history.actor()):
+        async with context(actor=actor, org=None):
+            assert [entry.action for entry in await ChangeEntry.for_record(hue).get()] == ["nobodys"]
+        ran = await run_action(registry["read_history"], {"hue_id": hue.id}, actor=actor, organization_id=None, via="internal")
+        assert ran == ["nobodys"]
+
+
+async def test_code_in_no_organization_reads_nothing_of_an_organizations_record(shop: Shop) -> None:
+    async with context(actor=SYSTEM, org=shop.mine):
+        swatch = await app_module().Swatch.find_or_fail(shop.swatch)
+        await record_event("ours", swatch)
+        assert [entry.action for entry in await ChangeEntry.for_record(swatch).get()] == ["ours"]
+    async with context(actor=SYSTEM, org=None):
+        assert await ChangeEntry.for_record(swatch).get() == []
+
+
+async def test_code_reads_every_organizations_entries_by_asking_for_them(history: Shop) -> None:
+    async with context(actor=SYSTEM, org=None):
+        entries = await ChangeEntry.where(target_type="hues", target_id=history.hue).order_by("id").get()
+        assert [entry.action for entry in entries] == ["ours", "theirs", "nobodys"]
+
+
+async def test_a_job_queued_with_no_organization_reads_the_entries_of_none(history: Shop) -> None:
+    assert (await history.nowhere.call("queue_history", {"hue_id": history.hue}, via="rest")).ok() == "queued"
+    assert await run_pending() == 1
+    assert app_module().HISTORY == [("user", None, ["nobodys"])]
 
 
 async def test_a_file_needs_an_organization_too(shop: Shop) -> None:

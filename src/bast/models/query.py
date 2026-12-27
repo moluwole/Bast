@@ -415,13 +415,17 @@ class Query[M: "Model"]:
         cost nor shift: prefer it for large or fast-changing lists, feeds and exports."""
         self._unlocked("page")  # its COUNT locks nothing, so the total could not be held
         number, size = page_bounds(number, size)
-        whole = Query(self._model, self._conditions, self._ordering, None, self._deleted)
+        whole = self._unbounded()
         total = await whole.count()
         skipped = (number - 1) * size
         items: list[M] = []
         if skipped < total:
             items = await whole.offset(skipped).limit(size).get()
         return OffsetPage(items=items, total_count=total, page=number, page_size=size, has_next_page=number * size < total)
+
+    def _unbounded(self) -> "Query[M]":
+        """This query without its `limit`, `offset` and lock."""
+        return Query(self._model, self._conditions, self._ordering, None, self._deleted)
 
     async def update(self, **values: Any) -> int:
         """Set `values` on every record the query matches, in one UPDATE; return how many rows it changed.

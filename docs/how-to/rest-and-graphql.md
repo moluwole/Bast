@@ -434,14 +434,30 @@ reserved name such as `Query`. Rename one with `bast.graphql_name`.
 Where GraphQL cannot follow a class, it stays the `JSON` scalar, dumped as REST dumps it, and takes no
 sub-selection. A `JSON` result is whole: the client cannot choose its fields.
 
-- A class with a custom serializer: a `model_serializer`, a `field_serializer`, or a `PlainSerializer` or
-  `WrapSerializer` on a field. The class is `JSON` as a whole.
+- A class with a custom serializer: a `model_serializer` or a `field_serializer`, its own or from a parent or a
+  mix-in, or a `PlainSerializer` or `WrapSerializer` in the type of a field or a computed field. This holds for a model,
+  a dataclass and a `TypedDict`. The class is `JSON` as a whole. When the serializer sits behind a generic or recursive
+  `type` alias or a `NewType`, only that field is `JSON`.
+
+  Every door sends the same values for such a class, except that MCP refuses a result that a `model_serializer` writes as
+  text. What a `field_serializer`, or a `model_serializer` that does not wrap,
+  returns is sent as returned. A `model_serializer(mode="wrap")` returns Bast's values and your own in one dict, and
+  Bast cannot tell them apart. So a declared field that no
+  `field_serializer` writes follows its type: a `BigInt` is a string of digits, and your
+  own `5` under it is sent as `"5"`. A number past 64 bits there is an `internal_error`. Text such as `"***"`, `None` and
+  undeclared keys are sent as returned.
+- A result with a `PlainSerializer`, a `WrapSerializer` or `SerializeAsAny` in its return type, when the type holds a
+  result class or a `BigInt` (`list[Annotated[Card, PlainSerializer(public)]]`). The whole result is `JSON`.
+  Around another plain value or a Bast model (`Annotated[str, PlainSerializer(mask)]`) in a return type, no door runs the
+  serializer: put it on a field of a result class.
+- A class with `polymorphic_serialization=True` in its config: REST sends a child of it by the child's own class. The class
+  is `JSON` as a whole.
 - A class with a field name that is not a valid GraphQL name, or two fields that are one name in camelCase
   (`unit_price` and `unitPrice`).
 - A class with a field that uses `exclude_if`, which REST sends for some values only. The class is `JSON` as a
   whole, so the field is present on GraphQL exactly when REST sends it.
 - A class with no fields (an empty acknowledgement): GraphQL has no object type without fields.
-- A field typed with `SerializeAsAny` (`SerializeAsAny[Base]`, `list[SerializeAsAny[Base]]`), for that field only.
+- A field or a computed field typed with `SerializeAsAny` (`SerializeAsAny[Base]`, `list[SerializeAsAny[Base]]`), for that field only.
   REST sends each value's own fields, a subclass's included, which no GraphQL type can follow, so the field is
   `JSON` with REST's value.
 - A union of two or more object classes (`UserError | Count`).
@@ -532,9 +548,12 @@ the rest of the object is answered.
   written as Pydantic writes it, not by a declared type, so a `Decimal` in it may keep an exponent
   (`"1E+3"`). Declare the return type (`-> Invoice`) and it is written as `"1000"`, as on every other path.
 - A `BigInt` in a union, a dict or a tuple is sent as a string on every door, GraphQL included, where such a
-  value is `JSON` (`-> BigInt | str`, `-> dict[str, BigInt]`, or a field of a result class typed so). The one
+  value is `JSON` (`-> BigInt | str`, `-> dict[str, BigInt]`, or a field of a result class typed so). An
   exception, on every door alike: a `BigInt` inside one of two union members that both dump to an object. Bast
   cannot tell which member the value is, and a `BigInt` there may be sent as a number.
+- These also send a `BigInt` as a number, on every door: a dataclass or a `TypedDict` that renames its keys with an alias,
+  and a field that only the child has, when a class with `polymorphic_serialization=True` or `SerializeAsAny` returns a child.
+  `-> SerializeAsAny[BigInt]` is a number on every door but GraphQL.
 - A serializer that runs only in JSON mode, and a `ser_json_*` setting, are refused in a result class (see
   above), not applied.
 

@@ -403,9 +403,10 @@ def may_act_on(actor: Actor, membership: Membership | None) -> bool:
   owner, or revoke or rotate an owner's key. No owner can be suspended, an organization keeps its last owner, and
   nobody can remove or suspend themselves. Two things are not on that list, so policies that answer `True` to everyone
   allow them: cancelling an invitation to `owner`, and reinstating a suspended owner.
-- **Your own subclasses of these actions ask both too,** whatever `policy` you give them.
+- **Your own subclasses of these actions ask them too,** whatever `policy` you give them, as long as they keep Bast's
+  `handle` or call `super().handle(...)`. One that replaces `handle` skips these checks, and Bast's owner rules.
 - **Suspending or removing someone also cancels the open invitations they sent,** whatever role those are for.
-  `members.act_on` is the only policy asked.
+  `roles.grant` is not asked about them.
 - **A suspension holds only against people who may not undo it.** By default two team leads you let in with
   `members.manage` can reinstate each other. An API key outlives the suspension or removal of whoever made it, and Bast
   does not record who that was: a lead who kept a `team_lead` key can use it to reinstate themselves, or to invite

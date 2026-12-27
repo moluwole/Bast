@@ -525,6 +525,14 @@ Reset password checks the password while it holds a row lock on the token, so ke
 network call a timeout of its own: a slow breached-password service holds that lock, and a database connection, until
 it answers. Accepting an invitation checks it before it locks anything, but still holds a connection.
 
+A rule should only read. What it writes through the current context is saved or undone with the action that checks the
+password, with two limits when that is accepting an invitation:
+
+- On MySQL and MariaDB, a rule that writes or locks rows makes the rest of the accept read other rows as they were when
+  the rule ran. The invitation, the organization and the account are always read as they are now.
+- A write Bast cannot see, such as a `SELECT` of a database function that writes, is undone even when the accept
+  succeeds.
+
 Your own actions that set a password call the same check: `await check_new_password(password, user)` (from
 `bast.auth`; pass `field="..."` to name another input).
 

@@ -54,11 +54,11 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Final
+from typing import Any, Final, cast
 from weakref import WeakKeyDictionary
 
 from sqlalchemy import event
-from sqlalchemy.engine import Connection, Engine, ExceptionContext
+from sqlalchemy.engine import Connection, Engine, ExceptionContext, RootTransaction
 from sqlalchemy.engine.default import DefaultExecutionContext
 from sqlalchemy.exc import DBAPIError, StatementError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
@@ -302,6 +302,41 @@ class DatabaseSessions:
             return None
         translated.database = refusal_of(exc)  # names and codes only: `exc` itself is never chained to it
         return translated
+
+
+async def end_unwritten_transaction(ctx: Context) -> bool:
+    """End `ctx`'s transaction where that can lose nothing, so that its next statement begins a new one; whether it did.
+
+    For an action that reads first and locks later: on MySQL and MariaDB every plain read of a transaction sees the
+    database as its first read did, however long the action then waited for a lock. Three cases, none to simplify away:
+
+    1. Nothing was written, and the transaction is the session's own: it is rolled back. Never committed: a commit
+       would make permanent whatever Bast failed to notice, even if the action is refused later.
+    2. Something was written or locked (`ctx.wrote`, or a change waiting in the session), a password rule of the app's,
+       say: the transaction stays open, so that write still commits or rolls back with the action. Its plain reads then
+       stay as old as they were; locking reads are current all the same.
+    3. The transaction belongs to someone else, such as a test suite that binds the session to a connection inside a
+       transaction of its own: it stays open. The session's rollback would roll that one back too, its rows included.
+       SQLAlchemy has no public way to ask; `SessionTransaction._connections` says whether the session began it
+       (pinned by tests/database/test_unwritten_transaction.py).
+
+    A write no statement shows (a `SELECT` of a function that writes) is not noticed, and case 1 undoes it. What was
+    loaded is detached first: a rollback expires the session's objects, and reading one would then fail. A transaction
+    a refused statement finished raises `TransactionRolledBack`, as any other use of it does."""
+    session = ctx.session.sync_session
+    transaction = session.get_transaction()
+    if transaction is None:
+        return False
+    refuse_failed(session)
+    if ctx.wrote or session.new or session.dirty or session.deleted:
+        return False
+    held: Any = cast(Any, transaction)._connections.values()
+    own = all(isinstance(entry[1], RootTransaction) and entry[2] for entry in held)  # [2]: the session is to commit it
+    if not own or session.in_nested_transaction():
+        return False
+    session.expunge_all()
+    await ctx.session.rollback()
+    return True
 
 
 MYSQL_LOCK_WAIT_TIMEOUT: Final = 1205

@@ -42,6 +42,7 @@ from bast.auth.password_policy import check_new_password
 from bast.auth.tokens import hash_token, new_opaque_token
 from bast.database.dialect import for_update
 from bast.database.refusal import name_refusal
+from bast.database.session import end_unwritten_transaction
 from bast.errors import Busy, ConfigurationError, FieldError, InvalidInput, NotFound, PolicyDenied
 from bast.hooks import get_hooks
 from bast.policies import register_builtin as register_policy
@@ -493,7 +494,9 @@ class AcceptInvitation(Action):
                 raise InvalidInput("A password and a name are needed to create the account", details=missing)
             await check_new_password(password, User(email=email, name=name))
             new_hash = await hash_new_password(password)
-        # Then the locks, the organization first, and under them everything read above checked again.
+        # Then the locks, the organization first, and under them everything read above checked again: in a new
+        # transaction, or on MySQL and MariaDB the plain reads below would not see what the wait was for.
+        await end_unwritten_transaction(ctx)
         invitation = await _locked_open_invitation(ctx, organization_id, invitation_id, token_hash)
         if proof is not None:
             user = await _locked_account(ctx, proof, invitation.email)

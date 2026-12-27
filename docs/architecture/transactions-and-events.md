@@ -141,7 +141,9 @@ Accepting an invitation is public and checks a password, so it does its slow and
 anything: it reads the invitation, and verifies or hashes the password. An unknown, expired or cancelled token is
 refused there, without a lock. Under the locks it checks again what may have changed meanwhile: that the invitation
 is still open, that an existing account is still active, with the same address and password, and that nobody
-registered the address.
+registered the address. It takes its locks in a new transaction, so that it reads what the wait was for. If a
+[password rule](../features/auth.md#password-policy) of yours wrote something first, the transaction stays the same,
+and the write is saved or undone with the accept.
 
 An invitation hook of your own runs with the organization and the invitation already locked. It may lock that
 organization again (with `key_share=True`), then rows that come later in the order (a membership, your own tables),

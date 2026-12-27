@@ -591,7 +591,7 @@ person can come back in as another account. `suspend_member` does this for you. 
 
 ```python title="myapp/members.py"
 from bast import Action, Context
-from bast.errors import PolicyDenied
+from bast.errors import NotFound, PolicyDenied
 from bast.organizations import Membership, MembershipStatus, cancel_invitations_sent_by
 
 
@@ -600,25 +600,30 @@ class PauseMember(Action):
 
     policy = "members.manage"
 
-    async def handle(self, ctx: Context, member: Membership) -> dict:
-        is_self = ctx.actor.type == "user" and ctx.actor.id == str(member.user_id)
-        if member.role == "owner" or is_self:
-            raise PolicyDenied("You cannot pause an owner or yourself")
-        cancelled = await cancel_invitations_sent_by(ctx, member.user_id)  # before the membership is written
+    async def handle(self, ctx: Context, user_id: int) -> dict:
+        cancelled = await cancel_invitations_sent_by(ctx, user_id)  # first: it locks the organization
+        member = await Membership.where(user_id=user_id, organization_id=ctx.organization_id).first()
+        if member is None:
+            raise NotFound("Member not found")
+        if member.role == "owner" or (ctx.actor.type == "user" and ctx.actor.id == str(user_id)):
+            raise PolicyDenied("You cannot pause an owner or yourself")  # the cancelling is rolled back too
         member.status = MembershipStatus.SUSPENDED
         await member.save()
         ctx.emit(
             "member.suspended",
-            {"organization_id": ctx.organization_id, "user_id": member.user_id, "role": member.role},
+            {"organization_id": ctx.organization_id, "user_id": user_id, "role": member.role},
         )
         return {"ok": True, "cancelled": cancelled}
 ```
+
+With [public ids](../models.md#public-ids) on, clients name people by their public id. Take that as the input, find the
+user's primary key first, and answer an unknown one with the same `Member not found`.
 
 - **What it cancels:** the invitations that user sent in the organization `ctx` acts in, to any address, that are
   neither accepted nor cancelled. Expired and [held](#held-invitations) ones are included.
 - **What stays:** accepted invitations, the ones other people sent, the ones an API key sent (it records no sender),
   and everything in other organizations.
-- **What it takes:** the user's primary key (`member.user_id`), not the public id a client sends. Anything but an
+- **What it takes:** the user's primary key (`user.id`), not the public id a client sends. Anything but an
   `int` is a `TypeError`. A user with no open invitation here gives `0`. They need not be a member any more: what they
   sent is still cancelled.
 - **What it refuses:** a `ctx` with no organization, with the same `403` as `suspend_member`.
@@ -629,7 +634,7 @@ class PauseMember(Action):
 - **An invitation the person sends at the same moment** can be missed and stay open. This happens when it was still
   waiting for the organization lock, so it is saved after the cancelling. On MySQL and MariaDB it also happens when it
   was saved after your action's first read of the database. If that matters, list the organization's invitations
-  afterwards (`POST /api/auth/invitations/list`) and cancel any you did not expect.
+  once your action has committed (`POST /api/auth/invitations/list`) and cancel any you did not expect.
 
 ### Delivery, resend and cancel
 

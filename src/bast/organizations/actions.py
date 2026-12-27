@@ -1088,7 +1088,7 @@ async def cancel_invitations_sent_by(ctx: Context, user_id: int) -> int:
     An invitation the user is sending at that moment can be missed. One still waiting for the lock is saved
     afterwards; and on MySQL and MariaDB one that got the lock first is not seen if `ctx` had already read anything
     (their snapshot starts at the first read, and a locking read of the ids can lock other organizations' rows). List
-    the invitations afterwards if that matters."""
+    the invitations once `ctx` has committed if that matters."""
     given = cast(object, user_id)
     if not isinstance(given, int) or isinstance(given, bool):
         raise TypeError(

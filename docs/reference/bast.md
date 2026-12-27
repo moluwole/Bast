@@ -68,6 +68,8 @@ Import these from `bast`. They are always available; models and queries need the
 
 ::: bast.settings.Settings
 
+::: bast.errors.TransactionRolledBack
+
 ::: bast.errors.Unauthenticated
 
 ::: bast.problems.UserError

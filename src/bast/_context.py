@@ -20,6 +20,11 @@ from bast.subscriptions import publication, queue
 # (bast.database.session sets it for an action's own context, `child_context` for a child).
 SESSION_CONTEXT_KEY: Final = "bast_context"
 
+# Key in `session.info` that holds the task (`asyncio.current_task()`) in which Bast's own code reads inside a savepoint it
+# opened by hand on the session's connection: a statement refused to that task is rolled back to it, and does not finish
+# the context (bast.database.rolled_back).
+OWN_SAVEPOINT_KEY: Final = "bast_own_savepoint"
+
 USER_AGENT_LENGTH: Final = 256
 """The most characters of a caller's `User-Agent` header kept (`Context.user_agent`, the change log's column)."""
 

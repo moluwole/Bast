@@ -19,14 +19,14 @@ from typing import Any
 
 import pytest
 from sqlalchemy import delete
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import IntegrityError
 
 import bast.mcp.tokens  # noqa: F401  # McpToken registered at collection, as in the full suite (see the report)
 from bast import Bast, Settings
 from bast._context import context, system
 from bast.auth.models import User
 from bast.database import engine as bast_db
-from bast.errors import InvalidInput, PolicyDenied
+from bast.errors import InvalidInput, PolicyDenied, TransactionRolledBack
 from bast.models.on_delete import EMULATED_ON_DELETE, delete_actions
 from bast.organizations.actions import RemoveMember
 from bast.organizations.models import Invitation, Membership, Organization
@@ -327,7 +327,7 @@ async def test_a_caught_refusal_to_remove_a_member_commits_nothing(client: TestC
         await link.save()
         await app.XaMembershipBadge(membership_id=membership.id).save()
 
-    with suppress(SQLAlchemyError):  # the failed transaction may refuse the commit too
+    with pytest.raises(TransactionRolledBack):
         async with context(actor=SYSTEM, org=org_id) as ctx:
             with pytest.raises(IntegrityError):
                 await RemoveMember().handle(ctx, member.id)
@@ -349,7 +349,7 @@ async def test_a_cancelled_removal_of_a_member_commits_nothing(client: TestClien
         await link.save()
 
     table = Membership.__table__
-    with suppress(SQLAlchemyError):  # the failed transaction may refuse the commit too
+    with suppress(TransactionRolledBack):  # raised where Bast runs the actions
         async with context(actor=SYSTEM, org=org_id) as ctx:
             with pytest.raises(asyncio.CancelledError):
                 async with delete_actions(ctx.session, Membership, [membership.id]):

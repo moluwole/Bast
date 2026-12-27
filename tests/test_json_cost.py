@@ -587,3 +587,6 @@ def test_the_mixed_step_count_sees_work_for_each_number(
     monkeypatch.setattr(_json, place, slow)
     _, read = _mixed(b"2e-308")
     assert _steps(read) > MIXED_STEPS
+
+
+from tests.test_zz_cpu_probe import test_planted_in_each_shard  # noqa: E402, F401  # TEMPORARY (17tnw2bwk1d)

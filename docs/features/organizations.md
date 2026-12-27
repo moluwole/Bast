@@ -591,7 +591,6 @@ person can come back in as another account. `suspend_member` does this for you. 
 
 ```python title="myapp/members.py"
 from bast import Action, Context
-from bast.auth import User
 from bast.errors import PolicyDenied
 from bast.organizations import Membership, MembershipStatus, cancel_invitations_sent_by
 
@@ -601,16 +600,16 @@ class PauseMember(Action):
 
     policy = "members.manage"
 
-    async def handle(self, ctx: Context, member: User) -> dict:
-        cancelled = await cancel_invitations_sent_by(ctx, member.id)  # before the membership is written
-        membership = await Membership.where(user_id=member.id, organization_id=ctx.organization_id).first_or_fail()
-        if membership.role == "owner":
-            raise PolicyDenied("An owner cannot be paused")  # the cancelling is rolled back too
-        membership.status = MembershipStatus.SUSPENDED
-        await membership.save()
+    async def handle(self, ctx: Context, member: Membership) -> dict:
+        is_self = ctx.actor.type == "user" and ctx.actor.id == str(member.user_id)
+        if member.role == "owner" or is_self:
+            raise PolicyDenied("You cannot pause an owner or yourself")
+        cancelled = await cancel_invitations_sent_by(ctx, member.user_id)  # before the membership is written
+        member.status = MembershipStatus.SUSPENDED
+        await member.save()
         ctx.emit(
             "member.suspended",
-            {"organization_id": ctx.organization_id, "user_id": member.id, "role": membership.role},
+            {"organization_id": ctx.organization_id, "user_id": member.user_id, "role": member.role},
         )
         return {"ok": True, "cancelled": cancelled}
 ```
@@ -619,15 +618,18 @@ class PauseMember(Action):
   neither accepted nor cancelled. Expired and [held](#held-invitations) ones are included.
 - **What stays:** accepted invitations, the ones other people sent, the ones an API key sent (it records no sender),
   and everything in other organizations.
-- **What it takes:** the user's primary key (`member.id`), not the public id a client sends. Anything but an `int` is
-  a `TypeError`. A user who sent none, is not a member or does not exist gives `0`.
+- **What it takes:** the user's primary key (`member.user_id`), not the public id a client sends. Anything but an
+  `int` is a `TypeError`. A user with no open invitation here gives `0`. They need not be a member any more: what they
+  sent is still cancelled.
 - **What it refuses:** a `ctx` with no organization, with the same `403` as `suspend_member`.
 - **What it does not check:** who is calling. Your action's policy does that.
 - **Call it first.** It locks the organization row, then the invitations. Call it before you lock or write a user or a
   membership, to keep Bast's [lock order](../architecture/transactions-and-events.md#isolation-and-locking). It runs
   in your action's transaction, so if the action fails, nothing is cancelled.
-- **An invitation sent at the same moment** can be missed, as [on removal](#members): one that was still waiting for the
-  organization lock is saved after the cancelling.
+- **An invitation the person sends at the same moment** can be missed and stay open. This happens when it was still
+  waiting for the organization lock, so it is saved after the cancelling. On MySQL and MariaDB it also happens when it
+  was saved after your action's first read of the database. If that matters, list the organization's invitations
+  afterwards (`POST /api/auth/invitations/list`) and cancel any you did not expect.
 
 ### Delivery, resend and cancel
 

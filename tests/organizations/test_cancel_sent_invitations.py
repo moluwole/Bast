@@ -11,6 +11,7 @@ from sqlalchemy import update
 import bast.organizations
 import bast.organizations.actions as organization_actions
 from bast._context import Context, context, current_context, system
+from bast.auth import User
 from bast.database import Database
 from bast.errors import InvalidInput, PolicyDenied
 from bast.organizations import AcceptInvitation, Invitation, InviteMember, SuspendMember
@@ -170,6 +171,29 @@ async def test_a_refused_suspend_cancels_nothing(database: Database) -> None:
     with pytest.raises(InvalidInput, match="An owner cannot be suspended"):
         await run(SuspendMember, {"user_id": owner_id}, actor=user_actor(admin_id, "admin"), org=org_id)
     assert await _cancelled() == set()
+
+
+async def test_someone_who_is_no_longer_a_member_still_has_theirs_cancelled(database: Database) -> None:
+    owner_id, org_id = await _owner_org()
+    async with context(actor=SYSTEM, org=None):
+        gone = User(email="gone@example.com", password_hash="x", name="Gone")
+        await gone.save()
+    await _sent(org_id, "one@example.com", gone.id)
+    await _sent(org_id, "by-owner@example.com", owner_id)
+    assert await _cancel(org_id, gone.id) == 1
+    assert await _cancelled() == {"one@example.com"}
+
+
+async def test_deleting_the_account_still_cancels_in_every_organization(database: Database) -> None:
+    owner_id, org_id = await _owner_org()
+    other_org = (await register("second@example.com", "Second"))["organization_id"]
+    admin_id = await _member(org_id, "admin@example.com", "admin")
+    await _sent(org_id, "here@example.com", admin_id)
+    await _sent(other_org, "elsewhere@example.com", admin_id)
+    await _sent(org_id, "by-owner@example.com", owner_id)
+    async with context(actor=SYSTEM, org=None):
+        await (await User.find_or_fail(admin_id)).soft_delete()
+    assert await _cancelled() == {"here@example.com", "elsewhere@example.com"}
 
 
 async def test_it_takes_part_in_the_callers_transaction(database: Database) -> None:

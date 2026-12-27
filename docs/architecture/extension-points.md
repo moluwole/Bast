@@ -166,8 +166,9 @@ stability promise, and a minor release may change or remove them.
   then. `Bast(...)` installs fresh hooks, so a step of your own can only be added after it. In an app with
   no other caller steps (no `auth` feature), bearer and API-key callers from browser pages on other
   origins then stay subject to the guard's `Origin` checks: list their origins in `CSRF_TRUSTED_ORIGINS`.
-- **`bast.events.register_builtin` and `bast.policies.register_builtin`.** How Bast's own features
-  register handlers and policies that must survive test snapshots.
+- **`bast.events.register_builtin`, `bast.policies.register_builtin` and `register_default`.** How Bast's own features
+  register handlers and policies that must survive test snapshots. To replace a policy registered as a default, use
+  `@policy` ([which ones](../policies.md#replacing-basts-own-policies)).
 - **`FollowUp` and `after_rollback`.** Work that must run after an action rolled back (used for
   refresh-token reuse detection). See the [pipeline](action-pipeline.md#follow-ups).
 - **Anything with a leading underscore,** such as `_context`, `_redaction`, `_lazy`, `_naming`,

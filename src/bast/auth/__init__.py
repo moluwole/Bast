@@ -3,8 +3,8 @@
 Importing `bast.auth` registers the built-in account actions (`Register`, `Login`, `Refresh`,
 `Logout`, `RequestPasswordReset`, `ResetPassword`, `ChangePassword`, `SignOutEverywhere`, `CreateApiKey`; see `bast.auth.actions`), the email
 verification actions (`ConfirmEmail`, `RequestEmailVerification`, `ChangeEmail`; see `bast.auth.verification`) and the
-built-in policies "members.invite", "members.manage", "api_keys.create", "api_keys.manage", "roles.assign" (owners and admins) and
-"email.verified" (`is_verified`).
+policies "members.invite", "members.manage", "api_keys.create", "api_keys.manage", "roles.assign" (owners and admins),
+"roles.grant" and "members.act_on", all of which an app may replace, and "email.verified" (`is_verified`).
 Organizations, memberships and invitations are the `organizations` feature's (`bast.organizations`).
 
 `AuthStep` is the caller step resolving a request's credentials; `resolve_request(headers,

@@ -48,7 +48,8 @@ Textual SQL is read fail-safe: only what is recognisably a read counts as one. T
 statement starting with `SELECT`, `WITH`, `VALUES`, `TABLE`, `SHOW`, `EXPLAIN` or a read-only SQLite
 `PRAGMA`, or a savepoint (`SAVEPOINT x`, `RELEASE x`, `ROLLBACK TO x`: how `begin_nested` works), with
 no write word anywhere outside its literals and comments. So `WITH x AS (INSERT ... RETURNING id) SELECT ...`,
-`EXPLAIN ANALYZE DELETE ...`, `SELECT ... INTO`, a row lock (`FOR UPDATE`, `FOR SHARE`) and
+`EXPLAIN ANALYZE DELETE ...`, `SELECT ... INTO`, a row lock (`FOR UPDATE`, `FOR SHARE`, or on SQL Server a hint that
+holds a lock until the transaction ends, such as `WITH (UPDLOCK)`) and
 `SELECT 1; CALL p()` are all writes. So is any other transaction control (`COMMIT`, a bare `ROLLBACK`,
 `BEGIN`, `START TRANSACTION`): a read-only context cannot end its own transaction and carry on outside
 it. On PostgreSQL, functions that change the session beyond the transaction or reach outside it

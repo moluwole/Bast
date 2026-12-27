@@ -47,6 +47,18 @@ Your subclasses ask them too, whatever `policy` they have, unless they replace B
 on people with one. Register your own `roles.grant` and `members.act_on` that allow what those callers may do. See
 [Replacing Bast's own policies](../policies.md#replacing-basts-own-policies).
 
+### SQL Server: a row lock counts as a write
+
+**Likelihood of impact: low.** Only on SQL Server, for code that locks rows with a table hint.
+
+On the other databases a row lock (`SELECT ... FOR UPDATE`) already counts as a write. On SQL Server the hint that does the
+same was not noticed. Now a hint that holds a lock until the transaction ends counts as one: `UPDLOCK`, `XLOCK`,
+`TABLOCKX`, `HOLDLOCK`, `SERIALIZABLE` and `REPEATABLEREAD`. What changes:
+
+- **A read-only action (`mutates = False`) that sends one is refused**, with the same `ConfigurationError` as any write.
+  Drop `mutates = False`, or the hint. `Query.for_update()` was already refused there.
+- **A plain `bast.context()` that only locks rows is now audited**, as on the other databases.
+
 ### `save()` refuses a value its field does not hold
 
 **Likelihood of impact: high** for every app that uses the `database` feature.

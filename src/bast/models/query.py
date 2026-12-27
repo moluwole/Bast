@@ -475,7 +475,7 @@ class Query[M: "Model"]:
         lock = self._lock
         if lock is None:
             return statement
-        if ctx.read_only:  # before any SQL: SQL Server's lock hint is not read as a write
+        if ctx.read_only:  # before any SQL is sent
             raise ctx.refuse_write()
         from bast.models.bulk import refuse_unheld_organization
 

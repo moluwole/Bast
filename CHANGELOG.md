@@ -727,6 +727,11 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   checks or hashes the password before it locks anything, then checks the invitation and the account again under the
   locks. An unknown, expired or cancelled token locks nothing. See
   [Isolation and locking](https://bast.readthedocs.io/en/latest/architecture/transactions-and-events/#isolation-and-locking).
+- **A row lock counts as a write on SQL Server too** (17tnw2bwm42). A table hint that holds a lock until the transaction
+  ends (`UPDLOCK`, `XLOCK`, `TABLOCKX`, `HOLDLOCK`, `SERIALIZABLE`, `REPEATABLEREAD`) was read as a plain read, so a
+  read-only action could lock rows through its session, and a `bast.context()` that only locked was not audited. Both are
+  now as on the other databases. See the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#sql-server-a-row-lock-counts-as-a-write).
 - **A value the database refuses is `InvalidInput` on every database** (17tnw2bvkjp). PostgreSQL's and SQL Server's
   drivers, and some of MySQL's and MariaDB's errors, were not recognised: `save()` raised the driver's own error, and an
   action could answer `500`. A change made without `save()` that the database refuses as a `bast.context()` ends, or as

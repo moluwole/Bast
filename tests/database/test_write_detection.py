@@ -9,15 +9,19 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 import pytest
-from sqlalchemy import insert, select, text
+from sqlalchemy import Dialect, insert, select, text
+from sqlalchemy.dialects import mssql, mysql, postgresql
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bast._context import Context, context, open_context, system
+from bast.actions import Action, spec_for
 from bast.audit import AuditEntry
 from bast.database import BastSession, Database
 from bast.database.session import READ_ONLY_KEY
 from bast.database._writes import _TSQL_STATEMENT_WORDS, is_write_sql  # pyright: ignore[reportPrivateUsage]
+from bast.database.dialect import _locked, for_update  # pyright: ignore[reportPrivateUsage]
 from bast.errors import ConfigurationError
+from bast.pipeline import run_action
 from tests.support.shop_models import Country
 
 DIALECTS = ["postgresql", "mysql", "mariadb", "sqlite", "mssql", "oracle"]
@@ -135,6 +139,18 @@ DIALECT_READS = [
     ("postgresql", 'SELECT "SET_CONFIG" FROM t'),  # a column: quoted, case counts
     ("mssql", "SELECT [a]]b; delete] FROM t"),
     ("mssql", "SELECT 'C:\\' AS p FROM t"),
+    # A lock hint's name that is not a hint, and hints that hold no lock to the end of the transaction:
+    ("mssql", "SELECT 'WITH (UPDLOCK)' AS s FROM t"),
+    ("mssql", "SELECT 1 FROM t -- WITH (UPDLOCK)"),
+    ("mssql", "SELECT 1 /* WITH (XLOCK) */ FROM t"),
+    ("mssql", 'SELECT [updlock], "holdlock", t.serializable FROM t'),
+    ("mssql", "SELECT updlocked FROM t"),
+    ("mssql", "SELECT a FROM t WITH (NOLOCK)"),
+    ("mssql", "SELECT a FROM t WITH (ROWLOCK, READPAST, NOWAIT)"),
+    ("mssql", "SELECT a FROM t WITH (TABLOCK)"),
+    ("postgresql", "SELECT updlock, holdlock, serializable FROM t"),
+    ("mysql", "SELECT updlock, holdlock, serializable FROM t"),
+    ("sqlite", "SELECT updlock, holdlock, serializable FROM t"),
     ("sqlite", "SELECT [drop], `insert` FROM t"),
     ("sqlite", "PRAGMA table_info(t)"),
     ("sqlite", "PRAGMA main.table_info(t)"),
@@ -196,6 +212,16 @@ DIALECT_WRITES = [
     ("mssql", "SELECT 1 EXEC('DELETE t')"),
     ("mssql", "SELECT 1 DBCC CHECKDB"),
     ("mssql", "SELECT * FROM OPENQUERY(srv, 'DELETE FROM t')"),
+    # A lock held to the end of the transaction, in each way SQL Server takes a hint:
+    ("mssql", "SELECT a FROM t with (updlock, rowlock) WHERE a = 1"),
+    ("mssql", "SELECT a FROM t (UPDLOCK)"),
+    ("mssql", "SELECT a FROM t AS x WITH (INDEX(1), XLOCK)"),
+    ("mssql", "SELECT a FROM t WITH (INDEX(1) UPDLOCK)"),
+    ("mssql", "SELECT a FROM t WITH (TABLOCK, HOLDLOCK)"),
+    ("mssql", "SELECT a FROM t WITH (TABLOCKX)"),
+    ("mssql", "SELECT a FROM t WITH (REPEATABLEREAD)"),
+    ("mssql", "SELECT a FROM t WITH (SERIALIZABLE)"),
+    ("mssql", "WITH x AS (SELECT a FROM t WITH/**/(UPDLOCK)) SELECT a FROM x"),
     ("sqlite", "PRAGMA user_version = 3"),
     ("sqlite", "PRAGMA journal_mode(WAL)"),
     ("sqlite", "PRAGMA optimize"),
@@ -242,6 +268,19 @@ def test_a_tsql_statement_needs_no_semicolon(word: str) -> None:
     assert is_write_sql(f"SELECT 1 {word} x", "mssql") is True
 
 
+LOCK_FORMS = [(False, False, False), (True, False, False), (False, True, False), (False, False, True)]
+LOCK_FORM_IDS = ["plain", "key_share", "nowait", "skip_locked"]
+
+
+@pytest.mark.parametrize("dialect", [mssql.dialect(), postgresql.dialect(), mysql.dialect()], ids=lambda d: d.name)
+@pytest.mark.parametrize(("key_share", "nowait", "skip_locked"), LOCK_FORMS, ids=LOCK_FORM_IDS)
+def test_every_row_lock_bast_builds_is_a_write(dialect: Dialect, key_share: bool, nowait: bool, skip_locked: bool) -> None:
+    table = Country.__table__  # pyright: ignore[reportAttributeAccessIssue]
+    locked = _locked(select(Country).limit(1), table, key_share=key_share, nowait=nowait, skip_locked=skip_locked)
+    assert is_write_sql(str(select(Country).limit(1).compile(dialect=dialect)), dialect.name) is False
+    assert is_write_sql(str(locked.compile(dialect=dialect)), dialect.name) is True
+
+
 def test_a_long_statement_is_classified_without_being_kept() -> None:
     long_read = "SELECT " + ", ".join(f"c{i}" for i in range(2000)) + " FROM t"
     assert is_write_sql(long_read, "postgresql") is False
@@ -253,6 +292,7 @@ def test_a_long_statement_is_classified_without_being_kept() -> None:
 READ_ONLY_MESSAGE = "This context is read-only"
 
 POSTGRES = os.environ.get("TEST_DATABASE_URL", "").startswith("postgresql")
+SQLITE = os.environ.get("TEST_DATABASE_URL", "sqlite").startswith("sqlite")
 
 
 def _read_only() -> Any:
@@ -324,6 +364,31 @@ async def test_a_read_only_context_still_reads_through_its_connection(countries:
         async with ctx.session.begin_nested():  # a savepoint is not a write
             assert [c.code for c in await Country.query().get()] == ["GH"]
         assert not ctx.write_refused
+
+
+class LockACountry(Action):
+    """Lock every country, though it says it only reads."""
+
+    policy = "public"
+    mutates = False
+
+    async def handle(self, ctx: Context) -> None:
+        await ctx.session.execute(for_update(select(Country), Country.__table__))  # pyright: ignore[reportAttributeAccessIssue]
+
+
+@pytest.mark.skipif(SQLITE, reason="SQLite has no row locks: `for_update` adds nothing to the read")
+async def test_a_read_only_action_cannot_lock_a_row(countries: str) -> None:
+    with pytest.raises(ConfigurationError, match="read-only"):
+        await run_action(spec_for(LockACountry), {}, actor=system("reader"), organization_id=None, via="internal")
+
+
+@pytest.mark.parametrize(("key_share", "nowait", "skip_locked"), LOCK_FORMS, ids=LOCK_FORM_IDS)
+async def test_a_context_that_locked_a_row_has_written(countries: str, key_share: bool, nowait: bool, skip_locked: bool) -> None:
+    async with context(actor=system("plain"), org=None) as ctx:
+        await Country.query().get()
+        assert ctx.wrote is False
+        await Country.query().for_update(key_share=key_share, nowait=nowait, skip_locked=skip_locked).get()
+        assert ctx.wrote is True
 
 
 async def test_a_write_through_the_connection_is_audited(countries: str) -> None:

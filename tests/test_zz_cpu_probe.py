@@ -10,11 +10,16 @@ from typing import Any
 import pytest
 
 from bast import _json
-from tests import test_json_cost as cost
 
 pytestmark = pytest.mark.serial
 BOUND = {(True, b'2e-308'): (2.0,), (True, b'9e307'): (2.9,)}
-GUARDS = [getattr(cost, name) for name in dir(cost) if name.startswith("test_the_worst_mixed_body")]
+
+
+def guards() -> list[Any]:
+    from tests import test_json_cost as cost  # late: that file imports this one
+
+    return [getattr(cost, name) for name in dir(cost) if name.startswith("test_the_worst_mixed_body")]
+
 
 
 def plant(name: str, patch: pytest.MonkeyPatch) -> None:
@@ -50,7 +55,7 @@ def planted(name: str, filler: bytes, monkeypatch: pytest.MonkeyPatch, capfd: py
     model = re.search(r"model name\s*: (.*)", info.read_text()) if info.exists() else None
     plant(name, monkeypatch)
     caught, said = [], []
-    for guard in GUARDS:
+    for guard in guards():
         capfd.readouterr()
         try:
             guard(filler, *BOUND.get((guard.__name__.endswith('plain_decode'), filler), ()))

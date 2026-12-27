@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+import sqlalchemy as sa
 
 from bast import settings as bast_settings
 from bast._context import ANONYMOUS, Actor, Context, context
@@ -440,6 +441,24 @@ async def test_resend_mail_failure_still_ok(
     assert "InvalidInput" in caplog.text
     assert "secret detail" not in caplog.text and "owner@example.com" not in caplog.text
     # No new link went out, so the one already mailed still works.
+    assert await run(ConfirmEmail, {"token": first}) == {"ok": True}
+
+
+async def test_resend_a_statement_the_database_refuses_still_ok(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The refusal finishes the transaction, and the answer must not say so: only an account gets this far."""
+    _, first = await _registered_token(settings, monkeypatch)
+
+    async def refused(ctx: Context, *args: Any, **kwargs: Any) -> None:
+        await ctx.session.execute(sa.text("SELECT * FROM no_such_table_ev"))
+
+    monkeypatch.setattr(verification, "_spend_unused", refused)
+    with caplog.at_level(logging.ERROR, logger="bast.auth"):
+        assert await run(RequestEmailVerification, {"email": "owner@example.com"}) == {"ok": True}
+    assert "Could not queue the verification mail" in caplog.text
+    monkeypatch.undo()
+    use(settings, monkeypatch, email_verification="optional")
     assert await run(ConfirmEmail, {"token": first}) == {"ok": True}
 
 

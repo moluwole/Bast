@@ -124,12 +124,31 @@ questions:
     In a context with an organization, `for_record` returns that organization's entries and those of none. A global
     row (a plan, a user) can have events recorded about it by several organizations; each sees its own and none of
     the others'. Entries with no organization are seen by every organization: those of a global `ChangeLogged` row,
-    and events recorded with `organization=None`, actor, address and `User-Agent` included. In a context with no
-    organization `for_record` returns them all. `for_current_org` returns nothing without an
-    organization, and refuses a request that names none.
+    and events recorded with `organization=None`. They show the change to everyone, and the person only to the
+    organization they acted in ([Who sees the person](#who-sees-the-person)).
+
+    With no organization, neither ever returns an organization's entries:
+
+    | Called from | `for_record` | `for_current_org` |
+    |---|---|---|
+    | an action called in an organization | its entries and those of none | its entries |
+    | an action called with no organization | refused: [`organization_required`](../features/organizations.md#a-call-that-names-no-organization), or `401` when signed out | refused, the same |
+    | a `"public"` action, or one with `needs_organization = False` called with no organization | those of none | nothing |
+    | a script, a job or a system actor with no organization | those of none | nothing |
+
+    A tenant model's record has only its organization's entries, so with no organization `for_record` returns nothing
+    for it. An app without the `organizations` feature has only entries of none, and
+    `for_record` returns them all.
 
     Use `for_record` and `for_current_org` to show entries to tenant users. `ChangeEntry` is a global model, so
-    `ChangeEntry.query()` reads every organization's entries.
+    `ChangeEntry.query()` and `ChangeEntry.where()` read every organization's entries. A script or a support tool that
+    wants them all asks for them so:
+
+    ```python
+    async def full_history(product: Product) -> list[ChangeEntry]:
+        """Every organization's entries: for your own staff only."""
+        return await ChangeEntry.where(target_type="products", target_id=product.id).order_by("id").get()
+    ```
 
     Each entry has:
 
@@ -138,6 +157,7 @@ questions:
     | `action` | see the table above, or a `record_event` action |
     | `target_type`, `target_id` | the row's table and primary key (empty and `None` for an event with no target) |
     | `organization_id` | a tenant row's organization; `None` for a global row, even when the change was made in an organization |
+    | `acting_organization_id` | the organization the actor acted in, for a global row too; `None` when they acted in none |
     | `actor_type`, `actor_id` | the context's actor: `user` and the user's id, `api_key`, `agent`, `system` and its name, or `anonymous` |
     | `via` | the door: `rest`, `graphql`, `tool`, `websocket`, `page`, `job` or `internal` |
     | `changes` | `{"before": ..., "after": ...}`, masked |
@@ -145,7 +165,7 @@ questions:
     | `client_address`, `user_agent` | the caller's address (after `TRUSTED_PROXIES`) and `User-Agent` (up to 256 characters); `None` for a job, a script and an internal call |
     | `created_at` | when the change was flushed |
 
-    `actor_id` and `organization_id` are plain values with no foreign key: deleting a user or an organization never
+    `actor_id`, `organization_id` and `acting_organization_id` are plain values with no foreign key: deleting a user or an organization never
     touches its entries, and is never held back by them.
 
 6. **Log lines, too.** Every entry also writes one line on the `bast.changes` logger at `INFO`, with the action and
@@ -204,6 +224,39 @@ skip the triggers. So in production:
 
 See [Database roles for the change log](../deployment/configuration.md#database-roles-for-the-change-log) for each
 database's grants.
+
+## Who sees the person
+
+Someone in Acme changes a plan that every organization shares. Everyone who may read the plan's history sees the
+change; only Acme sees who made it. For a global record, `for_record` returns:
+
+| The change was made by | To the organization they acted in | To anyone else |
+|---|---|---|
+| a user, an API key or an agent, in an organization | the whole entry | the change, without the person |
+| a user, in no organization (your own staff, often) | | the change, without the person |
+| a system actor | the whole entry | the change and the system's name, without an address |
+
+An entry recorded in an organization (`organization_id`), such as an event it recorded about the plan, is whole to that
+organization and not returned to any other. "Anyone else" is another organization, a public action, and code with no
+organization. Without the person means that `actor_id`, `client_address`, `user_agent` and `acting_organization_id` are
+`None`.
+
+The model's user stamps (`created_by` and `updated_by`, from
+[`CreatedBy` and `UserStamps`](soft-delete-and-stamps.md#stamps)) are left out of `changes` for everyone, in a whole
+entry too: the `updated_by_id` in `before` is whoever changed the record last, perhaps in another organization.
+`actor_id` says who made the change. An organization's own records (a tenant model) keep their stamps.
+
+The action, the time, the door (`via`), the kind of caller (`actor_type`), the other changed values and the metadata
+stay. Bast cannot tell whether those hold a name: list such keys in
+[`audit_redaction`](../features/audit.md#personal-data), and leave people out of the `metadata` of an event recorded with
+`organization=None`.
+
+Asking does not get round it. In a `for_record` query, a filter on a hidden field, or on `changes`, matches only
+entries shown whole. Ordering by one, `aggregate()`, `for_update()` and the other ways to run the query are a
+`ConfigurationError`. `ChangeEntry.where()` hides nothing and takes them all, so an action that returns its entries
+sends the person too.
+
+An app without the `organizations` feature hides nothing: there is no other organization.
 
 ## Retention and erasure
 

@@ -227,7 +227,7 @@ async def delete_actions(session: "AsyncSession", model: "type[Model]", ids: lis
     a refused flush does: a caller that catches it cannot commit half of the delete. Instances already in the session
     are not fixed up."""
     from bast.database.dialect import dialect_name
-    from bast.models.persistence import _fail_transaction  # pyright: ignore[reportPrivateUsage]  # lazy, as `_chunk_size`
+    from bast.database.rolled_back import fail_transaction
 
     dialect = dialect_name(session)
     if not ids or dialect not in EMULATED_ON_DELETE:
@@ -246,7 +246,7 @@ async def delete_actions(session: "AsyncSession", model: "type[Model]", ids: lis
         if plan.checked:
             await session.run_sync(lambda sync: _refuse_referenced(plan, sync.connection()))
     except BaseException as error:  # a cancellation too
-        await session.run_sync(_fail_transaction, error)
+        await session.run_sync(fail_transaction, error)
         raise
 
 

@@ -35,6 +35,7 @@ as a user error with an UPPER_CASE code. See [Two kinds of error](#two-kinds-of-
 | `MissingContextError` | 500 | `internal_error` | Database code ran outside a Bast context | Yes |
 | `ConfigurationError` | 500 | `internal_error` | The app is set up wrongly: a feature is off, a setting is missing, a read-only action wrote | No: parked as `failed` |
 | `RelationNotLoaded` | 500 | `internal_error` | A relation attribute was read directly instead of through `await obj.related(name)` | Yes |
+| `TransactionRolledBack` | 500 | `internal_error` | The code went on after a statement in the same context had failed (see [a database refusal](#a-database-refusal)). Nothing was stored | Yes |
 | Any other exception | 500 | `internal_error` | A bug, or a failure of a service | Yes, until retries run out |
 | `BastError` (base) | 500 | `internal_error` | Not raised on its own | Yes |
 
@@ -650,10 +651,47 @@ What an operator needs is on the error as `database`, a `DatabaseRefusal` that n
 
 `database` is `None` on any error that did not come from the database.
 
-A database refusal rolls back the context's transaction. (A value Bast's own check refuses does not: the context stays
-usable.) If your code catches the `InvalidInput` from `save()`,
-do not go on using the context's session: SQLAlchemy refuses it with a `PendingRollbackError`, whose
-message repeats the database's error text. Let the error leave the context, or start a new one.
+### After a refusal, the context is finished
+
+Any statement the database refuses rolls back everything the context did, on every database: a `save()`, a `delete()`, an
+`update()`, a query, a lock that was not free (`for_update(nowait=True)`), or SQL of your own on `ctx.session`. A value
+Bast's own check refuses does not: it never reached the database, and the context stays usable.
+
+What was committed before stays: the [chunks](../features/jobs.md) a job finished, or work before your own
+`ctx.session.commit()`.
+
+Let the error leave the context, or open a new one. If your code catches it and goes on, the next use of the
+context raises `TransactionRolledBack`. So does the end of the context, even if nothing used it in between, so a refusal
+that was caught never looks like a success:
+
+- An **action** answers `500`, is audited as `failed`, and sends no events.
+- A **job** fails with `TransactionRolledBack` and is retried until its `retries` run out.
+
+The error's `database` says what the first refusal was. It is `None` when nothing was refused: a statement that was
+[cancelled](../features/database.md#cancelled-statements), or a record that was gone when it was saved. The error never
+quotes a value, and chains nothing.
+
+Your own `await ctx.session.rollback()` makes the context usable again. The work before it is gone, but events emitted
+before it are still sent, so prefer a savepoint.
+
+To try something and go on when it is refused, run it in a savepoint. Only what is inside the block is undone:
+
+```python
+try:
+    async with ctx.session.begin_nested():
+        await Tag(name="new").save()
+except InvalidInput:
+    pass  # the tag exists already, and the context goes on
+```
+
+Put the `try` around the block, not inside it. If your code catches the refusal inside, the block raises
+`TransactionRolledBack` as it ends, because its work is gone. Emit events after the block: one emitted inside it is still
+sent when the block is undone. On SQLite, keep the context short after a savepoint: even one that only reads holds a lock
+until the context ends, and others wait to write.
+
+A deadlock is the exception: MySQL, MariaDB and SQL Server
+undo the whole transaction then, savepoints included, so the context is finished. SQL Server does the same for some
+errors in the SQL itself, such as text it cannot convert to a number.
 
 ## The GraphQL error shape
 
@@ -764,6 +802,8 @@ A batched request (a JSON array) is answered `400` with the REST error body and 
 ::: bast.errors.ConfigurationError
 
 ::: bast.errors.RelationNotLoaded
+
+::: bast.errors.TransactionRolledBack
 
 ::: bast.errors.NotRetryable
 

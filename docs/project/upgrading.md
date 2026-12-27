@@ -140,6 +140,30 @@ In an action, a value PostgreSQL or SQL Server refused could be a `500`. It is a
 To find what is affected, run your test suite: the check gives the same answer on SQLite as on your production database. A few
 [limits of one database](../models.md#what-save-checks) still show only there.
 
+### After the database refuses a statement, the context is finished
+
+**Likelihood of impact: medium** for an app that catches a database error inside a context, an action or a job.
+
+Any statement the database refuses now rolls back everything its context did, on every database, and every later use of the
+context raises `bast.TransactionRolledBack`, its normal end included. Before, only a refused `save()` or `delete()` did. After a refused
+`update()`, a lock that was not free, a deadlock or SQL of your own, SQLite, MySQL, MariaDB and SQL Server stored the rest of the work, and
+PostgreSQL stored nothing but reported success.
+
+If the error leaves your context, action or job, nothing changes. If you catch it inside and go on, run the statement in a savepoint:
+
+```python
+try:
+    async with ctx.session.begin_nested():  # new: only this block is undone
+        await Product.where(id=1).update(code="new")
+except InvalidInput:
+    ...  # the context goes on
+```
+
+- An action that catches a refusal without a savepoint and returns now answers `500` and is audited as `failed`. A job fails and is retried.
+- Put the `try` around the savepoint. A block that catches the refusal inside now raises `TransactionRolledBack` as it ends.
+- `except PendingRollbackError` becomes `except bast.TransactionRolledBack`. A context whose statement was cancelled raises it too.
+- See [After a refusal, the context is finished](../reference/errors.md#after-a-refusal-the-context-is-finished).
+
 ### A `float` field refuses infinity and NaN
 
 **Likelihood of impact: low.** It affects PostgreSQL apps that store infinity or NaN in a `float` field, and SQLite apps that
@@ -200,6 +224,30 @@ scripts and public actions do not change.
 - **For an action that also works without an organization,** or is for your own staff, set `needs_organization = False`.
 - **A client that checks for `forbidden`** may need to check for `organization_required` too.
 - See [A call that names no organization](../features/organizations.md#a-call-that-names-no-organization).
+
+### A global record's history hides other organizations' entries and people: run a migration
+
+**Likelihood of impact: high** for every app with the `audit` feature: `bast_changes` has a new nullable column,
+`acting_organization_id`. Run `panther migration:create` and `panther migration:run`. Until it has run, saving a
+`ChangeLogged` record, `record_event()` and reading `ChangeEntry` fail.
+
+The rest is for an app with `organizations` that reads the change log.
+
+`for_record()` used to return every organization's entries when there was no organization. A signed-in call that names
+none now gets `403` `organization_required`. A public action, an action with `needs_organization = False`, a script and
+a job get the entries that belong to no organization, and nothing for a tenant model's record.
+
+- **A script or support tool that needs every organization's entries** asks for them:
+    `ChangeEntry.where(target_type="plans", target_id=plan.id).order_by("id")`. Keep it to your own staff.
+- **An entry of a global record shows the person only to the organization they acted in.** For anyone else `actor_id`,
+    `client_address` and `user_agent` are `None`. The user stamps are left out of `changes` for everyone. Entries of no
+    organization from before the migration do not say where the person acted, so `for_record()` hides the person from
+    everyone. An organization's own entries (`organization_id`) stay whole to it.
+- **`aggregate()`, `for_update()` and ordering by a hidden field** are refused on a `for_record()` query. Use
+    `ChangeEntry.where(...)`.
+- **If an action showed `for_record()` of a global record,** treat what it sent as seen by other organizations.
+- See [Read the log](../how-to/change-log.md#read-the-log) and
+    [Who sees the person](../how-to/change-log.md#who-sees-the-person).
 
 ### An action's record of another organization is refused for global models too
 
@@ -1015,7 +1063,30 @@ GraphQL had `token` in the schema and sent it. REST, MCP and the WebSocket did n
 - **A description that Pydantic took from the parent's docstrings** (`use_attribute_docstrings`) is no longer in the GraphQL schema of a standard child. Pydantic does not pass it on.
 - **If GraphQL sent a hidden value, treat it as seen.** Rotate a token or a password that such a result held.
 
-A serializer on a standard dataclass is still ignored on GraphQL: see [the limitations](../limitations.md#hidden-fields).
+### GraphQL sends what a serializer writes, not the value it masks
+
+**Likelihood of impact: high if an action returns, alone or inside another result, a class with a serializer, or `SerializeAsAny`, in one of the forms below; high if it returns a class with `polymorphic_serialization=True`; medium if it returns a number in a class with a serializer, with `extra="allow"`, or that is `JSON` on GraphQL. None otherwise.** GraphQL ignored these serializers and sent the real value. REST, MCP and the WebSocket sent what the serializer writes, and now GraphQL does too.
+
+| Form | Example |
+|---|---|
+| A `@field_serializer` or a `@model_serializer` in a class decorated with `@dataclasses.dataclass`, in a mix-in or in a `TypedDict` | `@field_serializer("token")` in `class Card` |
+| The same in a child with no decorator of any dataclass, or in the second of two parents | `class Masked(Mask, Card)` |
+| A `PlainSerializer` or a `WrapSerializer` behind a `type` alias | `type Masked = Annotated[str, PlainSerializer(mask)]`, then `token: Masked` |
+| The same in the type of a Pydantic model's computed field | `def token(self) -> Annotated[str, PlainSerializer(mask)]` |
+| The same around the class in the return type | `-> Annotated[Card, PlainSerializer(public)]`, also in a `list` or with `None` |
+| `SerializeAsAny` in the return type, in a computed field or behind a `type` alias | `-> list[SerializeAsAny[Card]]` |
+| A serializer around a `BigInt` in the return type | `-> Annotated[BigInt, PlainSerializer(mask)]` |
+| A serializer in a child of a class with `polymorphic_serialization=True` | `-> Card`, which returns a `MaskedCard` |
+
+- **If GraphQL sent a masked value, treat it as seen.** Rotate a token or a password that such a result held.
+- **With `SerializeAsAny` or `polymorphic_serialization=True`, GraphQL now sends a subclass's own fields too,** as REST does, also when no class has a serializer. Check that clients may see them. The result or the field is `JSON`, so remove its sub-selection.
+- **The class becomes `JSON` in the GraphQL schema,** and its named type leaves it. That is the rule for [any class with a serializer](../how-to/rest-and-graphql.md#what-stays-json). A query with a sub-selection on it is refused (`bad_request`): remove the sub-selection. With a serializer in the return type itself, the whole result is `JSON`. With `SerializeAsAny` on a field, only that field is.
+- **A datetime or a `Decimal` that such a serializer returns has one spelling.** On REST, MCP and the WebSocket, the serializer of a standard dataclass or a `TypedDict` could send `2026-01-01T00:00:00` and `1E+3`. They are now `2026-01-01T00:00:00Z` and `1000`, as for a Pydantic class.
+- **A `BigInt` beside a serializer is a string of digits on every door.** It was a number (`1152921504606846977`) in a Pydantic model or dataclass with a serializer, in a model with `extra="allow"`, and on GraphQL in a class that is `JSON` for another reason, such as `exclude_if`. It is now `"1152921504606846977"`, as in every other result. A `float` field there that holds `1` is now `1.0`. A dataclass or a `TypedDict` that renames its keys with an alias still sends a number: see [the known gaps](../how-to/rest-and-graphql.md#known-gaps).
+- **What a `@model_serializer(mode="wrap")` puts under a declared field follows that field's type,** unless a `field_serializer` writes the field. Bast cannot tell such a value from its own. Your number `5` under a `BigInt` field is now `"5"`, `7` under a `float` is `7.0`, and a number past 64 bits under a `BigInt` is an `internal_error`. Text such as `"***"`, `None` and undeclared keys are sent as returned, and so is all that any other serializer of the class returns.
+- **A field that only a child has, in a class with `polymorphic_serialization=True`,** follows no declared type. REST sent a `BigInt` there as digits; every door now sends a number.
+
+A serializer that a class or a mark sets in its own `__get_pydantic_core_schema__` is still ignored on GraphQL: see [the limitations](../limitations.md#hidden-fields).
 
 ### Cached results that cannot be stored exactly run every time on GraphQL and from code
 

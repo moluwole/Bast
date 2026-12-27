@@ -232,7 +232,7 @@ Put `await` in front of each Bast call here that ends in `get()`, `first()`, `co
 | `filter(...).delete()` | Load the records and delete each one |
 | `ManyToManyField` | [A model for the link](relations.md#many-to-many) |
 | `values()`, `only()`, `defer()` | A query loads whole records |
-| Savepoints: an `atomic()` in an `atomic()` | [A context of its own](contexts.md#keep-some-work-when-the-rest-fails) for work that must stay |
+| Savepoints: an `atomic()` in an `atomic()` | [`ctx.session.begin_nested()`](contexts.md#try-something-and-go-on-if-it-is-refused) |
 | `pre_save`, `post_save` signals | [Events](contexts.md#do-something-after-the-work-is-stored) that you raise yourself |
 | Custom managers | A function that returns a query. For access rules, a [scope](hidden-rows.md#records-a-user-may-not-see) |
 | Inheriting from a model with a table, proxy models | [Abstract models](extending.md#give-several-models-the-same-fields) only |

@@ -543,6 +543,14 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   (`bast.errors.OrganizationRequired`) where it found nothing, or got a plain `forbidden`, before; a signed-out one that reaches an organization's
   records gets 401. `Action.needs_organization` (`True`, `False`) overrides what Bast works out. See the
   [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
+- **Breaking: a statement the database refuses finishes its context, on every database** (17tnw2bwk0q). A refused
+  `update()`, query, lock or statement of your own rolls back everything the context did, as a refused `save()` does,
+  and every later use of the context raises the new `bast.TransactionRolledBack`, its normal end included, in place of
+  SQLAlchemy's `PendingRollbackError`. Before, some databases stored the rest of the work, and PostgreSQL stored nothing
+  while the action or job reported success. A savepoint (`ctx.session.begin_nested()`) undoes only itself, and raises as it ends if the
+  refusal was caught inside it. On SQLite, a savepoint that made the first write of its context was committed at once;
+  it is now undone with the context. See the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **Breaking: `save()` refuses a value its field does not hold, the same way on every database** (17tnw2bvkjp). A record
   is checked against its model before the database sees it: `InvalidInput` names every wrong field with a detail code
   (`string_too_long`, `int_type`, `decimal_max_places`, ...) and never the value, and the context stays usable. Nothing
@@ -801,6 +809,31 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Security
 
+- **Breaking: with no organization, `ChangeEntry.for_record()` never returns an organization's entries** (17tnw2bwjaj).
+  It returned every organization's entries about a global record, with who made each change and from which address: to a
+  signed-in caller who left out the organization header, and to anyone in a `public` action. A call that names no
+  organization is now refused (`organization_required`), as `for_current_org()` refuses it. A public action, an action
+  with `needs_organization = False`, a script and a job get only the entries that belong to no organization.
+  `ChangeEntry.where(...)` still reads them all.
+- **Breaking: a global record's change log entry shows the person only to the organization they acted in** (17tnw2bwjaj).
+  `ChangeEntry.for_record()` showed every organization, and any caller of a public action, the user or API key id, the
+  address and the `User-Agent` behind each change, and the user's id again in `changes` for a model with `created_by`
+  or `updated_by`. Everyone else now gets the change without them; a system's name stays. `for_record()` leaves those
+  two stamps out of a global record's `changes` for every reader. The new column
+  `ChangeEntry.acting_organization_id` records where the change was made: **run a migration**. See
+  [Who sees the person](https://bast.readthedocs.io/en/latest/how-to/change-log/#who-sees-the-person) and the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
+- **GraphQL sends what a serializer writes, not the value it masks** (17tnw2bwhuc). It ignored a `field_serializer` or a
+  `model_serializer` in a standard dataclass, a mix-in or a `TypedDict`, and a `PlainSerializer`, a `WrapSerializer` or
+  `SerializeAsAny` behind a `type` alias, on a computed field or in the return type. It sent the real value, which the other
+  doors masked. Such a class is now `JSON` on GraphQL, as any class with a serializer: a query with a sub-selection on it is
+  refused. On the other doors, a naive datetime and a `Decimal` that the serializer of a standard dataclass or a `TypedDict`
+  returns are spelled as everywhere else (`2026-01-01T00:00:00Z`, `1000`). A serializer around a `BigInt` in the return type,
+  and one in a child of a class with `polymorphic_serialization=True`, were ignored the same way. A `BigInt` that Bast writes
+  in a class with a serializer or with `extra="allow"` is now a string of digits on every door, not a number, unless an alias
+  renames the keys of a dataclass or a `TypedDict`. In a class with `polymorphic_serialization=True`, GraphQL now sends a
+  child's own fields too, and a `BigInt` that only the child has is a number, where REST sent digits. What a `model_serializer(mode="wrap")` puts under a declared field follows
+  that field's type. Treat a value that was sent as seen. See the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **A `TypedDict`'s key marked `exclude=True` or `exclude_if` is hidden in more forms of return type** (17tnw2bwghf). It
   was sent on every door, and cached, when the class was generic (`Row[int]`), or sat behind a `NewType`, in a
   `NamedTuple`, or in a page of `Row | None` or inside another type. Such a result is now written by its declared type when

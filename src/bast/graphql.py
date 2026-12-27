@@ -270,7 +270,7 @@ from bast.json_depth import too_deep, too_deep_message
 from bast.types import BIGINT_MAX, BIGINT_MIN, INT32_MAX, INT32_MIN, ApiMarker, Id, api_marker, bigint_text, parse_bigint
 from bast.output_types import bare, contains_object_output, has_serializer, is_object_output, object_fields, reshapes, serializes_itself
 from bast.output_types import TypedPage, may_be_null, resolve_references, strip_qualifiers, typed_page, typeddict_required_keys
-from bast.output_types import valid_graphql_name
+from bast.output_types import valid_graphql_name, writes_children_whole
 from bast.output_types import is_typeddict as _is_typeddict
 from bast.serialization import (
     DECIMAL_TEXT_MOST,
@@ -630,12 +630,17 @@ def _recursive_alias(alias: TypeAliasType) -> bool:
     return False
 
 
+def _plain_alias(tp: Any) -> bool:
+    """Whether `tp` is a PEP 695 type alias typed as what it names: not a generic one, nor one that refers to itself."""
+    return isinstance(tp, TypeAliasType) and not tp.__type_params__ and not _recursive_alias(tp)
+
+
 def _output_alias(tp: Any) -> Any:
     """An output annotation with `Annotated` and every plain PEP 695 type alias (`type Errs = list[Err]`)
     unwrapped to its value, so the alias is typed as what it names. A generic alias, or one that refers to
     itself, is kept: it stays `JSON`."""
     tp = _strip_annotated(tp)
-    while isinstance(tp, TypeAliasType) and not tp.__type_params__ and not _recursive_alias(tp):
+    while _plain_alias(tp):
         tp = _strip_annotated(tp.__value__)
     return tp
 
@@ -956,19 +961,25 @@ class _OutputField:
     whole: bool = False  # `JSON`, presented as REST dumps it (`SerializeAsAny` somewhere in the annotation)
 
 
+def _holds_mark(tp: Any, wanted: Callable[[Any], bool]) -> bool:
+    """Whether an `Annotated` item that is `wanted` sits anywhere inside the annotation `tp`, a plain type alias read as
+    its value. Not inside a generic or a recursive alias: that one stays `JSON`, written by its own type (`_output_alias`)."""
+    if _plain_alias(tp):
+        return _holds_mark(tp.__value__, wanted)
+    if get_origin(tp) is Annotated and any(wanted(item) for item in tp.__metadata__):
+        return True
+    return any(_holds_mark(arg, wanted) for arg in get_args(tp))
+
+
 def _custom_serializer(tp: Any) -> bool:
     """Whether a `PlainSerializer` or `WrapSerializer` sits anywhere inside the annotation `tp`."""
-    if get_origin(tp) is Annotated and any(has_serializer(item) for item in tp.__metadata__):
-        return True
-    return any(_custom_serializer(arg) for arg in get_args(tp))
+    return _holds_mark(tp, has_serializer)
 
 
 def _serializes_as_any(tp: Any) -> bool:
     """Whether `SerializeAsAny` (or another marker that dumps a value by its own class) sits anywhere inside the
     annotation `tp`: what REST sends there is the value's own fields, which no static GraphQL type follows."""
-    if get_origin(tp) is Annotated and any(reshapes(item) for item in tp.__metadata__):
-        return True
-    return any(_serializes_as_any(arg) for arg in get_args(tp))
+    return _holds_mark(tp, reshapes)
 
 
 def _strip_qualifiers(tp: Any) -> Any:
@@ -982,7 +993,7 @@ def _output_fields(cls: type) -> list[_OutputField] | None:
     """The fields of an object output class, or None when GraphQL cannot follow what REST renders for
     it (the value stays `JSON`, dumped as REST dumps it): no field at all (an empty acknowledgement, or
     `SerializeAsAny[BaseModel]`, whose type is the empty `BaseModel`), a custom serializer (`model_serializer`,
-    `field_serializer`, a `PlainSerializer` or `WrapSerializer` on a field), a field name that is not a
+    `field_serializer`, a `PlainSerializer` or `WrapSerializer` in the type of a field or computed field), a field name that is not a
     GraphQL name or that clashes after camelCase, a dataclass or TypedDict whose annotations cannot be
     resolved, or one that renames a field (an alias, an alias generator), whose rendered key Pydantic
     takes from the class's config or the enclosing one.
@@ -999,7 +1010,7 @@ def _output_fields(cls: type) -> list[_OutputField] | None:
     missing."""
     from pydantic import BaseModel
 
-    if serializes_itself(cls):
+    if serializes_itself(cls) or writes_children_whole(cls):
         return None
     fields: list[_OutputField] = []
     if issubclass(cls, BaseModel):
@@ -1025,8 +1036,11 @@ def _output_fields(cls: type) -> list[_OutputField] | None:
         for name, computed in cls.model_computed_fields.items():
             if getattr(computed, "exclude_if", None) is not None:
                 return None
+            if _custom_serializer(computed.return_type):
+                return None
             key = (computed.alias or name) if by_alias else name
-            fields.append(_OutputField(name, key, camel(name), computed.return_type, False, computed.description))
+            whole = _serializes_as_any(computed.return_type)
+            fields.append(_OutputField(name, key, camel(name), computed.return_type, False, computed.description, whole))
     else:
         plain = cast(type[object], cls)
         config = _own_config(plain) or {}
@@ -1198,6 +1212,12 @@ def _leaf(tp: Any) -> _Present:
         return _declared_values(tp)
     from pydantic import ConfigDict, TypeAdapter
 
+    if contains_object_output(tp):  # the same for the fields of a class that is `JSON`
+        try:
+            return _declared_values(tp)
+        except Exception:  # noqa: BLE001  (a type that needs its enclosing class's config: below)
+            logger.debug("No JsonRenderer for %r alone", tp, exc_info=True)
+
     try:
         adapter: Any = TypeAdapter(tp)
     except Exception:  # noqa: BLE001  (any annotation Pydantic cannot build alone)
@@ -1323,12 +1343,15 @@ class _Output:
     """How an action's result becomes a GraphQL value (`typed`: through `presenter`, compiled from the
     declared type)."""
 
-    kind: Literal["model", "page", "offset_page", "models", "none", "value", "typed"]
+    kind: Literal["model", "page", "offset_page", "models", "none", "value", "typed", "whole"]
     presenter: _Present | None = None
 
     def present(self, value: Any, caller: _Caller) -> Any:
         if self.kind == "none":
             return True
+        if self.kind == "whole":  # `None` too: a serializer in the return type may write it as something else
+            assert self.presenter is not None
+            return self.presenter(value, caller)
         if value is None:
             return None
         if self.kind == "typed":
@@ -2892,6 +2915,12 @@ class _Builder:
         if found is not None:
             typed = self.typed_page_type(found) or (JSON, _declared_values(tp))
             return _nullable(typed[0], nullable), _Output("typed", typed[1])
+        if contains_object_output(tp) or _bigint_in_json(tp):
+            marked = _serializes_as_any(annotation)
+        else:  # `SerializeAsAny` changes nothing in a `BigInt` or a list of them, which keep their type
+            marked = holds_bigint(tp) and _custom_serializer(annotation)
+        if marked:  # a serializer (or `SerializeAsAny`) in a return type REST writes by it: what it writes, whole
+            return JSON, _Output("whole", _declared_values(annotation))
         if contains_object_output(tp):
             graphql_type, present = self.output_type(tp)
             return _nullable(graphql_type, nullable), _Output("typed", present)

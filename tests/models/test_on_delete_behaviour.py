@@ -12,12 +12,11 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 from sqlalchemy import event
-from sqlalchemy.exc import PendingRollbackError
 
 from bast import Model, field
 from bast._context import context, system
 from bast.database import Database
-from bast.errors import InvalidInput, NotFound, PolicyDenied
+from bast.errors import InvalidInput, NotFound, PolicyDenied, TransactionRolledBack
 from bast.models import on_delete, registry
 from bast.organizations import Organization
 from tests.conftest import ALL_FEATURES
@@ -259,13 +258,13 @@ async def test_a_refused_cascade_caught_in_the_context_commits_nothing(m: Shapes
     """Caught, the refusal still leaves the session needing a rollback, as any refused flush does: the emulated
     statements that ran before it are neither visible nor committed."""
     ids = await _pinned_tree(m)
-    with pytest.raises(PendingRollbackError):
+    with pytest.raises(TransactionRolledBack):
         async with context(actor=SYSTEM, org=None):
             found = await m.Folder.find(ids["top"])
             assert found is not None
             with pytest.raises(InvalidInput, match="still referenced"):
                 await found.delete()
-            with pytest.raises(PendingRollbackError):
+            with pytest.raises(TransactionRolledBack):
                 await m.Doc.query().get()
     async with context(actor=SYSTEM, org=None):
         assert await _ids(m.Folder) == {ids["top"], ids["sub"]}

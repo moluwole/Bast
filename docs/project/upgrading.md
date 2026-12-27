@@ -820,6 +820,19 @@ See [Turning built-in actions off](../features/organizations.md#turning-built-in
 See [Extending the invitation flow](../features/organizations.md#extending-the-invitation-flow) and
 [Extending sign-in](../features/auth.md#extending-sign-in).
 
+### Accepting an invitation locks the organization first
+
+**Likelihood of impact: low.** Only an app that overrides `AcceptInvitation` with `override=True` has anything to check.
+There is no migration.
+
+- `check`, `new_account` and `accepted` now run with the invitation's organization locked, as `InviteMember`'s hooks do.
+  Other invites, accepts, suspensions and removals in that organization wait for them, so move a slow call (a
+  provider's API, say) out of them.
+- An `accepted` hook may now lock that organization safely. It must not lock another one. See
+  [What a hook may lock](../features/organizations.md#extending-the-invitation-flow).
+- An address registered while its invitation is being accepted answers `proof_required` on `password`; the invitation
+  stays open, and that account can accept it.
+
 ### Two default error codes changed, and a setting to rename codes
 
 **Likelihood of impact: medium** for a client that branches on `code`. Two of Bast's default codes changed.

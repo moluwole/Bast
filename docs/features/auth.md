@@ -521,9 +521,9 @@ or input that is not text), and an action's input refuses it as `string_unicode`
 character before this check keeps it: sign-in, the current password of change password and change email, and an
 invitation's proof still accept it, so the user signs in and is refused only when they set a new one.
 
-Reset password and accepting an invitation check the password while they hold a row lock on the token, so
-keep an async rule quick and give its network call a timeout of its own: a slow breached-password service
-holds that lock, and a database connection, until it answers.
+Reset password checks the password while it holds a row lock on the token, so keep an async rule quick and give its
+network call a timeout of its own: a slow breached-password service holds that lock, and a database connection, until
+it answers. Accepting an invitation checks it before it locks anything, but still holds a connection.
 
 Your own actions that set a password call the same check: `await check_new_password(password, user)` (from
 `bast.auth`; pass `field="..."` to name another input).

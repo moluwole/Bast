@@ -28,7 +28,7 @@ from bast.auth.actions import (
     check_grantable,
     email_holder,
     hash_new_password,
-    locked_by_hash,
+    locked_lookup,
     locked_user,
     require_organization,
     user_id_of,
@@ -266,37 +266,65 @@ async def _check_invitable(ctx: Context, organization_id: int, email: str, *, be
         )
 
 
-async def _proven(ctx: Context, user: User, password: str | None) -> User:
-    """`user` (current) once the caller has proven control of it; InvalidInput on `password` otherwise.
+def _invalid_invitation() -> InvalidInput:
+    """The one refusal for a token that opens nothing, whatever the reason."""
+    return InvalidInput("Invalid or expired invitation", details={"token": FieldError(code="invalid_or_expired", message="Invalid or expired")})
 
-    Signed in as the account is proof; only a user actor is a session (an API key, an agent or the system is
-    no one's sign-in), and being signed in as another account is not. Otherwise the account's password is.
-    As in Login, the user row is then locked and the password counts only if the locked row still has the
-    hash just verified and is still active: a password reset (or a deactivation) committed during the slow
-    verification means the password no longer proves anything. A session is re-checked the same way: the
-    account deactivated meanwhile is refused (as missing proof). The invitation row is already locked, so the
-    user row is locked last, as on every other path."""
-    missing = InvalidInput(
+
+def _proof_required() -> InvalidInput:
+    return InvalidInput(
         "This invitation is for an existing account: sign in as that account, or send its password",
         details={"password": FieldError(code="proof_required", message="Sign in as the invited account, or send its password")},
     )
+
+
+def _wrong_password() -> InvalidInput:
+    return InvalidInput("Incorrect password", details={"password": FieldError(code="wrong_password", message="Incorrect password")})
+
+
+@dataclass(frozen=True)
+class _Proof:
+    """How the caller proved control of an account, before accept locked anything (`_proven`): plain values, for
+    `_locked_account` to check again under the locks."""
+
+    user_id: int
+    password_hash: str | None
+    """The hash the password was verified against; None when the proof is being signed in as the account."""
+    lockout_keys: tuple[str, ...] = ()
+
+
+async def _proven(ctx: Context, user: User, password: str | None) -> _Proof:
+    """The caller's proof of control of `user`; InvalidInput on `password` without one. It locks nothing: verifying
+    a password is slow, and nobody may wait for it.
+
+    Signed in as the account is proof; only a user actor is a session (an API key, an agent or the system is
+    no one's sign-in), and being signed in as another account is not. Otherwise the account's password is."""
     if user_id_of(ctx.actor) == user.id:
-        signed_in = await locked_user(ctx, user.id)
-        if signed_in is None or not account_live(signed_in):
-            raise missing
-        return signed_in
+        return _Proof(user.id, password_hash=None)
     if password is None:
-        raise missing
-    verified_hash = user.password_hash
-    incorrect = InvalidInput("Incorrect password", details={"password": FieldError(code="wrong_password", message="Incorrect password")})
+        raise _proof_required()
+    user_id, verified_hash = user.id, user.password_hash
     keys = await lockout.counted(ctx, user.email)  # counted as a sign-in is (`LOGIN_LOCKOUT_ATTEMPTS`)
     if not await verify_password_async(password, verified_hash):
-        raise incorrect
-    locked = await locked_user(ctx, user.id)
-    if locked is None or locked.password_hash != verified_hash or not account_live(locked):
-        raise incorrect
-    lockout.forget(ctx, keys)
-    return locked
+        raise _wrong_password()
+    return _Proof(user_id, verified_hash, keys)
+
+
+async def _locked_account(ctx: Context, proof: _Proof, email: str) -> User:
+    """The account `proof` is for, locked until the action ends, if the proof still holds: the account is live and
+    has the invited address, and for a password still the hash it was verified against (as in Login: a password
+    reset committed during the slow verification means the password proves nothing). Refused as missing or wrong
+    proof otherwise. The caller has locked the organization and the invitation: the user is locked after them."""
+    user = await locked_user(ctx, proof.user_id)
+    live = user is not None and account_live(user) and user.email == email
+    if proof.password_hash is None:
+        if user is None or not live:
+            raise _proof_required()
+        return user
+    if user is None or not live or user.password_hash != proof.password_hash:
+        raise _wrong_password()
+    lockout.forget(ctx, proof.lockout_keys)
+    return user
 
 
 async def _spend(ctx: Context, invitation: Invitation, now: datetime) -> None:
@@ -319,7 +347,7 @@ async def _spend(ctx: Context, invitation: Invitation, now: datetime) -> None:
         .values(accepted_at=now)
     )
     if cast(CursorResult[Any], spent).rowcount != 1:
-        raise InvalidInput("Invalid or expired invitation", details={"token": FieldError(code="invalid_or_expired", message="Invalid or expired")})
+        raise _invalid_invitation()
 
 
 def _acceptable(invitation: Invitation | None, now: datetime) -> TypeGuard[Invitation]:
@@ -335,16 +363,37 @@ def _acceptable(invitation: Invitation | None, now: datetime) -> TypeGuard[Invit
     )
 
 
-async def _organization_deleted(ctx: Context, organization_id: int) -> bool:
-    """Whether the organization is soft-deleted (or gone): an invitation into it is refused as an invalid one, so
-    nothing tells a deleted organization apart. One unlocked read, after the invitation's own lock: joined into the
-    locking statement, InnoDB would lock the organization row too. The same read as
-    `bast.notifications.sending._organization_deleted` and `bast.organizations.request._check_organization_live`,
-    which leave a missing organization to later checks instead."""
-    table = Organization.__table__
-    found = await ctx.session.execute(select(table.c.is_deleted).where(table.c.id == organization_id))
-    deleted = found.scalar_one_or_none()
-    return deleted is None or bool(deleted)
+async def _open_invitation(ctx: Context, token_hash: str) -> Invitation:
+    """The invitation this token opens, read without a lock; the one "Invalid or expired" refusal otherwise.
+
+    The organization is read in the same statement (an invitation into a soft-deleted one is refused as an invalid
+    one), so an unknown token and every kind of closed invitation cost the same single read and wait for no lock:
+    neither the answer nor its timing tells a stranger that an invitation exists."""
+    table, organizations = Invitation.__table__, Organization.__table__
+    statement = (
+        select(Invitation, organizations.c.is_deleted)
+        .join(organizations, organizations.c.id == table.c.organization_id)
+        .where(table.c.token_hash == token_hash)
+    )
+    found = (await ctx.session.execute(statement)).first()
+    if found is None or found[1] or not _acceptable(found[0], utcnow()):
+        raise _invalid_invitation()
+    return found[0]
+
+
+async def _locked_open_invitation(ctx: Context, organization_id: int, invitation_id: int, token_hash: str) -> Invitation:
+    """The invitation again, current and locked until the action ends, its organization locked first: the order of
+    every flow that locks both. Whatever closed it since `_open_invitation` (a resend, a cancel, another accept, its
+    expiry, the organization deleted) is refused as it would have been there."""
+    try:
+        organization = await _locked_organization(ctx, organization_id)
+    except NotFound:
+        raise _invalid_invitation() from None
+    found = await ctx.session.execute(locked_lookup(Invitation, invitation_id, token_hash))
+    invitation = found.scalars().first()
+    if organization.is_deleted or not _acceptable(invitation, utcnow()):
+        raise _invalid_invitation()
+    return invitation
 
 
 async def add_member(user_id: int, organization_id: int, role: str) -> tuple[Membership, bool]:
@@ -424,29 +473,37 @@ class AcceptInvitation(Action):
     ) -> dict[str, Any]:
         # `password` is the account's password: set for an account this creates (the password policy applies only
         # then), checked for an existing one (which may predate the minimum).
-        invitation = await locked_by_hash(ctx, Invitation, hash_token(token))
-        now = utcnow()
-        if not _acceptable(invitation, now) or await _organization_deleted(ctx, invitation.organization_id):
-            raise InvalidInput("Invalid or expired invitation", details={"token": FieldError(code="invalid_or_expired", message="Invalid or expired")})
+        #
+        # First, with no lock held: the token, the account and all password work, which is slow by design.
+        token_hash = hash_token(token)
+        opened = await _open_invitation(ctx, token_hash)
+        invitation_id, organization_id, email = opened.id, opened.organization_id, opened.email
         # A soft-deleted account's too: its address is still its own, and it is refused as an inactive one is.
-        user = await email_holder(invitation.email)
-        if user is not None and not account_live(user):
+        holder = await email_holder(email)
+        if holder is not None and not account_live(holder):
             raise InvalidInput("This account is disabled", details={"token": FieldError(code="account_disabled", message="Account disabled")})
-        if user is not None:
-            user = await _proven(ctx, user, password)
-            created = False
+        proof: _Proof | None = None
+        new_hash = ""
+        if holder is not None:
+            proof = await _proven(ctx, holder, password)
         else:
             if password is None or name is None:
                 given = (("password", password), ("name", name))
                 missing: dict[str, FieldError] = {field: FieldError(code="missing", message="Required to create the account") for field, value in given if value is None}
                 raise InvalidInput("A password and a name are needed to create the account", details=missing)
-            await check_new_password(password, User(email=invitation.email, name=name))
+            await check_new_password(password, User(email=email, name=name))
+            new_hash = await hash_new_password(password)
+        # Then the locks, the organization first, and under them everything read above checked again.
+        invitation = await _locked_open_invitation(ctx, organization_id, invitation_id, token_hash)
+        if proof is not None:
+            user = await _locked_account(ctx, proof, invitation.email)
+        elif await email_holder(invitation.email) is not None:
+            raise _proof_required()  # registered meanwhile, by someone who need not be the person invited
+        else:
             # The invitation was mailed to this address and its token presented: the address is proven, and the
-            # account is made with it (saved once the invitation is spent; hashed before, off the write lock).
-            user = User(
-                email=invitation.email, password_hash=await hash_new_password(password), name=name, email_verified=True
-            )
-            created = True
+            # account is made with it (saved once the invitation is spent).
+            user = User(email=invitation.email, password_hash=new_hash, name=name, email_verified=True)
+        created = proof is None
         # The hooks run only for an app's override (`override=True`); the built-in itself runs none.
         hooked = override_of(type(self)) is not None
         extra = extra_of(self)
@@ -459,10 +516,9 @@ class AcceptInvitation(Action):
             # membership as it is (`add_member`), so their accept can make no second owner.
             await check_owner_free(invitation.organization_id, field="token")
         # Spent before anything else is written: a concurrent accept that lost is refused here.
-        await _spend(ctx, invitation, now)
+        await _spend(ctx, invitation, utcnow())
         if created:
             await user.save()
-        organization_id = invitation.organization_id
         membership, _ = await add_member(user.id, organization_id, invitation.role)
         if hooked:
             await _run_accepted(self, ctx, invitation, user, membership, extra)

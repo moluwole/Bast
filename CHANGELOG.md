@@ -706,6 +706,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **Accepting an invitation no longer deadlocks with another change to it** (17tnw2bwm42). `AcceptInvitation` locked the
+  invitation first, while resending, cancelling, and suspending or removing the inviter lock the organization first. On
+  MySQL and MariaDB one of the two could fail with a deadlock; on PostgreSQL this took an `accepted` hook that locks the
+  organization. Accept now locks the organization, the invitation and the user, in the order every other flow uses. It
+  checks or hashes the password before it locks anything, then checks the invitation and the account again under the
+  locks. An unknown, expired or cancelled token locks nothing. See
+  [Isolation and locking](https://bast.readthedocs.io/en/latest/architecture/transactions-and-events/#isolation-and-locking).
 - **A value the database refuses is `InvalidInput` on every database** (17tnw2bvkjp). PostgreSQL's and SQL Server's
   drivers, and some of MySQL's and MariaDB's errors, were not recognised: `save()` raised the driver's own error, and an
   action could answer `500`. A change made without `save()` that the database refuses as a `bast.context()` ends, or as

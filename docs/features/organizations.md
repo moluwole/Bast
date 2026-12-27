@@ -730,9 +730,9 @@ class ShopInvite(InviteMember, override=True):
 | `InviteMember.credentials` | after Bast mints the new token, to add values of the app's own to the mail | `ctx`, the `Invitation`, the `Credentials` |
 | `InviteMember.message` | to write the mail; return an `InvitationMail(subject, text, html=None)` (anything else is a `TypeError`). The default is Bast's mail | `ctx`, the `Invitation`, the `Organization`, the `Credentials` |
 | `InviteMember.delivered` | after the mail is handed over and the row saved as `queued` | `ctx`, the `Invitation` |
-| `AcceptInvitation.check` | once the invitation is live and the account proven, before the invitation is spent | `ctx` (no organization), the `Invitation`, the `User` (unsaved, `id` None, when Bast is about to create it), `extra` |
-| `AcceptInvitation.new_account` | only when Bast creates the account, before it is saved | `ctx`, the `Invitation`, the unsaved `User`, `extra` |
-| `AcceptInvitation.accepted` | after the invitation is spent and the account and membership are written | `scoped`, the `Invitation`, the `User`, the `Membership`, `extra` |
+| `AcceptInvitation.check` | once the invitation is live and the account proven, before the invitation is spent; the organization, the invitation and an existing account are locked | `ctx` (no organization), the `Invitation`, the `User` (unsaved, `id` None, when Bast is about to create it), `extra` |
+| `AcceptInvitation.new_account` | only when Bast creates the account, before it is saved; the organization and the invitation are locked | `ctx`, the `Invitation`, the unsaved `User`, `extra` |
+| `AcceptInvitation.accepted` | after the invitation is spent and the account and membership are written; the same rows are locked | `scoped`, the `Invitation`, the `User`, the `Membership`, `extra` |
 
 Every hook runs inside the action's transaction. To refuse, raise `InvalidInput`, `PolicyDenied`, `NotFound` or
 `Busy`: everything rolls back, Bast's own writes included, and no mail goes out. A delivery hook may instead raise
@@ -748,10 +748,22 @@ The delivery hooks run on resend and release too, which have no `Extra` input, s
 runs `check`, as a new invite would, with an `InvitationDraft` naming the caller as the inviter and `resend_of` the
 id of the invitation being resent (None on a new invite), so a seat count can leave it out; its `extra` is the
 override's `Extra` with every field at its default (an empty `ExtraInput` when a field has none). On release,
-`ctx` is the system actor's (`invitations`), in the invitation's organization. A hook must not lock rows that come before
-the invitation in the [lock order](../architecture/transactions-and-events.md#isolation-and-locking): the
-organization and the invitation are already locked. Every invite, resend, cancel and delivery in the organization
-waits while a delivery hook runs, so keep slow calls (a provider's API, say) out of them.
+`ctx` is the system actor's (`invitations`), in the invitation's organization.
+
+**What a hook may lock.** `created`, the delivery hooks and all three `AcceptInvitation` hooks run with the
+invitation's organization and the invitation locked; `InviteMember.check` runs with the organization locked. A hook
+may:
+
+- lock the same organization again, which it already holds, to count seats or read a plan:
+  `await Organization.where(id=invitation.organization_id).for_update(key_share=True).first_or_fail()`. Keep
+  `key_share=True`: without it PostgreSQL takes a stronger lock, which waits for every transaction that is adding a
+  row to the organization, and can deadlock with one;
+- then lock rows that come later in the [lock order](../architecture/transactions-and-events.md#isolation-and-locking):
+  memberships, then the app's own tables, always in the same order.
+
+It must not lock another organization, or an invitation of one: two hooks that each hold their own and want the
+other's would deadlock. Every invite, resend, cancel, accept, suspension and removal in the organization waits while
+a hook runs, so keep slow calls (a provider's API, say) out of them.
 
 **`Credentials`** holds the token Bast minted (`credentials.token`, read-only) and the app's own values:
 `credentials.add("pin", "4821")`, `credentials.get("pin")`, `credentials.names()`. A name may be added once; `token`

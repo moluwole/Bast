@@ -132,15 +132,21 @@ The built-in actions follow two lock orders, which never cross:
   `ResendInvitation`, `CancelInvitation` and the delivery of a held invitation lock the organization row (`FOR NO
   KEY UPDATE` on PostgreSQL, so tenant rows that reference it are not blocked), then the invitation.
   `RemoveMember`, `SuspendMember` and `ReinstateMember` lock the organization row before the membership, so a
-  removal and an invitation in one organization take turns. `AcceptInvitation` locks the invitation, then the
-  user, then writes the membership. It takes no organization lock, so an accept never waits behind an owner's
-  invitations.
+  removal and an invitation in one organization take turns. `AcceptInvitation` locks the organization, the
+  invitation and an existing account's user row, then writes the membership.
 - **Sign-in:** refresh token, then user. `Refresh` locks the token, then the user; `ChangePassword` revokes the
   tokens, then locks the user.
 
-An invitation hook of your own runs with the organization and the invitation already locked: it may lock rows
-that come later in the order (a user, a membership, your own tables), never the organization of another
-invitation.
+Accepting an invitation is public and checks a password, so it does its slow and its refusable work before it locks
+anything: it reads the invitation, and verifies or hashes the password. An unknown, expired or cancelled token is
+refused there, without a lock. Under the locks it checks again what may have changed meanwhile: that the invitation
+is still open, that an existing account is still active, with the same address and password, and that nobody
+registered the address.
+
+An invitation hook of your own runs with the organization and the invitation already locked. It may lock that
+organization again (with `key_share=True`), then rows that come later in the order (a membership, your own tables),
+never another organization or its invitations. See
+[what a hook may lock](../features/organizations.md#extending-the-invitation-flow).
 Bast gives you no optimistic-locking or version column. Two actions that read then write the same row
 race, and the last one wins.
 

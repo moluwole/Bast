@@ -534,7 +534,7 @@ password, with two limits when that is accepting an invitation:
   instead of `proof_required`.
 - A write Bast cannot see, such as a `SELECT` of a database function that writes, is undone even when the accept
   succeeds. So is a setting such a function makes for the transaction only, such as the tenant that a PostgreSQL
-  row-security policy reads: set that as each transaction begins, not in a rule.
+  row-security policy reads: do not set that in a rule.
 
 Your own actions that set a password call the same check: `await check_new_password(password, user)` (from
 `bast.auth`; pass `field="..."` to name another input).

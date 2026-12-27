@@ -122,7 +122,8 @@ async def test_an_outer_transaction_and_its_rows_stay(database: Database, mode: 
                 count = await connection.scalar(select(func.count()).select_from(User.__table__))
                 assert count == 1
                 ctx.session = mine
-        await outer.rollback()
+        if outer.is_active:  # in `control_fully` mode, closing the session has ended it
+            await outer.rollback()
 
 
 async def test_loaded_objects_can_still_be_read(database: Database) -> None:

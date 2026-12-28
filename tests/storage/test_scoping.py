@@ -15,7 +15,7 @@ from bast import hooks
 from bast._context import context, system
 from bast.settings import Settings
 from bast.storage import disk
-from bast.storage.base import Disk
+from bast.storage.base import Disk, StoredFile
 from bast.storage.disks import Disks, DiskView, build_disks
 from bast.storage.local import LocalDisk
 from bast.storage.routes import storage_routes
@@ -226,6 +226,7 @@ async def test_the_view_refuses_escapes_before_the_driver_sees_them(path: str) -
         lambda: view.put(path, b"x"), lambda: view.read(path), lambda: view.exists(path), lambda: view.size(path),
         lambda: view.info(path), lambda: view.delete(path), lambda: view.download_link(path),
         lambda: view.upload_link(path, content_type="text/plain", max_bytes=1),
+        lambda: view.copy(path, "kept.txt"), lambda: view.copy("in.txt", path),
     ]
     for call in calls:
         with pytest.raises(ValueError):
@@ -277,3 +278,43 @@ async def test_the_view_holds_upload_links_to_upload_max_bytes(settings: Any) ->
     assert trusting.paths == []
     await view.upload_link("a.txt", content_type="text/plain", max_bytes=settings.upload_max_bytes)
     assert trusting.paths == ["org-1/a.txt"]
+
+
+class _CopyingDisk:
+    """A driver that records the copy it is asked for."""
+
+    name = "copying"
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[object, ...]] = []
+
+    async def copy(self, source: str, target: str, *, version: str | None, content_type: str | None) -> StoredFile:
+        self.calls.append((source, target, version, content_type))
+        return StoredFile(disk=self.name, path=target, size=1, content_type=content_type)
+
+
+async def test_a_views_copy_prefixes_both_paths_and_answers_in_its_own_terms() -> None:
+    driver = _CopyingDisk()
+    view = DiskView(driver).for_organization(12)  # type: ignore[arg-type]
+    copied = await view.copy("in/a.txt", "org-3/b.txt", version="v1", content_type="text/plain")
+    assert driver.calls == [("org-12/in/a.txt", "org-12/org-3/b.txt", "v1", "text/plain")]
+    assert copied == StoredFile(disk="copying", path="org-3/b.txt", size=1, content_type="text/plain")
+
+
+async def test_a_copy_cannot_take_from_or_write_to_another_organization(disks: Disks, root: Path) -> None:
+    whole = disk(unscoped=True)
+    await whole.for_organization(2).put("secret.txt", b"org two")
+    async with context(actor=ACTOR, org=1):
+        await disk().put("mine.txt", b"org one")
+        for path in ("org-2/secret.txt", "secret.txt"):
+            with pytest.raises(FileNotFoundError):
+                await disk().copy(path, "stolen.txt")
+        for path in ("../org-2/secret.txt", "/org-2/secret.txt"):
+            with pytest.raises(ValueError):
+                await disk().copy(path, "stolen.txt")
+            with pytest.raises(ValueError):
+                await disk().copy("mine.txt", path)
+        await disk().copy("mine.txt", "org-2/secret.txt")
+    assert await whole.read("org-2/secret.txt") == b"org two"
+    assert await whole.read("org-1/org-2/secret.txt") == b"org one"
+    assert not await whole.exists("org-1/stolen.txt")

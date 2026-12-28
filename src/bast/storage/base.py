@@ -5,6 +5,8 @@ be). `LocalDisk` keeps them in a directory for development; other disks (S3-comp
 the same `Disk` protocol, and `bast.storage.testing.DiskContract` proves a disk does.
 """
 
+import errno
+import hashlib
 import re
 from collections.abc import AsyncIterable, AsyncIterator, Mapping
 from dataclasses import dataclass, field
@@ -23,6 +25,36 @@ class StoredFile:
     path: str
     size: int
     content_type: str | None
+
+
+@dataclass(frozen=True)
+class FileInfo(StoredFile):
+    """What `info()` says of a stored file: a `StoredFile` with the `version` of the file there now."""
+
+    version: str
+    """An opaque string naming this one file, its content type included: compare it, store it, pass
+    it back. Give it to `read`, `stream` or `copy` to get this file, or `FileChanged` once it has been
+    replaced. An S3 disk builds it from the ETag and a time in whole seconds, so it can miss a
+    replacement made to look the same in the same second (see "What a version can miss on S3" in the
+    guide to files)."""
+
+
+class FileChanged(OSError):
+    """The file at a path is not the one the caller's `version` names: it was replaced after `info()`
+    was called, or (with no version) again and again while it was being copied. Nothing was given out
+    or written. `filename` is the storage path. Trying again with the same version cannot succeed:
+    call `info()` again, and check the new file."""
+
+
+def type_tag(content_type: str | None) -> str:
+    """A content type as a short part of a version."""
+    # surrogatepass: a type stored by another tool can hold bytes that are not UTF-8
+    return hashlib.sha256((content_type or "").encode(errors="surrogatepass")).hexdigest()[:16]
+
+
+def file_changed(path: str) -> FileChanged:
+    """The `FileChanged` a disk raises for `path`."""
+    return FileChanged(errno.ESTALE, "The file changed after it was checked", path)
 
 
 @dataclass(frozen=True)
@@ -60,12 +92,27 @@ class Disk(Protocol):
         """Store `data` at `path`, replacing any file there. A failed put leaves no partial file."""
         ...
 
-    async def read(self, path: str) -> bytes:
-        """The whole file; `FileNotFoundError` when there is none."""
+    async def copy(
+        self, source: str, target: str, *, version: str | None = None, content_type: str | None = None
+    ) -> StoredFile:
+        """Copy the file at `source` to `target` on this disk, replacing any file there, and return the
+        copy; `source` stays. An S3 disk copies inside the bucket: the bytes never reach the app.
+
+        With `version` (from `info`), that file (see `FileInfo.version`): `FileChanged` when `source`
+        holds another one by now. Without it, the file the copy finds there, never the bytes of two. The
+        copy has the source's content type, or `content_type`, and nothing else an uploader stored
+        with the file. `FileNotFoundError` when there is no source; `ValueError` when both paths are
+        the same file. A copy that fails leaves the target as it was."""
         ...
 
-    def stream(self, path: str, *, chunk_size: int = 65536) -> AsyncIterator[bytes]:
-        """The file in chunks of at most `chunk_size` bytes; `FileNotFoundError` when there is none."""
+    async def read(self, path: str, *, version: str | None = None) -> bytes:
+        """The whole file; `FileNotFoundError` when there is none. With `version` (from `info`),
+        that file, or `FileChanged`."""
+        ...
+
+    def stream(self, path: str, *, chunk_size: int = 65536, version: str | None = None) -> AsyncIterator[bytes]:
+        """The file in chunks of at most `chunk_size` bytes; `FileNotFoundError` when there is none.
+        With `version` (from `info`), that file, or `FileChanged` before the first chunk."""
         ...
 
     async def exists(self, path: str) -> bool:
@@ -76,8 +123,8 @@ class Disk(Protocol):
         """The file's size in bytes; `FileNotFoundError` when there is none."""
         ...
 
-    async def info(self, path: str) -> StoredFile:
-        """The file's size and content type; `FileNotFoundError` when there is none."""
+    async def info(self, path: str) -> FileInfo:
+        """The file's size, content type and version; `FileNotFoundError` when there is none."""
         ...
 
     async def delete(self, path: str) -> None:

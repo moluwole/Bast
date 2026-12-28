@@ -54,11 +54,16 @@ panther migration:run
     | `1 / 3` | `0.333333` | `0.3333333432674408` |
     | `1234567.891` | `1234570.0` | `1234567.875` |
 
-    Paging is right for old rows too. A filter for `0.1` finds an old row only once it is saved again.
-- **You can round old rows yourself, if you know how many places they had.** For a column that only ever held 2 places:
-  `UPDATE items SET score = ROUND(score, 2)`. Bast does not, because it cannot know the number of places.
+    Paging is right for old rows too. A filter for `0.1` finds an old row only after `0.1` is written to it again: set the
+    field and save, or round the column. Loading a record and saving it as it is changes nothing.
+- **You can round old rows yourself, after the migration, if you know how many places they had.** For a column that only ever
+  held 2 places: `UPDATE items SET score = ROUND(score, 2)`. It is right only for numbers of about 7 digits in all, so below
+  100,000 with 2 places: a saved `1234567.89` becomes `1234567.88`. Back up first. Bast does not round, because it cannot
+  know the number of places.
 - **Plan for a large table.** The database rewrites it, and writes to it may wait until that is done.
-- **A rollback narrows the column again.** Digits are lost, and the rollback fails if a value is past about 3.4e38.
+- **A rollback narrows the columns again, and the digits are lost for good.** Back up first. It fails at a value past about
+  3.4e38, and the columns it changed before that one stay narrowed. Look for such values first:
+  `SELECT COUNT(*) FROM items WHERE ABS(score) > 3.4e38`. A server without strict SQL mode does not fail: it stores 3.4e38.
 - **If you also run your migrations on SQLite**, for development or tests, this revision fails there with a syntax error. SQLite
   has nothing to change. If the revision holds only these changes, start both `upgrade()` and `downgrade()` with:
 

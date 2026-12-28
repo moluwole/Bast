@@ -14,6 +14,10 @@ Import these from `bast`. They are always available; models and queries need the
 
 ::: bast._context.Actor
 
+::: bast.models.changes.AppendOnly
+
+::: bast.models.append_only.append_only_lifted
+
 ::: bast.audit.AuditEntry
 
 ::: bast.hooks.audit_record

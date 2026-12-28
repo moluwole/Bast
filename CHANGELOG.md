@@ -20,6 +20,14 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   link (on S3, see [what a version can miss](https://bast.readthedocs.io/en/latest/how-to/files/#what-a-version-can-miss-on-s3)). The copy keeps the content type (or takes `content_type=`) and no other header an uploader stored. A server that
   ignores the condition on a copy is refused with an error. See
   [Check a file, then keep it](https://bast.readthedocs.io/en/latest/how-to/files/#check-a-file-then-keep-it).
+- **Filter through a relation** (17tnw2bvq8w). In `where()` and `bast.Q`, a relation's name takes a query of the related
+  model: `Note.where(notebook=Notebook.where(name="Home"))`, `Notebook.where(notes=Note.where(pinned=True))` for the
+  notebooks with at least one such note, and one inside another for a relation further away. The filter adds no
+  statement, and no record comes back twice. `get()`, `count()`, `page()`, `paginate()`, `aggregate()`, `update()` and `for_update()` all
+  take it. The related query finds what it would find on its own: the organization, the policy scopes and soft delete
+  apply at every step, so a filter tells nobody about a row they may not see. It refuses a hidden field, `order_by()`,
+  `limit()`, `offset()` and `for_update()`; a policy scope cannot filter through a relation. See
+  [Filter by a relation](https://bast.readthedocs.io/en/latest/orm/queries/#filter-by-a-relation).
 - **Error reporting: `SENTRY_DSN` sends the app's errors to Sentry** (17tnw2bu8h6), with the new `sentry` extra. Every
   door, middleware, job, schedule and realtime path sends one event per failure, and a line that keeps failing sends one
   a minute, with a count. An event holds the exception's class and frames and where it happened, and never a local
@@ -62,6 +70,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `bast.organizations.cancel_invitations_sent_by(ctx, user_id)` cancels the open invitations that user sent in the
   organization in context, as `suspend_member` does, and returns how many. See
   [Cancelling the invitations a member sent](https://bast.readthedocs.io/en/latest/features/organizations/#cancelling-the-invitations-a-member-sent).
+- **Append-only models: `bast.AppendOnly`** (17tnw2bwru7), for ledgers, consents and other rows that never change once saved.
+  `save()` of a saved row, `delete()` and a bulk update raise `ConfigurationError`, and `migration:create` writes triggers that
+  refuse a raw `UPDATE` or `DELETE` on every database. What would change a saved row is refused when the class is defined
+  (`SoftDelete`, `on_delete="set_null"` or `"cascade"`, a generated `update` or `delete`), and a user named by such a row's
+  `CreatedBy` stamp cannot be hard-deleted. `bast.append_only_lifted(op.get_bind(), table)` lets a migration correct the rows.
+  An append-only model can be `ChangeLogged`. See
+  [Keep rows that never change](https://bast.readthedocs.io/en/latest/how-to/append-only/).
 - **`InvitationMailLimit` is exported from `bast.organizations`** (17tnw2bwm44), so an app can catch an invitation mail
   over a cap by its type.
 - **A guide to models and queries** (17tnw2bwh4g): fields, table settings, saving, queries, lookups, long lists, totals

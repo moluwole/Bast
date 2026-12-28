@@ -201,7 +201,8 @@ registers a function that narrows every query on that model for the given actor:
   `Note.query().count()`, and the note that `PinNote` or `PATCH /api/notes/{id}` loads.
 - **A hidden row does not exist** as far as that caller is concerned. Reading or acting on one is
   `404 not_found`, not `403`, so the response does not even reveal that the row exists.
-- **A scope can only narrow.** It must return the query it was given, with conditions added.
+- **A scope can only narrow.** It must return the query it was given, with conditions added. Those are
+  about the model's own fields: a scope cannot [filter by a relation](orm/queries.md#filter-by-a-relation).
 - **Several scopes on one model all apply.**
 - **System actors (`bast.system(...)`) bypass scopes**, so scripts and jobs can see everything they
   need. Bypassing a scope is not bypassing a policy: `is_user` and `owns` refuse a system actor, so

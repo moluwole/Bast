@@ -137,6 +137,9 @@ Keeps the records that match every filter: `field=value`, or `field__lookup=valu
 [lookups](#lookups). Chained calls are joined with "and". Pass [`Q`](queries.md#match-one-filter-or-another-with-bastq)
 groups first for "or". An unknown field or lookup raises `InvalidInput`.
 
+A relation's name takes a query of the other model: `Note.where(notebook=Notebook.where(name="Home"))`. See
+[Filter by a relation](queries.md#filter-by-a-relation).
+
 ```python title="Query"
 from bast import Q
 

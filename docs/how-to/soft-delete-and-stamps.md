@@ -194,7 +194,7 @@ row, and what a soft delete does to Bast's own `User`, `Organization` and `Membe
 ## Stamps
 
 A stamp records which user wrote a row. `CreatedBy` adds `created_by`, for rows that never change once written,
-such as ledger entries. `UserStamps` adds `created_by` and `updated_by`. Each is a nullable belongs-to to
+such as the entries of an [append-only](append-only.md) model. `UserStamps` adds `created_by` and `updated_by`. Each is a nullable belongs-to to
 Bast's built-in `User`, with `on_delete="set_null"`.
 
 15. **Compose the stamps with the other mixins on an abstract base.** Here one base is shared by every
@@ -260,7 +260,8 @@ Bast's built-in `User`, with `on_delete="set_null"`.
 19. **Deleting the user.** Hard-deleting the user (`force_delete()`) sets its stamps to NULL. Soft-deleting the
     user leaves them as they are, so a restored user is still named on the rows they wrote. The rows of Bast's
     own that reference a user, and yours without an `on_delete`, follow no delete rule, so the hard delete can be
-    refused: see [the built-in models](#the-built-in-models).
+    refused: see [the built-in models](#the-built-in-models). On an [append-only](append-only.md#record-who-created-a-row)
+    model a stamp is `restrict` instead, so a user it names cannot be hard-deleted.
 
 20. **A stamp of the wrong shape is refused.** Overriding `created_by` or `updated_by` with anything but a
     nullable belongs-to to Bast's built-in `User`, with `on_delete="set_null"`, raises `ConfigurationError`

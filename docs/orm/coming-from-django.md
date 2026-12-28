@@ -138,15 +138,14 @@ await Note(notebook_id=1, title="A title that is far too long. " * 10).save()
 InvalidInput: This Note has an invalid value: title
 ```
 
-### 5. A filter cannot reach into another model
+### 5. A filter on another model is a query of that model
 
-`filter(notebook__name="Home")` joins two tables in Django. In Bast a filter names only fields of its own model. Use
-two queries:
+`filter(notebook__name="Home")` reaches into another model with two underscores in Django. In Bast you pass a query of
+the other model:
 
-<!-- statements: 2 -->
+<!-- statements: 1 -->
 ```python title="Query"
-home = await Notebook.where(name="Home").first_or_fail()
-notes = await Note.where(notebook_id=home.id).order_by("id").get()
+notes = await Note.where(notebook=Notebook.where(name="Home")).order_by("id").get()
 ```
 
 ```python title="Response"

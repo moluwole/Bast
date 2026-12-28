@@ -34,6 +34,7 @@ See [the database feature](../features/database.md).
 ## Data
 
 - [Soft delete and stamps](soft-delete-and-stamps.md): mark rows deleted, read and restore them, what happens to unique fields, record who created or changed a row, and soft-delete users, organizations and memberships.
+- [Keep rows that never change](append-only.md): an append-only model for ledgers and other records, and how to correct its rows in a migration.
 
 ## Mail and jobs
 

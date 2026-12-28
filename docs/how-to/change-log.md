@@ -300,5 +300,6 @@ prune in the audit log (`audit.prune`); record a trim by hand, and who did it, o
 ## See also
 
 - [The audit log](../features/audit.md), one entry per action call.
+- [Keep rows that never change](append-only.md): make a model of your own append-only.
 - [Soft delete and stamps](soft-delete-and-stamps.md).
 - Reference: [the kernel](../reference/bast.md) (`ChangeLogged`, `ChangeEntry`, `record_event`, `Context.user_agent`).

@@ -31,7 +31,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   app's policies say. See
   [Replacing Bast's own policies](https://bast.readthedocs.io/en/latest/policies/#replacing-basts-own-policies).
 - **Edit an open invitation: `edit_invitation`** (17tnw2bwm45) changes the role of an invitation nobody has accepted. The link
-  already mailed keeps working, no mail is sent, and the caller must be allowed to give both the old and the new role. An
+  already mailed keeps working, no mail is sent, and the caller must be allowed to give both the old and the new role, and
+  becomes the invitation's sender (`invited_by`). An
   app edits its own fields too with an override (`EditInvitation`, hooks `check` and `edited`), and an action of its own calls
   `bast.organizations.change_invitation_role(ctx, invitation_id, role)`. The event `invitation.role_changed` has both roles. See
   [Editing an invitation](https://bast.readthedocs.io/en/latest/features/organizations/#editing-an-invitation).

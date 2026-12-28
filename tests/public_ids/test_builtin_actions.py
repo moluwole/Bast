@@ -71,6 +71,9 @@ async def test_members_and_invitations_are_named_by_public_id(client: httpx.Asyn
     invited = (await _post(client, "/auth/invitations", owner, email="friend@shop.io", role="member")).json()
     assert len(invited["id"]) == 36
     token = token_in(outbox()[-1].text or "")
+    edited = await _post(client, "/auth/invitations/edit", owner, invitation_id=invited["id"], role="editor")
+    assert (edited.status_code, edited.json()) == (200, {"ok": True, "role": "editor"})
+    assert (await _post(client, "/auth/invitations/edit", owner, invitation_id=1, role="viewer")).status_code == 422
     accepted = (await _post(client, "/auth/invitations/accept", None, token=token, password=PASSWORD, name="Friend")).json()
     assert accepted["organization_id"] == owner.org_uid
     members = (await _post(client, "/auth/members/list", owner)).json()

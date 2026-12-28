@@ -37,9 +37,16 @@ keeps working, and Bast does not tell the person.
 
 - **Rename `draft.resend_of` to `draft.invitation_id`** in `InviteMember.check`. It is still None on a new invitation, and is
   now set on an edit as well as on a resend. On an edit, `draft.role` is the new role, so a limit on roles in `check` holds
-  there without a change.
-- **If `CancelInvitation.check` has a rule of yours, add it to `EditInvitation.check`**, or someone may edit an invitation they
-  cannot cancel. If your own rows depend on the role, change them in `EditInvitation.edited`.
+  there.
+- **Leave `draft.invitation_id` out of a count** in `InviteMember.check` (seats, a quota). Otherwise a full organization
+  cannot edit or resend an invitation it already counts.
+- **`InviteMember.check` gets only the defaults of its `Extra`** on an edit, as on a resend, and an empty `ExtraInput` when a
+  field has no default: test for that before you read a field.
+- **If you have your own rule on who may cancel, add it to `EditInvitation.check`**, whether it is in `CancelInvitation.check` or
+  in a cancel action of your own. Otherwise someone may edit an invitation they cannot cancel. A rule about roles in
+  `InviteMember.before_delivery` belongs there too; `InviteMember.hold` is asked by itself.
+- **If your own rows depend on the role**, change them in `EditInvitation.edited`.
+- **Whoever edits an invitation becomes its sender** (`invited_by`): removing or suspending them cancels it.
 - **To leave it out,** set `organization_actions = {"edit_invitation": False}`. It is already off in an app that turns
   `invite_member` off, unless you name it. An `edit_invitation` action of your own needs it off too.
 - An action of yours that writes `Invitation.role` can call `change_invitation_role(ctx, invitation_id, role)` instead, which

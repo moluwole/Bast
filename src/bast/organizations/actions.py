@@ -116,7 +116,10 @@ class InviteMember(Action):
 
     async def check(self, ctx: Context, draft: InvitationDraft, extra: ExtraInput) -> None:
         """Hook: after Bast's checks, before the invitation is saved, with the organization row locked. Raise a
-        refusal (`InvalidInput`, `PolicyDenied`, `NotFound`, `Busy`) to refuse the invitation; nothing is saved."""
+        refusal (`InvalidInput`, `PolicyDenied`, `NotFound`, `Busy`) to refuse the invitation; nothing is saved.
+
+        It runs on a resend and an edit too: `draft.invitation_id` is then the invitation, so leave it out of a count,
+        and `extra` holds only defaults."""
 
     async def created(self, ctx: Context, invitation: Invitation, extra: ExtraInput) -> None:
         """Hook: after the invitation is saved, before its mail, in the same transaction (write the app's own rows
@@ -124,7 +127,9 @@ class InviteMember(Action):
 
     async def hold(self, ctx: Context, invitation: Invitation) -> bool:
         """Hook: after `created`, with the organization locked. True keeps the mail back: the invitation stays
-        `held`, with no expiry and no usable token, until `release_invitations` delivers it. Must return a bool."""
+        `held`, with no expiry and no usable token, until `release_invitations` delivers it. Must return a bool.
+
+        An edit that gives an invitation already mailed another role asks it too: True refuses the edit."""
         return False
 
     async def before_delivery(self, ctx: Context, invitation: Invitation) -> None:
@@ -697,26 +702,27 @@ async def _editable(ctx: Context, organization_id: int, key: int | None, role: s
 
 
 async def _write_role(ctx: Context, invitation: Invitation, role: str) -> str:
-    """Give `invitation` the role `role`; the role it had. Emits "invitation.role_changed" when the two differ.
+    """Give `invitation` the role `role`, and the caller as its sender; the role it had. Emits
+    "invitation.role_changed" when the two roles differ.
 
-    Written with a guard even when they do not, for the app's own rows an edit then writes: the row lock keeps an accept,
-    a cancel and another edit out, but SQLite has none, and there the one that committed first wins (`Busy`)."""
-    table, previous = Invitation.__table__, invitation.role
-    written = await ctx.session.execute(
-        update(table)
-        .where(
-            table.c.id == invitation.id,
-            table.c.role == previous,
-            table.c.accepted_at.is_(None),
-            table.c.cancelled_at.is_(None),
-        )
-        .values(role=role)
-    )
-    if cast(CursorResult[Any], written).rowcount != 1:
-        raise Busy("The invitation changed while being edited; try again")
+    The caller becomes the sender (`invited_by_id`, None for an API key, an agent or the system) even when the role
+    stays, for the app may widen the invitation in its own rows: suspending or removing whoever last decided what it
+    gives must end it.
+
+    Written with a guard: the row lock keeps an accept, a cancel and another edit out, but SQLite has none, and there
+    the one that committed first wins (`Busy`)."""
+    previous = invitation.role
+    inviter = served_invite_member()()
+    if role != previous and invitation.delivery_status != DeliveryStatus.HELD and override_of(type(inviter)) is not None:
+        # `hold` reads the role from the row, and an app may catch its refusal: the savepoint takes the write back.
+        async with ctx.session.begin_nested():
+            await _store_edit(ctx, invitation, role)
+            if _held(await inviter.hold(ctx, invitation)):  # its link is out: the role would be given at once
+                message = "An invitation with this role is held until the app releases it: cancel this one and invite again"
+                raise InvalidInput(message, details={"role": FieldError(code="held", message="Held")})
+    else:
+        await _store_edit(ctx, invitation, role)
     if role != previous:
-        invitation.role = role
-        await invitation.save()
         ctx.emit(
             "invitation.role_changed",
             {
@@ -729,6 +735,24 @@ async def _write_role(ctx: Context, invitation: Invitation, role: str) -> str:
     return previous
 
 
+async def _store_edit(ctx: Context, invitation: Invitation, role: str) -> None:
+    table, editor = Invitation.__table__, user_id_of(ctx.actor)
+    written = await ctx.session.execute(
+        update(table)
+        .where(
+            table.c.id == invitation.id,
+            table.c.role == invitation.role,
+            table.c.accepted_at.is_(None),
+            table.c.cancelled_at.is_(None),
+        )
+        .values(role=role, invited_by_id=editor)
+    )
+    if cast(CursorResult[Any], written).rowcount != 1:
+        raise Busy("The invitation changed while being edited; try again")
+    invitation.role, invitation.invited_by_id = role, editor
+    await invitation.save()
+
+
 class EditInvitation(Action):
     """Change the role of an invitation of the current organization that nobody has accepted: held, sent or expired.
 
@@ -736,7 +760,10 @@ class EditInvitation(Action):
     nobody is told: the mail already sent still names the old role (`ResendInvitation` mails the new one). An accepted
     or cancelled invitation is refused. The caller must be one who could cancel the invitation and invite the address
     with the new role: `roles.grant` is asked about both roles, and an app's own `InviteMember.check` about the new
-    one. Without `role`, the role stays.
+    one. A role its `hold` keeps back is refused for an invitation already mailed. Without `role`, the role stays.
+
+    The caller becomes the sender (`invited_by`), as if they had cancelled it and invited again: suspending or removing
+    them cancels it.
 
     Emits "invitation.role_changed" (`organization_id`, `invitation_id`, `role`, `previous_role`) when the role
     changed: the audit entry, holding only the input, does not have the old one.
@@ -788,7 +815,8 @@ async def change_invitation_role(ctx: Context, invitation_id: int, role: str) ->
     yours that changes several things at once; `EditInvitation` runs the same code.
 
     It checks the caller in `ctx` as `EditInvitation` does: `roles.grant` for the role the invitation has and for the
-    new one, only an owner for `owner`, and your own `InviteMember.check` with the new role. It refuses what is no role
+    new one, only an owner for `owner`, and your own `InviteMember.check` and `hold` with the new role. The caller
+    becomes the invitation's sender. It refuses what is no role
     name, an accepted or cancelled invitation, and one that is not in this organization ("Invitation not found"). The
     link already mailed keeps working, and nobody is told. It emits "invitation.role_changed" when the role changed.
 
@@ -797,7 +825,9 @@ async def change_invitation_role(ctx: Context, invitation_id: int, role: str) ->
 
     `invitation_id` is the primary key (`invitation.id`), never the public id a client sends: anything but an int is a
     `TypeError`. It runs in `ctx`'s transaction and locks the organization row, then the invitation. Lock order:
-    organization, invitation, user, membership. So call it before you lock or write a user or a membership."""
+    organization, invitation, user, membership. So call it before you lock or write a user or a membership. On MySQL and
+    MariaDB, a count in your `InviteMember.check` misses what was saved after your action's first read of the database,
+    if that came before this call."""
     key = _primary_key(invitation_id, "change_invitation_role", "invitation", "invitation")
     organization_id = require_organization(ctx)
     await _locked_organization(ctx, organization_id)

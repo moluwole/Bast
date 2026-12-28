@@ -297,8 +297,8 @@ async def test_an_apps_own_action_changes_the_role_with_its_other_work(database:
 
         policy = "members.invite"
 
-        async def handle(self, ctx: Context, invitation_id: int, fail: bool = False) -> dict[str, Any]:
-            invitation, previous = await change_invitation_role(ctx, invitation_id, "Editor")
+        async def handle(self, ctx: Context, invitation: Invitation, fail: bool = False) -> dict[str, Any]:
+            invitation, previous = await change_invitation_role(ctx, invitation.id, "Editor")
             organization = await Organization.find_or_fail(invitation.organization_id)
             organization.name = "Renamed"
             await organization.save()

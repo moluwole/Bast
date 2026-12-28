@@ -1,7 +1,7 @@
 """The public reporter interface: one small class that sends an event to a tracker.
 
 A reporter is built by a factory from the app's settings. Names in `ERROR_REPORTERS` resolve in this order: those
-registered with `register_error_reporter`, the built-ins (`sentry`, `memory`), then Python entry points in the group
+registered with `register_error_reporter`, the built-ins (`sentry`, `otel`, `memory`), then Python entry points in the group
 `bast.error_reporters`, so a separate package can add a reporter with no change to Bast.
 """
 
@@ -19,7 +19,7 @@ ENTRY_POINT_GROUP: Final = "bast.error_reporters"
 
 
 class ErrorReporter(Protocol):
-    """Where error events go: Sentry, or your own class with these two methods.
+    """Where error events go: Sentry, OpenTelemetry, or your own class with these two methods.
 
     Bast calls both on its one reporting thread, so they may block; events wait in a queue meanwhile. An exception
     from either is logged by its class and stops nothing else."""
@@ -57,13 +57,19 @@ def _sentry(settings: "Settings") -> ErrorReporter | None:
     return sentry_factory(settings)
 
 
+def _otel(settings: "Settings") -> ErrorReporter:
+    from bast.error_reports.reporters.otel import OtelReporter
+
+    return OtelReporter()
+
+
 def _memory(settings: "Settings") -> ErrorReporter:
     from bast.error_reports.reporters.memory import MemoryReporter
 
     return MemoryReporter()
 
 
-_BUILT_IN: Final[dict[str, ErrorReporterFactory]] = {"memory": _memory, "sentry": _sentry}
+_BUILT_IN: Final[dict[str, ErrorReporterFactory]] = {"memory": _memory, "otel": _otel, "sentry": _sentry}
 
 
 def reporter_factory(name: str) -> ErrorReporterFactory:

@@ -22,6 +22,12 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `bast.error_reports.register_error_reporter` adds a tool of your own, `error_report_hook` in `config/app.py` adds tags
   or drops an event, and `bast.report_error(exc)` reports an error
   your code handled. See [Error reporting](https://bast.readthedocs.io/en/latest/deployment/error-reporting/).
+- **`ERROR_REPORTERS=otel` sends the app's errors through OpenTelemetry** (17tnw2bwpbp), as one log record each, in the
+  trace of the action or job that failed. It needs the `otel` extra and an SDK of your own with a log exporter; without
+  one the server, the worker and the scheduler refuse to start. The record holds what the Sentry event holds, and no
+  exception message unless you ask. For every reporter, an error event now names the span of the action that failed,
+  over a WebSocket too, where it had no trace, and `ErrorEvent.trace_sampled` says whether that trace is kept. See
+  [Send errors through OpenTelemetry](https://bast.readthedocs.io/en/latest/deployment/error-reporting/#send-errors-through-opentelemetry).
 - **An app replaces the policies of Bast's member, API key and role actions** (17tnw2bwm43). `members.invite`,
   `members.manage`, `api_keys.create`, `api_keys.manage` and `roles.assign` are defaults: `@policy("members.invite")`
   takes the place of "owner or admin" on every door, and an app that replaces none sees no change. Two new policies

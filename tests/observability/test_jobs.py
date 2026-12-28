@@ -19,6 +19,7 @@ from bast.jobs.runtime import runtime
 from bast.observability.jobs import JobInstruments
 from bast.settings import Settings
 from tests.observability.conftest import Telemetry
+from tests.support.error_reports import reported
 
 pytestmark = pytest.mark.usefixtures("fresh_process")  # each test builds an app: no jobs left from other tests
 
@@ -30,9 +31,9 @@ jobs_runtime: Any = import_module("bast.jobs.runtime")  # `bast.jobs.runtime` th
 async def build() -> AsyncIterator[Any]:
     apps: list[Bast] = []
 
-    def _build(features: list[str]) -> Bast:
+    def _build(features: list[str], **settings: Any) -> Bast:
         sys.modules.pop(APP, None)
-        app = Bast(modules=[APP], features=features, settings=Settings(queue_driver="memory"))
+        app = Bast(modules=[APP], features=features, settings=Settings(queue_driver="memory", **settings))
         apps.append(app)
         return app
 
@@ -263,3 +264,16 @@ async def test_instruments_do_not_outlive_their_app(build: Any) -> None:
     assert jobs_runtime.current_instruments() is not None
     Bast(features=["jobs"], settings=Settings(queue_driver="memory"))  # no modules: nothing to import twice
     assert jobs_runtime.current_instruments() is None
+
+
+async def test_a_failed_jobs_error_event_names_the_jobs_span(build: Any, otel: Telemetry) -> None:
+    with reported() as events:
+        build(["observability", "jobs"], error_reporters=["memory"])
+        await dispatch("ObsFails")
+        assert " failed " in (await run_worker(1))[0]
+        [event] = events.sent()
+    [span] = [span for span in otel.spans() if span.name == "job obs_fails"]
+    assert span.context is not None
+    assert (event.trace_id, event.span_id) == (
+        format(span.context.trace_id, "032x"), format(span.context.span_id, "016x"),
+    )  # fmt: skip

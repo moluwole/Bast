@@ -113,6 +113,8 @@ class ErrorEvent:
     request_id: str | None = None
     trace_id: str | None = None
     span_id: str | None = None
+    trace_sampled: bool | None = None
+    """Whether the trace is one that is kept, as far as this process knows; None without a trace."""
     repeats: int = 0
     """How many errors like this one were held back since the last one sent (`ERROR_REPORTS_WINDOW`)."""
     tags: Mapping[str, str] = field(default_factory=dict[str, str])
@@ -202,6 +204,7 @@ def build_event(
         request_id=_text(facts.get("request_id")),
         trace_id=_text(facts.get("trace_id")),
         span_id=_text(facts.get("span_id")),
+        trace_sampled=facts.get("trace_sampled"),
     )
 
 

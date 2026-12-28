@@ -19,7 +19,7 @@ from weakref import WeakKeyDictionary
 from dataclasses import dataclass
 from typing import Any, Final
 
-from sqlalchemy import CheckConstraint, ColumnElement, Index, MetaData, Table, event, func
+from sqlalchemy import CheckConstraint, ColumnElement, Index, MetaData, Table, event, func, text
 from sqlalchemy.dialects import mssql
 from sqlalchemy.engine import Connection, Dialect
 from sqlalchemy.exc import CompileError
@@ -91,6 +91,29 @@ def database_of(dialect: Dialect) -> str:
     if dialect.name == "mysql" and getattr(dialect, "is_mariadb", False):
         return "mariadb"
     return dialect.name
+
+
+_TRIGGER_NAMES: Final = {
+    "postgresql": (
+        "SELECT t.tgname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE NOT t.tgisinternal AND c.relname = :table AND n.nspname = current_schema()"
+    ),
+    "sqlite": "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = :table",
+    "mysql": (
+        "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS "
+        "WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = :table"
+    ),
+    "mssql": "SELECT name FROM sys.triggers WHERE parent_id = OBJECT_ID(:table)",
+}
+
+
+def trigger_names(connection: Connection, table: str) -> set[str]:
+    """The names of the triggers the database has on `table`, as far as the connection's role may see them."""
+    query = _TRIGGER_NAMES.get("mysql" if connection.dialect.name == "mariadb" else connection.dialect.name)
+    if query is None:
+        return set()
+    return {str(row[0]) for row in connection.execute(text(query), {"table": table})}
 
 
 @dataclass(frozen=True, slots=True)

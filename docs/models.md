@@ -234,6 +234,8 @@ teaches it with examples.
 [What is refused, and when](orm/extending.md#what-is-refused-and-when) shows the errors. In full:
 
 - A concrete model cannot be subclassed. It may use several abstract models.
+- `AppendOnly` is an abstract model whose rows are never changed or deleted once saved. See
+  [Keep rows that never change](how-to/append-only.md).
 - A plain mixin cannot declare fields or a `Meta`. One with only methods, private names or `ClassVar`s is fine.
 - A field is declared once. Declaring it again in the same way is allowed, a different type or option is refused.
 - `id`, `created_at` and `updated_at` cannot be declared on a base. `organization_id: int` can, as a type hint for your
@@ -279,6 +281,7 @@ There is no `config/app.py` setting for this, because that file is read before y
 - A belongs-to can point at a global model, but not at one whose rows belong to an organization. Bast looks only at the
   target itself: a global model that reaches one organization through another model is not noticed.
 - `on_delete="cascade"` is refused. Use `set_null` or `restrict`.
+- An extension cannot inherit [`AppendOnly`](how-to/append-only.md): Bast changes and deletes the rows of its own models.
 - A plain `<name>_id: int` is a number with no foreign key, so nothing keeps it pointing at a row.
 
 ### Defaults and migrations

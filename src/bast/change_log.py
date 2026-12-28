@@ -31,6 +31,7 @@ from bast._redaction import REDACTED, hidden_names_of_class, is_sensitive_name, 
 from bast.audit import _clean  # pyright: ignore[reportPrivateUsage]  # the audit log's JSON cleaning, shared
 from bast.errors import ConfigurationError, InvalidInput, PolicyDenied
 from bast.hooks import get_hooks
+from bast.models.append_only import append_only_triggers
 from bast.models.base import Model
 from bast.models.changes import (
     AppendOnly,
@@ -43,7 +44,7 @@ from bast.models.changes import (
 )
 from bast.models.fields import field
 from bast.models.query import Page, Q, Query
-from bast.models.table_schema import Index, Trigger
+from bast.models.table_schema import Index
 
 TABLE: Final = "bast_changes"
 ACTION_LENGTH: Final = 64
@@ -72,78 +73,9 @@ class _Unset(Enum):
 UNSET: Final = _Unset.UNSET
 """`record_event`'s `organization` when not given: the context's."""
 
-_REFUSED: Final = f"{TABLE} is append-only"
-
-# PostgreSQL: one function serves both triggers. Each trigger creates it (`OR REPLACE`) and drops it with whatever
-# still uses it (`CASCADE`), its own drop being `IF EXISTS`, so the two work in either order: a migration's downgrade
-# and `drop_all` do not drop them in the same order, and a DROP TABLE on its own leaves the function behind.
-_PG_FUNCTION: Final = (
-    f"CREATE OR REPLACE FUNCTION {TABLE}_append_only() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
-    f"RAISE EXCEPTION '{_REFUSED} (% refused)', TG_OP USING ERRCODE = 'restrict_violation'; END $$"
-)
-_PG_DROP_FUNCTION: Final = f"DROP FUNCTION IF EXISTS {TABLE}_append_only() CASCADE"
-
-APPEND_ONLY: Final = (
-    Trigger(
-        f"{TABLE}_no_update",
-        create={
-            "postgresql": [
-                _PG_FUNCTION,
-                f"CREATE TRIGGER {TABLE}_no_update BEFORE UPDATE ON {TABLE} "
-                f"FOR EACH ROW EXECUTE FUNCTION {TABLE}_append_only()",
-            ],
-            # SQLite: a REPLACE deletes the old row without firing a DELETE trigger, so an insert of a saved id is
-            # refused too (`_no_replace`, created and dropped with this one).
-            "sqlite": [
-                f"CREATE TRIGGER {TABLE}_no_update BEFORE UPDATE ON {TABLE} "
-                f"BEGIN SELECT RAISE(ABORT, '{_REFUSED}'); END",
-                f"CREATE TRIGGER {TABLE}_no_replace BEFORE INSERT ON {TABLE} "
-                f"WHEN EXISTS (SELECT 1 FROM {TABLE} WHERE id = NEW.id) "
-                f"BEGIN SELECT RAISE(ABORT, '{_REFUSED}'); END",
-            ],
-            "mysql": f"CREATE TRIGGER {TABLE}_no_update BEFORE UPDATE ON {TABLE} FOR EACH ROW "
-            f"SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '{_REFUSED}'",
-            "mariadb": f"CREATE TRIGGER {TABLE}_no_update BEFORE UPDATE ON {TABLE} FOR EACH ROW "
-            f"SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '{_REFUSED}'",
-            "mssql": f"CREATE TRIGGER {TABLE}_no_update ON {TABLE} INSTEAD OF UPDATE AS "
-            f"THROW 50000, '{_REFUSED}', 1;",
-        },
-        drop={
-            "postgresql": [f"DROP TRIGGER IF EXISTS {TABLE}_no_update ON {TABLE}", _PG_DROP_FUNCTION],
-            "sqlite": [f"DROP TRIGGER {TABLE}_no_replace", f"DROP TRIGGER {TABLE}_no_update"],
-            "mysql": f"DROP TRIGGER {TABLE}_no_update",
-            "mariadb": f"DROP TRIGGER {TABLE}_no_update",
-            "mssql": f"DROP TRIGGER {TABLE}_no_update",
-        },
-    ),
-    Trigger(
-        f"{TABLE}_no_delete",
-        create={
-            "postgresql": [
-                _PG_FUNCTION,
-                f"CREATE TRIGGER {TABLE}_no_delete BEFORE DELETE ON {TABLE} "
-                f"FOR EACH ROW EXECUTE FUNCTION {TABLE}_append_only()",
-            ],
-            "sqlite": f"CREATE TRIGGER {TABLE}_no_delete BEFORE DELETE ON {TABLE} "
-            f"BEGIN SELECT RAISE(ABORT, '{_REFUSED}'); END",
-            "mysql": f"CREATE TRIGGER {TABLE}_no_delete BEFORE DELETE ON {TABLE} FOR EACH ROW "
-            f"SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '{_REFUSED}'",
-            "mariadb": f"CREATE TRIGGER {TABLE}_no_delete BEFORE DELETE ON {TABLE} FOR EACH ROW "
-            f"SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '{_REFUSED}'",
-            "mssql": f"CREATE TRIGGER {TABLE}_no_delete ON {TABLE} INSTEAD OF DELETE AS "
-            f"THROW 50000, '{_REFUSED}', 1;",
-        },
-        drop={
-            "postgresql": [f"DROP TRIGGER IF EXISTS {TABLE}_no_delete ON {TABLE}", _PG_DROP_FUNCTION],
-            "sqlite": f"DROP TRIGGER {TABLE}_no_delete",
-            "mysql": f"DROP TRIGGER {TABLE}_no_delete",
-            "mariadb": f"DROP TRIGGER {TABLE}_no_delete",
-            "mssql": f"DROP TRIGGER {TABLE}_no_delete",
-        },
-    ),
-)
-"""The triggers that refuse a raw UPDATE and DELETE of `bast_changes` on every database. Two, because SQLite, MySQL and
-MariaDB take one event per trigger; on SQLite the first also refuses an `INSERT OR REPLACE` of a saved entry."""
+APPEND_ONLY: Final = append_only_triggers(TABLE)
+"""The triggers that refuse a raw UPDATE and DELETE of `bast_changes` on every database
+(`bast.models.append_only`), as on any append-only model."""
 
 
 class ChangeEntry(AppendOnly):
@@ -180,7 +112,6 @@ class ChangeEntry(AppendOnly):
             Index("target_type", "target_id", "id", name=f"{TABLE}_target_idx"),
             Index("organization_id", "id", name=f"{TABLE}_org_idx"),
         ]
-        triggers = list(APPEND_ONLY)
 
     @classmethod
     def for_current_org(cls) -> Query[Self]:

@@ -388,6 +388,7 @@ def migration_create(ctx: click.Context, message: str | None, allow_drop_tables:
     _scaffold(directory)
     config = _alembic_config(spec, skip_empty=True, allow_drop_tables=allow_drop_tables)
     from bast.models import registry
+    from bast.models.append_only import guards_of
     from bast.models.migrate import (
         RollbackFallback,
         fallback_warning,
@@ -443,8 +444,11 @@ def migration_create(ctx: click.Context, message: str | None, allow_drop_tables:
         click.echo("See 'Dropped tables and columns' in the migration:create docs.", err=True)
     # An env.py that kept the `_unfilled` hook of an earlier build reports the same columns: each is said once.
     for column in dict.fromkeys([*unfilled, *config.attributes.get("unfilled", [])]):
+        table = registry.metadata.tables.get(column.removeprefix("column ").rpartition(".")[0])
+        lifted = "" if table is None or not guards_of(table) else ", inside append_only_lifted (its rows are append-only)"
         click.echo(
-            f"WARNING: existing rows need a value for {column}: give it a database default or fill it in the revision",
+            f"WARNING: existing rows need a value for {column}: give it a database default or fill it in the "
+            f"revision{lifted}",
             err=True,
         )
 

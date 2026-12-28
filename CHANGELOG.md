@@ -64,6 +64,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `bast.organizations.cancel_invitations_sent_by(ctx, user_id)` cancels the open invitations that user sent in the
   organization in context, as `suspend_member` does, and returns how many. See
   [Cancelling the invitations a member sent](https://bast.readthedocs.io/en/latest/features/organizations/#cancelling-the-invitations-a-member-sent).
+- **Append-only models: `bast.AppendOnly`** (17tnw2bwru7), for ledgers, consents and other rows that never change once saved.
+  `save()` of a saved row, `delete()` and a bulk update raise `ConfigurationError`, and `migration:create` writes triggers that
+  refuse a raw `UPDATE` or `DELETE` on every database. What would change a saved row is refused when the class is defined
+  (`SoftDelete`, `on_delete="set_null"` or `"cascade"`, a generated `update` or `delete`), and a user named by such a row's
+  `CreatedBy` stamp cannot be hard-deleted. `bast.append_only_lifted(op.get_bind(), table)` lets a migration correct the rows.
+  An append-only model can be `ChangeLogged`. See
+  [Keep rows that never change](https://bast.readthedocs.io/en/latest/how-to/append-only/).
 - **`InvitationMailLimit` is exported from `bast.organizations`** (17tnw2bwm44), so an app can catch an invitation mail
   over a cap by its type.
 - **A guide to models and queries** (17tnw2bwh4g): fields, table settings, saving, queries, lookups, long lists, totals

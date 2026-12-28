@@ -106,14 +106,15 @@ async def update_rows(query: "Query[Any]", values: dict[str, Any]) -> int:
 
 
 def _refuse_model(query: "Query[Any]", values: dict[str, Any]) -> None:
-    from bast.models.changes import is_append_only, is_change_logged
+    from bast.models.append_only import is_append_only
+    from bast.models.changes import is_change_logged
 
     model = query.model
     name = model.__name__
-    if is_change_logged(model):
-        raise ConfigurationError(f"{name} is ChangeLogged: update() would leave its changes unrecorded; save each record")
     if is_append_only(model):
         raise ConfigurationError(f"{name} is append-only: its rows are never changed")
+    if is_change_logged(model):
+        raise ConfigurationError(f"{name} is ChangeLogged: update() would leave its changes unrecorded; save each record")
     if model.__bast__.subscriptions:
         raise ConfigurationError(
             f"{name} has realtime subscriptions: update() would publish no change; save each record"

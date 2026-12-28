@@ -1,9 +1,10 @@
 """The models layer of the change log (`bast.change_log`, the `audit` feature): append-only models, and recording the
 changes of models that opt in (`ChangeLogged`).
 
-An append-only model (`_bast_append_only = True`, `bast.change_log.ChangeEntry`) is never changed or deleted once saved
-by any Bast session: a flush that would update or delete one is refused before anything is written, however the change
-got into the session (an attribute set by hand and autoflushed, a session delete).
+An append-only model (`bast.AppendOnly`; the change log's own `ChangeEntry` is one) is never changed or deleted once
+saved by any Bast session: a flush that would update or delete one is refused before anything is written, however the
+change got into the session (an attribute set by hand and autoflushed, a session delete). Its table's triggers refuse
+raw SQL (`bast.models.append_only`).
 
 A `ChangeLogged` model's rows are recorded by every flush that writes them, however they got into the session
 (`save()`, `delete()`, an attribute set by hand and autoflushed, `session.add`):
@@ -34,6 +35,7 @@ from sqlalchemy.orm import InstanceState, Session, SessionTransaction, UOWTransa
 from bast._context import Context
 from bast.database.engine import BastSession
 from bast.errors import ConfigurationError, MissingContextError
+from bast.models.append_only import is_append_only
 from bast.models.base import Model
 from bast.models.query import Query
 from bast.models.soft_delete import is_soft_delete
@@ -89,12 +91,8 @@ def is_saved(record: Model) -> bool:
     return sa_inspect(record).key is not None
 
 
-def is_append_only(model: type[Model]) -> bool:
-    """Whether `model`'s saved rows are never changed or deleted (`_bast_append_only`)."""
-    return bool(getattr(model, "_bast_append_only", False))
-
-
 def _written_by_bast_only(model: type[Model]) -> bool:
+    """Whether only Bast writes `model`'s rows (`_bast_written_by_bast`: the change log)."""
     return bool(getattr(model, "_bast_written_by_bast", False))
 
 
@@ -109,12 +107,25 @@ def _refused_insert(model: type[Model]) -> ConfigurationError:
 
 
 class AppendOnly(Model, abstract=True):
-    """A model whose saved rows are never changed or deleted: `save()` of a saved row and `delete()` raise
-    `ConfigurationError`, and so does a flush that would update or delete one. With `_bast_written_by_bast`, a new row
-    is refused too unless Bast built it (`permit_insert`), so app code cannot write one by hand."""
+    """A model whose saved rows are never changed or deleted:
+
+        class LedgerEntry(AppendOnly):
+            amount: Decimal
+
+    `save()` of a saved row, `delete()`, a bulk update and a flush that would change or delete one raise
+    `ConfigurationError`, and triggers on the table refuse raw SQL (`bast.models.append_only`). What would change a
+    saved row is refused when the class is defined: `SoftDelete`, a belongs-to with `on_delete="set_null"` or
+    `"cascade"`, a generated `update` or `delete`, an `updated` or `deleted` subscription. To correct the rows in a
+    migration: `bast.append_only_lifted`."""
 
     _bast_append_only: ClassVar[bool] = True
-    _bast_written_by_bast: ClassVar[bool] = False
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        if is_soft_delete(cls):
+            raise ConfigurationError(
+                f"{cls.__name__} is append-only: it cannot also be SoftDelete, which changes the row it hides"
+            )
+        super().__init_subclass__(**kwargs)
 
     async def save(self) -> None:
         """Insert this new row; a saved one is never written again (`ConfigurationError`)."""
@@ -161,13 +172,14 @@ def is_change_logged(model: type[Model]) -> bool:
 
 class ChangeLogged(Model, abstract=True):
     """A model whose every created, changed and deleted row is recorded in the change log (`bast.change_log`, the
-    `audit` feature), in the transaction of the change: see the module docstring. An append-only model cannot opt in."""
+    `audit` feature), in the transaction of the change: see the module docstring. An append-only model's rows are recorded when they are created; the
+    change log itself cannot opt in."""
 
     _bast_change_logged: ClassVar[bool] = True
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
-        if is_append_only(cls):
-            raise ConfigurationError(f"{cls.__name__} is append-only: it cannot also be ChangeLogged")
+        if _written_by_bast_only(cls):
+            raise ConfigurationError(f"{cls.__name__} is written by Bast only: it cannot also be ChangeLogged")
         super().__init_subclass__(**kwargs)
 
 

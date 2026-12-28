@@ -289,12 +289,13 @@ def _left_behind(url: str) -> list[str]:
 
 def _schema_objects(url: str) -> set[str]:
     """The names of the models' indexes and triggers the database has (Bast's own catalog queries)."""
-    from bast.models.migrate import _INDEX_NAMES, _TRIGGER_NAMES, _names  # pyright: ignore[reportPrivateUsage]
+    from bast.models.ddl import trigger_names
+    from bast.models.migrate import _INDEX_NAMES, _names  # pyright: ignore[reportPrivateUsage]
 
     def look(conn: Connection) -> set[str]:
         found: set[str] = set()
         for table in ("products", "ledger_entries"):
-            found |= _names(conn, _INDEX_NAMES, table) | _names(conn, _TRIGGER_NAMES, table)
+            found |= _names(conn, _INDEX_NAMES, table) | trigger_names(conn, table)
         return found
 
     return _on_database(url, look)

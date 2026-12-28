@@ -47,6 +47,12 @@ from bast._naming import pluralize, snake_case
 from bast.errors import ConfigurationError, NotFound
 from bast.models import registry
 from bast.modules import FEATURES
+from bast.models.append_only import (
+    append_only_triggers,
+    is_append_only,
+    refuse_reference_actions,
+    refuse_row_operations,
+)
 from bast.models.ddl import add_switched_off_index, add_table_schema
 from bast.models.inheritance import (
     AbstractDeclaration,
@@ -153,7 +159,8 @@ class ModelInfo:
     stamps: frozenset[str] = frozenset()
     """The belongs-to relations stamped with the acting user at the flush (`created_by`, `updated_by`): the names
     every class in the model's MRO lists in `__bast_stamps__` (`bast.auth.CreatedBy`, `bast.auth.UserStamps`), each
-    checked to be a nullable belongs-to to `User` with `on_delete="set_null"`. Never a door input (`bast.crud`)."""
+    checked to be a nullable belongs-to to `User` with `on_delete="set_null"` (`restrict` once the model is
+    append-only, whose rows are never changed). Never a door input (`bast.crud`)."""
     search: "SearchSpec | None" = None
     """`Meta.search`: what is searched, filtered and faceted, checked at declaration."""
     declared_public_id: str | None = None
@@ -594,15 +601,16 @@ class _Meta:
 
 
 def _subscription_events(
-    where: str, raw: Any, expose: tuple[Operation, ...]
+    where: str, raw: Any, expose: tuple[Operation, ...], *, append_only: str | None
 ) -> tuple[Literal["created", "updated", "deleted"], ...]:
-    """`Meta.subscriptions` as event names: `True` is all three; False, None or an empty list is none."""
+    """`Meta.subscriptions` as event names: `True` is all three; False, None or an empty list is none. On an
+    append-only model (`append_only` is its name) `True` is `created`, the only one that happens."""
     from bast.subscriptions import MODEL_EVENTS
 
     if raw is None or raw is False or (isinstance(raw, list | tuple) and not raw):
         return ()
     if raw is True:
-        events = MODEL_EVENTS
+        events = MODEL_EVENTS if append_only is None else ("created",)
     elif isinstance(raw, list | tuple):
         items: list[Any] = list(cast(Any, raw))
         if not all(isinstance(item, str) and item in MODEL_EVENTS for item in items) or len(set(items)) != len(items):
@@ -610,6 +618,8 @@ def _subscription_events(
                 f"{where} must be True or a list of distinct events: {', '.join(MODEL_EVENTS)}"
             )
         events = tuple(items)
+        if append_only is not None:
+            refuse_row_operations(where, append_only, events, ("updated", "deleted"))
     else:
         raise ConfigurationError(f"{where} must be True or a list of events: {', '.join(MODEL_EVENTS)}")
     for op in ("list", "get"):
@@ -715,6 +725,8 @@ def _parse_meta(cls: type, options: dict[str, Any]) -> _Meta:
                 f"{cls.__name__}.Meta.tools names {op!r}, which is not exposed: "
                 f"add it to Meta.expose or remove it from Meta.tools"
             )
+    if is_append_only(cls):
+        refuse_row_operations(f"{cls.__name__}.Meta.expose", cls.__name__, expose, ("update", "delete"))
     plural = options.get("plural") or pluralize(snake_case(cls.__name__))
     table = options.get("table") or plural
     if not isinstance(plural, str) or not isinstance(table, str):
@@ -723,7 +735,8 @@ def _parse_meta(cls: type, options: dict[str, Any]) -> _Meta:
     excluded_by = _feature_names(f"{cls.__name__}.Meta.excluded_by", options.get("excluded_by", ()))
     cached = _cached_ops(f"{cls.__name__}.Meta.cached", options.get("cached"), expose)
     subscriptions = _subscription_events(
-        f"{cls.__name__}.Meta.subscriptions", options.get("subscriptions"), expose
+        f"{cls.__name__}.Meta.subscriptions", options.get("subscriptions"), expose,
+        append_only=cls.__name__ if is_append_only(cls) else None,
     )
     public_id = options.get("public_id")
     if public_id is not None and (not isinstance(public_id, str) or not public_id):
@@ -760,6 +773,10 @@ def _declare(cls: type[Model], *, abstract: bool = False) -> None:
     entries = collect(cls, is_abstract_model=is_abstract, is_model=lambda klass: issubclass(klass, Model), evaluate=_evaluate)
     fields, relations, search, table_schema = _parse(cls, entries, meta, abstract=abstract)
     stamps = _stamps(cls, fields, relations)
+    if is_append_only(cls):
+        refuse_reference_actions(name, relations, stamps)
+        if not abstract:
+            table_schema = _with_append_only_triggers(name, meta.table, table_schema)
 
     # Everything is validated: record the declaration (`registry.configure()` builds a concrete model's table).
     for entry in record:
@@ -789,6 +806,17 @@ def _declare(cls: type[Model], *, abstract: bool = False) -> None:
         table_schema=table_schema,
     )
     registry.register(cls)
+
+
+def _with_append_only_triggers(name: str, table: str, schema: TableSchema) -> TableSchema:
+    """`schema` with the triggers that refuse a change of `table`'s rows before the model's own."""
+    added = append_only_triggers(table)
+    for trigger in added:
+        if trigger.name in (own.name for own in schema.triggers):
+            raise ConfigurationError(
+                f"{name}.Meta.triggers: Bast adds {trigger.name} to an append-only model: give yours another name"
+            )
+    return replace(schema, triggers=(*added, *schema.triggers))
 
 
 _stamp_target: "type[Model] | None" = None

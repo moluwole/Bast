@@ -14,6 +14,12 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **Copy a stored file inside a disk: `disk().copy(source, target)`** (17tnw2bwru8). On S3 and Spaces the provider copies, so
+  the bytes do not pass through the app. `info()` now returns a `FileInfo` with a `version`, and `read`, `stream` and
+  `copy` take `version=`: an app gets the file it checked, or `FileChanged` if a client replaced it through an upload
+  link (on S3, see [what a version can miss](https://bast.readthedocs.io/en/latest/how-to/files/#what-a-version-can-miss-on-s3)). The copy keeps the content type (or takes `content_type=`) and no other header an uploader stored. A server that
+  ignores the condition on a copy is refused with an error. See
+  [Check a file, then keep it](https://bast.readthedocs.io/en/latest/how-to/files/#check-a-file-then-keep-it).
 - **Filter through a relation** (17tnw2bvq8w). In `where()` and `bast.Q`, a relation's name takes a query of the related
   model: `Note.where(notebook=Notebook.where(name="Home"))`, `Notebook.where(notes=Note.where(pinned=True))` for the
   notebooks with at least one such note, and one inside another for a relation further away. The filter adds no

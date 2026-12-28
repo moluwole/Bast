@@ -2,6 +2,8 @@
 against local signing (credential chain, provider endpoints). The real service is `test_s3_server.py`."""
 
 import asyncio
+import contextlib
+import errno
 import subprocess
 import sys
 from collections.abc import AsyncIterator
@@ -15,10 +17,13 @@ from botocore.exceptions import ClientError, ConnectTimeoutError, EndpointConnec
 
 from bast.errors import ConfigurationError
 from bast.settings import Settings
+from bast.storage import FileChanged, StoredFile
 from bast.storage import s3 as s3_module
 from bast.storage.s3 import S3Disk
 
 MIB = 1024 * 1024
+ETAG = '"0a1b2c"'
+MODIFIED = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 BARE_F = "attachment; filename=\"f\"; filename*=UTF-8''f"  # key "f": its basename
 
 
@@ -29,6 +34,8 @@ class FakeBody:
         self.closed = False
 
     async def read(self) -> bytes:
+        if self.fail_after is not None:
+            raise EndpointConnectionError(endpoint_url="https://secret.example/key?sig=zzz")
         return self.data
 
     async def iter_chunks(self, chunk_size: int) -> AsyncIterator[bytes]:
@@ -57,6 +64,7 @@ class FakeClient:
         self.body: FakeBody | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
         self.exited = False
+        self.checks_conditions = True
 
     def _record(self, call: str, /, **params: Any) -> None:
         self.calls.append((call, params))
@@ -76,12 +84,21 @@ class FakeClient:
 
     async def get_object(self, **params: Any) -> dict[str, Any]:
         self._record("get_object", **params)
-        self.body = FakeBody(self.objects.get(params["Key"], {}).get("Body", b"0123456789" * 100))
-        return {"Body": self.body}
+        stored = self.objects.get(params["Key"], {})
+        self.body = FakeBody(stored.get("Body", b"0123456789" * 100))
+        kind = stored.get("ContentType", "text/plain")
+        return {"Body": self.body, "ContentType": kind, "ETag": stored.get("ETag", ETAG), "LastModified": stored.get("LastModified", MODIFIED)}
 
     async def head_object(self, **params: Any) -> dict[str, Any]:
         self._record("head_object", **params)
-        return {"ContentLength": 5, "ContentType": self.objects.get(params["Key"], {}).get("ContentType", "text/plain")}
+        head = {"ContentLength": 5, "ContentType": "text/plain", "ETag": ETAG, "LastModified": MODIFIED}
+        return {name: value for name, value in {**head, **self.objects.get(params["Key"], {})}.items() if value is not None}
+
+    async def copy_object(self, **params: Any) -> dict[str, Any]:
+        self._record("copy_object", **params)
+        if self.checks_conditions and params.get("CopySourceIfMatch") != ETAG:
+            raise _error("PreconditionFailed", 412, "CopyObject")
+        return {"CopyObjectResult": {"ETag": ETAG}}
 
     async def delete_object(self, **params: Any) -> dict[str, Any]:
         self._record("delete_object", **params)
@@ -902,3 +919,413 @@ async def test_allow_http_is_ignored_without_debug() -> None:
         S3Disk("dev", bucket="b", endpoint="http://s3:8333", allow_http=True)
     with pytest.raises(ConfigurationError, match="public_endpoint"):
         S3Disk("dev", bucket="b", endpoint="https://s3.example", public_endpoint="http://cdn.example", allow_http=True)
+
+
+# --- copy and versions -------------------------------------------------------------------------------
+
+
+def _scratch(client: FakeClient) -> list[str]:
+    return [params["Key"] for params in client.params("copy_object") if params["Key"].endswith(".bast-tmp")]
+
+
+def _copies(client: FakeClient) -> list[dict[str, Any]]:
+    return [params for params in client.params("copy_object") if not params["Key"].endswith(".bast-tmp")]
+
+
+async def test_s3_copy_request_shape(fake: list[FakeClient]) -> None:
+    disk = _disk(acl="private")
+    copied = await disk.copy("in/a?versionId=9.txt", "kept/a.txt")
+    assert copied == StoredFile(disk="spaces", path="kept/a.txt", size=5, content_type="text/plain")
+    assert _copies(fake[0]) == [
+        {
+            "Bucket": "my-bucket",
+            "Key": "kept/a.txt",
+            "CopySource": {"Bucket": "my-bucket", "Key": "in/a?versionId=9.txt"},  # botocore escapes the key
+            "CopySourceIfMatch": ETAG,
+            "MetadataDirective": "REPLACE",  # none of the headers an uploader stored
+            "ContentType": "text/plain",
+        }
+    ]
+    assert "get_object" not in fake[0].names() and "put_object" not in fake[0].names()
+    await disk.close()
+
+
+async def test_s3_copy_keeps_the_type_the_object_has(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    await disk.put("warm", b"x")
+    fake[0].objects["none"] = {"ContentType": None}
+    fake[0].objects["odd"] = {"ContentType": 'text/plain; charset="utf-8"'}  # stored by another tool
+    assert (await disk.copy("none", "a")).content_type is None
+    assert (await disk.copy("odd", "b")).content_type == 'text/plain; charset="utf-8"'
+    assert (await disk.copy("odd", "c", content_type="text/csv")).content_type == "text/csv"
+    assert [copy["ContentType"] for copy in _copies(fake[0])] == [
+        "binary/octet-stream", 'text/plain; charset="utf-8"', "text/csv"
+    ]
+    await disk.close()
+
+
+@pytest.mark.parametrize(
+    "changed", [{"ETag": '"other"'}, {"LastModified": MODIFIED + timedelta(seconds=1)}, {"ContentType": "text/html"}]
+)
+async def test_s3_a_version_covers_the_etag_the_time_and_the_type(fake: list[FakeClient], changed: dict[str, Any]) -> None:
+    disk = _disk()
+    version = (await disk.info("a.txt")).version
+    assert await disk.read("a.txt", version=version)
+    assert [chunk async for chunk in disk.stream("a.txt", version=version)]
+    await disk.copy("a.txt", "b.txt", version=version)
+    client = fake[0]
+    client.objects["a.txt"] = changed
+    client.calls.clear()
+    with pytest.raises(FileChanged, match="a.txt"):
+        await disk.copy("a.txt", "b.txt", version=version)
+    assert client.names() == ["head_object"]
+    with pytest.raises(FileChanged, match="a.txt"):
+        await disk.read("a.txt", version=version)
+    assert client.body is not None and client.body.closed
+    with pytest.raises(FileChanged, match="a.txt"):
+        async for _ in disk.stream("a.txt", version=version):
+            raise AssertionError("a changed file gave out bytes")
+    assert client.body.closed
+    await disk.close()
+
+
+async def test_s3_a_source_replaced_after_the_head_is_file_changed(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    await disk.copy("a.txt", "warm.txt")
+    fake[0].failures["copy_object"] = _error("PreconditionFailed", 412, "CopyObject")
+    version = (await disk.info("a.txt")).version
+    fake[0].calls.clear()
+    with pytest.raises(FileChanged) as caught:
+        await disk.copy("a.txt", "b.txt", version=version)
+    assert fake[0].names() == ["head_object", "copy_object"]  # a pinned copy is not tried again
+    assert caught.value.filename == "a.txt" and "secret-bucket" not in str(caught.value)
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
+    await disk.close()
+
+
+async def test_s3_an_object_without_an_etag_or_a_time_cannot_be_versioned(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    await disk.put("warm", b"x")
+    for missing in ({"ETag": None}, {"LastModified": None}):
+        fake[0].objects["a.txt"] = missing
+        for call in (disk.info("a.txt"), disk.copy("a.txt", "b.txt"), disk.read("a.txt", version="v")):
+            with pytest.raises(OSError, match="ETag") as caught:
+                await call
+            assert caught.value.errno == errno.ENOTSUP
+        assert await disk.read("a.txt")  # not asked for a version
+    assert fake[0].params("copy_object") == []
+    await disk.close()
+
+
+async def test_s3_copy_over_the_single_copy_limit_is_refused(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    await disk.put("warm", b"x")
+    limit = 5 * 1024**3
+    fake[0].objects["fits"] = {"ContentLength": limit}
+    fake[0].objects["big"] = {"ContentLength": limit + 1}
+    assert (await disk.copy("fits", "a")).size == limit
+    with pytest.raises(ValueError, match="5 GB"):
+        await disk.copy("big", "b")
+    assert [copy["Key"] for copy in _copies(fake[0])] == ["a"]
+    await disk.close()
+
+
+async def test_s3_the_condition_is_tried_once_per_disk_before_the_first_copy(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    await disk.copy("a.txt", "org-1/kept/b.txt")
+    await disk.copy("a.txt", "c.txt")
+    first, *rest = fake[0].params("copy_object")
+    assert first["Key"].startswith("org-1/") and first["Key"].endswith(".bast-tmp")
+    assert first["CopySourceIfMatch"] != ETAG
+    assert [copy["Key"] for copy in rest] == ["org-1/kept/b.txt", "c.txt"]
+    assert "delete_object" not in fake[0].names()  # refused, so nothing was written
+    await disk.close()
+
+
+async def test_s3_a_server_that_ignores_the_condition_gets_no_copy(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    await disk.put("warm", b"x")
+    client = fake[0]
+    client.checks_conditions = False
+    for _ in range(2):
+        with pytest.raises(OSError, match="does not check conditions") as caught:
+            await disk.copy("a.txt", "b.txt")
+        assert caught.value.errno == errno.ENOTSUP and not isinstance(caught.value, FileChanged)
+        assert ".bast-tmp" not in str(caught.value)
+    assert _copies(client) == []
+    assert len(_scratch(client)) == 1  # the answer is remembered
+    assert [params["Key"] for params in client.params("delete_object")] == _scratch(client)
+    await disk.close()
+
+
+async def test_s3_a_scratch_file_that_cannot_be_deleted_is_named(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    await disk.put("warm", b"x")
+    fake[0].checks_conditions = False
+    fake[0].failures["delete_object"] = _error("AccessDenied", 403, "DeleteObject")
+    with pytest.raises(OSError, match="does not check conditions") as caught:
+        await disk.copy("a.txt", "b.txt")
+    assert not isinstance(caught.value, PermissionError)
+    assert _scratch(fake[0])[0] in str(caught.value)
+    assert _copies(fake[0]) == []
+    await disk.close()
+
+
+@pytest.mark.parametrize(
+    "failure", [_error("InternalError", 500), _error("SlowDown", 503), ConnectTimeoutError(endpoint_url="https://x")]
+)
+async def test_s3_an_unclear_answer_about_conditions_is_not_remembered(
+    fake: list[FakeClient], failure: BaseException
+) -> None:
+    disk = _disk()
+    await disk.put("warm", b"x")
+    client = fake[0]
+    client.failures["copy_object"] = failure
+    with pytest.raises(OSError):
+        await disk.copy("a.txt", "b.txt")
+    assert _copies(client) == []
+    del client.failures["copy_object"]
+    await disk.copy("a.txt", "b.txt")
+    assert len(_scratch(client)) == 2 and len(_copies(client)) == 1  # asked again, then copied
+    await disk.close()
+
+
+async def test_s3_a_server_without_copy_is_a_clear_error(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    await disk.put("warm", b"x")
+    fake[0].failures["copy_object"] = _error("NotImplemented", 501, "CopyObject")
+    with pytest.raises(OSError, match="does not support") as caught:
+        await disk.copy("a.txt", "b.txt")
+    assert caught.value.errno == errno.ENOTSUP
+    assert "put_object" not in fake[0].names()[1:] and "get_object" not in fake[0].names()  # no fallback
+    await disk.close()
+
+
+async def test_s3_the_scratch_key_of_a_long_target_is_a_valid_key_beside_it(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    target = "org-1/" + "é" * 509  # 1024 bytes
+    await disk.copy("a.txt", target)
+    scratch = _scratch(fake[0])[0]
+    assert scratch.startswith("org-1/é") and len(scratch.encode()) <= 1024
+    await disk.close()
+
+
+async def test_s3_an_error_inside_a_200_answer_is_a_failed_copy() -> None:
+    """S3 may answer 200 and put the error in the body: through the real client, that must raise."""
+    seen: list[str] = []
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        with contextlib.suppress(asyncio.IncompleteReadError, ConnectionError):
+            while True:
+                head = (await reader.readuntil(b"\r\n\r\n")).decode()
+                method, target = head.split(" ")[:2]
+                seen.append(f"{method} {target}")
+                status, body = "200 OK", b""
+                extra = f"ETag: {ETAG}\r\nLast-Modified: Fri, 02 Jan 2026 03:04:05 GMT\r\nContent-Length: 5\r\n"
+                if method == "PUT":
+                    if target.endswith(".bast-tmp"):
+                        status, code = "412 Precondition Failed", "PreconditionFailed"
+                    else:
+                        code = "InternalError"
+                    body = f"<?xml version='1.0'?><Error><Code>{code}</Code><Message>m</Message></Error>".encode()
+                    extra = f"Content-Type: application/xml\r\nContent-Length: {len(body)}\r\n"
+                writer.write(f"HTTP/1.1 {status}\r\n{extra}\r\n".encode() + body)
+                await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    disk = S3Disk(
+        "s3", bucket="b", region="us-east-1", key="k", secret="s", endpoint=f"http://127.0.0.1:{port}", path_style=True
+    )
+    try:
+        with pytest.raises(OSError, match="InternalError"):
+            await disk.copy("a.txt", "b.txt")
+        assert "PUT /b/b.txt" in seen
+    finally:
+        await disk.close()
+        server.close()
+
+
+async def test_s3_a_copy_without_a_version_takes_the_file_that_replaced_the_source(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    await disk.copy("a.txt", "warm.txt")
+    client = fake[0]
+    client.calls.clear()
+    real = client.copy_object
+    refusals = 2
+
+    async def replaced(**params: Any) -> dict[str, Any]:
+        nonlocal refusals
+        client.objects["a.txt"] = {"ContentType": f"text/x{refusals}"}
+        if refusals:
+            refusals -= 1
+            client._record("copy_object", **params)
+            raise _error("PreconditionFailed", 412, "CopyObject")
+        return await real(**params)
+
+    client.copy_object = replaced  # type: ignore[method-assign]
+    assert (await disk.copy("a.txt", "b.txt")).content_type == "text/x1"
+    assert client.names() == ["head_object", "copy_object"] * 3
+    assert _copies(client)[-1]["ContentType"] == "text/x1"  # what the last HEAD said
+
+    client.failures["copy_object"] = _error("PreconditionFailed", 412, "CopyObject")
+    refusals = 0
+    client.calls.clear()
+    with pytest.raises(FileChanged):
+        await disk.copy("a.txt", "b.txt")
+    assert len(_copies(client)) == 5  # not for ever
+    await disk.close()
+
+
+async def test_s3_the_version_is_checked_just_before_the_first_copy_too(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    await disk.copy("a.txt", "b.txt")
+    assert fake[0].names() == ["head_object", "copy_object", "head_object", "copy_object"]
+    await disk.close()
+
+
+async def test_s3_the_version_is_checked_on_the_answer_with_the_bytes(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    version = (await disk.info("a.txt")).version
+    client = fake[0]
+    real = client.get_object
+
+    async def swapped(**params: Any) -> dict[str, Any]:  # HEAD still gives the old one
+        return {**await real(**params), "ETag": '"other"'}
+
+    client.get_object = swapped  # type: ignore[method-assign]
+    with pytest.raises(FileChanged):
+        await disk.read("a.txt", version=version)
+    with pytest.raises(FileChanged):
+        await disk.stream("a.txt", version=version).__anext__()
+    await disk.close()
+
+
+async def test_s3_a_read_that_breaks_off_is_an_oserror_naming_the_path(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    await disk.put("warm", b"x")
+    client = fake[0]
+    real = client.get_object
+
+    async def broken(**params: Any) -> dict[str, Any]:
+        answer = await real(**params)
+        answer["Body"].fail_after = 0
+        return answer
+
+    client.get_object = broken  # type: ignore[method-assign]
+    with pytest.raises(OSError, match="a.txt") as caught:
+        await disk.read("a.txt")
+    assert "secret.example" not in str(caught.value) and client.body is not None and client.body.closed
+    await disk.close()
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        (_error("PreconditionFailed", 400), errno.ESTALE), (_error("412", 412), errno.ESTALE),
+        (_error("NotImplemented", 400), errno.ENOTSUP), (_error("Unknown", 501), errno.ENOTSUP),
+    ],
+)
+async def test_s3_a_code_or_a_status_alone_is_understood(
+    fake: list[FakeClient], failure: ClientError, expected: int
+) -> None:
+    disk = _disk()
+    version = (await disk.info("a.txt")).version
+    await disk.copy("a.txt", "warm.txt")
+    fake[0].failures["copy_object"] = failure
+    with pytest.raises(OSError) as caught:
+        await disk.copy("a.txt", "b.txt", version=version)
+    assert caught.value.errno == expected
+    await disk.close()
+
+
+async def test_s3_copy_checks_the_content_type_before_any_request(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    with pytest.raises(ValueError):
+        await disk.copy("a", "b", content_type="text/html,image/png")
+    assert not fake or fake[0].calls == []
+    await disk.close()
+
+
+@pytest.mark.parametrize("warm", [True, False])
+async def test_s3_a_refused_write_names_the_target_and_a_missing_source_the_source(
+    fake: list[FakeClient], warm: bool
+) -> None:
+    disk = _disk()
+    await (disk.copy("a.txt", "warm.txt") if warm else disk.put("warm", b"x"))
+    fake[0].failures["copy_object"] = _error("AccessDenied", 403, "CopyObject")
+    with pytest.raises(PermissionError) as denied:
+        await disk.copy("in.txt", "locked.txt")
+    assert denied.value.filename == "locked.txt"
+    fake[0].failures["copy_object"] = _error("NoSuchKey", 404, "CopyObject")
+    with pytest.raises(FileNotFoundError) as missing:
+        await disk.copy("in.txt", "locked.txt")
+    assert missing.value.filename == "in.txt"
+    await disk.close()
+
+
+async def test_s3_a_scratch_file_is_removed_when_the_answer_is_lost(
+    fake: list[FakeClient], caplog: pytest.LogCaptureFixture
+) -> None:
+    """The server may have made the copy although the call timed out or was cancelled."""
+    disk = _disk()
+    await disk.put("warm", b"x")
+    client = fake[0]
+    client.failures["copy_object"] = ConnectTimeoutError(endpoint_url="https://x")
+    with pytest.raises(OSError):
+        await disk.copy("a.txt", "b.txt")
+    client.failures["copy_object"] = asyncio.CancelledError()
+    with pytest.raises(asyncio.CancelledError):
+        await disk.copy("a.txt", "b.txt")
+    assert [params["Key"] for params in client.params("delete_object")] == _scratch(client)
+    assert len(_scratch(client)) == 2 and not caplog.records
+
+    client.failures["delete_object"] = _error("AccessDenied", 403, "DeleteObject")
+    with pytest.raises(asyncio.CancelledError):
+        await disk.copy("a.txt", "b.txt")
+    assert _scratch(client)[-1] in caplog.text
+    await disk.close()
+
+
+@pytest.mark.parametrize("failure", [_error("AccessDenied", 403, "CopyObject"), _error("NoSuchKey", 404, "CopyObject")])
+async def test_s3_a_refused_scratch_copy_leaves_nothing_to_delete(fake: list[FakeClient], failure: ClientError) -> None:
+    disk = _disk()
+    await disk.put("warm", b"x")
+    fake[0].failures["copy_object"] = failure
+    with pytest.raises(OSError):
+        await disk.copy("a.txt", "b.txt")
+    assert len(_scratch(fake[0])) == 1 and fake[0].params("delete_object") == []
+    await disk.close()
+
+
+@pytest.mark.parametrize("how", ["hangs", "fails", "cancelled"])
+async def test_s3_a_cancelled_copy_ends_as_cancelled_whatever_its_clean_up_does(
+    fake: list[FakeClient], caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    monkeypatch.setattr(s3_module, "SCRATCH_DELETE_TIMEOUT", 0.05)
+    disk = _disk()
+    await disk.put("warm", b"x")
+    client = fake[0]
+
+    async def delete(**params: Any) -> None:
+        if how == "hangs":
+            await asyncio.sleep(5)
+        raise RuntimeError("the disk has been closed") if how == "fails" else asyncio.CancelledError()
+
+    client.delete_object = delete  # type: ignore[method-assign, assignment]
+    client.failures["copy_object"] = asyncio.CancelledError()
+    started = asyncio.get_running_loop().time()
+    with pytest.raises(asyncio.CancelledError):
+        await disk.copy("a.txt", "b.txt")
+    assert asyncio.get_running_loop().time() - started < 3
+    assert _scratch(client)[0] in caplog.text
+    await disk.close()
+
+
+async def test_s3_a_content_type_that_is_not_text_still_has_a_version(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    await disk.put("warm", b"x")
+    fake[0].objects["odd"] = {"ContentType": "text/\udcff"}
+    assert (await disk.info("odd")).version != (await disk.info("warm")).version
+    await disk.close()

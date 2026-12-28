@@ -156,12 +156,12 @@ Rows in `Note`:
 | 2 | 1 | Plan the week |
 | 3 | 2 | Call the bank |
 
-A note belongs to a notebook, so it has a `notebook_id` field that holds the notebook's id. Filter on that:
+A note belongs to a notebook, so it has a `notebook_id` field that holds the notebook's id. When you know the id, filter
+on that:
 
-<!-- statements: 2 -->
+<!-- statements: 1 -->
 ```python title="Query"
-home = await Notebook.where(name="Home").first_or_fail()
-notes = await Note.where(notebook_id=home.id).get()
+notes = await Note.where(notebook_id=2).get()
 ```
 
 ```python title="Response"
@@ -171,24 +171,101 @@ notes = await Note.where(notebook_id=home.id).get()
 ]
 ```
 
-This takes two statements: one for the notebook, one for its notes. A filter cannot reach into another model, so
-`notebook__name="Home"` is [an error](#common-mistakes).
+When you know something else about the notebook, pass a query of notebooks. This is every note whose notebook is called
+Home:
 
-For several notebooks, collect their ids and use `in`. It is still two statements, however many notebooks there are:
-
-<!-- statements: 2 -->
+<!-- statements: 1 -->
 ```python title="Query"
-notebooks = await Notebook.where(name__in=["Work", "Home"]).get()
-notes = await Note.where(notebook_id__in=[notebook.id for notebook in notebooks]).get()
+notes = await Note.where(notebook=Notebook.where(name="Home")).get()
 ```
 
 ```python title="Response"
 [
     Note(id=1, notebook_id=2, title="Groceries"),
-    Note(id=2, notebook_id=1, title="Plan the week"),
     Note(id=3, notebook_id=2, title="Call the bank"),
 ]
 ```
+
+Do not `await` the inner query or call `get()` on it. It is a part of the outer one, so this is one statement.
+
+The inner query finds only what it would find on its own. A notebook this user [may not see](hidden-rows.md) matches
+nothing, and neither do its notes.
+
+### Filter by the records that point here
+
+With a [`HasMany`](relations.md#the-other-side-hasmany) on the notebook, the filter goes the other way too:
+
+```python title="Model"
+from bast import HasMany, Model, field
+
+
+class Notebook(Model):
+    name: str = field(max_length=100)
+    notes: HasMany["Note"]
+
+
+class Note(Model):
+    notebook: Notebook
+    title: str = field(max_length=200)
+    pinned: bool = False
+```
+
+Rows in `Notebook`:
+
+| id | name |
+|---|---|
+| 1 | Work |
+| 2 | Home |
+| 3 | Recipes |
+
+Rows in `Note`:
+
+| id | notebook_id | title | pinned |
+|---|---|---|---|
+| 1 | 2 | Groceries | True |
+| 2 | 1 | Plan the week | False |
+| 3 | 2 | Call the bank | True |
+
+These are the notebooks with at least one pinned note. Home has two, and comes back once:
+
+<!-- statements: 1 -->
+```python title="Query"
+notebooks = await Notebook.where(notes=Note.where(pinned=True)).get()
+```
+
+```python title="Response"
+[
+    Notebook(id=2, name="Home"),
+]
+```
+
+For the notebooks with any note at all, pass `Note.query()`:
+
+```python title="Query"
+notebooks = await Notebook.where(notes=Note.query()).order_by("id").get()
+```
+
+```python title="Response"
+[
+    Notebook(id=1, name="Work"),
+    Notebook(id=2, name="Home"),
+]
+```
+
+Two filters in one inner query are about the same note. This asks for a pinned note called "Plan the week", and there is
+none:
+
+```python title="Query"
+notebooks = await Notebook.where(notes=Note.where(pinned=True, title="Plan the week")).get()
+```
+
+```python title="Response"
+[]
+```
+
+An inner query can hold another, so you can go further than one relation.
+[Many to many](relations.md#many-to-many) shows it. You can also put a relation in a
+[`Q`](#match-one-filter-or-another-with-bastq).
 
 ## Match one filter or another with `bast.Q`
 
@@ -491,8 +568,9 @@ changes nothing.
 | `first()`, `first_or_fail()`, `find()`, `find_or_fail()` | 1 | at most one |
 | `count()` | 1 | none |
 
-Watch for a query inside a loop. One query per record is slow, and gets slower as the table grows. Collect the ids
-first and ask once with `in`, as in [Filter by a relation](#filter-by-a-relation).
+Watch for a query inside a loop. One query per record is slow, and gets slower as the table grows. To find records by
+what they are linked to, [filter by the relation](#filter-by-a-relation). To load what they are linked to, see
+[Load them for a whole list](relations.md#load-them-for-a-whole-list).
 
 ## Common mistakes
 
@@ -524,8 +602,8 @@ Rows in `Note`:
 |---|---|---|---|
 | 1 | 1 | Groceries | draft |
 
-**Filtering on another model's field.** Find the notebook first, then filter on `notebook_id`, as in
-[Filter by a relation](#filter-by-a-relation):
+**Filtering on another model's field.** Two underscores add a [lookup](lookups.md). They do not reach into another model.
+Write `Note.where(notebook=Notebook.where(name="Home"))`, as in [Filter by a relation](#filter-by-a-relation):
 
 ```python title="Query"
 notes = await Note.where(notebook__name="Home").get()
@@ -533,6 +611,28 @@ notes = await Note.where(notebook__name="Home").get()
 
 ```text title="Response"
 InvalidInput: Cannot filter on 'notebook__name'
+```
+
+**Passing a record to a relation.** A relation takes a query. For a record you have, filter on its id:
+`notebook_id=home.id`.
+
+```python title="Query"
+home = await Notebook.find_or_fail(1)
+notes = await Note.where(notebook=home).get()
+```
+
+```text title="Response"
+InvalidInput: Cannot filter on 'notebook'
+```
+
+**Sorting or limiting the inner query.** It only says which notebooks match, so it takes filters and nothing else:
+
+```python title="Query"
+notes = await Note.where(notebook=Notebook.query().limit(1)).get()
+```
+
+```text title="Response"
+ConfigurationError: Note.notebook: a related query takes filters only, not limit()
 ```
 
 **Using a lookup that does not exist.** Use one from [the table](lookups.md):

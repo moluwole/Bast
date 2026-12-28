@@ -14,6 +14,14 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **Filter through a relation** (17tnw2bvq8w). In `where()` and `bast.Q`, a relation's name takes a query of the related
+  model: `Note.where(notebook=Notebook.where(name="Home"))`, `Notebook.where(notes=Note.where(pinned=True))` for the
+  notebooks with at least one such note, and one inside another for a relation further away. It is one statement, and no
+  record comes back twice. `get()`, `count()`, `page()`, `paginate()`, `aggregate()`, `update()` and `for_update()` all
+  take it. The related query finds what it would find on its own: the organization, the policy scopes and soft delete
+  apply at every step, so a filter tells nobody about a row they may not see. It refuses a hidden field, `order_by()`,
+  `limit()`, `offset()` and `for_update()`; a policy scope cannot filter through a relation. See
+  [Filter by a relation](https://bast.readthedocs.io/en/latest/orm/queries/#filter-by-a-relation).
 - **Error reporting: `SENTRY_DSN` sends the app's errors to Sentry** (17tnw2bu8h6), with the new `sentry` extra. Every
   door, middleware, job, schedule and realtime path sends one event per failure, and a line that keeps failing sends one
   a minute, with a count. An event holds the exception's class and frames and where it happened, and never a local

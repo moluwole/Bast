@@ -244,15 +244,17 @@ A note can have many tags, and a tag many notes. Bast has no special field for t
 the two:
 
 ```python title="Model"
-from bast import Index, Model, field
+from bast import HasMany, Index, Model, field
 
 
 class Note(Model):
     title: str = field(max_length=200)
+    tag_links: HasMany["NoteTag"]
 
 
 class Tag(Model):
     name: str = field(max_length=50, unique=True)
+    note_links: HasMany["NoteTag"]
 
 
 class NoteTag(Model):
@@ -298,13 +300,13 @@ await link.save()
 NoteTag(id=4, note_id=1, tag_id=1)
 ```
 
-To find the notes with a tag, read the links, then the notes:
+To find the notes with a tag, filter through both relations. Read it from the outside in: notes with a link to a tag
+called family. It is one statement:
 
-<!-- statements: 3 -->
+<!-- statements: 1 -->
 ```python title="Query"
-tag = await Tag.where(name="family").first_or_fail()
-links = await NoteTag.where(tag_id=tag.id).get()
-notes = await Note.where(id__in=[link.note_id for link in links]).get()
+family = Tag.where(name="family")
+notes = await Note.where(tag_links=NoteTag.where(tag=family)).order_by("id").get()
 ```
 
 ```python title="Response"
@@ -316,10 +318,9 @@ notes = await Note.where(id__in=[link.note_id for link in links]).get()
 
 To find the tags on a note, go the other way:
 
-<!-- statements: 2 -->
+<!-- statements: 1 -->
 ```python title="Query"
-links = await NoteTag.where(note_id=1).get()
-tags = await Tag.where(id__in=[link.tag_id for link in links]).get()
+tags = await Tag.where(note_links=NoteTag.where(note_id=1)).get()
 ```
 
 ```python title="Response"

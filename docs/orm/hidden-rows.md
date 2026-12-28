@@ -157,6 +157,9 @@ count = await Country.query().count()
     filter yourself: `Membership.where(organization_id=ctx.organization_id)`. Take the organization from the context,
     never from what the client sent.
 
+    When you reach one of them [through a relation](queries.md#filter-by-a-relation) from a record that belongs to an
+    organization, Bast keeps to the organization of the context for you.
+
     Raw SQL is not filtered either. See [what you can still get
     wrong](../architecture/tenant-isolation.md#what-you-can-still-get-wrong).
 
@@ -229,6 +232,9 @@ count = await Diary.query().count()
 
 - Put scopes in `policies/`, so that the app finds them when it starts.
 - A scope can only take rows away. Two scopes on one model both apply.
+- A scope also applies inside a [filter by a relation](queries.md#filter-by-a-relation). A record it hides matches
+  nothing there, so nobody learns about it from what the outer query finds.
+- A scope cannot filter by a relation itself. That raises `ConfigurationError`. Filter on the model's own fields.
 - Check `actor.type` first. An API key can have the same number as a user, and a visitor has no id at all.
 
 [Scopes](../policies.md#scopes) shows one in a full app.

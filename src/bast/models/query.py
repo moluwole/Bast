@@ -52,6 +52,7 @@ from bast.database.refusal import is_constraint_refusal, is_refused_value, refus
 from bast.errors import ConfigurationError, FieldError, InvalidInput, NotFound
 from bast.json_depth import too_deep
 from bast.models.fields import as_uuid, is_json_dict, literal_values
+from bast.models.relations import Condition, build_condition, group_of, reaches_related, related_filter
 from bast.settings import get_settings
 
 if TYPE_CHECKING:
@@ -199,7 +200,7 @@ class Query[M: "Model"]:
     def __init__(
         self,
         model: type[M],
-        conditions: tuple[ColumnElement[bool], ...] = (),
+        conditions: tuple[Condition, ...] = (),
         ordering: tuple[_Ordering, ...] = (),
         limit: int | None = None,
         deleted: Deleted = "hide",
@@ -228,12 +229,16 @@ class Query[M: "Model"]:
 
         Lookups: gt, gte, lt, lte, in, contains (case-insensitive substring, folding only ASCII
         case on SQLite; `%`, `_` and `[` are literal), isnull (bool).
+
+        A relation's name takes a query of the related model: `Note.where(notebook=Notebook.where(name="Home"))`, and
+        for a has-many `Notebook.where(notes=Note.where(pinned=True))`, the notebooks with at least one such note,
+        each once. The related query is scoped as if it ran on its own (`bast.models.relations`).
         """
         for group in groups:
             if not isinstance(group, Q):  # pyright: ignore[reportUnnecessaryIsInstance]
                 raise TypeError(f"where() takes filters as keywords, or bast.Q groups; got {type(group).__name__}")
         added = tuple(self._group_condition(group) for group in groups)
-        added += tuple(self._condition(key, value) for key, value in filters.items())
+        added += tuple(self._filter_condition(key, value) for key, value in filters.items())
         return Query(self._model, self._conditions + added, self._ordering, self._limit, self._deleted, self._offset, self._lock)
 
     def _and(self, condition: ColumnElement[bool]) -> "Query[M]":
@@ -281,6 +286,11 @@ class Query[M: "Model"]:
         """Read only the live rows: the default, so this undoes `with_deleted()` or `only_deleted()`. On a model
         without soft delete every row is live, and this changes nothing."""
         return self._with("hide")
+
+    def _beyond_filters(self) -> str | None:
+        """The first thing this query asks for that a related query cannot (`bast.models.relations`), or None."""
+        asked = {"order_by": self._ordering, "limit": self._limit is not None, "offset": self._offset is not None, "for_update": self._lock}
+        return next((name for name, value in asked.items() if value), None)
 
     def _with(self, deleted: Deleted) -> "Query[M]":
         return Query(self._model, self._conditions, self._ordering, self._limit, deleted, self._offset, self._lock)
@@ -445,14 +455,18 @@ class Query[M: "Model"]:
 
     # --- scoping --------------------------------------------------------------------------------
 
-    def _scoped_conditions(self, ctx: Context) -> list[ColumnElement[bool]]:
+    def _scoped_conditions(self, ctx: Context, *, derived: bool = False) -> list[ColumnElement[bool]]:
+        """Everything a row must meet to be read by this query in `ctx`, as SQL. `derived`: see `build_condition`."""
         from bast.models.soft_delete import is_soft_delete
         from bast.policies import apply_scopes
 
         scoped = apply_scopes(self._model, ctx.actor, self)
         if not isinstance(scoped, Query) or scoped.model is not self._model:  # pyright: ignore[reportUnnecessaryIsInstance]
             raise ConfigurationError(f"A policy scope for {self._model.__name__} must return a query of it")
-        conditions = list(scoped._conditions)
+        # `apply_scopes` made sure that this query's own conditions come first, unchanged.
+        if any(reaches_related(condition) for condition in scoped._conditions[len(self._conditions) :]):
+            raise ConfigurationError(f"A policy scope for {self._model.__name__} cannot filter through a relation")
+        conditions = [build_condition(condition, ctx, derived=derived) for condition in scoped._conditions]
         # The organization filter is added after the scopes, so no scope can remove or widen it.
         if self._model.__bast__.tenant:
             org_column = self._model.__table__.c["organization_id"]
@@ -517,6 +531,20 @@ class Query[M: "Model"]:
             return datetime
         return self._model.__bast__.fields[name].python_type
 
+    def _related_condition(self, key: str, value: Any) -> Condition:
+        """The filter `key=value` where `key` names a relation: `value` is a query of the related model."""
+        relation = self._model.__bast__.relations[key]
+        if isinstance(value, Query):
+            return related_filter(self._model, relation, cast("Query[Any]", value))
+        by_id = "" if relation.column is None else f"filter on {relation.column}, or "
+        message = f"A relation: {by_id}pass a query of {relation.target_name}"
+        raise InvalidInput(f"Cannot filter on {key!r}", details={key: FieldError(code="unknown_field", message=message)})
+
+    def _filter_condition(self, key: str, value: Any) -> Condition:
+        """The filter `key=value`, where `key` names a relation, or a field with or without a lookup."""
+        related = key in self._model.__bast__.relations
+        return self._related_condition(key, value) if related else self._condition(key, value)
+
     def _condition(self, key: str, value: Any) -> ColumnElement[bool]:
         name, _, lookup = key.rpartition("__")
         if not name or lookup not in LOOKUPS:
@@ -551,12 +579,12 @@ class Query[M: "Model"]:
             return column < coerced
         return column <= coerced
 
-    def _group_condition(self, group: Q) -> ColumnElement[bool]:
-        """One SQL condition for `group` (`bast.Q`), each filter checked as `where()` checks it."""
+    def _group_condition(self, group: Q) -> Condition:
+        """One condition for `group` (`bast.Q`), each filter checked as `where()` checks it."""
         if group._parts:  # pyright: ignore[reportPrivateUsage]
             parts = [self._group_condition(part) for part in group._parts]  # pyright: ignore[reportPrivateUsage]
-            return or_(*parts) if group._operator == "or" else and_(*parts)  # pyright: ignore[reportPrivateUsage]
-        return and_(*(self._condition(key, value) for key, value in group._filters.items()))  # pyright: ignore[reportPrivateUsage]
+            return group_of(group._operator, parts)  # pyright: ignore[reportPrivateUsage]
+        return group_of("and", [self._filter_condition(key, value) for key, value in group._filters.items()])  # pyright: ignore[reportPrivateUsage]
 
     def filter_value(self, name: str, value: Any) -> Any:
         """For framework use (search): `value` as column `name` holds it, read as `where(name=value)` reads it

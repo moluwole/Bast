@@ -43,6 +43,8 @@ Rows in `Product` now:
 
 - It changes the records `get()` would return, and no others. Those of another organization, and those the user may
   not see, are left alone.
+- The filter can go [through a relation](queries.md#filter-by-a-relation). Only the records of the model you update
+  change.
 - `updated_at` moves to now on each of them.
 - You do not call `save()`. A record you had already loaded shows the new values too.
 - However many match, it is one **statement**: one message to the database. On MySQL and MariaDB it is two: Bast reads
@@ -330,6 +332,9 @@ rows each belong to one, unless you filter on the organization:
   table and locks it all, so other organizations wait too.
 - **On MySQL and MariaDB, lock everything you base a decision on.** A plain read can show the rows as they were when
   your context first read something, even after you waited for a lock. A locked read shows them as they are.
+- **A lock covers the records you read, not those you filter by.** After
+  `Note.where(notebook=Notebook.where(name="Home")).for_update()`, another request can still rename the notebook. If
+  that matters, lock the notebook first.
 - **SQLite is one lock for everything.** Your code is still right there, only slower. Use another database for an app
   with many users.
 

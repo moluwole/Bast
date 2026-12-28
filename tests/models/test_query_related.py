@@ -386,6 +386,18 @@ async def test_a_policy_scope_may_not_filter_through_a_relation_yet(m: _Models, 
     assert await ids(m.Shelf.where(parent=m.Shelf.where(name="Home")), org, ADA) == []
 
 
+async def test_a_scope_that_starts_a_query_of_its_own_is_refused(m: _Models, database: Database) -> None:
+    """Its relation filter takes the place of the caller's own condition, so `apply_scopes` refuses it first."""
+    org = await make_org("one")
+
+    @scope(m.Book)
+    def on_home(actor: Actor, query: "Query[Any]") -> "Query[Any]":  # pyright: ignore[reportUnusedFunction]
+        return m.Book.where(shelf=m.Shelf.where(name="Home"))
+
+    with pytest.raises(ConfigurationError, match="must keep the query's existing conditions"):
+        await ids(m.Book.where(title="a"), org, ADA)
+
+
 # --- global models whose rows belong to an organization -------------------------------------------
 
 

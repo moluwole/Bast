@@ -221,7 +221,7 @@ async def test_switched_off_vanish_from_every_door(settings: Settings, tmp_path:
 def test_switched_off_result_types_leave_the_schema(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
     served = _sdl_types(_app(settings, tmp_path))
     switched_off = _sdl_types(_app(settings, tmp_path, organization_actions=False))
-    assert served - switched_off == set()  # the ten answer JSON and take scalars: no type is theirs alone
+    assert served - switched_off == set()  # the eleven answer JSON and take scalars: no type is theirs alone
     assert switched_off == served
     on = _app(settings, tmp_path)
     off = _app(settings, tmp_path, organization_actions=False)
@@ -498,7 +498,7 @@ async def test_invitations_table_stays_with_all_eleven_off(settings: Settings, t
             assert await Invitation.where().get() == []
 
 
-# --- every one of the ten, off, is gone from every door ---------------------------------------------------
+# --- every one of the eleven, off, is gone from every door ---------------------------------------------------
 
 DOORS = {
     "invite_member": ("/api/auth/invitations", "inviteMember", "mutation"),

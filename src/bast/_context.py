@@ -323,18 +323,18 @@ def remember_span(exc: BaseException, span: SpanIds | None) -> None:
         BaseException.__setattr__(exc, _SPAN, span)  # past a class's own `__setattr__` (a frozen dataclass)
 
 
-def take_span(exc: BaseException) -> SpanIds | None:
-    """The span kept on `exc`, or on an error it was raised from or while handling, and forget it: an app may keep an
-    exception and raise it again, in another trace."""
+def take_span(exc: BaseException, here: SpanIds | None) -> SpanIds | None:
+    """The span kept on `exc`, or on an error it was raised from or while handling, and forget it; else `here`, the span
+    it is logged in. One kept in another trace than `here` is from an earlier failure, and does not count."""
     current: BaseException | None = exc
     for _ in range(_ORIGIN_LINKS):
         if current is None:
             break
         found: SpanIds | None = vars(current).pop(_SPAN, None)
         if found is not None:
-            return found
+            return found if here is None or found[0] == here[0] else here
         current = current.__cause__ or current.__context__
-    return None
+    return here
 
 
 _job_context: ContextVar[Context | None] = ContextVar("bast_job_context", default=None)

@@ -47,7 +47,7 @@ provider before the app starts, in the server, the worker and the scheduler alik
 
 <!-- skip: next "needs the OTLP exporter package (opentelemetry-exporter-otlp-proto-http)" -->
 ```python
-from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
 from opentelemetry.logs import set_logger_provider
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
@@ -59,7 +59,17 @@ provider.add_log_record_processor(BatchLogRecordProcessor(OTLPLogExporter()))
 set_logger_provider(provider)
 ```
 
-`opentelemetry-instrument panther run`, with `OTEL_LOGS_EXPORTER=otlp`, sets one up for you.
+Or let OpenTelemetry set one up. Install `opentelemetry-distro` beside the same exporter package, and start the app with
+its command:
+
+```sh
+export OTEL_LOGS_EXPORTER=otlp
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+export OTEL_PYTHON_LOG_AUTO_INSTRUMENTATION=false
+opentelemetry-instrument panther run
+```
+
+The last variable is explained [below](#keep-opentelemetrys-own-handler-off-errors).
 
 Without one, OpenTelemetry drops every record and says nothing. So the server, the worker and the scheduler refuse to
 start, and a command that does one thing and ends (`panther users:grant`) runs with a warning.
@@ -78,7 +88,9 @@ start-up. Choose one:
   `handler.addFilter(lambda record: record.levelno < logging.ERROR)`.
 - You want its copy: take `otel` out of `ERROR_REPORTERS`.
 
-Bast cannot see a collector that reads your log file. If one does, each error reaches the backend as a log line as well.
+Bast sees only a handler added to a logger directly. One behind a queue (`QueueHandler`) or a buffer needs the same
+filter, and you get no warning. Nor can Bast see a collector that reads your log file: if one does, each error reaches
+the backend as a log line as well.
 
 ### What the record holds
 
@@ -342,9 +354,10 @@ Bast sends errors to Sentry, not traces. For traces, turn on the [`observability
 feature](observability.md#opentelemetry), whose spans hold no values, and point its OpenTelemetry exporter at Sentry,
 which [takes them directly](https://docs.sentry.io/concepts/otlp/direct/).
 
-An error event carries the trace id and span id of the action or job that failed or, outside one, of the request. Some
-errors belong to no span, so their events have no trace: an event handler that ran from the queue, a realtime
-subscription, a WebSocket connection outside an action, and the scheduler.
+An error event carries the trace id and span id of the action or job that failed or, outside one, of the request. An
+action your code ran with `run_action` has no span, so its error names the span of the action around it. Some errors
+belong to no span, so their events have no trace: in a realtime subscription, on a WebSocket connection outside an
+action, and in the scheduler.
 
 ## Related
 

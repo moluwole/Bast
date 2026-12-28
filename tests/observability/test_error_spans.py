@@ -37,6 +37,19 @@ async def test_the_event_names_the_actions_span(
     )  # fmt: skip
 
 
+async def test_an_action_the_apps_code_ran_inside_another_counts_to_the_outer_ones_span(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, otel: Telemetry
+) -> None:
+    """`run_action` opens no span."""
+    async with running(tmp_path, monkeypatch) as run:
+        otel.exporter.clear()
+        await DOORS["nested_action"].fail(run)
+        [event] = run.sent()
+        [span] = [span for span in otel.spans() if span.name == "explode_inside"]
+    assert span.context is not None
+    assert (event.action, event.span_id) == ("explode", format(span.context.span_id, "016x"))
+
+
 async def test_an_error_outside_an_action_names_the_requests_span(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, otel: Telemetry
 ) -> None:
@@ -84,6 +97,20 @@ def test_the_span_of_a_cause_counts() -> None:
         report_error(error)
         [event] = events.sent()
     assert (event.trace_id, event.span_id) == KEPT[:2]
+
+
+def test_a_span_kept_in_another_trace_does_not_count() -> None:
+    """An app may keep an error, and raise another from it in a later request."""
+    context = trace.set_span_in_context(NonRecordingSpan(SpanContext(1, 2, False, TraceFlags.get_default())))
+    saved, error = LookupError(), RuntimeError()
+    error.__cause__ = saved
+    with reported() as events:
+        reporting_app()
+        remember_span(saved, KEPT)
+        with trace.use_span(trace.get_current_span(context)):
+            report_error(error)
+        [event] = events.sent()
+    assert (event.trace_id, event.span_id) == (f"{1:032x}", f"{2:016x}")
 
 
 async def test_nothing_is_kept_on_an_exception_with_reporting_off(otel: Telemetry) -> None:

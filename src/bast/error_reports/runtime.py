@@ -248,8 +248,9 @@ class ErrorReports:
             elif isinstance(item, threading.Event):
                 item.set()
             else:
-                for name, reporter in reporters.items():
-                    self._call(name, reporter.close, max(0.0, item.until - time.monotonic()))
+                for done, (name, reporter) in enumerate(reporters.items()):
+                    left = max(0.0, item.until - time.monotonic())
+                    self._call(name, reporter.close, left / (len(reporters) - done))  # one that is slow leaves the rest time
                 item.done.set()
                 return
 
@@ -330,7 +331,7 @@ def _facts(error: BaseException | None, given: LoggedError | None) -> dict[str, 
         for name in ("action", "via", "actor_type", "actor_id", "organization_id"):
             facts.pop(name, None)
         facts.update(origin)
-    span = (None if error is None else take_span(error)) or current_span()
+    span = current_span() if error is None else take_span(error, current_span())
     if span is not None:  # the action's span if it failed in one, though that has ended; else the one it is logged in
         facts["trace_id"], facts["span_id"], facts["trace_sampled"] = span
     if given is not None:

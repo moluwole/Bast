@@ -7,6 +7,7 @@ full path of every file from it.
 
 import logging
 import os
+import threading
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final
@@ -79,7 +80,22 @@ class OtelReporter:
     def close(self, timeout: float) -> None:
         """Ask the app's SDK to send what it holds. Shutting it down is left to the app, or to the SDK's exit handler."""
         flush = getattr(self._provider or self._logs.get_logger_provider(), "force_flush", None)  # not in the API
-        if flush is not None and flush(int(timeout * 1000)) is False:
+        if flush is None:
+            return
+        answer: list[object] = []
+
+        def ask() -> None:
+            try:
+                answer.append(flush(int(timeout * 1000)))
+            except Exception as exc:  # noqa: BLE001  # an exporter's own: its message may name what it could not send
+                answer.append(False)
+                logger.warning("OpenTelemetry's flush failed: %s", type(exc).__name__)
+
+        # On a thread of its own: the SDK's flush takes as long as its exporter does, whatever timeout it is given.
+        asking = threading.Thread(target=ask, name="bast-otel-flush", daemon=True)
+        asking.start()
+        asking.join(timeout)
+        if not answer or answer[0] is False:
             logger.warning("OpenTelemetry did not confirm that the last error events were sent")
 
 

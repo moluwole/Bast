@@ -587,3 +587,20 @@ def test_a_reporter_that_comes_back_late_does_not_close_the_next_ones() -> None:
     stop.set()
     thread.join(5)
     assert closed == [first]
+
+
+def test_a_reporter_that_uses_all_its_time_to_close_leaves_time_for_the_next() -> None:
+    given: list[float] = []
+
+    class Slow(MemoryReporter):
+        def close(self, timeout: float) -> None:
+            time.sleep(timeout)
+
+    class Next(MemoryReporter):
+        def close(self, timeout: float) -> None:
+            given.append(timeout)
+
+    case = Case(window=0, reporters={"slow": Slow(), "next": Next()})
+    case.log(one_place())
+    case.reports.close(1)
+    assert len(given) == 1 and given[0] > 0.2

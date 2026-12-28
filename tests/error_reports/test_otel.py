@@ -4,6 +4,7 @@ import logging
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -22,6 +23,8 @@ from bast.errors import ConfigurationError
 from bast.settings import Settings
 from tests.error_reports.test_doors import DOORS, running
 from tests.support.error_reports import reported, reporting_app, reporting_settings
+
+pytestmark = pytest.mark.usefixtures("fresh_process")  # only Bast's own models, as in an app of its own
 
 RAISED = ErrorFrame(file="shop/orders.py", function="handle", line=12, module="shop.orders", in_app=True)
 CALLER = ErrorFrame(file="bast/pipeline.py", function="run_action", line=269, module="bast.pipeline", in_app=False)
@@ -190,7 +193,6 @@ def test_text_that_cannot_be_encoded_does_not_lose_the_batch(sdk: Sdk) -> None:
 # --- privacy, through a real error ------------------------------------------------------------------
 
 
-@pytest.mark.usefixtures("fresh_process")
 def test_no_exception_text_and_no_full_path_with_every_option_off(sdk: Sdk, tmp_path: Path) -> None:
     """Through a cause and a group; the SDK would write both if it were given the exception."""
     code = tmp_path / "home-of-ada" / "stock.py"
@@ -231,7 +233,6 @@ def test_no_exception_text_and_no_full_path_with_every_option_off(sdk: Sdk, tmp_
     assert 'File "stock.py", line 2, in load' in stack
 
 
-@pytest.mark.usefixtures("fresh_process")
 async def test_a_websocket_actions_error_is_in_its_trace_at_sentry_and_at_otel(
     sdk: Sdk, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -379,3 +380,36 @@ def test_both_tools_get_the_event_when_one_fails(sdk: Sdk) -> None:
 def test_the_time_is_exact(sdk: Sdk) -> None:
     later = EVENT.time + timedelta(microseconds=1)
     assert sent(sdk, replace(EVENT, time=later)).log_record.timestamp == 1_767_323_045_000_007_000
+
+
+def test_a_close_asks_the_apps_global_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = Provider()
+    monkeypatch.setattr("opentelemetry.logs.get_logger_provider", lambda: provider)
+    OtelReporter().close(1)
+    assert provider.asked == [1000]
+
+
+def test_a_close_ends_in_time_though_the_sdk_does_not(caplog: pytest.LogCaptureFixture) -> None:
+    """The SDK's own flush takes as long as its exporter does, whatever it is asked."""
+    stop = threading.Event()
+
+    class Slow(Provider):
+        def force_flush(self, timeout_millis: int) -> bool:
+            return stop.wait(10)
+
+    slow: Any = Slow()
+    began = time.monotonic()
+    OtelReporter(provider=slow).close(0.1)
+    assert time.monotonic() - began < 5
+    stop.set()
+    assert "did not confirm" in caplog.text
+
+
+def test_a_flush_that_raises_is_logged_by_its_class(caplog: pytest.LogCaptureFixture) -> None:
+    class Broken(Provider):
+        def force_flush(self, timeout_millis: int) -> bool:
+            raise ValueError("mark-secret")
+
+    broken: Any = Broken()
+    OtelReporter(provider=broken).close(1)
+    assert "did not confirm" in caplog.text and "ValueError" in caplog.text and "mark-secret" not in caplog.text

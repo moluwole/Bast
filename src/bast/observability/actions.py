@@ -26,8 +26,10 @@ from typing import Any
 
 from opentelemetry.trace import SpanKind, Status, StatusCode
 
+from bast._context import remember_span
 from bast.errors import InvalidInput, NotFound, PolicyDenied, Unauthenticated
 from bast.hooks import OrganizationNotFound
+from bast.logging import current_span
 from bast.middleware import ActionCall, CallNext
 from bast.observability.telemetry import meter, tracer
 
@@ -56,6 +58,7 @@ async def action_telemetry(call: ActionCall, call_next: CallNext) -> Any:
             if outcome == "failed":
                 span.set_attribute("error.type", type(exc).__name__)  # the class only: the message can hold anything
                 span.set_status(Status(StatusCode.ERROR))
+                remember_span(exc, current_span())  # it is logged, and reported, once this span has ended
             raise
         except BaseException:  # a cancellation is no outcome of the action
             outcome = ""

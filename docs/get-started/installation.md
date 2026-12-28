@@ -158,7 +158,7 @@ These are the extras `pyproject.toml` defines:
 | `ses` | httpx and aiobotocore | The Amazon SES mail transport |
 | `storage` | python-multipart | Actions that take an `Upload` from a multipart request body |
 | `s3` | `storage` and aiobotocore | The S3 storage disk (S3, Spaces, R2, MinIO) |
-| `otel` | opentelemetry-api | The `observability` feature. Your app picks the SDK and exporter |
+| `otel` | opentelemetry-api | The `observability` feature, and [error reporting through OpenTelemetry](../deployment/error-reporting.md#send-errors-through-opentelemetry). Your app picks the SDK and exporter |
 | `sentry` | sentry-sdk | [Error reporting](../deployment/error-reporting.md) to Sentry, or a tool that takes its events |
 | `mcp` | mcp (the official MCP SDK) | The `mcp` feature: the MCP tool door for AI clients |
 | `cache` | redis | The `cache` feature with Redis (the default store) |

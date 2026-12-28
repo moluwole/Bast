@@ -84,13 +84,27 @@ def attach(*, root: bool = True, refuse: bool = True) -> None:
         logger.warning("%s", problem)
 
 
-def serving(*, refuse: bool = True) -> None:
+def serving(*, refuse: bool = True, lasting: bool = True) -> None:
     """The app starts to serve (or a `panther` command to work): open the reporters again if they were closed, and find
-    the loggers the app has set up since it was built. `refuse` as for `attach`."""
+    the loggers the app has set up since it was built. `refuse` as for `attach`.
+
+    `lasting` False for a command that does one thing and ends: it runs, with a warning, where a server would lose its
+    errors for days (`otel` without an SDK: a wrapper may set that up for the server alone)."""
     reports = get_hooks().error_reports
     if reports is not None:
         reports.start()
         attach(refuse=refuse)
+        _check_otel(reports, refuse=refuse and lasting)
+
+
+def _check_otel(reports: ErrorReports, *, refuse: bool) -> None:
+    reporter = reports.reporters.get("otel")
+    if reporter is None:
+        return
+    from bast.error_reports.reporters.otel import OtelReporter
+
+    if isinstance(reporter, OtelReporter):  # the app may have a reporter of its own by that name
+        reporter.check(refuse=refuse)
 
 
 def _plain(function: object) -> bool:
@@ -156,6 +170,9 @@ def report_error(error: BaseException) -> None:
     Bast already reports every error it logs, and every error your code logs with `log.exception(...)`; this is the
     same in one call, on the logger `bast.error_reports.app`. With no reporter on, it only logs."""
     attach(refuse=False)  # the caller is handling an error: this must not raise another
+    reports = get_hooks().error_reports
+    if reports is not None:
+        _check_otel(reports, refuse=False)
     # `stacklevel`: the record names the caller's line, which tells errors that were never raised apart.
     logging.getLogger(APP_LOGGER).error("Error reported by the app", exc_info=error, stacklevel=2)
 

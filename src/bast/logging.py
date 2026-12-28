@@ -26,7 +26,7 @@ from types import TracebackType
 from typing import Any, Final, Literal
 
 from bast import _request_id
-from bast._context import _current, context_facts  # pyright: ignore[reportPrivateUsage]
+from bast._context import SpanIds, _current, context_facts  # pyright: ignore[reportPrivateUsage]
 
 CONTEXT_FIELDS: Final[tuple[str, ...]] = (
     "request_id", "action", "via", "actor_type", "actor_id", "organization_id",
@@ -72,14 +72,22 @@ def current_facts() -> dict[str, Any]:
         job = current_job()
         if job is not None:
             fields["job"], fields["job_id"], fields["attempt"] = job
-    if "opentelemetry.trace" in sys.modules:
-        from opentelemetry import trace
-
-        span = trace.get_current_span().get_span_context()
-        if span.is_valid:
-            fields["trace_id"] = format(span.trace_id, "032x")
-            fields["span_id"] = format(span.span_id, "016x")
+    span = current_span()
+    if span is not None:
+        fields["trace_id"], fields["span_id"], _ = span
     return fields
+
+
+def current_span() -> SpanIds | None:
+    """The ids of the active OpenTelemetry span; None without one."""
+    if "opentelemetry.trace" not in sys.modules:
+        return None
+    from opentelemetry import trace
+
+    span = trace.get_current_span().get_span_context()
+    if not span.is_valid:
+        return None
+    return format(span.trace_id, "032x"), format(span.span_id, "016x"), span.trace_flags.sampled
 
 
 _GROUP_WIDTH: Final = 15

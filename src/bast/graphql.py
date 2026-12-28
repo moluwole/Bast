@@ -264,7 +264,7 @@ from bast.doors import (
     served,
     switch_hint,
 )
-from bast.errors import BastError, Busy, ConfigurationError, InvalidInput, TooLarge, public_code, shown_name
+from bast.errors import BastError, Busy, ConfigurationError, InvalidInput, TooLarge, logged, public_code, shown_name
 from bast.hooks import Caller, get_hooks
 from bast.json_depth import too_deep, too_deep_message
 from bast.types import BIGINT_MAX, BIGINT_MIN, INT32_MAX, INT32_MIN, ApiMarker, Id, api_marker, bigint_text, parse_bigint
@@ -1601,7 +1601,8 @@ def _database_busy(exc: Exception) -> Busy | None:
     except Exception as failure:
         # No traceback: it would chain `exc`, whose text holds the statement's bound values.
         logger.error(
-            "The session provider could not translate an error in a relation load (%s)", type(failure).__name__
+            "The session provider could not translate an error in a relation load (%s)", type(failure).__name__,
+            extra=logged(failure),
         )
         return None
     return translated if isinstance(translated, Busy) else None

@@ -45,7 +45,7 @@ from bast import _json
 from bast._context import Actor
 from bast._lazy import is_model_class
 from bast.cache.store import MemoryStore, Store, StoreUnavailable
-from bast.errors import ConfigurationError
+from bast.errors import ConfigurationError, logged
 
 logger = logging.getLogger("bast.cache")
 
@@ -196,6 +196,7 @@ class CacheRuntime:
                 "served until their TTL",
                 store_name,
                 type(exc).__name__,
+                extra=logged(exc),
             )
 
     # --- entries --------------------------------------------------------------------------------------

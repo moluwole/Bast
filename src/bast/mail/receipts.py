@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 from bast._context import Context, context, system
+from bast.errors import logged
 
 logger = logging.getLogger("bast.mail")
 
@@ -78,7 +79,10 @@ async def settle(receipt: Receipt, sent: bool) -> None:
         async with context(actor=RECEIPT_ACTOR, org=None, label=RECEIPT_LABEL) as ctx:
             await handler(ctx, receipt, sent)
     except Exception as exc:  # by type only: a handler's message can quote the record
-        logger.error("The %r mail receipt for record %d could not be recorded: %s", receipt.kind, receipt.record_id, type(exc).__name__)
+        logger.error(
+            "The %r mail receipt for record %d could not be recorded: %s",
+            receipt.kind, receipt.record_id, type(exc).__name__, extra=logged(exc),
+        )  # fmt: skip
 
 
 async def settle_json(data: object, sent: bool) -> None:

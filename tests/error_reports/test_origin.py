@@ -12,21 +12,24 @@ import httpx
 import pytest
 
 from bast import Action, Actor, Bast, Context, InvalidInput, context, policy, system
-from bast import hooks as bast_hooks
 from bast._context import origin_of
 from bast.errors import LoggedError, logged
 from bast.logging import JsonFormatter
 from bast.settings import Settings
+from tests.support.error_reports import Events, reported, reporting_app
+
+pytestmark = pytest.mark.usefixtures("fresh_process")  # only Bast's own models, as in an app of its own
 
 MARK = "s3cret-mark"
 SEED = {"action": "seed", "via": "internal", "actor_type": "system", "actor_id": "seed"}
 
 
 @pytest.fixture
-def reporting() -> Iterator[None]:
-    """An app whose errors are reported (what reads `Hooks.error_reports` here only asks whether it is set)."""
-    bast_hooks.get_hooks().error_reports = object()  # type: ignore[assignment]
-    yield
+def reporting() -> Iterator[Events]:
+    """An app whose errors are reported."""
+    with reported() as events:
+        reporting_app()
+        yield events
 
 
 async def failing(exc: BaseException, label: str = "seed") -> BaseException:
@@ -37,11 +40,11 @@ async def failing(exc: BaseException, label: str = "seed") -> BaseException:
         return caught
 
 
-async def test_an_exception_remembers_the_context_it_left(reporting: None) -> None:
+async def test_an_exception_remembers_the_context_it_left(reporting: Events) -> None:
     assert origin_of(await failing(ValueError())) == SEED
 
 
-async def test_the_innermost_context_wins(reporting: None) -> None:
+async def test_the_innermost_context_wins(reporting: Events) -> None:
     exc = ValueError()
     try:
         async with context(actor=system("outer"), org=None, label="outer"):
@@ -55,7 +58,7 @@ async def _reraise(exc: BaseException) -> None:
     raise exc
 
 
-async def test_an_error_raised_from_another_finds_its_origin(reporting: None) -> None:
+async def test_an_error_raised_from_another_finds_its_origin(reporting: Events) -> None:
     first = await failing(ValueError())
     for cut in (False, True):
         try:
@@ -67,7 +70,7 @@ async def test_an_error_raised_from_another_finds_its_origin(reporting: None) ->
             assert origin_of(exc) == SEED
 
 
-async def test_a_time_limit_around_the_context_finds_the_origin(reporting: None) -> None:
+async def test_a_time_limit_around_the_context_finds_the_origin(reporting: Events) -> None:
     with pytest.raises(TimeoutError) as caught:
         async with asyncio.timeout(0.01):
             async with context(actor=system("seed"), org=None, label="seed"):
@@ -75,7 +78,7 @@ async def test_a_time_limit_around_the_context_finds_the_origin(reporting: None)
     assert origin_of(caught.value) == SEED
 
 
-async def test_nothing_is_kept_while_the_context_is_open(reporting: None) -> None:
+async def test_nothing_is_kept_while_the_context_is_open(reporting: Events) -> None:
     exc = ValueError()
     async with context(actor=system("seed"), org=None, label="seed"):
         try:
@@ -90,7 +93,7 @@ async def test_nothing_is_kept_without_reporting() -> None:
     assert origin_of(exc) == {} and vars(exc) == {}
 
 
-async def test_what_is_kept_is_plain_values_and_not_the_context(reporting: None) -> None:
+async def test_what_is_kept_is_plain_values_and_not_the_context(reporting: Events) -> None:
     exc = ValueError()
     seen: list[Any] = []
     try:
@@ -107,7 +110,7 @@ async def test_what_is_kept_is_plain_values_and_not_the_context(reporting: None)
     assert {type(value) for value in origin_of(exc).values()} <= {str, int}
 
 
-async def test_a_class_that_refuses_attributes_remembers_too(reporting: None) -> None:
+async def test_a_class_that_refuses_attributes_remembers_too(reporting: Events) -> None:
     class Closed(Exception):
         def __setattr__(self, name: str, value: object) -> None:
             raise AttributeError(name)
@@ -144,19 +147,21 @@ async def test_the_context_cannot_reach_a_clients_response(policy_registry: None
         async def handle(self, ctx: Context) -> int:
             raise RuntimeError(MARK)
 
-    async def answers(report: bool) -> list[str]:
-        app = Bast(features=[], settings=Settings())
-        bast_hooks.get_hooks().error_reports = object() if report else None  # type: ignore[assignment]
+    async def answers(app: Bast) -> list[str]:
         transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            found: list[str] = []
-            for name in ("origin_declared", "origin_broken"):
-                found.append((await client.post(f"/api/{name.replace("_", "-")}", json={})).text)
             graphql = {"query": "mutation { originBroken }"}
-            found.append((await client.post("/graphql", json=graphql)).text)
-            return found
+            found = [
+                await client.post("/api/origin-declared", json={}),
+                await client.post("/api/origin-broken", json={}),
+                await client.post("/graphql", json=graphql),
+            ]
+            return [f"{answer.status_code} {sorted(answer.headers)} {answer.text}" for answer in found]
 
-    without, with_reporting = await answers(False), await answers(True)
+    without = await answers(Bast(features=[], settings=Settings()))
+    with reported() as events:
+        with_reporting = await answers(reporting_app())
+        assert [(e.door, e.action) for e in events.sent()] == [("rest", "origin_broken"), ("graphql", "origin_broken")]
     assert with_reporting == without
     assert "Nothing left" in without[0] and "internal_error" in without[1]
     assert "anonymous" not in "".join(with_reporting) and "__bast" not in "".join(with_reporting)

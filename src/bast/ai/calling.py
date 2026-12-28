@@ -38,7 +38,7 @@ from bast.ai.driver import (
     Usage,
 )
 from bast.ai.usage_store import OUTAGE_RETRY_AFTER, Outcome, UsageRow, UsageStore
-from bast.errors import AiInvalidAnswer, AiRefused, AiUnavailable, BastError, ConfigurationError
+from bast.errors import AiInvalidAnswer, AiRefused, AiUnavailable, BastError, ConfigurationError, logged
 
 if TYPE_CHECKING:
     from bast.ai.state import AiRuntime
@@ -201,7 +201,7 @@ def _log_driver_bug(named: NamedModel, exc: BaseException) -> None:
     frames = "".join(traceback.format_tb(exc.__traceback__))
     logger.error(
         "AI model %s: the driver failed (%s); its message is not logged. Traceback (most recent call last):\n%s",
-        named.name, type(exc).__name__, frames,
+        named.name, type(exc).__name__, frames, extra=logged(exc),
     )
 
 
@@ -316,7 +316,7 @@ async def _attempts[R](
                         usage, estimated = known(exc)
                         logger.error(
                             "AI model %s: the driver rejected the request (%s, request id %s)",
-                            named.name, type(exc).__name__, exc.request_id,
+                            named.name, type(exc).__name__, exc.request_id, extra=logged(exc),
                         )
                         final = _Final("failed", usage, started, error=BastError(), estimated=estimated)
                     elif isinstance(exc, BastError):  # Bast's own (the fake's "nothing scripted"): as it is

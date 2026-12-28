@@ -59,7 +59,7 @@ from bast.auth.actions import check_password
 from bast.auth.email_policy import check_async_rules
 from bast.auth.models import EmailVerification, PasswordReset, User, account_live, email_verified
 from bast.auth.tokens import hash_token, new_opaque_token
-from bast.errors import DatabaseRefusal, FieldError, InvalidInput, PolicyDenied
+from bast.errors import DatabaseRefusal, FieldError, InvalidInput, PolicyDenied, logged
 from bast.settings import get_settings
 
 logger = logging.getLogger("bast.auth")
@@ -264,7 +264,7 @@ async def _confirm_registration(ctx: Context, row: EmailVerification, now: datet
     try:
         await send(user.email, "Your email address is verified", _CONFIRMED_BODY)
     except Exception as error:  # a notice: the address is verified either way
-        logger.error("Could not queue the email verified mail: %s", type(error).__name__)
+        logger.error("Could not queue the email verified mail: %s", type(error).__name__, extra=logged(error))
 
 
 async def _confirm_change(ctx: Context, row: EmailVerification, now: datetime) -> None:
@@ -314,7 +314,7 @@ async def _confirm_change(ctx: Context, row: EmailVerification, now: datetime) -
     try:
         await send(old_email, _CHANGED_SUBJECT, _CHANGED_BODY)
     except Exception as error:  # a notice: the address is changed either way
-        logger.error("Could not queue the email changed mail: %s", type(error).__name__)
+        logger.error("Could not queue the email changed mail: %s", type(error).__name__, extra=logged(error))
 
 
 class RequestEmailVerification(Action):
@@ -350,7 +350,7 @@ class RequestEmailVerification(Action):
             # A failure at the statement level (spending the earlier links, or writing the new row) after the
             # mail was queued leaves a link that does not work; the earlier ones still do. Caught all the same, so
             # the answer stays identical; asking for another link recovers.
-            logger.error("Could not queue the verification mail: %s", type(error).__name__)
+            logger.error("Could not queue the verification mail: %s", type(error).__name__, extra=logged(error))
         return {"ok": True}
 
 
@@ -388,7 +388,9 @@ class ChangeEmail(Action):
         try:
             await send(user.email, _CHANGE_REQUESTED_SUBJECT, _CHANGE_REQUESTED_BODY)
         except Exception as error:  # a notice: the request stands either way
-            logger.error("Could not queue the email change requested mail: %s", type(error).__name__)
+            logger.error(
+                "Could not queue the email change requested mail: %s", type(error).__name__, extra=logged(error),
+            )  # fmt: skip
         return {"ok": True}
 
 

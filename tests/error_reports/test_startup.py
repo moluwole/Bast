@@ -15,6 +15,8 @@ from bast.errors import ConfigurationError
 from bast.settings import Settings
 from tests.support.error_reports import Events, reported, reporting_app, reporting_settings
 
+pytestmark = pytest.mark.usefixtures("fresh_process")  # only Bast's own models, as in an app of its own
+
 
 @pytest.fixture
 def events() -> Iterator[Events]:

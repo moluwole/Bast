@@ -17,6 +17,8 @@ from bast.error_reports.handler import attach
 from bast.errors import ConfigurationError
 from tests.support.error_reports import Events, reported, reporting_app
 
+pytestmark = pytest.mark.usefixtures("fresh_process")  # only Bast's own models, as in an app of its own
+
 ROOT = Path(__file__).resolve().parents[2]
 
 

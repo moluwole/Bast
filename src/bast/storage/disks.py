@@ -72,7 +72,7 @@ from pydantic import SecretStr
 
 from bast._missing_organization import refuse
 from bast._net import endpoint_allowed, endpoint_refusal
-from bast.errors import ConfigurationError, MissingContextError, PolicyDenied
+from bast.errors import ConfigurationError, MissingContextError, PolicyDenied, logged
 from bast.settings import DEFAULT_APP_URL, Settings
 from bast.storage.base import DEFAULT_LINK_LIFETIME, Disk, StoredFile, UploadLink, check_max_bytes
 from bast.storage.local import LocalDisk
@@ -281,7 +281,9 @@ class Disks:
             try:
                 await built.close()
             except Exception as error:
-                logger.error("Could not close the %r storage disk (%s)", name, type(error).__name__)
+                logger.error(
+                    "Could not close the %r storage disk (%s)", name, type(error).__name__, extra=logged(error),
+                )  # fmt: skip
 
 
 DOORS: Final = frozenset({"rest", "graphql", "tool", "websocket", "page"})

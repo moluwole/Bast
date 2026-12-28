@@ -165,6 +165,7 @@ def _bodies(before: dict[str, Table], after: dict[str, Table]) -> tuple[list[str
     up = ["existing = _existing()", "", "# 1. The organizations module's tables, when missing."]
     for table in module_tables:
         up += [f"if {table!r} not in existing:", *_render(_create(after[table]))]
+        up += _guards_sql(after[table], "create")
     up += ["", "# 2. The organization.", "organization_id = _insert_organization()", ""]
     up += ["# 3. Every row of every tenant table belongs to it; other tables get the feature's constraints."]
     for table in shared:
@@ -220,23 +221,26 @@ def _bodies(before: dict[str, Table], after: dict[str, Table]) -> tuple[list[str
 def _unguarded(table: Table, lines: list[str]) -> list[str]:
     """`lines`, the changes of `table`, between the drop and the create of its append-only triggers, if it has them:
     they refuse the update of its rows, and SQLite loses a table's triggers when a change rebuilds it."""
-    guards = guards_of(table)
-    if not lines or not guards:
+    if not lines or not guards_of(table):
         return lines
-
-    def run(which: Literal["drop", "create"]) -> list[str]:
-        sql: dict[str, list[str]] = {}
-        for trigger in guards:
-            for database, listed in statements(trigger.name, getattr(trigger, which), which).items():
-                sql.setdefault(database, []).extend(listed)
-        return [f"if {table.name!r} in existing:", f"    _run_sql({sql!r})"]
-
+    check = f"if {table.name!r} in existing:"
     return [
         f"# {table.name} is append-only: its triggers go while the table changes.".encode("unicode_escape").decode("ascii"),
-        *run("drop"),
+        check,
+        *_guards_sql(table, "drop"),
         *lines,
-        *run("create"),
+        check,
+        *_guards_sql(table, "create"),
     ]
+
+
+def _guards_sql(table: Table, which: Literal["drop", "create"]) -> list[str]:
+    """The migration's line, indented, that drops or creates `table`'s append-only triggers; none if it has none."""
+    sql: dict[str, list[str]] = {}
+    for trigger in guards_of(table):
+        for database, listed in statements(trigger.name, getattr(trigger, which), which).items():
+            sql.setdefault(database, []).extend(listed)
+    return [f"    _run_sql({sql!r})"] if sql else []
 
 
 def _create(table: Table) -> list[ops.MigrateOperation]:

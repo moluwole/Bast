@@ -274,6 +274,17 @@ def test_external_keeps_them(project: Path) -> None:
     assert NAMES <= _triggers()
 
 
+def test_external_keeps_one_of_them(project: Path) -> None:
+    """The other's drop leaves it working (on PostgreSQL the two share a function)."""
+    _migrate("initial")
+    _insert()
+    _write(project, "Model", meta="\n        external = ['order_bast_no_delete']")
+    [warning] = _migrate("changes are fine now")
+    assert "order_bast_no_update" in warning and "order_bast_no_delete" not in warning
+    assert _refuses("DELETE FROM {table}")
+    assert not _refuses("UPDATE {table} SET code = 'b'")
+
+
 def _add_revision(project: Path, body: str) -> Path:
     """A hand-written revision after the newest one, whose `upgrade` runs `body` (lines, unindented)."""
     versions = project / "migrations" / "versions"
@@ -333,7 +344,8 @@ def test_a_trigger_missing_on_one_server_is_put_back(project: Path) -> None:
     _on_database(drop)
     _migrate("put it back")
     assert _protected()
-    ok("migration:rollback")
+    ok("migration:rollback")  # takes back the one it made, and only that one
+    assert _refuses("UPDATE {table} SET code = 'x'") and not _refuses("DELETE FROM {table} WHERE code = 'none'")
     from bast.models.append_only import append_only_triggers
     from bast.models.table_schema import statements
 

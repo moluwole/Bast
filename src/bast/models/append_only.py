@@ -17,14 +17,13 @@ and back after it.
 """
 
 import logging
-
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Final
 
 from sqlalchemy import Table
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, NestedTransaction
 
 from bast._dialects import MYSQL_FAMILY
 from bast.errors import ConfigurationError
@@ -118,11 +117,14 @@ def _trigger(table: str, event: str) -> Trigger:
     name = _name(table, f"no_{event.lower()}")
     refused = f"{table} is append-only".replace("'", "''")
 
-    # PostgreSQL: one function serves both triggers. Each trigger creates it (`OR REPLACE`) and drops it with whatever
-    # still uses it (`CASCADE`), its own drop being `IF EXISTS`, so the two work in either order: a migration's
-    # downgrade and `drop_all` do not drop them in the same order.
+    # PostgreSQL: one function serves both triggers. Each trigger creates it (`OR REPLACE`), and its drop takes it away
+    # only when the other no longer uses it: an app can keep one of the two, and a downgrade and `drop_all` do not drop
+    # them in the same order.
     function = _ansi(_name(table, "append_only"))
     pg_drop = f"DROP TRIGGER IF EXISTS {_ansi(name)} ON {_ansi(table)}"
+    pg_drop_function = (
+        f"DO $$ BEGIN DROP FUNCTION IF EXISTS {function}(); EXCEPTION WHEN dependent_objects_still_exist THEN NULL; END $$"
+    )
     pg_create = [
         pg_drop,
         f"CREATE OR REPLACE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
@@ -164,7 +166,7 @@ def _trigger(table: str, event: str) -> Trigger:
             "mssql": mssql_create,
         },
         drop={
-            "postgresql": [pg_drop, f"DROP FUNCTION IF EXISTS {function}() CASCADE"],
+            "postgresql": [pg_drop, pg_drop_function],
             "sqlite": sqlite_drop,
             "mysql": mysql_drop,
             "mariadb": mysql_drop,
@@ -193,6 +195,9 @@ def append_only_lifted(connection: Connection, table: str) -> Generator[None]:
     process that dies in the block leaves the table without its triggers there: `panther migration:create` finds them
     missing, and `panther migration:run` puts them back.
 
+    Do not commit in the block: that keeps its changes and the drop. The triggers are put back at once and
+    `ConfigurationError` is raised.
+
     A table with no such triggers is left as it is, with a warning in the log."""
     database = database_of(connection.dialect)
     triggers = append_only_triggers(table)
@@ -202,41 +207,65 @@ def append_only_lifted(connection: Connection, table: str) -> Generator[None]:
         return
     drops = [sql for trigger in triggers for sql in statements(table, trigger.drop, "drop")[database]]
     creates = [sql for trigger in triggers for sql in statements(table, trigger.create, "create")[database]]
+    savepoint = None
     if database not in MYSQL_FAMILY:
         if database == "sqlite":  # outside a transaction, which its driver begins late, a savepoint's end commits
             driver: Any = connection.connection.driver_connection
             if not driver.in_transaction:
                 connection.exec_driver_sql("BEGIN")
-        with connection.begin_nested():
-            _run(connection, drops)
-            yield
-            _run(connection, creates)
-        return
+        savepoint = connection.begin_nested()
     try:
         _run(connection, drops)
+        transaction = connection.get_transaction()
         yield
-    except BaseException:
-        try:
-            connection.exec_driver_sql("ROLLBACK")  # the block's rows: creating a trigger would commit them
-            _run(connection, creates)
-        except Exception:
-            _log_unprotected(table)  # and let the first error be the one raised
-        raise
-    try:
+        if transaction is None or not transaction.is_active:
+            raise ConfigurationError(
+                f"append_only_lifted({table!r}): do not commit or roll back inside the block; its triggers are put back "
+                "when it ends. To correct the rows in several transactions, open one block in each"
+            )
         _run(connection, creates)
-    except Exception:
-        _log_unprotected(table)
+        if savepoint is not None:
+            savepoint.commit()
+    except BaseException:
+        if savepoint is None or not _undone(savepoint):
+            _put_back(connection, table, creates)
         raise
+
+
+def _undone(savepoint: NestedTransaction) -> bool:
+    """Whether rolling `savepoint` back undid the block, the drop of the triggers included: not once the block has
+    ended the transaction the savepoint was in."""
+    if not savepoint.is_active:
+        return False
+    try:
+        savepoint.rollback()
+    except Exception:
+        return False
+    return True
+
+
+def _put_back(connection: Connection, table: str, creates: list[str]) -> None:
+    """Create the triggers again, committed, after dropping the rows the block has not committed. On the driver's own
+    connection: SQLAlchemy's may be in a `begin()` block the caller's commit has closed, which refuses every statement."""
+    try:
+        driver = connection.connection
+        driver.rollback()
+        cursor = driver.cursor()
+        try:
+            for statement in creates:
+                cursor.execute(statement)
+        finally:
+            cursor.close()
+        driver.commit()
+    except Exception:
+        logger.exception(
+            "%s may be without its append-only triggers: 'panther migration:create' finds what is missing, and "
+            "'panther migration:run' puts it back",
+            table,
+        )
 
 
 def _run(connection: Connection, sql: list[str]) -> None:
     for statement in sql:
         connection.exec_driver_sql(statement)
 
-
-def _log_unprotected(table: str) -> None:
-    logger.exception(
-        "%s may be without its append-only triggers: 'panther migration:create' finds what is missing, and "
-        "'panther migration:run' puts it back",
-        table,
-    )

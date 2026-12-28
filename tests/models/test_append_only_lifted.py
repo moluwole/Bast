@@ -15,6 +15,7 @@ from bast import AppendOnly, append_only_lifted, field
 from bast._context import context, system
 from bast._dialects import MYSQL_FAMILY
 from bast.database import Database
+from bast.errors import ConfigurationError
 from bast.models import registry
 from bast.models.append_only import append_only_triggers
 from bast.models.ddl import trigger_names
@@ -200,4 +201,35 @@ async def test_a_role_with_insert_and_select_only_cannot_lift(db: Database) -> N
         async with db.engine.begin() as conn:
             await conn.execute(sa.text(f"DROP OWNED BY {role}"))
             await conn.execute(sa.text(f"DROP ROLE {role}"))
+    await _assert_protected(db)
+
+
+@pytest.mark.parametrize("then_fails", [False, True])
+async def test_a_commit_in_the_block_is_refused_and_leaves_the_table_protected(db: Database, then_fails: bool) -> None:
+    """It ends the transaction the triggers' drop was undone with, so they are put back at once."""
+
+    def work(conn: sa.Connection) -> None:
+        with append_only_lifted(conn, "alr_entries"):
+            conn.execute(sa.text("UPDATE alr_entries SET memo = 'b'"))
+            conn.commit()
+            if then_fails:
+                raise LookupError("stopped")
+
+    expected = LookupError if then_fails else ConfigurationError
+    with pytest.raises(expected, match="stopped" if then_fails else "commit"):
+        await _in_transaction(db, work)
+    assert await _memos(db) == ["b"]
+    await _assert_protected(db)
+
+
+async def test_a_commit_in_the_block_on_a_plain_connection_is_refused_too(db: Database) -> None:
+    def work(conn: sa.Connection) -> None:
+        with append_only_lifted(conn, "alr_entries"):
+            conn.commit()
+            conn.execute(sa.text("UPDATE alr_entries SET memo = 'b'"))
+
+    with pytest.raises(ConfigurationError, match="commit"):
+        async with db.engine.connect() as conn:
+            await conn.run_sync(work)
+    assert await _memos(db) == ["a"]
     await _assert_protected(db)

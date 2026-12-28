@@ -439,6 +439,37 @@ def test_an_append_only_models_rows_move_too_and_it_stays_append_only(project_db
     assert _refuses_a_change()
 
 
+CONSENT_SOURCE = """
+
+from bast import AppendOnly
+
+
+class LedgerEntry(AppendOnly):
+    memo: str = field(unique=True, max_length=40)
+
+    class Meta:
+        requires = ["organizations"]
+"""
+
+
+def test_an_append_only_model_that_needs_organizations_starts_append_only(project_db: Path) -> None:
+    with (project_db / "bfmodels.py").open("a") as models:
+        models.write(CONSENT_SOURCE)
+    _project_with_rows(project_db)
+    _backfilled(project_db)
+    _in_database(
+        _url(),
+        lambda conn: conn.execute(
+            text(
+                "INSERT INTO ledger_entries (organization_id, memo, created_at, updated_at) "
+                "SELECT id, 'a', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM organizations"
+            )
+        ),
+    )
+    assert _refuses_a_change()
+    assert "No changes detected" in _ok("migration:create", "-m", "nothing").output
+
+
 def test_backfill_downgrade_refuses_while_another_organization_owns_rows(project_db: Path) -> None:
     _project_with_rows(project_db)
     _backfilled(project_db)

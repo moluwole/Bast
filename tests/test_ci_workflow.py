@@ -6,9 +6,10 @@ request's changed files (scripts/ci_plan.py) and the other jobs read its outputs
 - A pull request runs each database on one Python (``PR_PYTHON``); push to main, the weekly schedule and a manual
   run take the whole ``PYTHONS`` matrix. A pull request that only touches docs runs typecheck, ``checks``,
   ``json-cost`` and the SQLite leg alone; one that also changes the benchmark's code adds the Postgres leg, where its parity tests run.
-- Branch protection requires five checks by name. The SQLite and Postgres legs are explicit jobs, not a matrix,
-  because GitHub reports a job skipped by a job-level ``if`` as passing under its ``name:``, while a skipped
-  matrix leg loses its expanded name. Workflow-level ``paths`` would leave required checks "Expected" forever.
+- Every database suite runs as a matrix of parts. Branch protection requires checks by name, and a skipped matrix
+  loses its expanded names, so each SQLite and Postgres leg has a gate: a ``<job>-passed`` job that carries the
+  required name, always runs, and fails unless every part passed or ``plan`` left the leg out. Workflow-level
+  ``paths`` would leave required checks "Expected" forever.
 - It fails open: each gated job runs on ``!cancelled()`` and compares the plan's outputs with ``!= 'false'``, so
   if ``plan`` fails (empty outputs) everything runs.
 
@@ -36,16 +37,17 @@ ROOT = Path(__file__).resolve().parent.parent
 CI = ROOT / ".github" / "workflows" / "ci.yml"
 SCRIPT = ROOT / "scripts" / "ci_plan.py"
 
-REQUIRED = ("test-sqlite (3.12)", "test-sqlite (3.13)", "test-postgres (3.12)", "test-postgres (3.13)", "typecheck")
+REQUIRED = ("test-sqlite (3.12)", "test-sqlite (3.13)", "test-postgres (3.12)", "test-postgres (3.13)", "typecheck", "json-cost")
 EXPLICIT = {"sqlite": ("test-sqlite-312", "test-sqlite-313"), "postgres": ("test-postgres-312", "test-postgres-313")}
-SECOND_HALVES = {"sqlite": (), "postgres": tuple(f"{key}-2" for key in EXPLICIT["postgres"])}
-"""The second shard of a split leg: a job of its own, gated exactly as the first."""
+GATES = {f"{leg}-passed": leg for legs in EXPLICIT.values() for leg in legs}
+"""The job that carries each leg's required name, and the leg whose parts it answers for."""
 MATRIX_JOBS = {"mysql": "test-mysql", "mariadb": "test-mariadb", "mssql": "test-mssql"}
 FOLDED = ("checks", "integration")
 GONE = ("lockfile", "audit", "architecture", "docs", "test-s3", "docker", "test-mail-py3123", "test-sqlite", "test-postgres")
 
 SUITES_IF = "${{ !cancelled() && needs.plan.outputs.suites != 'false' }}"
 FULL_IF = "${{ !cancelled() && needs.plan.outputs.full != 'false' }}"
+ALWAYS_IF = "${{ always() }}"
 POSTGRES_IF = "${{ !cancelled() && needs.plan.outputs.postgres != 'false' }}"
 MATRIX_RE = re.compile(r"""\$\{\{ fromJSON\(needs\.plan\.outputs\.(\w+) \|\| '(\[[^']*\])'\) \}\}""")
 
@@ -80,7 +82,7 @@ def _name(key: str, job: dict[str, Any]) -> str:
 
 def _runs(job_if: str | None, outputs: dict[str, str]) -> bool:
     """Whether a job with this `if` runs, for the plan's `outputs` (all '' when `plan` failed). Strict on purpose."""
-    if job_if is None:
+    if job_if is None or job_if == ALWAYS_IF:
         return True
     if job_if == SUITES_IF:
         return outputs.get("suites", "") != "false"
@@ -158,7 +160,7 @@ def test_the_plan_job() -> None:
 def test_every_job_that_reads_the_plan_fails_open() -> None:
     """`needs: plan` alone would skip the job when plan fails; `!cancelled()` and `!= 'false'` run it instead."""
     for key, job in _jobs().items():
-        if key == "plan":
+        if key == "plan" or key in GATES:  # a gate has its own rule, proved below
             continue
         if "needs" in job:
             assert job["needs"] == "plan", key
@@ -175,18 +177,16 @@ def test_a_failed_plan_runs_everything() -> None:
 
 
 def test_a_docs_only_pull_request_reports_every_required_check() -> None:
-    """Every required check either runs or is skipped by a job-level `if` (reported as passing); none waits."""
+    """Every required check runs, whatever the plan leaves out: a gate always does, and passes for a leg left out."""
     outputs = ci_plan.plan("pull_request", ["docs/index.md", "README.md"])
     assert outputs["full"] == "false" and outputs["suites"] == "false"
     jobs = _jobs()
     running = _running(outputs)
     for required in REQUIRED:
         (key,) = [key for key, job in jobs.items() if _name(key, job) == required]
-        job = jobs[key]
-        assert "strategy" not in job, required
-        assert job.get("if") is None or not _runs(job["if"], outputs), f"{required} is neither unconditional nor skipped by its `if`"
+        assert key in running, required
     sqlite = f"test-sqlite-{ci_plan.PR_PYTHON['sqlite'].replace('.', '')}"
-    assert running == {"plan", "checks", "typecheck", "json-cost", sqlite}
+    assert running == {"plan", "checks", "typecheck", "json-cost", sqlite, *GATES}
 
 
 def test_a_bench_only_pull_request_adds_the_postgres_leg() -> None:
@@ -195,7 +195,7 @@ def test_a_bench_only_pull_request_adds_the_postgres_leg() -> None:
     assert outputs["full"] == "false" and outputs["suites"] == "false" and outputs["postgres"] == "true"
     sqlite = f"test-sqlite-{ci_plan.PR_PYTHON['sqlite'].replace('.', '')}"
     postgres = f"test-postgres-{ci_plan.PR_PYTHON['postgres'].replace('.', '')}"
-    assert _running(outputs) == {"plan", "checks", "typecheck", "json-cost", sqlite, postgres, f"{postgres}-2"}
+    assert _running(outputs) == {"plan", "checks", "typecheck", "json-cost", sqlite, postgres, *GATES}
 
 
 def test_a_code_pull_request_runs_one_python_per_database() -> None:
@@ -205,8 +205,6 @@ def test_a_code_pull_request_runs_one_python_per_database() -> None:
     for database, keys in EXPLICIT.items():
         ran = [key for key in keys if key in running]
         assert [jobs[key]["env"]["PYTHON_VERSION"] for key in ran] == [ci_plan.PR_PYTHON[database]], database
-        halves = [f"{key}-2" for key in ran if SECOND_HALVES[database]]
-        assert [key for key in SECOND_HALVES[database] if key in running] == halves, database
     for database, key in MATRIX_JOBS.items():
         assert key in running
         assert _pythons(jobs[key], outputs) == [ci_plan.PR_PYTHON[database]], database
@@ -228,13 +226,107 @@ def test_the_explicit_legs_match_pr_python(database: str) -> None:
     legs = {jobs[key]["env"]["PYTHON_VERSION"]: jobs[key] for key in EXPLICIT[database]}
     assert sorted(legs) == sorted(ci_plan.PYTHONS)
     for version, job in legs.items():
-        assert job["name"] == f"test-{database} ({version})"
+        assert job["name"] == f"test-{database} ({version}, shard ${{{{ matrix.shard }}}}/5)"
         uv = [step for step in job["steps"] if str(step.get("uses", "")).startswith("astral-sh/setup-uv@")]
         assert len(uv) == 1 and uv[0]["with"]["python-version"] == "${{ env.PYTHON_VERSION }}"
         if version == ci_plan.PR_PYTHON[database]:
             assert job.get("if") == (None if database == "sqlite" else POSTGRES_IF), version
         else:
             assert job["if"] == FULL_IF, version
+
+
+# The gates' shell, run for real. `parts` is the result GitHub gives a matrix job: `success` only when every part
+# passed; a part that failed, was cancelled or ran out of time makes it `failure` or `cancelled`.
+
+
+def _gate_env(gate: str, parts: str, plan: str, outputs: dict[str, str]) -> dict[str, str]:
+    """The gate's `env`, with its `needs` expressions replaced by these results; any other expression fails."""
+
+    def value(match: re.Match[str]) -> str:
+        expression = match.group(1)
+        if expression == f"needs.{GATES[gate]}.result":
+            return parts
+        if expression == "needs.plan.result":
+            return plan
+        assert expression.startswith("needs.plan.outputs."), expression
+        return outputs[expression.removeprefix("needs.plan.outputs.")]
+
+    return {key: re.sub(r"\$\{\{ (.+?) \}\}", value, text) for key, text in _jobs()[gate]["env"].items()}
+
+
+def _gate_passes(gate: str, parts: str, plan: str, outputs: dict[str, str]) -> bool:
+    (step,) = _jobs()[gate]["steps"]
+    env = {"PATH": os.environ["PATH"], **_gate_env(gate, parts, plan, outputs)}
+    done = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]], env=env, capture_output=True, text=True, check=False)
+    assert done.returncode in (0, 1), done.stderr
+    assert ("::error" in done.stdout) is (done.returncode == 1), "a failed gate says why"
+    return done.returncode == 0
+
+
+needs_bash = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+WAITS_FOR_PLAN = [gate for gate, leg in GATES.items() if leg != f"test-sqlite-{ci_plan.PR_PYTHON['sqlite'].replace('.', '')}"]
+NO_OUTPUTS = {key: "" for key in ci_plan.plan("push", None)}
+LIGHT = ci_plan.plan("pull_request", ["docs/index.md"])
+FULL = ci_plan.plan("push", None)
+
+
+@pytest.mark.parametrize("gate", GATES)
+def test_each_gate_answers_for_its_leg_under_the_required_name(gate: str) -> None:
+    """`always()`: a gate skipped by its `if` (as `!cancelled()` does in a cancelled run) would count as passing."""
+    jobs = _jobs()
+    job, leg = jobs[gate], jobs[GATES[gate]]
+    assert job["name"] == leg["name"].split(",")[0] + ")"
+    assert job["if"] == ALWAYS_IF and "strategy" not in job
+    assert job["needs"] == (["plan", GATES[gate]] if "needs" in leg else GATES[gate])
+    assert job["runs-on"] == "ubuntu-latest" and job["timeout-minutes"] == 5
+    (step,) = job["steps"]
+    assert "${{" not in step["run"], "values reach the script through env, not expressions"
+    if "needs" in leg:  # the output the leg's own `if` reads, so the two cannot disagree
+        output = {FULL_IF: "full", POSTGRES_IF: "postgres"}[leg["if"]]
+        assert job["env"]["WANTED"] == f"${{{{ needs.plan.outputs.{output} }}}}"
+
+
+@needs_bash
+@pytest.mark.parametrize("gate", GATES)
+@pytest.mark.parametrize("plan", ["success", "failure"])
+def test_a_gate_passes_when_every_part_passed(gate: str, plan: str) -> None:
+    assert _gate_passes(gate, "success", plan, FULL if plan == "success" else NO_OUTPUTS)
+
+
+@needs_bash
+@pytest.mark.parametrize("gate", GATES)
+@pytest.mark.parametrize("parts", ["failure", "cancelled", "timed_out", ""])
+def test_a_gate_fails_when_a_part_failed_was_cancelled_or_timed_out(gate: str, parts: str) -> None:
+    for outputs in (FULL, LIGHT, NO_OUTPUTS):
+        assert not _gate_passes(gate, parts, "success", outputs)
+
+
+@needs_bash
+@pytest.mark.parametrize("gate", WAITS_FOR_PLAN)
+def test_a_gate_passes_for_parts_the_plan_left_out(gate: str) -> None:
+    assert _gate_passes(gate, "skipped", "success", LIGHT)
+
+
+@needs_bash
+@pytest.mark.parametrize("gate", WAITS_FOR_PLAN)
+@pytest.mark.parametrize(("plan", "outputs"), [
+    ("failure", NO_OUTPUTS),
+    ("failure", LIGHT),  # it wrote its outputs, then failed
+    ("cancelled", NO_OUTPUTS),
+    ("skipped", NO_OUTPUTS),
+    ("success", NO_OUTPUTS),
+    ("success", FULL),  # a cancelled run skips parts the plan wanted
+    ("success", dict.fromkeys(LIGHT, "False")),
+])
+def test_a_gate_fails_for_skipped_parts_the_plan_did_not_leave_out(gate: str, plan: str, outputs: dict[str, str]) -> None:
+    assert not _gate_passes(gate, "skipped", plan, outputs)
+
+
+@needs_bash
+def test_the_sqlite_leg_of_a_pull_request_may_never_be_skipped() -> None:
+    (gate,) = set(GATES) - set(WAITS_FOR_PLAN)
+    for outputs in (LIGHT, FULL, NO_OUTPUTS):
+        assert not _gate_passes(gate, "skipped", "success", outputs)
 
 
 MEMORY_DISK = "--tmpfs /var/lib/mysql:size=4g"

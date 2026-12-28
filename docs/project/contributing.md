@@ -42,9 +42,10 @@ This creates `.venv` from the committed `uv.lock`. If you change dependencies in
 
 ## Run the checks
 
-CI runs these on every pull request. Five checks are required to merge: `test-sqlite (3.12)`,
-`test-sqlite (3.13)`, `test-postgres (3.12)`, `test-postgres (3.13)` and `typecheck`. They report on every
-pull request, and a skipped required check counts as passing. `checks` (the lockfile, the architecture
+CI runs these on every pull request. Six checks are required to merge: `test-sqlite (3.12)`,
+`test-sqlite (3.13)`, `test-postgres (3.12)`, `test-postgres (3.13)`, `typecheck` and `json-cost`. They report
+on every pull request. Each database's suite runs in five parts, and its required check passes only when every
+part did, or when the pull request does not need that suite. `checks` (the lockfile, the architecture
 rules, the docs build and its examples, known advisories), `integration` (S3, the Docker image and the
 mail rules), MySQL, MariaDB and SQL Server also run, but they are not required.
 

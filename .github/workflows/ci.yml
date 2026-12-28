@@ -30,7 +30,8 @@ permissions:
 # job skipped by its `if` as passing a required check, under its `name:`; a skipped matrix leg is never expanded,
 # so it loses its name and the check waits forever. Each gated job runs on `!cancelled()` and compares the plan's
 # outputs with `!= 'false'`: if `plan` fails, its outputs are empty and every gated job runs (fail open), so a
-# broken plan can never turn a required check into a silent skip.
+# broken plan can never turn a required check into a silent skip. A database suite runs in five parts, a matrix, so a
+# required name is not its own: a gate job (`<job>-passed`) carries it, below each SQLite and Postgres leg.
 jobs:
   # Which suites this event runs, from the pull request's changed files (scripts/ci_plan.py, standard library only:
   # it runs on the runner's bare python3). On a pull request the checkout is the merge commit, so HEAD^1 is the
@@ -168,18 +169,28 @@ jobs:
         if: ${{ !cancelled() }}
         run: uv run pytest tests/test_json_cost.py
 
-  # SQLite and Postgres: one explicit job per Python, not a matrix, so the leg a pull request skips still reports its
-  # required name (`test-sqlite (3.12)` and so on). Each Postgres leg is two shards on two runners (tests/conftest.py's
-  # --shard): the first carries the required name, the second (`<job>-2`) says `shard 2/2`. The legs of a database
-  # share their services and steps through YAML anchors; each sets its Python in `PYTHON_VERSION` and, on Postgres,
-  # its half in `SHARD`. The pull request's SQLite leg (3.13) runs on every event, docs-only pull requests included: many tests read the docs and
-  # benchmarks, so one database still runs the whole suite. The pull request's Postgres leg (3.12) runs when the
-  # database suites do, and also when the benchmark's code changes (the plan's `postgres`), because the ladder's
-  # parity tests run on Postgres; the other two legs only on the full matrix.
+  # The database suites. Each runs in five parts, every part on a runner of its own (tests/conftest.py's --shard: a
+  # hash of the test id), so a slow run stays well inside its time limits. No part is a required check.
+  #
+  # SQLite and Postgres have one job per Python, and the legs of a database share their services, matrix and steps
+  # through YAML anchors; each sets its Python in `PYTHON_VERSION`. The pull request's SQLite leg (3.13) runs on every
+  # event, docs-only pull requests included: many tests read the docs and benchmarks, so one database still runs the
+  # whole suite. The pull request's Postgres leg (3.12) runs when the database suites do, and also when the benchmark's
+  # code changes (the plan's `postgres`), because the ladder's parity tests run on Postgres; the other two legs only on
+  # the full matrix.
+  #
+  # Each leg has a gate, `<job>-passed`, which carries the required name (`test-sqlite (3.12)` and so on). It passes when
+  # every part passed, or when the parts were skipped because `plan` succeeded and said exactly `false`: the output it
+  # reads is the one in its leg's `if`. A part that failed, timed out or was cancelled fails it. `always()`, not
+  # `!cancelled()`: a cancelled run would skip the gate, and GitHub counts a skipped required check as passing.
   test-sqlite-313:
-    name: test-sqlite (3.13)
+    name: test-sqlite (3.13, shard ${{ matrix.shard }}/5)
     runs-on: ubuntu-latest
     timeout-minutes: 30  # a hang fails the job, not six hours later
+    strategy: &parts
+      fail-fast: false  # one failing shard must not cancel the others: each shows its own result
+      matrix:
+        shard: [1, 2, 3, 4, 5]  # each runs about a fifth of the suite (a hash of the test id)
     services: &sqlite-services
       redis: &redis-service
         image: redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738  # redis:7 (7.4.12)
@@ -202,33 +213,67 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - run: uv sync --locked --extra dev --extra postgres
-      # The suite across every CPU (tests/conftest.py gives each worker its own database, `<name>_gw<n>`, and Redis
-      # db), then its `serial` tests one at a time: they measure time or wait on deadlines (tests/support/selection.py).
-      # The JSON cost tests run in `json-cost`.
-      - name: The tests, in parallel
-        run: uv run pytest -n auto -m "not serial"
-      - name: The timing-sensitive tests, one at a time
+      # This shard's tests across every CPU (tests/conftest.py gives each worker its own database, `<name>_gw<n>`, and
+      # Redis db), then its `serial` tests one at a time: they measure time or wait on deadlines
+      # (tests/support/selection.py). The JSON cost tests run in `json-cost`.
+      - name: This shard's tests, in parallel
+        run: uv run pytest -n auto -m "not serial" --shard ${{ matrix.shard }}/5
+      - name: This shard's timing-sensitive tests, one at a time
         if: ${{ !cancelled() }}  # after a failure in the parallel step too: its result is still worth seeing
-        run: uv run pytest -m serial --ignore=tests/test_json_cost.py
+        run: uv run pytest -m serial --shard ${{ matrix.shard }}/5 --ignore=tests/test_json_cost.py
+
+  test-sqlite-313-passed:
+    name: test-sqlite (3.13)
+    needs: test-sqlite-313
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      PARTS: ${{ needs.test-sqlite-313.result }}
+      PLAN: not needed
+      WANTED: always
+    steps: &gate-steps
+      - name: Every part passed, or the plan left them out
+        shell: bash
+        run: |
+          echo "parts: ${PARTS:-no result}; plan: $PLAN; wanted: ${WANTED:-no answer}"
+          if [ "$PARTS" = success ]; then exit 0; fi
+          if [ "$PARTS" = skipped ] && [ "$PLAN" = success ] && [ "$WANTED" = false ]; then exit 0; fi
+          echo "::error title=Test parts::not every part of this suite passed: see its shard jobs"
+          exit 1
 
   test-sqlite-312:
-    name: test-sqlite (3.12)
+    name: test-sqlite (3.12, shard ${{ matrix.shard }}/5)
     needs: plan
     if: ${{ !cancelled() && needs.plan.outputs.full != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30  # a hang fails the job, not six hours later
+    strategy: *parts
     services: *sqlite-services
     env:
       PYTHON_VERSION: "3.12"
       TEST_REDIS_URL: *redis-url
     steps: *sqlite-steps
 
+  test-sqlite-312-passed:
+    name: test-sqlite (3.12)
+    needs: [plan, test-sqlite-312]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      PARTS: ${{ needs.test-sqlite-312.result }}
+      PLAN: ${{ needs.plan.result }}
+      WANTED: ${{ needs.plan.outputs.full }}
+    steps: *gate-steps
+
   test-postgres-312:
-    name: test-postgres (3.12)
+    name: test-postgres (3.12, shard ${{ matrix.shard }}/5)
     needs: plan
     if: ${{ !cancelled() && needs.plan.outputs.postgres != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30  # a hang fails the job, not six hours later
+    strategy: *parts
     services: &postgres-services
       postgres:
         image: postgres@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a  # postgres:16 (16.16)
@@ -245,7 +290,6 @@ jobs:
       redis: *redis-service
     env:
       PYTHON_VERSION: "3.12"
-      SHARD: "1/2"
       TEST_DATABASE_URL: &postgres-url postgresql+asyncpg://postgres:postgres@localhost:5432/bast_test
       TEST_REDIS_URL: *redis-url
     steps: &postgres-steps
@@ -270,69 +314,64 @@ jobs:
       # Redis db), then its `serial` tests one at a time: they measure time or wait on deadlines
       # (tests/support/selection.py). The JSON cost tests run in `json-cost`.
       - name: This shard's tests, in parallel
-        run: uv run pytest -n auto -m "not serial" --shard "$SHARD"
+        run: uv run pytest -n auto -m "not serial" --shard ${{ matrix.shard }}/5
       - name: This shard's timing-sensitive tests, one at a time
         if: ${{ !cancelled() }}  # after a failure in the parallel step too: its result is still worth seeing
-        run: uv run pytest -m serial --shard "$SHARD" --ignore=tests/test_json_cost.py
+        run: uv run pytest -m serial --shard ${{ matrix.shard }}/5 --ignore=tests/test_json_cost.py
 
-  test-postgres-312-2:
-    name: test-postgres (3.12, shard 2/2)
-    needs: plan
-    if: ${{ !cancelled() && needs.plan.outputs.postgres != 'false' }}
+  test-postgres-312-passed:
+    name: test-postgres (3.12)
+    needs: [plan, test-postgres-312]
+    if: ${{ always() }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30  # a hang fails the job, not six hours later
-    services: *postgres-services
+    timeout-minutes: 5
     env:
-      PYTHON_VERSION: "3.12"
-      SHARD: "2/2"
-      TEST_DATABASE_URL: *postgres-url
-      TEST_REDIS_URL: *redis-url
-    steps: *postgres-steps
+      PARTS: ${{ needs.test-postgres-312.result }}
+      PLAN: ${{ needs.plan.result }}
+      WANTED: ${{ needs.plan.outputs.postgres }}
+    steps: *gate-steps
 
   test-postgres-313:
-    name: test-postgres (3.13)
+    name: test-postgres (3.13, shard ${{ matrix.shard }}/5)
     needs: plan
     if: ${{ !cancelled() && needs.plan.outputs.full != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30  # a hang fails the job, not six hours later
+    strategy: *parts
     services: *postgres-services
     env:
       PYTHON_VERSION: "3.13"
-      SHARD: "1/2"
       TEST_DATABASE_URL: *postgres-url
       TEST_REDIS_URL: *redis-url
     steps: *postgres-steps
 
-  test-postgres-313-2:
-    name: test-postgres (3.13, shard 2/2)
-    needs: plan
-    if: ${{ !cancelled() && needs.plan.outputs.full != 'false' }}
+  test-postgres-313-passed:
+    name: test-postgres (3.13)
+    needs: [plan, test-postgres-313]
+    if: ${{ always() }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30  # a hang fails the job, not six hours later
-    services: *postgres-services
+    timeout-minutes: 5
     env:
-      PYTHON_VERSION: "3.13"
-      SHARD: "2/2"
-      TEST_DATABASE_URL: *postgres-url
-      TEST_REDIS_URL: *redis-url
-    steps: *postgres-steps
+      PARTS: ${{ needs.test-postgres-313.result }}
+      PLAN: ${{ needs.plan.result }}
+      WANTED: ${{ needs.plan.outputs.full }}
+    steps: *gate-steps
 
   # MySQL, MariaDB and SQL Server are not required checks, so they keep a matrix: its Python list comes from `plan`
   # (one version on a pull request, both otherwise), and falls back to both when `plan` has no output.
-  # Three shards, each on its own runner (tests/conftest.py's --shard): in two, a slow run passed the parallel step's
-  # 22 minutes with every test green. The data is on a memory disk: many tests create and drop every table, so on a
-  # real disk the suite waited mostly for that. A runner has 16 GB.
+  # The data is on a memory disk: many tests create and drop every table, so on a real disk the suite waited mostly
+  # for that. A runner has 16 GB.
   test-mysql:
     needs: plan
     if: ${{ !cancelled() && needs.plan.outputs.suites != 'false' }}
-    name: test-mysql (${{ matrix.python-version }}, shard ${{ matrix.shard }}/3)
+    name: test-mysql (${{ matrix.python-version }}, shard ${{ matrix.shard }}/5)
     runs-on: ubuntu-latest
     timeout-minutes: 30  # a hang fails the job, not six hours later
     strategy:
       fail-fast: false  # one failing shard must not cancel the others: each shows its own result
       matrix:
         python-version: ${{ fromJSON(needs.plan.outputs.mysql || '["3.12", "3.13"]') }}
-        shard: [1, 2, 3]  # each runs about a third of the suite (a hash of the test id)
+        shard: [1, 2, 3, 4, 5]  # each runs about a fifth of the suite (a hash of the test id)
     services:
       mysql:
         image: mysql@sha256:dda33f32f0a2dce4cdbf3ffc3ea4db2a99d8f3fa4f22ad41986995f5b9fa46e5  # mysql:8.4 (8.4.13)
@@ -372,12 +411,12 @@ jobs:
       # This shard's tests across every CPU (tests/conftest.py gives each worker its own database, `<name>_gw<n>`,
       # and Redis db), then its `serial` tests one at a time: they measure time or wait on deadlines.
       - name: This shard's tests, in parallel
-        run: uv run pytest -n auto -m "not serial" --shard ${{ matrix.shard }}/3
+        run: uv run pytest -n auto -m "not serial" --shard ${{ matrix.shard }}/5
         timeout-minutes: 22
       - name: This shard's timing-sensitive tests, one at a time
         if: ${{ !cancelled() }}  # after a failure in the parallel step too: its result is still worth seeing
         timeout-minutes: 6
-        run: uv run pytest -m serial --shard ${{ matrix.shard }}/3 --ignore=tests/test_json_cost.py
+        run: uv run pytest -m serial --shard ${{ matrix.shard }}/5 --ignore=tests/test_json_cost.py
       # A dead server fails here too (MariaDB stops when its disk is full).
       - name: The memory disk had room
         if: ${{ always() }}  # after a hang above too: MySQL waits, without an error, when it is full
@@ -391,18 +430,17 @@ jobs:
             exit 1
           fi
 
-  # Two shards, each on its own runner: whole, this suite came within two minutes of the limit below, and once passed it.
   test-mariadb:
     needs: plan
     if: ${{ !cancelled() && needs.plan.outputs.suites != 'false' }}
-    name: test-mariadb (${{ matrix.python-version }}, shard ${{ matrix.shard }}/2)
+    name: test-mariadb (${{ matrix.python-version }}, shard ${{ matrix.shard }}/5)
     runs-on: ubuntu-latest
     timeout-minutes: 30  # a hang fails the job, not six hours later
     strategy:
       fail-fast: false  # one failing shard must not cancel the others: each shows its own result
       matrix:
         python-version: ${{ fromJSON(needs.plan.outputs.mariadb || '["3.12", "3.13"]') }}
-        shard: [1, 2]  # each runs about half the suite (a hash of the test id)
+        shard: [1, 2, 3, 4, 5]  # each runs about a fifth of the suite (a hash of the test id)
     services:
       mariadb:
         image: mariadb@sha256:221c31c85c2243416cd7067326bc803694243bcf1d1edd3e655bee3e3124a476  # mariadb:11.4 (11.4.14)
@@ -441,12 +479,12 @@ jobs:
       # This shard's tests across every CPU (tests/conftest.py gives each worker its own database, `<name>_gw<n>`,
       # and Redis db), then its `serial` tests one at a time: they measure time or wait on deadlines.
       - name: This shard's tests, in parallel
-        run: uv run pytest -n auto -m "not serial" --shard ${{ matrix.shard }}/2
+        run: uv run pytest -n auto -m "not serial" --shard ${{ matrix.shard }}/5
         timeout-minutes: 22
       - name: This shard's timing-sensitive tests, one at a time
         if: ${{ !cancelled() }}  # after a failure in the parallel step too: its result is still worth seeing
         timeout-minutes: 6
-        run: uv run pytest -m serial --shard ${{ matrix.shard }}/2 --ignore=tests/test_json_cost.py
+        run: uv run pytest -m serial --shard ${{ matrix.shard }}/5 --ignore=tests/test_json_cost.py
       # A dead server fails here too (MariaDB stops when its disk is full).
       - name: The memory disk had room
         if: ${{ always() }}  # after a hang above too: MySQL waits, without an error, when it is full
@@ -460,11 +498,10 @@ jobs:
             exit 1
           fi
 
-  # Three shards, each on its own runner: this job's suite takes longest (tests/conftest.py's --shard).
   test-mssql:
     needs: plan
     if: ${{ !cancelled() && needs.plan.outputs.suites != 'false' }}
-    name: test-mssql (${{ matrix.python-version }}, shard ${{ matrix.shard }}/3)
+    name: test-mssql (${{ matrix.python-version }}, shard ${{ matrix.shard }}/5)
     # Pinned: Microsoft's apt repository fails its signature check on newer runner images.
     runs-on: ubuntu-24.04
     # 45, not 30: building the full-text image, the serial search proofs and SQL Server itself make this the
@@ -474,7 +511,7 @@ jobs:
       fail-fast: false  # one failing shard must not cancel the others: each shows its own result
       matrix:
         python-version: ${{ fromJSON(needs.plan.outputs.mssql || '["3.12", "3.13"]') }}
-        shard: [1, 2, 3]  # each runs about a third of the suite (a hash of the test id)
+        shard: [1, 2, 3, 4, 5]  # each runs about a fifth of the suite (a hash of the test id)
     # SQL Server is not a service container: search needs its Full-Text Search component, which Microsoft's image
     # leaves out, so a step builds scripts/docker/mssql-fts (FROM the pinned 2022-latest image, 2022 CU27 GDR2,
     # 16.0.4315.2; CU28 was withdrawn from MCR) and runs it.
@@ -601,7 +638,7 @@ jobs:
         shell: bash
         run: |
           read -ra proofs <<< "$SQL_SERVER_PROOFS"
-          uv run pytest -v -rs --shard ${{ matrix.shard }}/3 "${proofs[@]}" \
+          uv run pytest -v -rs --shard ${{ matrix.shard }}/5 "${proofs[@]}" \
             --deselect tests/search/test_tables.py::test_sqlite_triggers_keep_the_index_in_step \
             --deselect tests/search/test_tables.py::test_mysql_text_is_case_insensitive | tee proofs.txt
           if grep -q SKIPPED proofs.txt; then echo "a live SQL Server proof was skipped" >&2; exit 1; fi
@@ -612,13 +649,13 @@ jobs:
         shell: bash
         run: |
           read -ra proofs <<< "$SQL_SERVER_PROOFS"
-          uv run pytest -n auto -m "not serial" --shard ${{ matrix.shard }}/3 "${proofs[@]/#/--deselect=}"
+          uv run pytest -n auto -m "not serial" --shard ${{ matrix.shard }}/5 "${proofs[@]/#/--deselect=}"
       - name: This shard's timing-sensitive tests, one at a time
         if: ${{ !cancelled() }}  # after a failure in the parallel step too: its result is still worth seeing
         shell: bash
         run: |
           read -ra proofs <<< "$SQL_SERVER_PROOFS"
-          uv run pytest -m serial --shard ${{ matrix.shard }}/3 --ignore=tests/test_json_cost.py "${proofs[@]/#/--deselect=}"
+          uv run pytest -m serial --shard ${{ matrix.shard }}/5 --ignore=tests/test_json_cost.py "${proofs[@]/#/--deselect=}"
 
   # The suites with a service of their own, in turn on one runner: S3 (SeaweedFS), the generated Docker image and
   # stacks, and the mail rules on CPython 3.12.3. Each section syncs its own Python and runs after an earlier

@@ -1,7 +1,7 @@
 # Error reporting
 
-Bast can send your app's errors to a tracking tool: Sentry, a server that takes Sentry's events, or a tool of your
-own. You set one variable. Every door, job and schedule is covered, and an event holds nothing personal unless you
+Bast can send your app's errors to a tracking tool: Sentry, a server that takes Sentry's events, the OpenTelemetry
+backend you already use, or a tool of your own. You set one variable. Every door, job and schedule is covered, and an event holds nothing personal unless you
 ask for it.
 
 It is off until you set it up, and it needs no entry in `features`.
@@ -24,6 +24,90 @@ twice, and the second copy is not scrubbed by Bast. To send traces to Sentry, se
 
 A DSN that is not valid stops the app at start-up, and so does a DSN without the `sentry` extra. The message never
 quotes the DSN.
+
+## Send errors through OpenTelemetry
+
+If your logs and traces already go to a backend through OpenTelemetry, send the errors there too:
+
+```sh
+pip install "Bast[otel]"
+```
+
+```sh
+ERROR_REPORTERS=otel
+```
+
+Each error becomes one OpenTelemetry log record, named `exception`, with severity `ERROR` or `FATAL`.
+`ERROR_REPORTERS=sentry,otel` sends to both. It is the same event under the same rules: [no message](#what-an-event-holds)
+unless you ask for it, [throttled](#repeated-errors), and passed through [your function](#add-tags-or-drop-an-event).
+
+Your app picks the SDK and the exporter, as it does for [traces](observability.md#opentelemetry). Set up a logger
+provider before the app starts, in the server, the worker and the scheduler alike. This needs two more packages,
+`opentelemetry-sdk` and `opentelemetry-exporter-otlp-proto-http`:
+
+<!-- skip: next "needs the OTLP exporter package (opentelemetry-exporter-otlp-proto-http)" -->
+```python
+from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+from opentelemetry.logs import set_logger_provider
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
+from opentelemetry.sdk.resources import Resource
+
+# The endpoint and headers come from OTEL_EXPORTER_OTLP_ENDPOINT and OTEL_EXPORTER_OTLP_HEADERS.
+provider = LoggerProvider(resource=Resource.create({"service.name": "shop"}))
+provider.add_log_record_processor(BatchLogRecordProcessor(OTLPLogExporter()))
+set_logger_provider(provider)
+```
+
+`opentelemetry-instrument panther run`, with `OTEL_LOGS_EXPORTER=otlp`, sets one up for you.
+
+Without one, OpenTelemetry drops every record and says nothing. So the server, the worker and the scheduler refuse to
+start, and a command that does one thing and ends (`panther users:grant`) runs with a warning.
+`OTEL_SDK_DISABLED=true` turns OpenTelemetry off on purpose: the app starts, and no error is sent through it.
+
+### Keep OpenTelemetry's own handler off errors
+
+OpenTelemetry has a logging handler (`LoggingHandler`) that sends every log line to the same place.
+`opentelemetry-instrument` installs it unless you say otherwise. With it, each error arrives twice, and its copy holds
+the exception's message and the full paths of your files, whatever `ERROR_REPORTS_INCLUDE` says. Bast warns about it at
+start-up. Choose one:
+
+- Started with `opentelemetry-instrument`: set `OTEL_PYTHON_LOG_AUTO_INSTRUMENTATION=false`. Your other log lines are
+  then not sent through OpenTelemetry.
+- You add the handler yourself: keep errors off it, with
+  `handler.addFilter(lambda record: record.levelno < logging.ERROR)`.
+- You want its copy: take `otel` out of `ERROR_REPORTERS`.
+
+Bast cannot see a collector that reads your log file. If one does, each error reaches the backend as a log line as well.
+
+### What the record holds
+
+| Attribute | What it is |
+|---|---|
+| `exception.type`, `exception.stacktrace` | The class, and a traceback Bast writes from the event: files from their package down, and no source line or message unless you ask. It is cut in the middle at 24,000 bytes |
+| `exception.message` | Only with `exception_messages` |
+| `error.kind`, `error.message`, `error.stack` | The same three, under the names Datadog reads |
+| `code.file.path`, `code.line.number`, `code.function.name` | For an error without a traceback: where it was logged |
+| `bast.*` | The other fields of the event: `bast.action`, `bast.via`, `bast.job`, `bast.request_id`, `bast.release` and so on |
+| Your tags | Under the names you gave them. A tag cannot replace an attribute of Bast's |
+
+The record's body is the log call's template, as [in every event](#your-own-log-messages). The resource (`service.name`,
+host, process) comes from your SDK, and Bast does not scrub it.
+
+### Backends
+
+Bast was run against Grafana's `otel-lgtm` image (Loki and Tempo), over OTLP/HTTP, in December 2026. Each error arrived
+as one log line with its trace and span ids, and Tempo had the trace. Loki writes the dots in names as underscores:
+`exception_type`.
+
+The others below are from each vendor's documentation, read in December 2026. **They were not tried**, so send yourself
+one error first.
+
+| Backend | What it says |
+|---|---|
+| [Datadog](https://docs.datadoghq.com/opentelemetry/setup/otlp_ingest/logs.md) | Takes OTLP logs. Error Tracking for Logs, once you turn it on, groups logs with status `ERROR`, a service, and `error.kind` or `error.stack` |
+| [New Relic](https://docs.newrelic.com/docs/opentelemetry/best-practices/opentelemetry-best-practices-logs/) | Takes OTLP logs and links them to their trace. Its errors inbox is documented for spans, not for logs, so look for these among your logs |
+| [Honeycomb](https://docs.honeycomb.io/send-data/standardize/map-data) | Takes OTLP logs. Its exception views ask for `exception.message` too, which is sent only with `exception_messages` |
 
 ## What is reported
 
@@ -144,7 +228,7 @@ were not sent.
 | `SENTRY_DSN` | none | The project to send to. Unset or blank: the `sentry` reporter is off |
 | `SENTRY_ENVIRONMENT` | `APP_ENV` | The environment named in each event |
 | `SENTRY_RELEASE` | none | The release named in each event, such as a version or a commit |
-| `ERROR_REPORTERS` | `sentry` | Where events go, comma-separated: `sentry`, `memory` (for tests) or [your own](#your-own-reporter). `[]`: nowhere |
+| `ERROR_REPORTERS` | `sentry` | Where events go, comma-separated: `sentry`, `otel` ([OpenTelemetry](#send-errors-through-opentelemetry)), `memory` (for tests) or [your own](#your-own-reporter). `[]`: nowhere |
 | `ERROR_REPORTS_INCLUDE` | none | What to add to events: `exception_messages`, `log_arguments`, `source_lines`, `actor_ids`, `server_name` |
 | `ERROR_REPORTS_WINDOW` | `60` | Seconds in which errors from one line are sent once; `0` sends every one |
 | `ERROR_REPORTS_LOGGERS` | none | Your loggers whose message templates may be sent |
@@ -256,8 +340,11 @@ error first.
 
 Bast sends errors to Sentry, not traces. For traces, turn on the [`observability`
 feature](observability.md#opentelemetry), whose spans hold no values, and point its OpenTelemetry exporter at Sentry,
-which [takes them directly](https://docs.sentry.io/concepts/otlp/direct/). An error event carries the trace id and span
-id of the request it happened in.
+which [takes them directly](https://docs.sentry.io/concepts/otlp/direct/).
+
+An error event carries the trace id and span id of the action or job that failed or, outside one, of the request. Some
+errors belong to no span, so their events have no trace: an event handler that ran from the queue, a realtime
+subscription, a WebSocket connection outside an action, and the scheduler.
 
 ## Related
 

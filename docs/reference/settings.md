@@ -289,7 +289,7 @@ Keys for providers are not settings: read them in `config/ai.py` with `bast.sett
 
 | Variable | Type | Default | Used by | Description |
 |---|---|---|---|---|
-| `ERROR_REPORTERS` | comma-separated | `sentry` | [error reporting](../deployment/error-reporting.md) (no feature) | Where errors are sent: `sentry`, `memory` (for tests) or a name given to `register_error_reporter`. `[]`: nowhere. An unknown name stops the app at start-up |
+| `ERROR_REPORTERS` | comma-separated | `sentry` | [error reporting](../deployment/error-reporting.md) (no feature) | Where errors are sent: `sentry`, `otel` (needs the `otel` extra and an OpenTelemetry SDK), `memory` (for tests) or a name given to `register_error_reporter`. `[]`: nowhere. An unknown name stops the app at start-up |
 | `ERROR_REPORTS_INCLUDE` | comma-separated | none | error reporting | What error events hold besides the defaults: `exception_messages`, `log_arguments`, `source_lines`, `actor_ids`, `server_name`. Each may be personal data. Any other name stops the app at start-up. See [What an event holds](../deployment/error-reporting.md#what-an-event-holds) |
 | `ERROR_REPORTS_LOGGERS` | comma-separated | none | error reporting | Your own loggers, each with those under it, whose message templates may be sent. See [Your own log messages](../deployment/error-reporting.md#your-own-log-messages) |
 | `ERROR_REPORTS_WINDOW` | number, at least 0 | `60` | error reporting | Seconds in which errors from one line of code are sent once; the next event says how many were held back. `0` sends every one |

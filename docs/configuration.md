@@ -281,7 +281,7 @@ On by default. See [Refuse cross-site requests (CSRF)](how-to/csrf.md).
 | `AI_MODEL` | none | With `ai`: the default named model, a name defined in `config/ai.py`; unset, the model named `default`. See [AI](features/ai.md#configuring-configaipy) |
 | `AI_USAGE_LIMIT` | none | With `ai`: the most an organization may spend on AI in a calendar month, in your own currency; `0` or unset means no limit. Every model then needs a `price`, and a store shared across processes (`database`, or `jobs` on Redis) |
 | `SENTRY_DSN` | none | Send the app's errors to this Sentry project; see [Error reporting](deployment/error-reporting.md), also for `SENTRY_ENVIRONMENT` and `SENTRY_RELEASE` |
-| `ERROR_REPORTERS` | `sentry` | Where errors are sent: `sentry` (off until `SENTRY_DSN` is set), `memory` (for tests) or your own reporter |
+| `ERROR_REPORTERS` | `sentry` | Where errors are sent: `sentry` (off until `SENTRY_DSN` is set), `memory` (for tests) or your own reporter. `[]`: nowhere |
 | `ERROR_REPORTS_INCLUDE` | none | What error events hold besides the private defaults: `exception_messages`, `log_arguments`, `source_lines`, `actor_ids`, `server_name` |
 | `ERROR_REPORTS_WINDOW` | `60` | Seconds in which errors from one line of code are sent once (`0`: every one) |
 | `ERROR_REPORTS_LOGGERS` | none | Your own loggers whose message templates may be sent |

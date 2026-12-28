@@ -338,7 +338,7 @@ class Settings(BaseSettings):
     default (SQL Server waits forever). MySQL and MariaDB round up to whole seconds."""
     error_reporters: CommaList = ["sentry"]
     """Where the app's errors are sent (`ERROR_REPORTERS`, comma-separated): `sentry`, `memory` (for tests), or a name
-    given to `bast.error_reports.register_error_reporter`. `sentry` is off until `SENTRY_DSN` is set."""
+    given to `bast.error_reports.register_error_reporter`. `sentry` is off until `SENTRY_DSN` is set; `[]` is none."""
     sentry_dsn: SecretStr | None = None
     """The project the `sentry` error reporter sends to (`SENTRY_DSN`), at Sentry or a server that takes its events."""
     sentry_environment: str | None = None

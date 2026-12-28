@@ -11,6 +11,7 @@ import pytest
 from bast import Bast
 from bast import hooks as bast_hooks
 from bast.error_reports import ErrorEvent
+from bast.error_reports.handler import build_error_reports
 from bast.errors import ConfigurationError
 from bast.settings import Settings
 from tests.support.error_reports import Events, reported, reporting_app, reporting_settings
@@ -176,3 +177,11 @@ async def test_a_command_hears_a_logger_set_up_after_the_app_and_sends_before_it
         logger.propagate = True
         logger.handlers.clear()
     assert [e.logger for e in events.reporter.events] == ["late"]
+
+
+def test_an_empty_list_turns_reporting_off_and_a_blank_value_does_not(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SENTRY_DSN", "https://key@errors.example/7")
+    monkeypatch.setenv("ERROR_REPORTERS", "[]")
+    assert build_error_reports(Settings(), None) is None
+    monkeypatch.setenv("ERROR_REPORTERS", "")
+    assert Settings().error_reporters == ["sentry"]

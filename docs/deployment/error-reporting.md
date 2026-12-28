@@ -124,7 +124,7 @@ the class of its error. When the app stops, it waits at most 2 seconds for the l
 | `SENTRY_DSN` | none | The project to send to. Unset or blank: the `sentry` reporter is off |
 | `SENTRY_ENVIRONMENT` | `APP_ENV` | The environment named in each event |
 | `SENTRY_RELEASE` | none | The release named in each event, such as a version or a commit |
-| `ERROR_REPORTERS` | `sentry` | Where events go, comma-separated: `sentry`, `memory` (for tests) or [your own](#your-own-reporter). Blank: nowhere |
+| `ERROR_REPORTERS` | `sentry` | Where events go, comma-separated: `sentry`, `memory` (for tests) or [your own](#your-own-reporter). `[]`: nowhere |
 | `ERROR_REPORTS_INCLUDE` | none | What to add to events: `exception_messages`, `log_arguments`, `source_lines`, `actor_ids`, `server_name` |
 | `ERROR_REPORTS_WINDOW` | `60` | Seconds in which errors from one line are sent once; `0` sends every one |
 | `ERROR_REPORTS_LOGGERS` | none | Your loggers whose message templates may be sent |

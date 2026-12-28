@@ -263,6 +263,8 @@ def _put_back(connection: Connection, table: str, creates: list[str]) -> None:
             "'panther migration:run' puts it back",
             table,
         )
+        if not connection.closed:
+            connection.invalidate()  # it may be dead: closing it would raise, in place of the block's own error
 
 
 def _run(connection: Connection, sql: list[str]) -> None:

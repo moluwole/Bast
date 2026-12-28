@@ -204,7 +204,8 @@ ones in the migration that renames the table, before the rename: `ledger_entries
 `ledger_entries_bast_append_only`. Then run `migration:create` for the new pair, and `migration:run`.
 
 **The table is not protected between the two revisions**, nor after you roll both back. Deploy them together, with the app's
-writes stopped, and after a rollback run `migration:create` and `migration:run` with the old name in the model.
+writes stopped. If you roll them back for good, put the old name back in the model, delete the two revision files (while they
+are there, `migration:create` refuses), then run `migration:create` and `migration:run`.
 
 ## When a model stops being append-only
 

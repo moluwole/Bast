@@ -31,6 +31,42 @@ for where the notes are.
 
 These changes are on `main` after 2.0.0a1.
 
+### A `float` field is 64 bits on MySQL and MariaDB: run a migration
+
+**Likelihood of impact: high** for an app on MySQL or MariaDB whose models have a `float` field. No other database is affected.
+
+The column was a 32-bit `FLOAT`, which cannot hold most Python floats. A filter such as `where(score=0.1)` found nothing, and
+paging a list sorted by a `float` repeated or skipped records. The column is now a `DOUBLE`, which holds every one.
+
+Run these **with `DATABASE_URL` on MySQL or MariaDB**. On SQLite, `migration:create` answers "No changes detected":
+
+```bash
+panther migration:create -m "64-bit floats"
+panther migration:run
+```
+
+- **Digits already lost do not come back.** The migration keeps what each row really holds. MySQL and MariaDB used to show it
+  rounded to about 6 digits, so old rows read differently afterwards:
+
+    | Saved | Read before | Read after |
+    |---|---|---|
+    | `0.1` | `0.1` | `0.10000000149011612` |
+    | `1 / 3` | `0.333333` | `0.3333333432674408` |
+    | `1234567.891` | `1234570.0` | `1234567.875` |
+
+    Paging is right for old rows too. A filter for `0.1` finds an old row only once it is saved again.
+- **You can round old rows yourself, if you know how many places they had.** For a column that only ever held 2 places:
+  `UPDATE items SET score = ROUND(score, 2)`. Bast does not, because it cannot know the number of places.
+- **Plan for a large table.** The database rewrites it, and writes to it may wait until that is done.
+- **A rollback narrows the column again.** Digits are lost, and the rollback fails if a value is past about 3.4e38.
+- **If you also run your migrations on SQLite**, for development or tests, this revision fails there with a syntax error. SQLite
+  has nothing to change. If the revision holds only these changes, start both `upgrade()` and `downgrade()` with:
+
+    ```python
+    if op.get_context().dialect.name == "sqlite":
+        return  # already 64 bits
+    ```
+
 ### `SENTRY_DSN` turns on Bast's own error reporting
 
 **Likelihood of impact: low.** Only for an app whose environment already has `SENTRY_DSN`, for a `sentry_sdk.init` of its own.

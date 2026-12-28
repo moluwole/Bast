@@ -773,6 +773,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **A `float` field keeps its exact value on MySQL and MariaDB** (17tnw2bwwgh). Its column was a 32-bit `FLOAT`, so `0.1` was
+  stored as another number: `where(score=0.1)` found nothing, and paging a list sorted by a `float` repeated or skipped
+  records. It is now a `DOUBLE`, 64 bits as on the other databases, and holds values past 3.4e38. Existing tables need a
+  migration, and digits already lost do not come back: see the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#a-float-field-is-64-bits-on-mysql-and-mariadb-run-a-migration).
+- **`migration:create` on SQLite reports nothing for a `REAL` or `DOUBLE` column under a `float` field** (17tnw2bwwgh). SQLite
+  stores them as it stores `FLOAT`.
 - **A job that fails for good always has an error in the log** (17tnw2bu8h6). A job that ended in `NotFound`,
   `InvalidInput` or `ConfigurationError` was parked with no log line; it now has one at `ERROR`, with the class of the error.
 - **Accepting an invitation no longer deadlocks with another change to it** (17tnw2bwm42). `AcceptInvitation` locked the

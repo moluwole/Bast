@@ -559,7 +559,7 @@ column has a form that works on every database (most do: see below). Afterwards 
 changes.
 
 There is one exception, which has nothing to do with the dropped columns. A revision generated on PostgreSQL,
-MySQL, MariaDB or SQL Server that also adds or drops a constraint, as turning `organizations` on does, does
+MySQL, MariaDB or SQL Server that also changes a column, or adds or drops a constraint, as turning `organizations` on does, does
 not yet run on SQLite, neither up nor back: SQLite needs such a change in Alembic's batch mode, which
 `migration:create` uses only when it runs on SQLite. Generate such a revision on SQLite and it runs everywhere.
 

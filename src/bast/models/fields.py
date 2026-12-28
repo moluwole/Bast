@@ -320,10 +320,15 @@ def literal_values(annotation: Any) -> tuple[str, ...] | None:
     return tuple(str(value) for value in values)
 
 
+FLOAT_TYPE: Final = Float().with_variant(mysql.DOUBLE(asdecimal=False), "mysql", "mariadb")
+"""A `float`'s column: 64 bits on every database, as a Python float is. MySQL and MariaDB's `FLOAT` holds 32, so a value
+came back changed and a filter or a page cursor did not find it (17tnw2bwwgh). Their `DOUBLE` reads as a `Decimal`
+unless told not to."""
+
 _SCALAR_TYPES: Final[dict[Any, TypeEngine[Any]]] = {
     int: BigInteger(),
     bool: Boolean(),
-    float: Float(),
+    float: FLOAT_TYPE,
     Decimal: Numeric(DECIMAL_PRECISION, DECIMAL_SCALE, asdecimal=True),
     datetime: UTCDateTime(),
     date: Date(),

@@ -310,8 +310,10 @@ Mark every password hash, key and token `hidden`. A hidden field also cannot be 
 up.
 
 `hidden` protects the field only on a record that Bast turns into JSON. If your action copies the value into its own
-result, the client sees it. The same goes for a [page cursor](long-lists.md) sorted by a hidden field: the cursor holds the
-value.
+result, the client sees it.
+
+A [page cursor](long-lists.md) holds the values the page is sorted by, so `paginate()` refuses to sort by a hidden field.
+A field you only leave out of your action's result is not hidden: sort by it, and its value is in the cursor.
 
 A result class of your own has its own way to hide a field: see
 [Hide a field](../how-to/rest-and-graphql.md#hide-a-field), and [the results that still send

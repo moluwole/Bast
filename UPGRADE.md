@@ -19,6 +19,19 @@ the newest pre-release, uv refuses it unless you pass `--prerelease=allow`).
 
 These changes are on `main` after 2.0.0a1.
 
+### `paginate()` refuses to sort by a hidden field
+
+**Likelihood of impact: low.** Only for a query with `order_by()` on a `field(hidden=True)`, or on `is_deleted`, that ends in
+`paginate()`.
+
+It raises `ConfigurationError`, because a cursor holds the values the page is sorted by. Sort by another field, or use
+`page()`, which has no cursor:
+
+```python
+page = await User.query().order_by("internal_score").paginate(after=cursor)  # before
+page = await User.query().order_by("internal_score").page(number)  # after
+```
+
 ### `SENTRY_DSN` turns on Bast's own error reporting
 
 **Likelihood of impact: low.** Only for an app whose environment already has `SENTRY_DSN`, for a `sentry_sdk.init` of its own.

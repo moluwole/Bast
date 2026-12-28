@@ -91,6 +91,7 @@ def m() -> Iterator[_Models]:
 
         class RsKey(Model):
             title: str = field(max_length=50)
+            sort_0: int = 0  # a field may have any name, one a query could use for itself too
             vault: RsVault | None
 
         class RsPerson(Model):
@@ -248,6 +249,15 @@ async def test_a_model_linked_to_itself(m: _Models, database: Database) -> None:
     await add(m.Shelf, org, name="under-a", parent_id=a)
     assert await names(m.Shelf.query().order_by(Related("parent", "name")), org) == "under-a under-b b a"
     assert await names(m.Shelf.query().order_by(-Related("children", Count()), "name"), org) == "a b under-a under-b"
+
+
+async def test_a_field_with_a_name_the_query_could_use(m: _Models, database: Database) -> None:
+    org = await make_org("one")
+    vaults = {name: await add(m.Vault, org, name=name) for name in ("v2", "v1")}
+    for title, vault, number in (("k1", "v2", 1), ("k2", "v1", 2), ("k3", "v1", 3)):
+        await add(m.Key, org, title=title, vault_id=vaults[vault], sort_0=number)
+    assert await names(m.Key.query().order_by(Related("vault", "name"), "-sort_0"), org) == "k3 k2 k1"
+    assert await names(m.Key.query().order_by("sort_0", Related("vault", "name")), org) == "k1 k2 k3"
 
 
 async def test_two_related_sorts_in_one_query(m: _Models, database: Database) -> None:

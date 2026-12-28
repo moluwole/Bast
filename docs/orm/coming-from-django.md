@@ -193,6 +193,8 @@ Put `await` in front of each Bast call here that ends in `get()`, `first()`, `co
 | `Note.objects.get(pk=1)` | `Note.find_or_fail(1)`: raises `NotFound`, a `404` |
 | `Note.objects.filter(pk=1).first()` | `Note.find(1)`: `None` when there is none |
 | `order_by("-due", "id")` | the same |
+| `order_by("notebook__name")` | [`order_by(Related("notebook", "name"))`](queries.md#sort-by-something-related), with `from bast import Related` |
+| `annotate(n=Count("notes")).order_by("-n")` | [`order_by(-Related("notes", Count()))`](queries.md#sort-by-a-count-or-a-sum): it sorts, and does not add `n` to the records |
 | `[20:30]` | `.offset(20).limit(10)` |
 | `Paginator` | [`page()`](long-lists.md#page-3-of-12-page), or [`paginate()`](long-lists.md#next-page-after-this-one-paginate) for long lists |
 | `.count()` | the same |

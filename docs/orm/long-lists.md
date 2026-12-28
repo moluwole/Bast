@@ -90,9 +90,13 @@ titles = sorted(titles)
   `DEFAULT_PAGE_SIZE` and `MAX_PAGE_SIZE` change both.
 - `limit()` and `offset()` on the query are ignored.
 - Do not read or build a cursor yourself. What is inside may change.
-- A cursor holds the values of the fields you sort by, and anyone can read them unless the model has a
-  [public id](../models.md#public-ids). Never sort a page you send to clients by a
-  `hidden` field.
+- A cursor holds the values you sort by, and anyone can read them unless the model has a
+  [public id](../models.md#public-ids). So `paginate()` refuses to sort by a
+  [`hidden`](reference-fields.md#hidden) field, with `ConfigurationError`. `page()` has no cursor, and accepts one.
+- Bast cannot know that your action leaves a field out of its own result. If the field is not `hidden` and you sort by it,
+  its value is still in the cursor.
+- You can [sort by something related](queries.md#sort-by-something-related), but not by the `Sum` of a `float` field: two
+  reads can add floats up to slightly different results. Use a `Decimal` field, or `page()`.
 
 ## Page 3 of 12: `page()`
 

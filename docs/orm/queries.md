@@ -367,6 +367,199 @@ A `-` puts the largest first. Notes with the same priority are then sorted by ti
 - Records that are still equal are put in `id` order, so the order is the same every time.
 - A second `order_by()` replaces the first. To sort by two fields, name both in one call.
 
+## Sort by something related
+
+```python title="Model"
+from bast import HasMany, Model, field
+
+
+class Notebook(Model):
+    name: str = field(max_length=100)
+    notes: HasMany["Note"]
+
+
+class Note(Model):
+    notebook: Notebook | None
+    title: str = field(max_length=200)
+    pinned: bool = False
+    words: int = 0
+```
+
+Rows in `Notebook`:
+
+| id | name |
+|---|---|
+| 1 | Work |
+| 2 | Home |
+| 3 | Recipes |
+
+Rows in `Note`:
+
+| id | notebook_id | title | pinned | words |
+|---|---|---|---|---|
+| 1 | 2 | Groceries | True | 10 |
+| 2 | 1 | Plan the week | False | 80 |
+| 3 | 2 | Call the bank | True | 30 |
+| 4 | None | Loose page | False | 5 |
+
+`Related` names a relation and a field of the record it leads to. These are the notes in the order of their notebooks'
+names:
+
+<!-- statements: 1 -->
+```python title="Query"
+from bast import Related
+
+notes = await Note.query().order_by(Related("notebook", "name"), "title").get()
+```
+
+```python title="Response"
+[
+    Note(id=3, notebook_id=2, title="Call the bank", pinned=True, words=30),
+    Note(id=1, notebook_id=2, title="Groceries", pinned=True, words=10),
+    Note(id=2, notebook_id=1, title="Plan the week", pinned=False, words=80),
+    Note(id=4, notebook_id=None, title="Loose page", pinned=False, words=5),
+]
+```
+
+Put a `-` in front of `Related` for the other direction. A note with no notebook comes last both ways, and so does one
+whose notebook this user [may not see](hidden-rows.md).
+
+### Sort by a count or a sum
+
+Through a [`HasMany`](relations.md#the-other-side-hasmany), sort by a total of the records on the other side. These are
+the notebooks with the most notes first:
+
+<!-- statements: 1 -->
+```python title="Query"
+from bast import Related
+from bast.models.aggregate import Count
+
+notebooks = await Notebook.query().order_by(-Related("notes", Count())).get()
+```
+
+```python title="Response"
+[
+    Notebook(id=2, name="Home"),
+    Notebook(id=1, name="Work"),
+    Notebook(id=3, name="Recipes"),
+]
+```
+
+The total can be `Count()`, `Sum("words")`, `Min("words")` or `Max("words")`. A third argument says which records count,
+as a query of them. This sorts by the words in pinned notes only:
+
+<!-- statements: 1 -->
+```python title="Query"
+from bast import Related
+from bast.models.aggregate import Sum
+
+pinned_words = Related("notes", Sum("words"), Note.where(pinned=True))
+notebooks = await Notebook.query().order_by(-pinned_words, "name").get()
+```
+
+```python title="Response"
+[
+    Notebook(id=2, name="Home"),
+    Notebook(id=3, name="Recipes"),
+    Notebook(id=1, name="Work"),
+]
+```
+
+A notebook with no such notes has a count and a sum of 0. For `Min` and `Max` it has nothing to compare, so it comes last
+both ways.
+
+`Related` only sorts. To show the numbers too, see [Totals per related record](totals.md#totals-per-related-record).
+
+!!! warning "Every page reads all the related records"
+    To find the first 25 notebooks by their notes, the database adds up every note this user can see, and does it again for
+    page 2. A sort by a parent's field reads every parent and every matching record the same way. No index can cut that
+    short. It is fine for thousands of records. When a list grows past that, keep the total in a field of the notebook and
+    sort by the field.
+
+### Sort by a total further away
+
+```python title="Model"
+from bast import HasMany, Model, field
+
+
+class Product(Model):
+    name: str = field(max_length=100)
+    variants: HasMany["Variant"]
+
+
+class Variant(Model):
+    product: Product
+    size: str = field(max_length=20)
+    active: bool = True
+    stock_levels: HasMany["StockLevel"]
+
+
+class StockLevel(Model):
+    variant: Variant
+    quantity: int = 0
+```
+
+Rows in `Product`:
+
+| id | name |
+|---|---|
+| 1 | Mug |
+| 2 | Shirt |
+
+Rows in `Variant`:
+
+| id | product_id | size | active |
+|---|---|---|---|
+| 1 | 1 | One size | True |
+| 2 | 2 | Small | True |
+| 3 | 2 | Large | False |
+
+Rows in `StockLevel`:
+
+| id | variant_id | quantity |
+|---|---|---|
+| 1 | 1 | 20 |
+| 2 | 2 | 5 |
+| 3 | 3 | 40 |
+
+A dot leads one relation further. This adds up the stock of every variant of each product:
+
+<!-- statements: 1 -->
+```python title="Query"
+from bast import Related
+from bast.models.aggregate import Sum
+
+products = await Product.query().order_by(-Related("variants.stock_levels", Sum("quantity"))).get()
+```
+
+```python title="Response"
+[
+    Product(id=2, name="Shirt"),
+    Product(id=1, name="Mug"),
+]
+```
+
+Every step must be a `HasMany`. The third argument is a query of the last model, and [filters by the
+relation](#filter-by-a-relation) to reach the one in the middle:
+
+<!-- statements: 1 -->
+```python title="Query"
+from bast import Related
+from bast.models.aggregate import Sum
+
+in_stock = Related("variants.stock_levels", Sum("quantity"), StockLevel.where(variant=Variant.where(active=True)))
+products = await Product.query().order_by(-in_stock).get()
+```
+
+```python title="Response"
+[
+    Product(id=1, name="Mug"),
+    Product(id=2, name="Shirt"),
+]
+```
+
+The stock of a variant this user may not see, or one that is [soft-deleted](hidden-rows.md#deleted-records), never counts.
+
 ## Take only some
 
 ```python title="Model"
@@ -640,6 +833,16 @@ notes = await Note.where(notebook=Notebook.query().limit(1)).get()
 
 ```text title="Response"
 ConfigurationError: Note.notebook: a related query takes filters only, not limit()
+```
+
+**Sorting by another model's field in text.** Use [`Related`](#sort-by-something-related):
+
+```python title="Query"
+notes = await Note.query().order_by("notebook__name").get()
+```
+
+```text title="Response"
+InvalidInput: Cannot order by 'notebook__name'
 ```
 
 **Using a lookup that does not exist.** Use one from [the table](lookups.md):

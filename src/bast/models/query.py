@@ -427,7 +427,7 @@ class Query[M: "Model"]:
         if after is not None:
             statement = statement.where(_after(keys, self._decode_cursor(after)))
         # What a cursor needs and the record does not hold: the related value of each `Related` key.
-        related = [key.expression.label(f"sort_{n}") for n, (key, order) in enumerate(zip(keys, self._full_ordering())) if order.related]
+        related = [key.expression.label(f"_sort_{n}") for n, (key, order) in enumerate(zip(keys, self._full_ordering())) if order.related]
         statement = statement.add_columns(*related).order_by(*_order_clauses(keys, dialect_name(ctx.session))).limit(size + 1)
         rows = (await self._run(ctx, statement)).all()
         items = [cast(M, row[0]) for row in rows[:size]]

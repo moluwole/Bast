@@ -195,6 +195,8 @@ result = {notebook.name: counts.get(notebook.id, 0) for notebook in notebooks}
 
 "Travel" has no notes, so it is in no group. `counts.get(..., 0)` gives it a zero.
 
+To put the notebooks in the order of a total, [sort by it](queries.md#sort-by-a-count-or-a-sum).
+
 ## Totals per day, month or year
 
 ```python title="Model"

@@ -15,21 +15,20 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from sqlalchemy import Column, ColumnElement, Numeric, Subquery, func, literal_column, select, type_coerce
 
 from bast.errors import ConfigurationError, FieldError, InvalidInput
-from bast.models.aggregate import Avg, Count, Max, Measure, Min, Sum
 from bast.models.fields import is_json_dict, literal_values
 from bast.models.relations import check_related, refuse_unheld, scoped_rows, target_of
 
 if TYPE_CHECKING:
     from bast._context import Context
+    from bast.models.aggregate import Measure
     from bast.models.base import Model, Relation
     from bast.models.query import Query
 
-_TOTALS: Final = (Count, Sum, Min, Max)
 _ORDERED: Final = (int, float, Decimal, str, date, datetime)
 """The types every supported database has a MIN and a MAX of (PostgreSQL has none of a boolean, nor, before 18, of a uuid)."""
 _SUM_DIGITS: Final = 38
@@ -55,6 +54,7 @@ class Related:
     __slots__ = ("_relation", "_value", "_query", "_descending")
 
     def __init__(self, relation: str, value: "str | Measure", query: "Query[Any] | None" = None) -> None:
+        from bast.models.aggregate import Measure  # an app that adds nothing up never loads it
         from bast.models.query import Query
 
         if not isinstance(relation, str):  # pyright: ignore[reportUnnecessaryIsInstance]
@@ -74,7 +74,7 @@ class Related:
         return opposite
 
     def __repr__(self) -> str:
-        value = _said(self._value) if isinstance(self._value, Measure) else repr(self._value)
+        value = repr(self._value) if isinstance(self._value, str) else _said(self._value)
         return f"{'-' if self._descending else ''}Related({self._relation!r}, {value})"
 
 
@@ -102,23 +102,29 @@ class RelatedSort:
 
     steps: tuple[_Step, ...]
     column: Column[Any] | None  # the field sorted by or totalled; None for `Count()`
-    total: Measure | None
+    total: "Measure | None"
+    adds: Literal["count", "sum"] | None  # None: a field, or a `Min` or `Max` of one, so a value of its type
     python_type: Any  # the field's type; int for a count
 
     @property
     def nullable(self) -> bool:
         """Whether a record may have nothing to sort by (it then comes last): a count and a sum are 0 instead."""
-        return not isinstance(self.total, Count | Sum)
+        return self.adds is None
 
     @property
     def sealed(self) -> bool:
-        """Whether a cursor must be sealed: a model on the path has a public id, so its own id is never shown."""
-        return any(target_of(step.relation).__bast__.public_id is not None for step in self.steps)
+        """Whether a cursor must be sealed: a model on the path, or one the field links to, has a public id, so its own id
+        is never shown."""
+        models = [target_of(step.relation) for step in self.steps]
+        if self.column is not None:
+            links = models[-1].__bast__.relations.values()
+            models += [target_of(link) for link in links if link.column == self.column.name]
+        return any(model.__bast__.public_id is not None for model in models)
 
     @property
     def inexact(self) -> str | None:
         """The field, when this is a sum of floats: two reads may add them in two orders and differ in a last digit."""
-        if isinstance(self.total, Sum) and self.python_type is float and self.column is not None:
+        if self.adds == "sum" and self.python_type is float and self.column is not None:
             return f"{self.steps[-1].query.model.__name__}.{self.column.name}"
         return None
 
@@ -144,7 +150,7 @@ class RelatedSort:
     def _total(self, column: ColumnElement[Any] | None, dialect: str) -> ColumnElement[Any]:
         assert self.total is not None
         total = self.total._expression(column)  # pyright: ignore[reportPrivateUsage]
-        if not isinstance(self.total, Sum) or self.python_type is not Decimal:
+        if self.adds != "sum" or self.python_type is not Decimal:
             return total
         assert self.column is not None and isinstance(self.column.type, Numeric)
         places = self.column.type.scale or 0
@@ -201,11 +207,13 @@ def _by_field(model: "type[Model]", related: Related, path: list[str], name: str
     column = _field(parents, name)
     if is_json_dict(parents._python_type(name)):  # pyright: ignore[reportPrivateUsage]
         raise InvalidInput(f"Cannot order by {name!r}", details={name: FieldError(code="not_orderable", message="Not orderable")})
-    return RelatedSort((_Step(model, relation, parents),), column, None, parents._python_type(name))  # pyright: ignore[reportPrivateUsage]
+    return RelatedSort((_Step(model, relation, parents),), column, None, None, parents._python_type(name))  # pyright: ignore[reportPrivateUsage]
 
 
-def _by_total(model: "type[Model]", path: list[str], total: Measure, query: "Query[Any] | None") -> RelatedSort:
-    if type(total) not in _TOTALS:
+def _by_total(model: "type[Model]", path: list[str], total: "Measure", query: "Query[Any] | None") -> RelatedSort:
+    from bast.models.aggregate import Avg, Count, Max, Min, Sum
+
+    if type(total) not in (Count, Sum, Min, Max):
         why = ": databases round an average differently, so the order would differ" if isinstance(total, Avg) else ""
         raise ConfigurationError(f"Cannot order by {_said(total)}{why}; use Count(), Sum(), Min() or Max()")
     steps: list[_Step] = []
@@ -225,20 +233,22 @@ def _by_total(model: "type[Model]", path: list[str], total: Measure, query: "Que
         model = target_of(relation)
     records = steps[-1].query
     if total.field is None:
-        return RelatedSort(tuple(steps), None, total, int)
+        return RelatedSort(tuple(steps), None, total, "count", int)
     column = _field(records, total.field)
     python_type = records._python_type(total.field)  # pyright: ignore[reportPrivateUsage]
+    adds: Literal["count", "sum"] | None = None
     if isinstance(total, Count):
-        python_type = int
+        adds, python_type = "count", int
     elif isinstance(total, Sum):
+        adds = "sum"
         if python_type not in (int, float, Decimal):
             raise ConfigurationError(f"{_said(total)}: {model.__name__}.{total.field} is not a number")
     elif python_type not in _ORDERED and literal_values(python_type) is None:
         raise ConfigurationError(f"{_said(total)}: {model.__name__}.{total.field} has no order every database shares")
-    return RelatedSort(tuple(steps), column, total, python_type)
+    return RelatedSort(tuple(steps), column, total, adds, python_type)
 
 
-def _said(total: Measure) -> str:
+def _said(total: "Measure") -> str:
     return f"{type(total).__name__}({'' if total.field is None else repr(total.field)})"
 
 

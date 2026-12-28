@@ -42,6 +42,7 @@ class _Models:
     Page: Any
     Vault: Any
     Key: Any
+    Copy: Any
     Person: Any
     Seat: Any
     Desk: Any
@@ -93,6 +94,11 @@ def m() -> Iterator[_Models]:
             title: str = field(max_length=50)
             sort_0: int = 0  # a field may have any name, one a query could use for itself too
             vault: RsVault | None
+            copies: HasMany["RsCopy"]
+
+        class RsCopy(Model):
+            title: str = field(max_length=50)
+            key: RsKey
 
         class RsPerson(Model):
             name: str = field(max_length=50)
@@ -128,7 +134,7 @@ def m() -> Iterator[_Models]:
         registry.configure(features=frozenset(ALL_FEATURES))
         found = _Models()
         found.Shelf, found.Book, found.Page = RsShelf, RsBook, RsPage
-        found.Vault, found.Key = RsVault, RsKey
+        found.Vault, found.Key, found.Copy = RsVault, RsKey, RsCopy
         found.Person, found.Seat, found.Desk = RsPerson, RsSeat, RsDesk
         found.Notice, found.HasSeats = RsNotice, RsHasSeats
         yield found
@@ -335,6 +341,22 @@ async def test_a_cursor_is_sealed_when_the_related_model_has_a_public_id(m: _Mod
             json.loads(base64.urlsafe_b64decode(sealed + "=" * (-len(sealed) % 4)))
         with pytest.raises(InvalidInput, match="Invalid cursor"):  # one in the clear is not taken for it
             await m.Key.query().order_by(Related("vault", "id")).paginate(after=plain)
+
+
+async def test_a_cursor_is_sealed_when_it_holds_a_link_to_a_model_with_a_public_id(m: _Models, database: Database) -> None:
+    """The model sorted by has no public id: the one its field points at has."""
+    org = await make_org("one")
+    vault = await add(m.Vault, org, name="v")
+    key = await add(m.Key, org, title="k", vault_id=vault)
+    for title in ("c1", "c2"):
+        await add(m.Copy, org, title=title, key_id=key)
+    assert await names(m.Copy.query().order_by(Related("key", "vault_id")), org) == "c1 c2"
+    async with context(actor=SYSTEM, org=org):
+        for by, sealed in (("vault_id", True), ("title", False)):
+            cursor = (await m.Copy.query().order_by(Related("key", by)).paginate(first=1)).next_cursor
+            assert cursor
+            raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
+            assert raw.startswith(b'{"id"') is not sealed, by
 
 
 # --- a cursor a client wrote ----------------------------------------------------------------------

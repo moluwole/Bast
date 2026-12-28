@@ -6,7 +6,7 @@ import re
 import typing
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, Self, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Final, Self, TypedDict, cast
 
 if TYPE_CHECKING:
     from pydantic_core import ErrorDetails
@@ -694,6 +694,21 @@ class LoggedError:
 
     def __repr__(self) -> str:
         return self.type
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        """A record sent to another process takes the class's name with it: the exception may not pickle, and its
+        message must not travel."""
+        return str, (self.type,)
+
+
+UNREPORTED: Final = "__bast_unreported__"
+
+
+def unreported[E: BaseException](error: E) -> E:
+    """`error`, marked so that error reporting leaves it out: it stands for a failure the log already told of, with
+    the frames that explain it."""
+    BaseException.__setattr__(error, UNREPORTED, True)  # past a class's own `__setattr__`
+    return error
 
 
 def logged(error: BaseException | str, *, report: bool = True, **facts: object) -> dict[str, LoggedError]:

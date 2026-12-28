@@ -9,6 +9,7 @@ import time
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 
 import pytest
@@ -36,6 +37,20 @@ EVENT = ErrorEvent(
     service="shop", environment="staging", release="1.2", action="create_order", door="rest", actor_type="user",
     request_id="r1", trace_id="a" * 32, span_id="b" * 16, repeats=3, tags={"team": "orders"},
 )  # fmt: skip
+
+
+KNOWN_OPTIONS = """
+_experiments add_full_stack attach_stacktrace auto_enabling_integrations auto_session_tracking before_breadcrumb
+before_send before_send_check_in before_send_log before_send_metric before_send_span ca_certs cert_file
+custom_repr data_collection db_query_source_threshold_ms debug default_integrations disabled_integrations dist
+dsn enable_backpressure_handling enable_db_query_source enable_http_request_source environment error_sampler
+functions_to_trace http_proxy http_request_source_threshold_ms https_proxy ignore_errors ignore_spans
+in_app_exclude in_app_include integrations keep_alive key_file max_breadcrumbs max_request_body_size
+max_stack_frames max_value_length org_id profile_lifecycle profile_session_sample_rate profiler_mode
+project_root proxy_headers release sample_rate send_client_reports server_name shutdown_timeout socket_options
+spotlight strict_trace_continuation trace_lifecycle trace_propagation_targets traces_sample_rate traces_sampler
+transport transport_queue_size
+""".split()
 
 
 class Keeping(Transport):
@@ -208,3 +223,51 @@ def test_close_stops_waiting_after_its_timeout() -> None:
         assert time.monotonic() - started < 2
         for each in accepted:
             each.close()
+
+
+@pytest.mark.parametrize("status", [403, 429, 500, None])
+def test_a_server_that_does_not_take_an_event_is_logged(status: int | None, caplog: pytest.LogCaptureFixture) -> None:
+    """The SDK keeps this to itself, so a wrong DSN would lose every error unseen."""
+
+    class Refuses(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["content-length"]))
+            self.send_response(status or 200)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None: ...
+
+    server = HTTPServer(("127.0.0.1", 0), Refuses)
+    port = server.server_port
+    if status is None:
+        server.server_close()  # nothing listens there any more
+    else:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        reporter = SentryReporter(f"http://key-3f1a@127.0.0.1:{port}/7")
+        reporter.send(EVENT)
+        reporter.close(5)
+    finally:
+        if status is not None:
+            server.shutdown()
+            server.server_close()
+    lines = [record.getMessage() for record in caplog.records if record.name == "bast.error_reports"]
+    reason = "network" if status is None else f"status_{status}"
+    assert lines == [f"Sentry did not take an error event: {reason}"]
+    assert "key-3f1a" not in caplog.text
+
+
+def test_an_error_without_an_exception_says_where_it_was_logged() -> None:
+    where = ErrorFrame(file="stock.py", function="load", line=7, module=None, in_app=True)
+    body = sent(replace(EVENT, type=None, exceptions=(), logged_in=where, message="shop: (message removed)"))
+    assert "exception" not in body and "fingerprint" not in body
+    frame = {"filename": "stock.py", "function": "load", "lineno": 7, "in_app": True}
+    assert body["threads"] == {"values": [{"stacktrace": {"frames": [frame]}, "current": True, "crashed": False}]}
+
+
+def test_every_option_of_the_sdk_is_known() -> None:
+    """A new release's new option starts at the SDK's default. When this fails, read what the new ones do, set those
+    that collect or send anything in `SentryReporter`, and add them here."""
+    from sentry_sdk.consts import DEFAULT_OPTIONS
+
+    assert sorted(DEFAULT_OPTIONS) == KNOWN_OPTIONS

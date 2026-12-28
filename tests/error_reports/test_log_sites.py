@@ -11,6 +11,7 @@ import pytest
 from bast import system
 from bast._context import context
 from bast.auth import actions
+from bast.errors import logged
 from bast.logging import JsonFormatter
 from tests.support.error_reports import reported, reporting_app, reporting_settings
 
@@ -120,3 +121,38 @@ async def test_the_log_line_does_not_show_the_message() -> None:
     finally:
         logging.getLogger("bast.auth").removeHandler(handler)
     assert len(lines) == 2 and MARK not in "".join(lines) and "bast_error" not in lines[1]
+
+
+async def test_a_mail_that_is_too_old_is_one_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The mail logs why, and the job runner logs that the job failed for good: the second is the event."""
+    from types import SimpleNamespace
+
+    from bast.mail import job
+
+    monkeypatch.setattr(job, "runtime", lambda: SimpleNamespace(clock=lambda: 1e9))
+    with reported() as events:
+        reporting_app()
+        check: Any = job._check_age  # pyright: ignore[reportPrivateUsage]
+        try:
+            check(0)
+        except Exception as exc:  # noqa: BLE001
+            logging.getLogger("bast.jobs").error("Job failed: %s", type(exc).__name__, extra=logged(exc, via="job"))
+        assert [event.logger for event in events.sent()] == ["bast.jobs"]
+
+
+async def test_a_usage_check_that_fails_is_one_event() -> None:
+    from bast.ai.usage_store import DatabaseUsage
+    from bast.errors import BastError
+
+    class Broken(DatabaseUsage):
+        def __init__(self) -> None: ...
+
+        async def _limit_for(self, organization_id: int | None) -> Any:
+            raise KeyError(MARK)
+
+    with reported() as events:
+        reporting_app()
+        with pytest.raises(BastError) as caught:
+            await Broken().check(None)
+        logging.getLogger("bast.rest").error("Server error in action %s", "x", exc_info=caught.value)
+        assert [(event.logger, event.type) for event in events.sent()] == [("bast.ai.usage_store", "KeyError")]

@@ -10,13 +10,14 @@ import linecache
 import socket
 import sys
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from logging import CRITICAL, LogRecord
+from logging import CRITICAL, ERROR, LogRecord
 from pathlib import PurePosixPath
 from types import FrameType, TracebackType
 from typing import Any, Final, Literal, cast
+from weakref import WeakKeyDictionary
 
 type Include = Literal["exception_messages", "log_arguments", "source_lines", "actor_ids", "server_name"]
 """What an app may add to its events (`ERROR_REPORTS_INCLUDE`)."""
@@ -78,7 +79,7 @@ class ErrorEvent:
     """The name of the logger it was logged on."""
     message: str
     """The log call's template, its arguments left out; `<logger>: (message removed)` for a logger that is neither
-    Bast's own nor named in `ERROR_REPORTS_LOGGERS`."""
+    Bast's own nor named in `ERROR_REPORTS_LOGGERS`, and for a record made in another process."""
     type: str | None
     """The class of the outermost exception, or the name Bast gives an error that has no exception."""
     exceptions: tuple[ErrorException, ...]
@@ -87,6 +88,8 @@ class ErrorEvent:
     """`APP_NAME`."""
     environment: str
     """`SENTRY_ENVIRONMENT`, else `APP_ENV`."""
+    logged_in: ErrorFrame | None = None
+    """The log call, for an error with no frames of its own: no exception, or one that was never raised."""
     release: str | None = None
     """`SENTRY_RELEASE`."""
     server_name: str | None = None
@@ -125,6 +128,35 @@ class EventRules:
     """The app's loggers whose message templates may be sent, each with those under it."""
 
 
+_TEMPLATES: Final[WeakKeyDictionary[LogRecord, str]] = WeakKeyDictionary()
+"""The template each record was made with. `record.msg` cannot be trusted by the time an event is built: a filter that
+redacts, or a `QueueHandler`, writes the finished text into it, values and all."""
+
+
+def keep_template(record: LogRecord, template: object = None) -> None:
+    """Remember the template `record` was made with (`record.msg` unless given), before any filter sees the record."""
+    given = record.msg if template is None else template
+    if isinstance(given, str):
+        try:
+            _TEMPLATES[record] = given
+        except TypeError:  # an app's own record class that cannot be a key: its events have no message
+            pass
+
+
+class TemplateKeeper:
+    """A log record factory that keeps the template of each ERROR record, around the factory that was set before."""
+
+    def __init__(self, factory: Callable[..., LogRecord]) -> None:
+        self._factory = factory
+
+    def __call__(self, name: str, level: int, pathname: str, lineno: int, msg: object, *rest: Any, **named: Any) -> LogRecord:
+        record = self._factory(name, level, pathname, lineno, msg, *rest, **named)
+        # `logging.makeLogRecord` makes a record with an empty message and no level, and fills it in later.
+        if isinstance(msg, str) and msg and level >= ERROR:
+            keep_template(record, msg)
+        return record
+
+
 def build_event(
     record: LogRecord,
     facts: Mapping[str, Any],
@@ -137,7 +169,8 @@ def build_event(
     """The event for `record`. `facts` are the fields of `bast.logging.CONTEXT_FIELDS` that have a value.
 
     `error_type` names an error that has no exception. `withhold` keeps every exception message out even when the app
-    asked for them: the log call left the message out because it can hold a password or a URL."""
+    asked for them, and the log call's arguments too: the call left the message out because it can hold a password or
+    a URL, and an argument may say more than the class (the paths in a driver's traceback)."""
     include = rules.include
     messages = "exception_messages" in include and not withhold
     exceptions = () if error is None else _exceptions(error, messages, "source_lines" in include)
@@ -147,11 +180,12 @@ def build_event(
         time=datetime.fromtimestamp(record.created, UTC),
         level="critical" if record.levelno >= CRITICAL else "error",
         logger=record.name,
-        message=_message(record, rules),
+        message=_message(record, rules, arguments="log_arguments" in include and not withhold),
         type=exceptions[0].type if exceptions else error_type,
         exceptions=exceptions,
         service=rules.service,
         environment=rules.environment,
+        logged_in=None if any(each.frames for each in exceptions) else _logged_in(record),
         release=rules.release,
         server_name=socket.gethostname() if "server_name" in include else None,
         action=_text(facts.get("action")),
@@ -177,17 +211,33 @@ def under(name: str, *parents: str) -> bool:
     return any(name == parent or name.startswith(parent + ".") for parent in parents)
 
 
-def _message(record: LogRecord, rules: EventRules) -> str:
+def _message(record: LogRecord, rules: EventRules, *, arguments: bool) -> str:
     """The template of a trusted logger. An app's own template may be an f-string with the value already in it, so it
-    is kept only for a logger the app names."""
-    if not isinstance(record.msg, str) or not under(record.name, "bast", *rules.loggers):
+    is kept only for a logger the app names. A record whose template is not known (made in another process, or copied
+    by a queue) has none, and one the app has rewritten since keeps the first, without arguments."""
+    template = _TEMPLATES.get(record)
+    if template is None or not under(record.name, "bast", *rules.loggers):
         return f"{record.name}: (message removed)"
-    if "log_arguments" in rules.include:
+    if arguments and record.msg == template:
         try:
             return record.getMessage()[:_TEXT]
         except Exception:  # noqa: BLE001  # arguments that do not fit the template
             pass
-    return record.msg
+    return template
+
+
+def _logged_in(record: LogRecord) -> ErrorFrame | None:
+    """The frame of the log call; None for a record that does not say."""
+    if not record.pathname:
+        return None
+    path = record.pathname.replace("\\", "/")
+    return ErrorFrame(
+        file=_file(path, None),
+        function=record.funcName or "",
+        line=record.lineno,
+        module=None,
+        in_app=_in_app(path, record.name),  # a logger is named after its module
+    )
 
 
 def _exceptions(error: BaseException, messages: bool, source: bool) -> tuple[ErrorException, ...]:
@@ -270,6 +320,12 @@ def _file(path: str, module: str | None) -> str:
         if [*pure.parts[:-1], pure.stem][-len(tail) :] == tail:
             return "/".join(pure.parts[-len(tail) :])
     return pure.name
+
+
+def frame_in_app(frame: FrameType) -> bool:
+    """Whether `frame` runs the app's own code."""
+    name = frame.f_globals.get("__name__")
+    return _in_app(frame.f_code.co_filename.replace("\\", "/"), name if isinstance(name, str) else None)
 
 
 def _in_app(path: str, module: str | None) -> bool:

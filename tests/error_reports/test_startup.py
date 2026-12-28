@@ -10,7 +10,7 @@ import pytest
 
 from bast import Bast
 from bast import hooks as bast_hooks
-from bast.error_reports import ErrorEvent
+from bast.error_reports import ErrorEvent, register_error_reporter
 from bast.error_reports.handler import build_error_reports
 from bast.errors import ConfigurationError
 from bast.settings import Settings
@@ -128,7 +128,30 @@ async def _async_hook(event: ErrorEvent, error: BaseException | None) -> ErrorEv
     return event
 
 
-@pytest.mark.parametrize("hook", [_async_hook, "drop", ErrorEvent])
+class _AsyncHook:
+    async def __call__(self, event: ErrorEvent, error: BaseException | None) -> ErrorEvent | None:
+        return event
+
+
+class _AsyncReporter:
+    async def send(self, event: ErrorEvent) -> None: ...
+
+    def close(self, timeout: float) -> None: ...
+
+
+@pytest.mark.parametrize("reporter", [_AsyncReporter(), object(), "reporter"])
+def test_a_reporter_that_cannot_be_called_is_refused(reporter: Any) -> None:
+    with reported():
+        register_error_reporter("memory", lambda settings: reporter)
+        with pytest.raises(ConfigurationError) as caught:
+            reporting_app()
+    assert str(caught.value) == (
+        "The error reporter 'memory' must have the methods send(event) and close(timeout), neither of them async: "
+        "Bast calls them on a thread of its own"
+    )
+
+
+@pytest.mark.parametrize("hook", [_async_hook, _AsyncHook(), "drop", ErrorEvent])
 def test_a_hook_that_cannot_be_called_is_refused(hook: Any) -> None:
     with pytest.raises(ConfigurationError) as caught:
         Bast(features=[], error_report_hook=hook)  # with no reporter on, too: the mistake shows before production

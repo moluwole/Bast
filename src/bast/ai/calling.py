@@ -38,7 +38,7 @@ from bast.ai.driver import (
     Usage,
 )
 from bast.ai.usage_store import OUTAGE_RETRY_AFTER, Outcome, UsageRow, UsageStore
-from bast.errors import AiInvalidAnswer, AiRefused, AiUnavailable, BastError, ConfigurationError, logged
+from bast.errors import AiInvalidAnswer, AiRefused, AiUnavailable, BastError, ConfigurationError, logged, unreported
 
 if TYPE_CHECKING:
     from bast.ai.state import AiRuntime
@@ -318,7 +318,7 @@ async def _attempts[R](
                             "AI model %s: the driver rejected the request (%s, request id %s)",
                             named.name, type(exc).__name__, exc.request_id, extra=logged(exc),
                         )
-                        final = _Final("failed", usage, started, error=BastError(), estimated=estimated)
+                        final = _Final("failed", usage, started, error=unreported(BastError()), estimated=estimated)
                     elif isinstance(exc, BastError):  # Bast's own (the fake's "nothing scripted"): as it is
                         final = _Final("failed", Usage(), started, error=exc)
                     else:  # a driver's bug (its own TimeoutError too): not retried, and its message never shown
@@ -353,7 +353,7 @@ async def _attempts[R](
             provider_model=final.provider_model, refusal_category=final.refusal_category,
         )
         if isinstance(final.error, _DriverBug):
-            raise BastError() from None  # the bug's message can quote the prompt: neither chained nor shown
+            raise unreported(BastError()) from None  # the bug's message can quote the prompt: neither chained nor shown
         if final.error is not None:
             raise final.error from None  # a driver error's text and cause never travel with Bast's own error
         return cast("R", final.result)
@@ -501,6 +501,7 @@ async def embed(
         logger.error(
             "AI model %s: the driver (%s) answered %d vectors for %d texts, %d of them not %s long",
             named.name, type(driver).__name__, len(vectors), len(batch), wrong, named.dimensions,
+            extra=logged("WrongEmbeddings", report=False),  # the error raised here is the event
         )
         raise BastError()
     return vectors

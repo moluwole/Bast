@@ -1,5 +1,6 @@
 """What happens to an event between the log call and the reporters: once, the throttle, the hook and the queue."""
 
+import json
 import logging
 import os
 import subprocess
@@ -13,6 +14,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from starlette.requests import ClientDisconnect
+from starlette.websockets import WebSocketDisconnect
 
 from bast._context import context
 from bast import system
@@ -21,7 +24,7 @@ from bast.error_reports import ErrorEvent
 from bast.error_reports.event import EventRules
 from bast.error_reports.reporters.memory import MemoryReporter
 from bast.error_reports.runtime import QUEUE_SIZE, ErrorReports
-from bast.errors import logged
+from bast.errors import logged, unreported
 
 MARK = "s3cret-mark"
 
@@ -45,9 +48,9 @@ class Case:
             window=window, hook=hook, clock=self.clock,
         )  # fmt: skip
 
-    def log(self, exc: BaseException | None, name: str = "bast.rest", **extra: Any) -> None:
+    def log(self, exc: BaseException | None, name: str = "bast.rest", *, line: int = 1, **extra: Any) -> None:
         info = None if exc is None else (type(exc), exc, exc.__traceback__)
-        record = logging.LogRecord(name, logging.ERROR, __file__, 1, "Unhandled error", (), info)
+        record = logging.LogRecord(name, logging.ERROR, __file__, line, "Unhandled error", (), info)
         vars(record).update(extra)
         self.reports.capture(record)
 
@@ -127,6 +130,38 @@ def test_two_places_that_raise_one_class_do_not_hide_each_other() -> None:
     case.log(one_place())
     case.log(another_place())
     assert len(case.sent) == 2
+
+
+def _parses(text: str) -> BaseException:
+    try:
+        json.loads(text)
+    except ValueError as exc:
+        return exc
+    raise AssertionError("did not raise")
+
+
+def _parses_too(text: str) -> BaseException:
+    try:
+        json.loads(text)
+    except ValueError as exc:
+        return exc
+    raise AssertionError("did not raise")
+
+
+def test_two_bugs_that_fail_inside_one_library_line_do_not_hide_each_other() -> None:
+    case = Case()
+    case.log(_parses("{"))
+    case.log(_parses("{"))
+    case.log(_parses_too("{"))
+    assert len(case.sent) == 2
+
+
+def test_errors_without_a_traceback_are_told_apart_by_the_line_that_logs_them() -> None:
+    case = Case()
+    for line in (1, 2, 1, 2):
+        case.log(None, line=line)
+        case.log(KeyError(MARK), line=line)
+    assert len(case.sent) == 4
 
 
 def test_errors_without_an_exception_are_told_apart_by_job() -> None:
@@ -428,3 +463,72 @@ def test_no_thread_runs_before_the_first_error() -> None:
     assert case.sent and threading.active_count() == before + 1
     case.reports.close(5)
     assert threading.active_count() == before
+
+
+def test_an_error_whose_failure_was_already_reported_is_no_event() -> None:
+    case = Case()
+    case.log(unreported(one_place()))
+    assert case.sent == []
+
+
+@pytest.mark.parametrize("gone", [ClientDisconnect(), WebSocketDisconnect()])
+def test_a_client_that_went_away_is_no_event(gone: BaseException) -> None:
+    case = Case()
+    case.log(one_place(gone))
+    assert case.sent == []
+
+
+def test_an_error_the_hook_drops_does_not_hold_back_the_next() -> None:
+    case = Case(hook=lambda event, error: None if "harmless" in str(error) else event)  # pyright: ignore
+    case.log(one_place(KeyError("harmless")))
+    case.log(one_place(KeyError("corrupt")))
+    assert len(case.sent) == 1
+
+
+def test_every_count_is_sent_at_close_however_many_there_are() -> None:
+    case, places = Case(), QUEUE_SIZE + 50
+    for line in range(places):
+        case.log(None, line=line)
+        assert case.reports.flush(5)
+        case.log(None, line=line)
+    case.reports.close(5)
+    assert sum(event.repeats for event in case.memory.events) == places
+
+
+def test_a_close_says_how_many_events_were_lost(caplog: pytest.LogCaptureFixture) -> None:
+    began, stop = threading.Event(), threading.Event()
+
+    class Hangs(MemoryReporter):
+        def send(self, event: ErrorEvent) -> None:
+            began.set()
+            stop.wait(5)
+
+    case = Case(window=0, reporters={"slow": Hangs()})
+    case.log(one_place())
+    assert began.wait(5)
+    for _ in range(QUEUE_SIZE + 7):
+        case.log(one_place())
+    case.reports.close(0.05)
+    stop.set()
+    assert f"The app stopped with {QUEUE_SIZE + 7} error events not sent" in caplog.text
+
+
+def test_a_thread_that_cannot_start_is_tried_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(self: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    case = Case(window=0)
+    with monkeypatch.context() as patched:
+        patched.setattr(threading.Thread, "start", refuse)
+        case.log(one_place())
+    case.log(one_place())
+    assert len(case.sent) == 2
+
+
+def test_a_forked_child_can_flush_before_its_first_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    case = Case()
+    case.log(one_place())
+    assert case.reports.flush(5)
+    old = case.reports._queue  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(os, "getpid", lambda: -1)  # as in a child, where the parent's thread does not run
+    assert case.reports.flush(5) and case.reports._queue is not old  # pyright: ignore[reportPrivateUsage]

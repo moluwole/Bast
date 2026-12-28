@@ -28,14 +28,16 @@ quotes the DSN.
 ## What is reported
 
 Every `ERROR` and `CRITICAL` log record becomes one event: those Bast writes, those of your own code
-(`log.exception(...)`) and those of the libraries you use. That includes:
+(`log.exception(...)`) and those of the libraries you use, apart from the reporting tools' own (`sentry_sdk`, `urllib3`,
+`opentelemetry`). That includes:
 
-- a server error (5xx) on REST, GraphQL, MCP, a page, or a WebSocket;
+- an unexpected error (a 500) on REST, GraphQL, MCP, a page, or a WebSocket;
 - an error in your middleware, an event handler or a subscription;
 - a job that failed for good, or a schedule entry that could not be queued;
 - an exception in an asyncio task that nothing awaited.
 
-A client's mistake (a 4xx: invalid input, not signed in, not allowed, not found) is no event. Nor is a job attempt that
+A client's mistake (a 4xx: invalid input, not signed in, not allowed, not found) is no event, nor is a client that goes
+away, nor a 503 that asks the client to try again. Nor is a job attempt that
 will be retried: a job sends one event, when it is finally parked as `failed`, with the number of attempts. A job
 whose policy refuses it is a refusal, so it sends none.
 
@@ -59,6 +61,14 @@ except WarehouseDown as exc:
     If your logging setup leaves out `"disable_existing_loggers": False`, Python switches Bast's loggers off, and
     their errors with them. With error reporting on, the app refuses to start and names the loggers.
 
+    Set logging up when the app is imported. Bast adds a handler to the root logger once the app serves, and
+    `logging.basicConfig(...)` does nothing after that.
+
+!!! note "A script of your own"
+    An app reports once it serves or runs a `panther` command. A script that only imports the app reports what it hands
+    to `report_error`; call `bast.error_reports.flush()` before it ends. With two apps in one process, the settings of
+    the one built last decide for both.
+
 ## What an event holds
 
 Bast builds each event itself, field by field, before any tool sees it. It never copies a request, a local variable
@@ -72,6 +82,7 @@ or an exception's text, so there is nothing to remove afterwards.
 | The action, how the work arrived (`rest`, `graphql`, `tool`, `page`, `websocket`, `job`, `internal`) and the actor's type | `actor_ids`: the actor's id and the organization's | The client's address, user agent and email |
 | The job, its id and the attempt | `server_name`: the machine's name | Notes added to an exception (`add_note`) |
 | The request id, trace id and span id, the service, environment and release, and how many repeats were held back | | |
+| For an error without frames, the file and line of the log call | | |
 
 Ask with `ERROR_REPORTS_INCLUDE`:
 
@@ -85,7 +96,10 @@ ERROR_REPORTS_INCLUDE=actor_ids,source_lines
     item on, those values can still arrive inside a message. The same goes for `log_arguments` and the values your code
     logs. `LOG_EXCEPTION_MESSAGES` does not turn messages on here: a private log and another company's server are
     different places. Where Bast itself logged only an error's class, because its text can hold a password or a URL,
-    the text is left out even with this item on.
+    the text is left out even with this item on, and so are the values that call logged.
+
+A client may choose its own request id and trace id (the `X-Request-ID` and `traceparent` headers), so those two hold
+what it sent.
 
 ### Your own log messages
 
@@ -100,22 +114,26 @@ ERROR_REPORTS_LOGGERS=shop
 ```
 
 `shop` covers `shop.orders` and every logger under it. Their arguments still stay out: `log.error("no stock for %s",
-customer)` is sent as `no stock for %s`.
+customer)` is sent as `no stock for %s`. A filter of yours that rewrites the message changes nothing here: the event
+has the template the call was made with. A record that comes from another process has no message.
 
 ## Repeated errors
 
 A database that goes down can fail a thousand requests a minute. Bast sends the first error from a line of code and
 counts the others for `ERROR_REPORTS_WINDOW` seconds (60). The next event after that carries the count in `repeats`, and
-counts still held are sent when the app stops. Two errors are the same when the logger, the exception's class and the
-line that raised it are the same. `0` sends every one.
+counts still held are sent when the app stops. Two errors are the same when four things are: the logger, the
+exception's class, the line that raised it, and the last line of your own code on the way there. Without a traceback, the
+line of the log call counts instead. `0` sends every one.
 
 Each process counts for itself: four workers can send four events a minute for one broken line.
 
 ## Slow or unreachable tools
 
 Reporting never slows a request. Events wait in a queue, and one background thread sends them. When 100 are waiting, new
-ones are dropped, and the logger `bast.error_reports` warns with the number. A tool that fails is logged there too, by
-the class of its error. When the app stops, it waits at most 2 seconds for the last events.
+ones are dropped, and the logger `bast.error_reports` warns with the number so far, at most once a minute. A tool that
+fails is logged there too, by the class of its error. So is an event Sentry does not take: `status_403` for a wrong key,
+`network` when it cannot be reached. When the app stops, it waits at most 2 seconds for the last events, and logs how many
+were not sent.
 
 ## Settings
 
@@ -159,6 +177,7 @@ def error_report_hook(event: ErrorEvent, error: BaseException | None) -> ErrorEv
   other field is ignored.
 - `error` is the real exception, with its message. Do not copy its text into a tag: tags are sent as they are.
 - It runs where the error was logged, so keep it quick. It cannot be async.
+- An event you drop does not count as a repeat: the next error from that line comes to your function again.
 - If it raises, the event is sent without its tags, and with the tag `hook_failed`.
 
 ## Your own reporter
@@ -188,7 +207,8 @@ register_error_reporter("team_chat", lambda settings: TeamChat())
 ERROR_REPORTERS=sentry,team_chat
 ```
 
-Bast calls both methods on its background thread, so plain blocking code is right, but give each call a timeout: while
+Bast calls both methods on its background thread, so plain blocking code is right (an async method stops the app at
+start-up), but give each call a timeout: while
 one event is being sent, the others wait. An exception from either is logged by its class and stops nothing else. The
 event has already been scrubbed and throttled, and is the same for every reporter.
 [`ErrorEvent`](../reference/bast.md#error-reporting) lists its fields.

@@ -1662,26 +1662,16 @@ def sessions_purge(ctx: click.Context) -> None:
         click.echo("SESSION_STORE is redis: each session expires on its own, so there is nothing to purge.")
         return
     try:
-        count = asyncio.run(_purge_sessions(app))
+        count = asyncio.run(_closing(app, _purge_sessions(app)))
     except _database_errors() as exc:
         raise click.ClickException(_mask(f"Could not purge the sessions: {type(exc).__name__}", spec)) from None
     click.echo(f"Deleted {count} ended session{'' if count == 1 else 's'}.")
 
 
 async def _purge_sessions(app: Bast) -> int:
-    from bast.hooks import get_hooks
     from bast.views.sessions import purge
 
-    try:
-        return await purge(app.settings)
-    finally:
-        for callback in reversed(get_hooks().shutdown):
-            try:
-                await callback()
-            except Exception:  # closing never hides the result
-                pass
-        if "database" in app.features:
-            await app.database.engine.dispose()
+    return await purge(app.settings)
 
 
 _NOTIFICATION_NAMES = {"Notification", "InAppContent", "MailContent", "User", "TYPE_CHECKING"}
@@ -1751,7 +1741,7 @@ def users_grant(ctx: click.Context, email: str, role: str, organization: str | N
         raise click.ClickException(f"Invalid role: {exc.errors()[0]['msg'].removeprefix('Value error, ')}") from None
     email = email.strip().lower()
     try:
-        message = asyncio.run(_grant(app, email, role, organization))
+        message = asyncio.run(_closing(app, _grant(app, email, role, organization)))
     except GrantError as exc:
         raise click.ClickException(str(exc)) from None
     except InvalidInput as exc:  # a refused membership: a second owner with ORGANIZATION_OWNERS=one

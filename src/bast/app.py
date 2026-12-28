@@ -584,6 +584,7 @@ class Bast:
         for entry in reversed(feature_middleware):  # the last innermost, so the first is the outermost
             asgi = wrap(asgi, entry)
         self._asgi: ASGIApp = asgi
+        self._served = False
         # The body cap is outermost, below no middleware at all, so nothing reads a body uncapped: a door
         # (or a door added later) that does nothing gets REQUEST_MAX_BYTES; upload routes allow more.
         self._capped: ASGIApp = RequestBodyLimit(asgi, default=body_default, ceiling=body_ceiling)
@@ -660,6 +661,12 @@ class Bast:
                 await self._database.engine.dispose()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if not self._served:
+            self._served = True
+            if self._hooks.error_reports is not None and scope["type"] != "lifespan":
+                from bast.error_reports.handler import serving
+
+                serving(refuse=False)  # mounted in another app, or its server runs no lifespan
         try:
             await self._capped(scope, receive, send)
         except Exception as exc:

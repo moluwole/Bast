@@ -16,10 +16,11 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 - **Error reporting: `SENTRY_DSN` sends the app's errors to Sentry** (17tnw2bu8h6), with the new `sentry` extra. Every
   door, middleware, job, schedule and realtime path sends one event per failure, and a line that keeps failing sends one
-  a minute, with a count. An event holds the exception's class and frames and where it happened, and never a local variable, header, body, query string or SQL
-  parameter; exception messages, user ids and three more items are off until `ERROR_REPORTS_INCLUDE` names them. GlitchTip,
-  Bugsink, Better Stack and Datadog say they take the same events. `bast.error_reports.register_error_reporter` adds a tool of your
-  own, `error_report_hook` in `config/app.py` adds tags or drops an event, and `bast.report_error(exc)` reports an error
+  a minute, with a count. An event holds the exception's class and frames and where it happened, and never a local
+  variable, header, body, query string or SQL parameter; exception messages, user ids and three more items are off until
+  `ERROR_REPORTS_INCLUDE` names them. GlitchTip, Bugsink, Better Stack and Datadog say they take the same events.
+  `bast.error_reports.register_error_reporter` adds a tool of your own, `error_report_hook` in `config/app.py` adds tags
+  or drops an event, and `bast.report_error(exc)` reports an error
   your code handled. See [Error reporting](https://bast.readthedocs.io/en/latest/deployment/error-reporting/).
 - **An app replaces the policies of Bast's member, API key and role actions** (17tnw2bwm43). `members.invite`,
   `members.manage`, `api_keys.create`, `api_keys.manage` and `roles.assign` are defaults: `@policy("members.invite")`

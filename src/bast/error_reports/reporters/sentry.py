@@ -5,7 +5,9 @@ It uses the SDK as a transport only. The client is Bast's own, never the SDK's g
 to a `SENTRY_*` variable, the host's name or the code's directory, which the event did not have.
 """
 
+import logging
 import re
+import time
 from typing import TYPE_CHECKING, Any, Final
 
 from bast.error_reports.event import ErrorEvent, ErrorException, ErrorFrame
@@ -13,6 +15,11 @@ from bast.errors import ConfigurationError
 
 if TYPE_CHECKING:
     from bast.settings import Settings
+
+logger = logging.getLogger("bast.error_reports")
+
+_WARN_EVERY: Final = 60.0
+"""Seconds between two warnings that Sentry did not take events, for one reason."""
 
 _SERIES: Final = re.compile(r"3\.([1-9]\d*)\b")
 """The releases whose options and event handling this file was checked against (the `sentry` extra's range)."""
@@ -69,7 +76,7 @@ class SentryReporter:
                 debug=False,
                 keep_alive=False,
                 before_send=_without_blanks,
-                transport=transport,
+                transport=transport or _transport(),
             )
         except ValueError:  # the SDK's message quotes the DSN
             pass
@@ -84,6 +91,26 @@ class SentryReporter:
     def close(self, timeout: float) -> None:
         """Send what is queued, for at most `timeout` seconds."""
         self._client.close(timeout=timeout)
+
+
+def _transport() -> Any:
+    """The SDK's own transport class, with one change: an event that is refused or does not arrive is logged. The SDK
+    says so only in its debug output, so a wrong DSN would lose every error unseen."""
+    from sentry_sdk.transport import HttpTransport
+
+    class Transport(HttpTransport):
+        def __init__(self, options: Any) -> None:
+            super().__init__(options)
+            self._warned: dict[str, float] = {}
+
+        def on_dropped_event(self, _reason: str) -> None:
+            now = time.monotonic()
+            last = self._warned.get(_reason)
+            if last is None or now - last >= _WARN_EVERY:
+                self._warned[_reason] = now
+                logger.warning("Sentry did not take an error event: %s", _reason)
+
+    return Transport
 
 
 def sentry_factory(settings: "Settings") -> SentryReporter | None:
@@ -123,6 +150,9 @@ def to_sentry(event: ErrorEvent) -> dict[str, Any]:
         # No frames to group by: its name and its job tell one from another, as in the throttle.
         body["exception"] = {"values": [{"type": event.type}]}
         body["fingerprint"] = [event.logger, event.type, event.job or ""]
+    if event.logged_in is not None:
+        frames = {"frames": [_frame(event.logged_in)]}
+        body["threads"] = {"values": [{"stacktrace": frames, "current": True, "crashed": False}]}
     if event.actor_id is not None:
         body["user"] = {"id": event.actor_id}
     contexts: dict[str, dict[str, str]] = {}

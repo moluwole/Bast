@@ -1,15 +1,17 @@
 """`bast.error_reports.event`: what an error event holds, and what never gets into one."""
 
 import logging
+import logging.handlers
+import queue
 import sys
 import types
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import fields
 from typing import Any, get_args
 
 import pytest
 
-from bast.error_reports.event import ErrorEvent, EventRules, Include, build_event
+from bast.error_reports.event import ErrorEvent, EventRules, Include, TemplateKeeper, build_event, keep_template
 
 MARK = "s3cret-mark"
 ITEMS: tuple[Any, ...] = get_args(Include.__value__)
@@ -41,8 +43,12 @@ def built(
     loggers: tuple[str, ...] = (),
     error_type: str | None = None,
     withhold: bool = False,
+    rewrite: Callable[[logging.LogRecord], object] | None = None,
 ) -> ErrorEvent:
     record = logging.LogRecord(logger, logging.ERROR, __file__, 1, msg, args, None)
+    keep_template(record)
+    if rewrite is not None:
+        rewrite(record)
     rules = EventRules(service="shop", environment="test", release="1.2", include=include, loggers=loggers)
     return build_event(record, facts or {}, rules, error=exc, error_type=error_type, withhold=withhold)
 
@@ -261,3 +267,50 @@ def test_the_builder_does_not_keep_the_exception() -> None:
     before = sys.getrefcount(exc)
     event = built(exc)
     assert sys.getrefcount(exc) == before and event.type == "ValueError"
+
+
+def _redacting(record: logging.LogRecord) -> None:
+    record.msg, record.args = record.getMessage().replace("secret", "***"), ()
+
+
+@pytest.mark.parametrize("include", [frozenset[Any](), frozenset({"log_arguments"})])
+@pytest.mark.parametrize("logger", ["bast.mail", "shop"])
+def test_a_record_the_app_has_rewritten_still_gives_the_template_alone(logger: str, include: frozenset[Any]) -> None:
+    """A redaction filter puts the finished text into `msg`: it is no template any more."""
+    event = built(None, logger=logger, loggers=("shop",), args=(MARK,), include=include, rewrite=_redacting)
+    assert event.message == "Unhandled error in action %s"
+
+
+def test_a_record_from_another_process_or_queue_has_no_message() -> None:
+    """`QueueHandler.prepare` copies the record and puts the formatted text, traceback and all, into `msg`."""
+    exc = raising(ValueError(MARK))
+    record = logging.LogRecord("bast.jobs", logging.ERROR, __file__, 1, "Job %s failed", (MARK,), (type(exc), exc, None))
+    keep_template(record)
+    copied = logging.handlers.QueueHandler(queue.SimpleQueue()).prepare(record)
+    rules = EventRules(service="shop", environment="test", include=frozenset({"log_arguments"}))
+    event = build_event(copied, {}, rules, error=None)
+    assert event.message == "bast.jobs: (message removed)" and MARK not in repr(event)
+
+
+def test_a_call_that_logged_the_class_alone_sends_no_arguments() -> None:
+    event = built(raising(ValueError()), args=(MARK,), include=frozenset({"log_arguments"}), withhold=True)
+    assert event.message == "Unhandled error in action %s"
+
+
+def test_an_error_without_an_exception_says_where_it_was_logged() -> None:
+    event = built(None, logger="shop", msg=f"down: {MARK}")
+    assert event.logged_in is not None
+    assert (event.logged_in.file, event.logged_in.line, event.logged_in.in_app) == ("test_event.py", 1, True)
+    assert built(raising(ValueError())).logged_in is None
+
+
+def test_a_record_that_cannot_be_remembered_does_not_fail_the_log_call() -> None:
+    class Unhashable(logging.LogRecord):
+        __hash__ = None  # pyright: ignore
+
+    class NoTruth:
+        def __bool__(self) -> bool:
+            raise ValueError("ambiguous")
+
+    TemplateKeeper(Unhashable)("shop", logging.ERROR, __file__, 1, "x", (), None)
+    TemplateKeeper(logging.LogRecord)("shop", logging.ERROR, __file__, 1, NoTruth(), (), None)

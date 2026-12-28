@@ -19,13 +19,16 @@ import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from logging import LogRecord
-from queue import SimpleQueue
+from queue import Empty, SimpleQueue
 from typing import Any, Final, cast
 
+from starlette.requests import ClientDisconnect
+from starlette.websockets import WebSocketDisconnect
+
 from bast._context import origin_of
-from bast.error_reports.event import ErrorEvent, EventRules, build_event, under
+from bast.error_reports.event import ErrorEvent, EventRules, build_event, frame_in_app, keep_template, under
 from bast.error_reports.reporter import ErrorReporter, ErrorReportHook
-from bast.errors import LoggedError
+from bast.errors import UNREPORTED, LoggedError
 from bast.logging import current_facts
 
 logger = logging.getLogger("bast.error_reports")
@@ -48,6 +51,8 @@ _IGNORED: Final = ("bast.error_reports", "sentry_sdk", "urllib3", "opentelemetry
 """Loggers of the reporters' own tools: a tracker that cannot be reached must not report that to itself. Granian uses
 its one only for an error that left the app, as text with no exception: `escaped` has already reported it."""
 _REPORTED: Final = "__bast_reported__"
+_GONE: Final = (ClientDisconnect, WebSocketDisconnect)
+"""The client went away: no error of the app's, and anyone could make as many as they like."""
 
 
 @dataclass
@@ -55,7 +60,7 @@ class _Throttled:
     since: float
     held: int = 0
     event: ErrorEvent | None = None
-    """The last event sent from this place; None when the hook dropped it."""
+    """The last event sent from this place; None while it is being built."""
 
 
 @dataclass
@@ -94,11 +99,11 @@ class ErrorReports:
         self._new_process()
 
     def _new_process(self) -> None:
-        self._pid = os.getpid()
         self._lock = threading.RLock()
         self._queue: SimpleQueue[_Item] = SimpleQueue()
         self._thread: threading.Thread | None = None
         self._dropped = 0
+        self._pid = os.getpid()  # last: from here on another thread may use the rest
 
     def start(self) -> None:
         """Serving starts: after a `close` (an app served twice in one process) the reporters are built again."""
@@ -122,7 +127,9 @@ class ErrorReports:
         """`error` is about to leave the app for its server, which logs it in its own way. Nothing in Bast may have
         logged it (an error in a middleware on a WebSocket), so it is reported here; one already reported is not."""
         about = (type(error), error, error.__traceback__)
-        self.capture(LogRecord("bast", logging.ERROR, __file__, 0, "An error left the app", None, about))
+        record = LogRecord("bast", logging.ERROR, __file__, 0, "An error left the app", None, about)
+        keep_template(record)
+        self.capture(record)
 
     def _capture(self, record: LogRecord) -> None:
         handed = getattr(record, "bast_error", None)
@@ -135,11 +142,11 @@ class ErrorReports:
         if os.getpid() != self._pid:
             self._new_process()
         now = self._clock()
-        if error is not None and self._reported(error, now):
+        if error is not None and (isinstance(error, _GONE) or UNREPORTED in vars(error) or self._reported(error, now)):
             return
         error_type = None if given is None else given.type
         facts = _facts(error, given)
-        key = _place(record.name, error, error_type, facts)
+        key = _place(record, error, error_type, facts)
         with self._lock:
             repeats = self._due(key, now)
         if repeats is None:
@@ -150,6 +157,7 @@ class ErrorReports:
         event = build_event(record, facts, self._rules, error=error, error_type=error_type, withhold=withhold)
         event = self._hooked(replace(event, repeats=repeats), error)
         if event is None:
+            self._throttled.pop(key, None)  # nothing was sent, so nothing holds back the next one, which may differ
             return
         throttled = self._throttled.get(key)
         if throttled is not None:
@@ -214,7 +222,11 @@ class ErrorReports:
             thread = self._thread = threading.Thread(
                 target=self._run, args=(self._queue,), name="bast-error-reports", daemon=True
             )
-        thread.start()  # not under the lock: it waits for the new thread, which may log an error before it runs
+        try:
+            thread.start()  # not under the lock: it waits for the new thread, which may log an error before it runs
+        except RuntimeError as exc:  # no thread to be had just now: what is queued waits for the next error's try
+            self._thread = None
+            self._warn("thread", "The error reporting thread could not start: %s", type(exc).__name__)
 
     def _run(self, items: "SimpleQueue[_Item]") -> None:
         """The reporting thread: hands each event to every reporter, until a close."""
@@ -240,6 +252,8 @@ class ErrorReports:
 
     def flush(self, timeout: float) -> bool:
         """Wait until every event queued so far was handed to the reporters; False when `timeout` seconds pass first."""
+        if os.getpid() != self._pid:
+            self._new_process()
         done = threading.Event()
         self._send(done)
         return done.wait(timeout)
@@ -255,14 +269,32 @@ class ErrorReports:
             held, self._throttled = list(self._throttled.values()), {}
         for place in held:
             if place.held and place.event is not None:
-                self._put(replace(place.event, id=uuid.uuid4().hex, repeats=place.held))
+                self._send(replace(place.event, id=uuid.uuid4().hex, repeats=place.held))
         closing = _Close(time.monotonic() + timeout, threading.Event())
         self._send(closing)
         thread = self._thread
-        if closing.done.wait(timeout) and thread is not None:
-            thread.join(max(0.0, closing.until - time.monotonic()))
+        lost = self._dropped
+        if closing.done.wait(timeout):
+            if thread is not None:
+                thread.join(max(0.0, closing.until - time.monotonic()))
+        else:
+            lost += self._abandon(closing)
+        if lost:
+            logger.warning("The app stopped with %d error events not sent", lost)
         self._thread = None  # a reporter that still hangs keeps its thread, which ends with the process
         self._queue = SimpleQueue()
+        self._dropped = 0
+
+    def _abandon(self, closing: _Close) -> int:
+        """Take what still waits out of the queue, and say how many events that was. The thread gets `closing` alone,
+        so it ends if its reporter ever comes back."""
+        waiting = 0
+        try:
+            while True:
+                waiting += isinstance(self._queue.get_nowait(), ErrorEvent)
+        except Empty:
+            self._queue.put(closing)
+        return waiting
 
     def _warn(self, about: str, message: str, *args: object) -> None:
         now = self._clock()
@@ -290,18 +322,23 @@ def _facts(error: BaseException | None, given: LoggedError | None) -> dict[str, 
 
 
 def _place(
-    name: str, error: BaseException | None, error_type: str | None, facts: Mapping[str, Any]
+    record: LogRecord, error: BaseException | None, error_type: str | None, facts: Mapping[str, Any]
 ) -> tuple[str | int | None, ...]:
-    """What the throttle counts as one error: the logger, the exception's class and the line that raised it; without an
-    exception, the logger, the error's name and the job."""
+    """What the throttle counts as one error: the logger, the exception's class, the line that raised it and the app's
+    own line that led there (two bugs may fail on one line of a library). Without a traceback, the line of the log
+    call; without an exception, the error's name and the job too."""
     if error is None:
-        return (name, error_type, facts.get("job"))
-    tb = error.__traceback__
-    while tb is not None and tb.tb_next is not None:
-        tb = tb.tb_next
+        return (record.name, error_type, facts.get("job"), record.pathname, record.lineno)
     cls = type(error)
-    where = (None, None) if tb is None else (tb.tb_frame.f_code.co_filename, tb.tb_lineno)
-    return (name, cls.__module__, cls.__qualname__, *where)
+    raised: tuple[str | int | None, ...] = (record.pathname, record.lineno)
+    ours: tuple[str | int | None, ...] = (None, None)
+    tb = error.__traceback__
+    while tb is not None:
+        raised = (tb.tb_frame.f_code.co_filename, tb.tb_lineno)
+        if frame_in_app(tb.tb_frame):
+            ours = raised
+        tb = tb.tb_next
+    return (record.name, cls.__module__, cls.__qualname__, *raised, *ours)
 
 
 def _tags(given: Mapping[Any, Any]) -> dict[str, str]:

@@ -4,6 +4,8 @@ import asyncio
 import gc
 import json
 import logging
+import logging.handlers
+import pickle
 import weakref
 from collections.abc import Iterator
 from typing import Any
@@ -185,3 +187,34 @@ def test_json_log_lines_do_not_change() -> None:
         return JsonFormatter().format(record)
 
     assert line(**logged(ValueError(MARK))) == line()
+
+
+class _Unpicklable(Exception):
+    def __reduce__(self) -> Any:
+        raise TypeError("cannot be pickled")
+
+
+@pytest.mark.parametrize("error", [ValueError("s3cret-mark"), _Unpicklable("s3cret-mark")])
+def test_a_record_sent_to_another_process_holds_only_the_class(error: BaseException) -> None:
+    """`SocketHandler` pickles with protocol 1, a `multiprocessing` queue with the default one."""
+    record = logging.makeLogRecord({"name": "bast.auth", "levelno": 40, "msg": "x %s", "args": ("a",), **logged(error)})
+    sent = [logging.handlers.SocketHandler("localhost", 1).makePickle(record)[4:]]
+    sent += [pickle.dumps(record, protocol) for protocol in range(1, pickle.HIGHEST_PROTOCOL + 1)]
+    for data in sent:
+        assert b"s3cret-mark" not in data
+        got = pickle.loads(data)
+        assert (got if isinstance(got, dict) else vars(got))["bast_error"] == type(error).__name__
+
+
+async def test_an_exception_raised_again_later_names_its_new_context(
+    reporting: Events, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An app may keep one exception and raise it for ever."""
+    kept, now = ValueError(), [100.0]
+    monkeypatch.setattr("bast._context.monotonic", lambda: now[0])
+    for label in ("first", "second"):
+        now[0] += 6
+        with pytest.raises(ValueError):
+            async with context(actor=system("test"), org=None, label=label):
+                raise kept
+        assert origin_of(kept)["action"] == label

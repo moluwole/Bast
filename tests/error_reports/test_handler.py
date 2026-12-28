@@ -15,7 +15,7 @@ from bast import report_error
 from bast.error_reports import flush
 from bast.error_reports.handler import attach
 from bast.errors import ConfigurationError
-from tests.support.error_reports import Events, reported, reporting_app
+from tests.support.error_reports import Events, reported, reporting_app, reporting_settings
 
 pytestmark = pytest.mark.usefixtures("fresh_process")  # only Bast's own models, as in an app of its own
 
@@ -190,3 +190,56 @@ def test_a_slow_hook_does_not_hold_up_other_threads_logs(events: Events) -> None
     let_go.set()
     slow.join(5)
     assert not blocked
+
+
+def test_a_filter_that_rewrites_the_record_puts_no_value_in_the_event(events: Events) -> None:
+    """A redaction filter finishes the text itself, and may miss something: only the first template is sent."""
+
+    def redact(record: logging.LogRecord) -> bool:
+        record.msg, record.args = record.getMessage(), ()
+        return True
+
+    logger, root = logging.getLogger("bast.mail"), logging.getLogger()
+    logger.addFilter(redact)
+    try:
+        reporting_app()
+        attach()
+        logger.error("Could not send mail %r", "s3cret-mark")
+    finally:
+        logger.removeFilter(redact)
+    handler = logging.NullHandler()
+    handler.addFilter(redact)
+    root.handlers.insert(0, handler)
+    logger.error("Could not send mail %r", "s3cret-mark")
+    assert [event.message for event in events.sent()] == ["Could not send mail %r"] * 2
+
+
+def test_report_error_does_not_raise_when_bast_loggers_are_disabled(events: Events) -> None:
+    """The app is in its `except` block: a logging setup made after start-up must not fail it."""
+    reporting_app()
+    logging.getLogger("bast.rest").disabled = True
+    report_error(KeyError("x"))
+    assert [event.type for event in events.sent()] == ["KeyError"]
+
+
+def test_report_error_calls_are_told_apart_by_their_caller(events: Events) -> None:
+    reporting_app(settings=reporting_settings(error_reports_window=60))
+    report_error(KeyError("x"))
+    report_error(KeyError("y"))
+    assert len(events.sent()) == 2
+
+
+def test_an_app_served_without_its_lifespan_reports_from_the_first_request() -> None:
+    """Mounted in another app, or behind a server with the lifespan off. No handler is on the root logger yet."""
+    code = """
+        import asyncio
+        async def message(*_): return {"type": "http.request", "body": b"", "more_body": False}
+        async def send(_): pass
+        with reported() as events:
+            app = reporting_app()
+            scope = {"type": "http", "method": "GET", "path": "/health", "headers": [], "query_string": b""}
+            asyncio.run(app(scope, message, send))
+            logging.getLogger("shop").error("broken")
+            assert [event.logger for event in events.sent()] == ["shop"]
+    """
+    assert _run(code) == "broken\n"

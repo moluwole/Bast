@@ -10,6 +10,7 @@ from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Genera
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from bast.errors import ConfigurationError, MissingContextError, Unauthenticated
@@ -271,6 +272,9 @@ def context_facts(ctx: Context) -> dict[str, str | int]:
 _ORIGIN: Final = "__bast_origin__"
 _ORIGIN_LINKS: Final = 10
 """How far along an exception's causes `origin_of` looks."""
+_ORIGIN_KEPT: Final = 5.0
+"""Seconds an exception keeps the first context it left. Later it is a new failure: an app may keep one exception and
+raise it again and again."""
 
 
 def _remember_origin(exc: BaseException, ctx: Context) -> None:
@@ -278,8 +282,12 @@ def _remember_origin(exc: BaseException, ctx: Context) -> None:
     context has closed. Only while the app reports its errors, and only the innermost context's facts."""
     from bast.hooks import get_hooks  # bast.hooks imports this module
 
-    if get_hooks().error_reports is not None and _ORIGIN not in vars(exc):
-        BaseException.__setattr__(exc, _ORIGIN, context_facts(ctx))  # past a class's own `__setattr__` (a frozen dataclass)
+    if get_hooks().error_reports is None:
+        return
+    known, now = vars(exc).get(_ORIGIN), monotonic()
+    if known is None or now - known[0] >= _ORIGIN_KEPT:
+        # Past a class's own `__setattr__` (a frozen dataclass).
+        BaseException.__setattr__(exc, _ORIGIN, (now, context_facts(ctx)))
 
 
 def origin_of(exc: BaseException) -> Mapping[str, str | int]:
@@ -289,9 +297,9 @@ def origin_of(exc: BaseException) -> Mapping[str, str | int]:
     for _ in range(_ORIGIN_LINKS):
         if current is None:
             break
-        found: Mapping[str, str | int] | None = vars(current).get(_ORIGIN)
+        found: tuple[float, Mapping[str, str | int]] | None = vars(current).get(_ORIGIN)
         if found is not None:
-            return found
+            return found[1]
         current = current.__cause__ or current.__context__
     return {}
 

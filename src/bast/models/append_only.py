@@ -195,8 +195,8 @@ def append_only_lifted(connection: Connection, table: str) -> Generator[None]:
     process that dies in the block leaves the table without its triggers there: `panther migration:create` finds them
     missing, and `panther migration:run` puts them back.
 
-    Do not commit in the block: that keeps its changes and the drop. The triggers are put back at once and
-    `ConfigurationError` is raised.
+    Do not commit in the block: that keeps its changes and the drop, and other connections can change rows until the
+    block ends. It then puts the triggers back and raises `ConfigurationError`.
 
     A table with no such triggers is left as it is, with a warning in the log."""
     database = database_of(connection.dialect)

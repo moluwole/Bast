@@ -224,6 +224,7 @@ def test_a_model_becomes_append_only_and_stops_being_it(project: Path) -> None:
     _write(project, "Model")
     [warning] = _migrate("no longer")
     assert "Entry is no longer append-only" in warning and "order_bast_no_update" in warning
+    assert "saved rows can be changed and deleted once" in warning
     assert _triggers() == set() and not _function_exists()
     assert not _refuses("UPDATE {table} SET code = 'c'")
     assert _nothing_left()
@@ -281,6 +282,7 @@ def test_external_keeps_one_of_them(project: Path) -> None:
     _write(project, "Model", meta="\n        external = ['order_bast_no_delete']")
     [warning] = _migrate("changes are fine now")
     assert "order_bast_no_update" in warning and "order_bast_no_delete" not in warning
+    assert "saved rows can be changed once" in warning
     assert _refuses("DELETE FROM {table}")
     assert not _refuses("UPDATE {table} SET code = 'b'")
 
@@ -376,7 +378,8 @@ def test_a_trigger_missing_on_one_server_is_put_back(project: Path) -> None:
     _migrate("put it back")
     assert _protected()
     ok("migration:rollback")  # takes back the one it made, and only that one
-    assert _refuses("UPDATE {table} SET code = 'x'") and not _refuses("DELETE FROM {table} WHERE code = 'none'")
+    assert _refuses("UPDATE {table} SET code = 'x'")
+    assert "order_bast_no_delete" not in _triggers()
     from bast.models.append_only import append_only_triggers
     from bast.models.table_schema import statements
 

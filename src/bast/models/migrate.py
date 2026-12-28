@@ -1528,9 +1528,10 @@ def compare_table_schema(autogen_context: Any, upgrade_ops: Any, schemas: Any) -
                 added.append(_trigger_ops(model, name, trigger))
         gone = _undeclared_append_only(name, triggers - {t.name for t in schema.triggers} - set(schema.external))
         if gone:
+            ended = " and ".join("changed" if t.name.endswith("_no_update") else "deleted" for t in gone)
             warnings.warn(
                 f"{name}: {model} is no longer append-only: this revision drops the triggers Bast made for it, "
-                f"{', '.join(t.name for t in gone)}, and saved rows can be changed and deleted once it has run "
+                f"{', '.join(t.name for t in gone)}, and saved rows can be {ended} once it has run "
                 "(name them in Meta.external to keep them)",
                 stacklevel=2,
             )

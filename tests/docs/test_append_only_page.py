@@ -61,3 +61,11 @@ def test_the_trigger_names(page: dict[str, Any]) -> None:
     names = [trigger.name for trigger in page["LedgerEntry"].__bast__.triggers]
     assert len(names) == 2 and all(f"`{name}`" in text for name in names)
     assert sa.inspect(page["LedgerEntry"]).local_table.name == "ledger_entries"
+
+
+def test_the_hand_written_revision_is_a_whole_one() -> None:
+    pattern = r'^```python title="migrations/versions/[^\n]*\n(.*?)^```$'
+    [body] = re.findall(pattern, PAGE.read_text(), re.MULTILINE | re.DOTALL)
+    names: dict[str, Any] = {}
+    exec(compile(body, str(PAGE), "exec"), names)
+    assert {"revision", "down_revision", "upgrade", "downgrade", "append_only_lifted"} <= names.keys()

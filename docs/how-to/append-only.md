@@ -185,7 +185,8 @@ an append-only table, do the last two inside the block. For a `currency: str = f
             entries.alter_column("currency", existing_type=sa.String(3), nullable=False)
 ```
 
-Copy `existing_type` from the line that adds the column. On SQLite, keep these lines above the comment
+Add `from bast import append_only_lifted` to the imports at the top of the file, and copy `existing_type` from the line
+that adds the column. On SQLite, keep these lines above the comment
 `# Bast: on SQLite, restore the indexes and triggers of ledger_entries`.
 
 **On SQLite, a `batch_alter_table` you write yourself outside the block loses the triggers**, with no error, because it
@@ -198,21 +199,25 @@ The triggers are named after the table. After a rename in a migration of your ow
 and `migration:create` adds a pair with the new one. `append_only_lifted` would then lift only the new pair. So drop the old
 ones in the migration that renames the table, before the rename: `ledger_entries_bast_no_update`,
 `ledger_entries_bast_no_delete`, on SQLite also `ledger_entries_bast_no_replace`, and on PostgreSQL the function
-`ledger_entries_bast_append_only`. Then run `migration:create` for the new pair.
+`ledger_entries_bast_append_only`. Then run `migration:create` for the new pair, and `migration:run`.
+
+**The table is not protected between the two revisions**, nor after you roll both back. Deploy them together, with the app's
+writes stopped, and after a rollback run `migration:create` and `migration:run` with the old name in the model.
 
 ## When a model stops being append-only
 
 Inherit `Model` again and run `panther migration:create`. The revision drops the two triggers, and a warning says so, because
 once it has run anyone can change and delete the rows. Rolling it back puts them back. Only the triggers Bast made are
 dropped, never one from your own `Meta.triggers`. To keep one or both, name them in `Meta.external`: with
-`external = ["ledger_entries_bast_no_delete"]`, rows can be changed but still not deleted.
+`external = ["ledger_entries_bast_no_delete"]`, rows can be changed but still not deleted. `append_only_lifted` puts both back, even on a table that kept
+one: run `migration:create` and `migration:run` after a migration that uses it there.
 
 ## Turning organizations on
 
 `panther organizations:backfill` gives every existing row its organization, append-only rows too. The migration it writes
 drops the triggers for that and creates them again. On MySQL and MariaDB each of those steps commits by itself: stop the
-app's writes first. If the migration stops with an error there, the table can be left without its triggers: restore the
-[backup](add-organizations.md) you took before it.
+app's writes first. If the migration stops with an error there, or its rollback does on SQLite, the table can be left without
+its triggers: restore the [backup](add-organizations.md) you took before it.
 
 ## What append-only does not stop
 

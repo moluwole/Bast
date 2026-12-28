@@ -387,8 +387,8 @@ re-check. Beyond those:
   spans and metrics record nothing until your app sets up an OpenTelemetry SDK; the request id does not
   need one. Server errors are
   logged on the `bast.rest` and `bast.graphql` loggers with their traceback; their messages are never
-  sent to the client. [Error reporting](deployment/error-reporting.md) sends errors to Sentry or a reporter of your
-  own; it does not send traces, and collects no breadcrumbs or sessions.
+  sent to the client. [Error reporting](deployment/error-reporting.md) sends errors to Sentry, an OpenTelemetry
+  backend or a reporter of your own; it does not send traces, and collects no breadcrumbs or sessions.
 - The build does not check that the database or Redis is reachable, that migrations have been applied, or
   that the credentials of a mail provider or storage bucket are valid. Those fail on first use. (An
   unreachable database at start-up is a warning, not a refusal.)

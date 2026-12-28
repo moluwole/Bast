@@ -20,6 +20,7 @@ from bast.organizations import (
     AcceptInvitation,
     CancelInvitation,
     DeliveryStatus,
+    EditInvitation,
     Invitation,
     InviteMember,
     LookupInvitation,
@@ -96,6 +97,17 @@ async def test_looking_writes_nothing_and_the_link_still_accepts(database: Datab
     assert await _rows() == before
     accepted = await run(AcceptInvitation, {"token": token, "password": PASSWORD, "name": "Clara"})
     assert accepted == {"ok": True, "organization_id": org_id}
+
+
+async def test_an_edited_invitation_shows_its_new_role_with_the_same_link(database: Database) -> None:
+    owner, org_id, token = await _invited("clerk")
+    before = await run(LookupInvitation, {"token": token})
+    async with context(actor=SYSTEM, org=None):
+        invitation = await Invitation.where(email=EMAIL).first()
+    assert invitation is not None
+    await run(EditInvitation, {"invitation_id": invitation.id, "role": "admin"}, actor=owner, org=org_id)
+    assert before["role"] == "clerk"
+    assert await run(LookupInvitation, {"token": token}) == {**before, "role": "admin"}
 
 
 async def test_has_account_follows_the_account(database: Database) -> None:

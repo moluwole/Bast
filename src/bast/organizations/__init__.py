@@ -12,6 +12,7 @@ and `RemoveMember` actions. Only an active membership (`MembershipStatus`) lets 
 from bast.organizations.actions import (
     AcceptInvitation,
     CancelInvitation,
+    EditInvitation,
     ListInvitations,
     ResendInvitation,
     InvitationDraft,
@@ -22,6 +23,7 @@ from bast.organizations.actions import (
     SuspendMember,
     add_member,
     cancel_invitations_sent_by,
+    change_invitation_role,
     invitation_rows,
     release_invitations,
 )
@@ -38,6 +40,7 @@ __all__ = [
     "Credentials",
     "DeliveryRefused",
     "DeliveryStatus",
+    "EditInvitation",
     "Invitation",
     "InvitationDraft",
     "InvitationMail",
@@ -56,6 +59,7 @@ __all__ = [
     "SuspendMember",
     "add_member",
     "cancel_invitations_sent_by",
+    "change_invitation_role",
     "invitation_rows",
     "release_invitations",
 ]

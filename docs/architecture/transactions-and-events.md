@@ -130,7 +130,7 @@ model's rows with its query's [`for_update()`](../orm/bulk-and-locks.md#take-tur
 The built-in actions follow two lock orders, which never cross:
 
 - **Invitations and members:** organization, then invitation, then user, then membership. `InviteMember`,
-  `ResendInvitation`, `CancelInvitation` and the delivery of a held invitation lock the organization row (`FOR NO
+  `ResendInvitation`, `EditInvitation`, `CancelInvitation` and the delivery of a held invitation lock the organization row (`FOR NO
   KEY UPDATE` on PostgreSQL, so tenant rows that reference it are not blocked), then the invitation.
   `SuspendMember` cancels the invitations the member sent (`cancel_invitations_sent_by`, which locks the organization
   row itself) before it locks the membership.

@@ -429,6 +429,16 @@ GRANT_POLICY: Final = "roles.grant"
 """Which roles a caller may hand out; its default is `bast.auth.policies.may_grant`."""
 
 
+def role_name(role: str) -> str:
+    """`role` as the `Role` input would take it (lower case), for a role that comes from app code; `InvalidInput` on
+    `role` for one that is no role name."""
+    try:
+        return _role(role)
+    except PydanticCustomError as refused:
+        message = refused.message()
+    raise InvalidInput(message, details={"role": FieldError(code="not_a_role_name", message=message)})
+
+
 async def check_grantable(ctx: Context, role: str) -> None:
     """Refuse (`PolicyDenied`) a role the caller may not hand out: "owner" unless they are an owner, whatever the
     app's policies say, then whatever the policy "roles.grant" refuses (`bast.auth.policies.may_grant` by default).

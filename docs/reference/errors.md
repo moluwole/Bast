@@ -578,7 +578,7 @@ clients branch on them.
 | `cancelled` | The invitation has been cancelled. |
 | `not_open` | The invitation has been accepted or cancelled. |
 | `limit` | An invitation's mail was refused by the invitation mail cap (`invitation_mail_limit`). |
-| `held` | The invitation is held until the app releases it. |
+| `held` | The invitation, or one with this role, is held until the app releases it. |
 | `last_owner` | The organization's last owner cannot be removed. |
 | `cannot_remove_self` | You cannot remove yourself. |
 | `owner_not_suspendable` | An owner cannot be suspended. |

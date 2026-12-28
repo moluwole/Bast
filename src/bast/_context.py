@@ -307,6 +307,36 @@ def origin_of(exc: BaseException) -> Mapping[str, str | int]:
     return {}
 
 
+type SpanIds = tuple[str, str, bool]
+"""A trace's id and a span's, in hex, and whether the trace is sampled."""
+
+
+_SPAN: Final = "__bast_span__"
+
+
+def remember_span(exc: BaseException, span: SpanIds | None) -> None:
+    """Keep on `exc` the ids of the span it failed in: whoever logs it does so after the span has ended. Only while the
+    app reports its errors."""
+    from bast.hooks import get_hooks  # bast.hooks imports this module
+
+    if span is not None and get_hooks().error_reports is not None:
+        BaseException.__setattr__(exc, _SPAN, span)  # past a class's own `__setattr__` (a frozen dataclass)
+
+
+def take_span(exc: BaseException, here: SpanIds | None) -> SpanIds | None:
+    """The span kept on `exc`, or on an error it was raised from or while handling, and forget it; else `here`, the span
+    it is logged in. One kept in another trace than `here` is from an earlier failure, and does not count."""
+    current: BaseException | None = exc
+    for _ in range(_ORIGIN_LINKS):
+        if current is None:
+            break
+        found: SpanIds | None = vars(current).pop(_SPAN, None)
+        if found is not None:
+            return found if here is None or found[0] == here[0] else here
+        current = current.__cause__ or current.__context__
+    return here
+
+
 _job_context: ContextVar[Context | None] = ContextVar("bast_job_context", default=None)
 
 

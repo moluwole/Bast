@@ -222,7 +222,7 @@ class Invitation(Model):
     sent_at: datetime | None = field(default=None, read_only=True)
     cancelled_at: datetime | None = field(default=None, read_only=True)
     invited_by_id: int | None = field(default=None, hidden=True, read_only=True)
-    """The user who sent it, so removing them from the organization cancels it (NULL: sent by an API key or
+    """The user who sent it or, once it was edited, who edited it last, so removing them from the organization cancels it (NULL: sent by an API key or
     another caller with no user id, or from before the column). A plain column, not a foreign key, as
     `AuditEntry.actor_id` is: a record of who acted, which never blocks deleting that user."""
 

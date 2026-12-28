@@ -22,6 +22,12 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   `bast.error_reports.register_error_reporter` adds a tool of your own, `error_report_hook` in `config/app.py` adds tags
   or drops an event, and `bast.report_error(exc)` reports an error
   your code handled. See [Error reporting](https://bast.readthedocs.io/en/latest/deployment/error-reporting/).
+- **`ERROR_REPORTERS=otel` sends the app's errors through OpenTelemetry** (17tnw2bwpbp), as one log record each, in the
+  trace of the action or job that failed. It needs the `otel` extra and an SDK of your own with a log exporter; without
+  one the server, the worker and the scheduler refuse to start. The record holds what the Sentry event holds, and no
+  exception message unless you ask. For every reporter, an error event now names the span of the action that failed,
+  over a WebSocket too, where it had no trace, and `ErrorEvent.trace_sampled` says whether that trace is kept. See
+  [Send errors through OpenTelemetry](https://bast.readthedocs.io/en/latest/deployment/error-reporting/#send-errors-through-opentelemetry).
 - **An app replaces the policies of Bast's member, API key and role actions** (17tnw2bwm43). `members.invite`,
   `members.manage`, `api_keys.create`, `api_keys.manage` and `roles.assign` are defaults: `@policy("members.invite")`
   takes the place of "owner or admin" on every door, and an app that replaces none sees no change. Two new policies
@@ -30,6 +36,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   else only for a role they hold; an app's own subclasses that keep Bast's `handle` ask them too. Only an owner grants `owner`, removes an owner or touches an owner's key, whatever an
   app's policies say. See
   [Replacing Bast's own policies](https://bast.readthedocs.io/en/latest/policies/#replacing-basts-own-policies).
+- **Edit an open invitation: `edit_invitation`** (17tnw2bwm45) changes the role of an invitation nobody has accepted. The link
+  already mailed keeps working, no mail is sent, and the caller must be allowed to give both the old and the new role, and
+  becomes the invitation's sender (`invited_by`). An app's `InviteMember.hold` is asked about the new role when the
+  mail is out already, and can refuse the edit. An
+  app edits its own fields too with an override (`EditInvitation`, hooks `check` and `edited`), and an action of its own calls
+  `bast.organizations.change_invitation_role(ctx, invitation_id, role)`. The event `invitation.role_changed` has both roles. See
+  [Editing an invitation](https://bast.readthedocs.io/en/latest/features/organizations/#editing-an-invitation).
 - **An app adds its own check to cancelling an invitation** (17tnw2bwp08): `CancelInvitation` takes `override=True`, with a
   `check(ctx, invitation, extra)` hook that runs after Bast's checks with the invitation locked; a refusal saves nothing. See
   [Extending the invitation flow](https://bast.readthedocs.io/en/latest/features/organizations/#extending-the-invitation-flow).
@@ -569,6 +582,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
+- **Breaking: `InvitationDraft.resend_of` is now `invitation_id`** (17tnw2bwm45). It names the invitation being resent or, new,
+  edited. See the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **Breaking: a call that needs an organization and names none is refused** (17tnw2bwj59). With `organizations` on, a
   signed-in call through REST, GraphQL, MCP, the WebSocket or a page gets 403 `organization_required`
   (`bast.errors.OrganizationRequired`) where it found nothing, or got a plain `forbidden`, before; a signed-out one that reaches an organization's

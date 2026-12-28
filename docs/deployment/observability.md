@@ -368,7 +368,7 @@ test checks that no log call in Bast's source writes a caught exception as text.
 `log.error("failed: %s", exc)` writes `str(exc)` into it, and the setting cannot see that: log the class
 (`type(exc).__qualname__`) and pass `exc_info=exc` instead.
 
-**Error reporting.** The events Bast sends to Sentry or another tool have a setting of their own, off by default:
+**Error reporting.** The events Bast sends to Sentry, OpenTelemetry or another tool have a setting of their own, off by default:
 `exception_messages` in [`ERROR_REPORTS_INCLUDE`](error-reporting.md#what-an-event-holds). `LOG_EXCEPTION_MESSAGES`
 does not change them. A tool you set up yourself reads the exception, message and all.
 
@@ -379,7 +379,9 @@ message. Two other things can:
   where it is imported from has moved between SDK versions) reads the record's exception itself and
   sends `exception.message` and an `exception.stacktrace` that holds every message in the chain. It does
   not use your formatter. To send logs to an OpenTelemetry backend without messages, write JSON lines with
-  `JsonFormatter` and have the collector read them (its `filelog` receiver) instead.
+  `JsonFormatter` and have the collector read them (its `filelog` receiver) instead. To send only the errors, without
+  messages, use the [`otel` error reporter](error-reporting.md#send-errors-through-opentelemetry), and keep this
+  handler off errors.
 - Instrumentation you add yourself (an ASGI, HTTP client or database instrumentor), and any span you
   start with `start_as_current_span` (which records an exception that leaves it by default), may call
   `record_exception` and set the span's status. `record_exception` puts the message in the span event's
@@ -688,7 +690,7 @@ check with no options asks its own `/health`. See
 | The app process is up | `GET /health` from the load balancer or an uptime monitor | A dead or hung process. |
 | The app can reach its dependencies | `GET /ready` (with `observability`), as a readiness probe | The database or Redis is down or too slow. `bast.health` warnings name which. |
 | Server errors | The 5xx rate at your proxy, `http.server.request.duration` by `http.response.status_code` (with `observability`), and `ERROR` records from `bast.rest` and `bast.graphql` | A bug, or a dependency (database, Redis) that is down. |
-| Errors, with where they happened | [Error reporting](error-reporting.md) to Sentry or another tool | One place for the errors of the app, the workers and the scheduler, which can alert you. |
+| Errors, with where they happened | [Error reporting](error-reporting.md) to Sentry, your OpenTelemetry backend or another tool | One place for the errors of the app, the workers and the scheduler, which can alert you. |
 | Slow requests and actions | The `http.server.request.duration` and `bast.action.duration` histograms (with `observability` and an SDK), by route and by action | A slow route or action. Open a slow request's trace to see which action it ran. |
 | One failing request | Its `X-Request-ID` response header, searched in your logs (the `request_id` field), or its `trace_id` | Finding the log lines and the trace of the request a user reports. |
 | 503 responses | The proxy's 503 count; `bast.rest` warnings about a busy database; `bast.rate_limits` warnings that the rate-limit store is unavailable | The database is holding locks longer than `DATABASE_LOCK_TIMEOUT`, or the [rate-limit store](../features/rate-limiting.md) is unreachable and a limit fails closed (the built-in sign-in limits do). Both carry a `Retry-After` header. The store outage is logged at most once a minute, not per request. |

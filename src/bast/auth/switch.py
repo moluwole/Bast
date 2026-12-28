@@ -59,8 +59,9 @@ ORGANIZATION_ACTIONS: Final[tuple[str, ...]] = (
     "list_invitations",
     "resend_invitation",
     "cancel_invitation",
+    "edit_invitation",
 )
-"""The names `organization_actions` takes: Bast's ten organization built-ins (`bast.organizations.actions`,
+"""The names `organization_actions` takes: Bast's eleven organization built-ins (`bast.organizations.actions`,
 `bast.organizations.lookup`)."""
 
 SWITCHES: Final[Mapping[str, tuple[str, ...]]] = {
@@ -69,7 +70,11 @@ SWITCHES: Final[Mapping[str, tuple[str, ...]]] = {
 }
 """Each switch's argument name and the action names it takes."""
 
-_FOLLOWS: Final[Mapping[str, str]] = {"resend_invitation": "invite_member", "lookup_invitation": "accept_invitation"}
+_FOLLOWS: Final[Mapping[str, str]] = {
+    "resend_invitation": "invite_member",
+    "edit_invitation": "invite_member",
+    "lookup_invitation": "accept_invitation",
+}
 """Organization built-ins that are off when another is, unless the switch names them."""
 
 _VERIFICATION_MAILERS: Final = ("register", "request_email_verification", "change_email")
@@ -120,11 +125,12 @@ def checked_auth_actions(value: object, where: str) -> frozenset[str]:
 
 def checked_organization_actions(value: object, where: str) -> frozenset[str]:
     """The names `value` (an `organization_actions` switch, given at `where`) turns off (see `checked_switch`).
-    `resend_invitation` follows `invite_member` unless `value` names it: it delivers through `InviteMember`'s
-    delivery, and an app that drops Bast's invitations with `{"invite_member": False, "accept_invitation": False}`
-    must not be refused for a resend it never asked for. `lookup_invitation` follows `accept_invitation` the same way:
-    an app that no longer accepts Bast's invitations does not keep a public reader of them (one whose own accept takes
-    Bast's tokens names it `True`)."""
+    `resend_invitation` and `edit_invitation` follow `invite_member` unless `value` names them. A resend delivers through
+    `InviteMember`'s delivery, and an app that drops Bast's invitations with `{"invite_member": False,
+    "accept_invitation": False}` must not be refused for a resend it never asked for. An edit goes by the rules of Bast's
+    `InviteMember`, so an app with rules of its own must not serve it without asking for it. `lookup_invitation` follows
+    `accept_invitation` the same way: an app that no longer accepts Bast's invitations does not keep a public reader of
+    them (one whose own accept takes Bast's tokens names it `True`)."""
     off = checked_switch(value, where, "organization_actions")
     if not isinstance(value, Mapping):
         return off

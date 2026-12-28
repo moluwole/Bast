@@ -22,6 +22,7 @@ from bast.errors import BastError, InvalidInput
 from bast.organizations import (
     AcceptInvitation,
     CancelInvitation,
+    EditInvitation,
     Invitation,
     InviteMember,
     Membership,
@@ -270,3 +271,30 @@ async def test_a_second_accept_waits_and_is_refused(
     assert await _status(setting) == MembershipStatus.ACTIVE
     async with context(actor=SYSTEM, org=None):
         assert await User.where(email=NEW).count() == 1
+
+
+def _edit(setting: Setting) -> Callable[[], Awaitable[Any]]:
+    owner, payload = user_actor(setting.owner, "owner"), {"invitation_id": setting.invitation, "role": "editor"}
+    return lambda: run(EditInvitation, payload, actor=owner, org=setting.organization)
+
+
+async def test_an_accept_behind_an_edit_joins_with_the_new_role(database: Database, monkeypatch: pytest.MonkeyPatch) -> None:
+    setting = await _setting(member=False)
+    edit, accept = await _race(database, monkeypatch, "_locked_organization", _edit(setting), _accept(setting, False))
+    assert edit == {"ok": True, "role": "editor"}
+    assert accept == {"ok": True, "organization_id": setting.organization}
+    async with context(actor=SYSTEM, org=None):
+        assert await Membership.where(organization_id=setting.organization, role="editor").count() == 1
+
+
+async def test_an_edit_behind_an_accept_is_refused_and_changes_no_role(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    setting = await _setting(member=False)
+    accept, edit = await _race(database, monkeypatch, "add_member", _accept(setting, False), _edit(setting))
+    assert accept == {"ok": True, "organization_id": setting.organization}
+    assert isinstance(edit, InvalidInput), edit
+    assert edit.details == {"invitation_id": [{"code": "already_accepted", "message": "Already accepted"}]}
+    async with context(actor=SYSTEM, org=None):
+        assert (await Invitation.find_or_fail(setting.invitation)).role == "member"
+        assert await Membership.where(organization_id=setting.organization, role="editor").count() == 0

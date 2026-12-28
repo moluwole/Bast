@@ -13,7 +13,7 @@ from bast.actions import ActionSpec, _registry_snapshot  # pyright: ignore[repor
 from bast.auth.actions import Login
 from bast.database import engine as bast_db
 from bast.errors import ConfigurationError
-from bast.organizations.actions import AcceptInvitation, CancelInvitation, InviteMember, ListMembers
+from bast.organizations.actions import AcceptInvitation, CancelInvitation, EditInvitation, InviteMember, ListMembers
 from bast.testing.database import test_database_url
 
 FEATURES = ("database", "auth", "audit", "organizations", "mail")
@@ -172,7 +172,10 @@ def test_override_and_abstract_together_are_refused() -> None:
 
 
 def test_override_of_a_builtin_without_hooks_is_refused() -> None:
-    with _refused("InviteMember, LookupInvitation, AcceptInvitation, CancelInvitation, Login, Register or RegisterWithoutOrganizations"):
+    with _refused(
+        "InviteMember, LookupInvitation, AcceptInvitation, CancelInvitation, EditInvitation, Login, Register or "
+        "RegisterWithoutOrganizations"
+    ):
 
         class Listing(ListMembers, override=True):  # pyright: ignore[reportUnusedClass]
             """Listing."""
@@ -291,8 +294,9 @@ def test_hooks_are_listed_with_their_parameters() -> None:
     )  # fmt: skip
     assert AcceptInvitation.__bast_hooks__ == ("check", "new_account", "accepted")
     assert CancelInvitation.__bast_hooks__ == ("check",)
+    assert EditInvitation.__bast_hooks__ == ("check", "edited")
     assert Login.__bast_hooks__ == ("credentials", "confirm", "admit")
-    for cls in (InviteMember, AcceptInvitation, CancelInvitation, Login):
+    for cls in (InviteMember, AcceptInvitation, CancelInvitation, EditInvitation, Login):
         for hook in cls.__bast_hooks__:
             assert inspect.iscoroutinefunction(getattr(cls, hook)), (cls, hook)
 

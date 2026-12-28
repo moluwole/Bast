@@ -341,7 +341,7 @@ Leave a name alone and it stays "owner or admin".
 
 | Name | Asked by |
 |---|---|
-| `members.invite` | inviting someone, and resending or cancelling an invitation |
+| `members.invite` | inviting someone, and resending, editing or cancelling an invitation |
 | `members.manage` | listing, removing, suspending and reinstating members, and listing invitations |
 | `api_keys.create` | creating an API key |
 | `api_keys.manage` | listing, revoking and rotating API keys |
@@ -395,7 +395,7 @@ def may_act_on(actor: Actor, membership: Membership | None) -> bool:
     return is_manager(actor) or (actor.has_role("team_lead") and membership.role == "member")
 ```
 
-- **`roles.grant` is asked whenever a role changes hands:** an invitation, a resend, a cancel, a new, rotated or
+- **`roles.grant` is asked whenever a role changes hands:** an invitation, a resend, an edit (about both roles), a cancel, a new, rotated or
   revoked API key, and an assigned role. So someone who may not give a role cannot cancel an invitation to it or
   revoke a key with it either.
 - **Both are asked about owners and admins too.** Return `False` for them to protect a role you rank above `admin`.

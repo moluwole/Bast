@@ -2,7 +2,7 @@
 
 An app may replace these with its own (`@bast.policy("members.invite")`); one that does not keeps "owner or admin":
 
-- "members.invite": invite someone to the current organization, and resend or cancel an invitation.
+- "members.invite": invite someone to the current organization, and resend, edit or cancel an invitation.
 - "members.manage": list, remove, suspend and reinstate its members, and list its invitations.
 - "api_keys.create": create API keys for the current organization (without `organizations`: global keys, for global
   owners and admins).
@@ -12,7 +12,7 @@ An app may replace these with its own (`@bast.policy("members.invite")`); one th
 Two more say how far a caller those let in may go. An app may replace them too:
 
 - "roles.grant" (the record is the role's name, a `str`): may the actor hand out this role? Asked by an invitation,
-  a resend, a cancel, a new, rotated or revoked API key, and an assigned role. See `may_grant`.
+  a resend, an edit (about both roles), a cancel, a new, rotated or revoked API key, and an assigned role. See `may_grant`.
 - "members.act_on" (the record is the `Membership`): may the actor remove, suspend or reinstate this member? See
   `may_act_on`.
 

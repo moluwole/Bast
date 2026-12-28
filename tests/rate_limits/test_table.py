@@ -161,6 +161,7 @@ def test_built_in_values() -> None:
         RateLimit("20/minute", by="ip", fail="closed"),
         RateLimit("10/hour", by="input:token", fail="closed"),
     )
+    assert BUILT_IN["lookup_invitation"] == (RateLimit("20/minute", by="ip", fail="closed"),)
 
 
 # --- config/rate_limits.py -------------------------------------------------------------------------

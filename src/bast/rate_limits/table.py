@@ -33,6 +33,8 @@ BUILT_IN: Final[Mapping[str, tuple[RateLimit, ...]]] = {
         RateLimit("20/minute", by="ip", fail="closed"),
         RateLimit("10/hour", by="input:token", fail="closed"),
     ),
+    # No password is checked, so nothing is counted by token: that would only stop someone reloading the page.
+    "lookup_invitation": (RateLimit("20/minute", by="ip", fail="closed"),),
     "refresh": (RateLimit("30/minute", by="ip", fail="closed"),),
     "register": _REGISTER,
     "register_without_organizations": _REGISTER,

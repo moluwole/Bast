@@ -1,4 +1,4 @@
-"""`Bast(organization_actions=...)` (or `organization_actions` in `config/app.py`): an app turns Bast's six
+"""`Bast(organization_actions=...)` (or `organization_actions` in `config/app.py`): an app turns Bast's
 organization built-ins off, one by one or all, under a switch of its own (`auth_actions` leaves them alone). A
 turned-off action is gone from every door; start-up refuses a switch that leaves invitations mailed to an action the
 app does not serve."""
@@ -24,9 +24,10 @@ from bast.testing.database import create_tables, drop_tables, test_database_url
 from tests.support.mcp import error, mcp_client, running
 
 FEATURES = ("database", "auth", "audit", "organizations", "mail")
-NINE = (
+TEN = (
     "invite_member",
     "accept_invitation",
+    "lookup_invitation",
     "list_members",
     "remove_member",
     "suspend_member",
@@ -98,7 +99,7 @@ def _app(
 
 
 def test_names() -> None:
-    assert ORGANIZATION_ACTIONS == NINE
+    assert ORGANIZATION_ACTIONS == TEN
     assert set(ORGANIZATION_ACTIONS).isdisjoint(AUTH_ACTIONS)
     import bast.organizations.actions as organization_actions
 
@@ -131,8 +132,15 @@ def test_nothing_off(value: object) -> None:
     assert checked_organization_actions(value, "here") == frozenset()
 
 
-def test_false_turns_all_nine_off() -> None:
-    assert checked_organization_actions(False, "here") == frozenset(NINE)
+def test_false_turns_all_ten_off() -> None:
+    assert checked_organization_actions(False, "here") == frozenset(TEN)
+
+
+def test_lookup_follows_accept_invitation_unless_named() -> None:
+    assert checked_organization_actions({"accept_invitation": False}, "here") == {"accept_invitation", "lookup_invitation"}
+    assert checked_organization_actions({"accept_invitation": False, "lookup_invitation": True}, "here") == {"accept_invitation"}
+    assert checked_organization_actions({"lookup_invitation": False}, "here") == {"lookup_invitation"}
+    assert checked_organization_actions({"accept_invitation": True}, "here") == frozenset()
 
 
 def test_resend_follows_invite_member_unless_named() -> None:
@@ -148,18 +156,20 @@ def test_resend_follows_invite_member_unless_named() -> None:
 def test_default_unchanged(value: object, settings: Settings, tmp_path: Path, fresh_process: None) -> None:
     app = _app(settings, tmp_path, organization_actions=value)
     assert app.organization_actions_off == frozenset()
-    assert set(NINE) <= _names(app)
+    assert set(TEN) <= _names(app)
 
 
 def test_auth_actions_false_keeps_organization_actions(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
     app = _app(settings, tmp_path, features=(*FEATURES, "views"), auth_actions=False)
     assert app.organization_actions_off == frozenset()
-    assert set(NINE) <= _names(app)
+    assert set(TEN) <= _names(app)
 
 
 async def test_switched_off_vanish_from_every_door(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
     app = _app(settings, tmp_path, features=(*FEATURES, "mcp", "realtime"), organization_actions=INVITATIONS_OFF)
-    assert app.organization_actions_off == {"invite_member", "accept_invitation", "resend_invitation"}
+    assert app.organization_actions_off == {
+        "invite_member", "accept_invitation", "resend_invitation", "lookup_invitation",
+    }  # fmt: skip
     assert not {"invite_member", "accept_invitation"} & _names(app)
     assert {"list_members", "remove_member", "suspend_member", "reinstate_member"} <= _names(app)
     paths = _rest_paths(app)
@@ -187,7 +197,7 @@ async def test_switched_off_vanish_from_every_door(settings: Settings, tmp_path:
 def test_switched_off_result_types_leave_the_schema(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
     served = _sdl_types(_app(settings, tmp_path))
     switched_off = _sdl_types(_app(settings, tmp_path, organization_actions=False))
-    assert served - switched_off == set()  # the nine answer JSON and take scalars: no type is theirs alone
+    assert served - switched_off == set()  # the ten answer JSON and take scalars: no type is theirs alone
     assert switched_off == served
     on = _app(settings, tmp_path)
     off = _app(settings, tmp_path, organization_actions=False)
@@ -196,8 +206,8 @@ def test_switched_off_result_types_leave_the_schema(settings: Settings, tmp_path
 
 def test_false_leaves_no_organization_action(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
     app = _app(settings, tmp_path, organization_actions=False)
-    assert app.organization_actions_off == frozenset(NINE)
-    assert not set(NINE) & _names(app)
+    assert app.organization_actions_off == frozenset(TEN)
+    assert not set(TEN) & _names(app)
     assert not [path for path in _rest_paths(app) if path.startswith("/api/auth/invitations")]
     assert not {"inviteMember", "acceptInvitation", "removeMember"} & _mutations(app)
 
@@ -432,8 +442,8 @@ async def test_switched_off_tool_not_offered(settings: Settings, tmp_path: Path,
 
 async def test_no_organization_built_in_is_an_mcp_tool(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
     app = _app(settings, tmp_path, features=(*FEATURES, "mcp"))
-    assert set(NINE) <= _names(app)
-    assert not set(NINE) & await _tools(app)
+    assert set(TEN) <= _names(app)
+    assert not set(TEN) & await _tools(app)
 
 
 # --- the rest of the organization keeps working -------------------------------------------------------
@@ -454,7 +464,7 @@ async def test_revocation_with_invitations_off(
         (await client.as_user(admin, org).call("list_members", {})).assert_error("forbidden")
 
 
-async def test_invitations_table_stays_with_all_nine_off(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
+async def test_invitations_table_stays_with_all_ten_off(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
     from bast._context import context, system
     from bast.organizations.models import Invitation
 
@@ -464,11 +474,12 @@ async def test_invitations_table_stays_with_all_nine_off(settings: Settings, tmp
             assert await Invitation.where().get() == []
 
 
-# --- every one of the nine, off, is gone from every door ---------------------------------------------------
+# --- every one of the ten, off, is gone from every door ---------------------------------------------------
 
 DOORS = {
     "invite_member": ("/api/auth/invitations", "inviteMember", "mutation"),
     "accept_invitation": ("/api/auth/invitations/accept", "acceptInvitation", "mutation"),
+    "lookup_invitation": ("/api/auth/invitations/lookup", "lookupInvitation", "query"),
     "list_members": ("/api/auth/members/list", "listMembers", "query"),
     "remove_member": ("/api/auth/members/remove", "removeMember", "mutation"),
     "suspend_member": ("/api/auth/members/suspend", "suspendMember", "mutation"),
@@ -493,7 +504,7 @@ async def test_each_off_is_gone_from_every_door(
     gone = set(app.organization_actions_off)
     assert set(off) <= gone
     assert not gone & _names(app)
-    assert set(NINE) - gone <= _names(app)
+    assert set(TEN) - gone <= _names(app)
     assert path not in _rest_paths(app)
     assert field not in (_queries(app) if kind == "query" else _mutations(app))
     async with _running(app) as client:

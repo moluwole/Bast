@@ -51,6 +51,7 @@ AUTH_ACTIONS: Final[tuple[str, ...]] = (
 ORGANIZATION_ACTIONS: Final[tuple[str, ...]] = (
     "invite_member",
     "accept_invitation",
+    "lookup_invitation",
     "list_members",
     "remove_member",
     "suspend_member",
@@ -59,13 +60,17 @@ ORGANIZATION_ACTIONS: Final[tuple[str, ...]] = (
     "resend_invitation",
     "cancel_invitation",
 )
-"""The names `organization_actions` takes: Bast's nine organization built-ins (`bast.organizations.actions`)."""
+"""The names `organization_actions` takes: Bast's ten organization built-ins (`bast.organizations.actions`,
+`bast.organizations.lookup`)."""
 
 SWITCHES: Final[Mapping[str, tuple[str, ...]]] = {
     "auth_actions": AUTH_ACTIONS,
     "organization_actions": ORGANIZATION_ACTIONS,
 }
 """Each switch's argument name and the action names it takes."""
+
+_FOLLOWS: Final[Mapping[str, str]] = {"resend_invitation": "invite_member", "lookup_invitation": "accept_invitation"}
+"""Organization built-ins that are off when another is, unless the switch names them."""
 
 _VERIFICATION_MAILERS: Final = ("register", "request_email_verification", "change_email")
 """Bast's actions that mail a link to `confirm_email` when `EMAIL_VERIFICATION` is on."""
@@ -117,11 +122,14 @@ def checked_organization_actions(value: object, where: str) -> frozenset[str]:
     """The names `value` (an `organization_actions` switch, given at `where`) turns off (see `checked_switch`).
     `resend_invitation` follows `invite_member` unless `value` names it: it delivers through `InviteMember`'s
     delivery, and an app that drops Bast's invitations with `{"invite_member": False, "accept_invitation": False}`
-    must not be refused for a resend it never asked for."""
+    must not be refused for a resend it never asked for. `lookup_invitation` follows `accept_invitation` the same way:
+    an app that no longer accepts Bast's invitations does not keep a public reader of them (one whose own accept takes
+    Bast's tokens names it `True`)."""
     off = checked_switch(value, where, "organization_actions")
-    if "invite_member" in off and isinstance(value, dict) and "resend_invitation" not in value:
-        return off | {"resend_invitation"}
-    return off
+    if not isinstance(value, dict):
+        return off
+    follows = {follower for follower, leader in _FOLLOWS.items() if leader in off and follower not in value}
+    return off | follows
 
 
 def chosen_specs(

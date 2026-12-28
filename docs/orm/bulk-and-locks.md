@@ -333,8 +333,8 @@ rows each belong to one, unless you filter on the organization:
 - **On MySQL and MariaDB, lock everything you base a decision on.** A plain read can show the rows as they were when
   your context first read something, even after you waited for a lock. A locked read shows them as they are.
 - **A lock covers the records you read, not those you filter by.** After
-  `Note.where(notebook=Notebook.where(name="Home")).for_update()`, another request can still rename the notebook. If
-  that matters, lock the notebook first.
+  `Note.where(notebook=Notebook.where(name="Home")).for_update()`, another request can still rename the notebook, except
+  on SQLite. If that matters, lock the notebook first.
 - **SQLite is one lock for everything.** Your code is still right there, only slower. Use another database for an app
   with many users.
 

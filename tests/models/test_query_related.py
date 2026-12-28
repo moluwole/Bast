@@ -84,7 +84,8 @@ def m() -> Iterator[_Models]:
             words: int = 0
 
         class RfNotice(Model):
-            shelf: RfShelf
+            shelf: RfShelf | None
+            seat: RfSeat | None
 
             class Meta:
                 global_model = True
@@ -373,6 +374,14 @@ def test_a_hidden_field_is_refused_across_a_relation(m: _Models) -> None:
     assert m.Shelf.where(code="x") is not None  # a model's own filter on it stays
 
 
+def test_a_query_given_to_a_field_names_the_relation_to_use(m: _Models) -> None:
+    for key in ("shelf_id", "shelf_id__in"):
+        with pytest.raises(ConfigurationError, match=f"{key} takes a value, not a query: use shelf=<a query of RfShelf>"):
+            m.Book.where(**{key: m.Shelf.query()})
+    with pytest.raises(ConfigurationError, match="title takes a value, not a query$"):
+        m.Book.where(Q(title=m.Shelf.query()))
+
+
 async def test_a_policy_scope_may_not_filter_through_a_relation_yet(m: _Models, database: Database) -> None:
     org = await make_org("one")
 
@@ -432,10 +441,25 @@ async def test_a_global_model_must_say_which_organization(m: _Models, database: 
     assert await ids(m.Person.where(seats=m.Seat.where(grouped)), one) == [ada]
 
 
-def test_the_link_to_the_organization_itself_holds_each_row_to_one(m: _Models) -> None:
+async def test_a_global_model_that_belongs_to_one_must_say_which_organization_too(m: _Models, database: Database) -> None:
+    with pytest.raises(ConfigurationError, match="RfNotice.seat needs the related query to filter organization_id"):
+        m.Notice.where(seat=m.Seat.where(role="boss"))
+    one, two = await make_org("one"), await make_org("two")
+    ada = await add(m.Person, None, name="Ada")
+    seats = [await add(m.Seat, org, organization_id=org, person_id=ada, role="boss") for org in (one, two)]
+    notices = [await add(m.Notice, None, seat_id=seat) for seat in seats]
+    assert await ids(m.Notice.where(seat=m.Seat.where(role="boss", organization_id=one)), one) == notices[:1]
+
+
+async def test_the_link_to_the_organization_itself_holds_each_row_to_one(m: _Models, database: Database) -> None:
     registry.configure(features=frozenset(ALL_FEATURES), extensions={Organization: (m.HasSeats,)})
     try:
-        assert Organization.where(seats=m.Seat.where(role="boss")) is not None
+        one, two = await make_org("one"), await make_org("two")
+        ada = await add(m.Person, None, name="Ada")
+        await add(m.Seat, one, organization_id=one, person_id=ada, role="boss")
+        await add(m.Seat, two, organization_id=two, person_id=ada, role="member")
+        assert await ids(Organization.where(seats=m.Seat.where(role="boss")), None) == [one]
+        assert await ids(Organization.where(seats=m.Seat.where(role="member")), None) == [two]
     finally:
         registry.configure(features=frozenset(ALL_FEATURES))
 

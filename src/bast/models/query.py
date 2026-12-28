@@ -550,6 +550,10 @@ class Query[M: "Model"]:
         if not name or lookup not in LOOKUPS:
             name, lookup = key, "exact"
         column = self._column(name, f"Cannot filter on {key!r}")
+        if isinstance(value, Query):
+            links = self._model.__bast__.relations.values()
+            use = next((f": use {link.name}=<a query of {link.target_name}>" for link in links if link.column == name), "")
+            raise ConfigurationError(f"{self._model.__name__}.{key} takes a value, not a query{use}")
         invalid = _InvalidFilter(key)  # the error is built only when it is raised
         if lookup == "isnull":
             if not isinstance(value, bool):

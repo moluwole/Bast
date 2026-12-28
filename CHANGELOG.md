@@ -16,8 +16,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 - **Filter through a relation** (17tnw2bvq8w). In `where()` and `bast.Q`, a relation's name takes a query of the related
   model: `Note.where(notebook=Notebook.where(name="Home"))`, `Notebook.where(notes=Note.where(pinned=True))` for the
-  notebooks with at least one such note, and one inside another for a relation further away. It is one statement, and no
-  record comes back twice. `get()`, `count()`, `page()`, `paginate()`, `aggregate()`, `update()` and `for_update()` all
+  notebooks with at least one such note, and one inside another for a relation further away. The filter adds no
+  statement, and no record comes back twice. `get()`, `count()`, `page()`, `paginate()`, `aggregate()`, `update()` and `for_update()` all
   take it. The related query finds what it would find on its own: the organization, the policy scopes and soft delete
   apply at every step, so a filter tells nobody about a row they may not see. It refuses a hidden field, `order_by()`,
   `limit()`, `offset()` and `for_update()`; a policy scope cannot filter through a relation. See

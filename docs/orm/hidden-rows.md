@@ -157,8 +157,14 @@ count = await Country.query().count()
     filter yourself: `Membership.where(organization_id=ctx.organization_id)`. Take the organization from the context,
     never from what the client sent.
 
-    When you reach one of them [through a relation](queries.md#filter-by-a-relation) from a record that belongs to an
-    organization, Bast keeps to the organization of the context for you.
+    In a [filter by a relation](queries.md#filter-by-a-relation), what Bast does depends on the model with the link to
+    `Membership`:
+
+    - It belongs to an organization: Bast keeps to the memberships of the context's organization for you.
+    - It is shared too, such as `User`: the inner query must filter on the organization, or you get a
+      `ConfigurationError`.
+    - It is `Organization` itself: each organization matches by its own memberships, whichever organization the context
+      has. Filter on the organization if you mean one.
 
     Raw SQL is not filtered either. See [what you can still get
     wrong](../architecture/tenant-isolation.md#what-you-can-still-get-wrong).

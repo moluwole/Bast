@@ -523,8 +523,8 @@ ConfigurationError: Notebook.notes: HasMany['Note'] needs exactly one belongs-to
 With two fields that point back, Bast cannot choose either. Leave the `HasMany` out, and use a query on the column you
 mean.
 
-**Filtering through a relation.** `Note.where(notebook__name="Home")` is an error. Find the notebook first, as in
-[Filter by a relation](queries.md#filter-by-a-relation).
+**Filtering through a relation.** `Note.where(notebook__name="Home")` is an error. Pass a query of the other model:
+`Note.where(notebook=Notebook.where(name="Home"))`. See [Filter by a relation](queries.md#filter-by-a-relation).
 
 ## Next
 

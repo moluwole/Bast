@@ -189,7 +189,11 @@ notes = await Note.where(notebook=Notebook.where(name="Home")).get()
 Do not `await` the inner query or call `get()` on it. It is a part of the outer one, so this is one statement.
 
 The inner query finds only what it would find on its own. A notebook this user [may not see](hidden-rows.md) matches
-nothing, and neither do its notes.
+nothing, and neither do its notes. It cannot use a [`hidden`](reference-fields.md#hidden) field of the notebook: that raises
+`ConfigurationError`.
+
+If a [cached](../features/cache.md#tags-and-invalidation) action filters by a relation, name both models in its `tags`,
+here `Note` and `Notebook`. The answer changes when either does.
 
 ### Filter by the records that point here
 

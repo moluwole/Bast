@@ -434,11 +434,9 @@ async def test_change_logged_needs_audit_feature(build: Build) -> None:
 
 
 def test_change_entry_cannot_opt_in(fresh_process: None) -> None:
-    from bast.models.changes import AppendOnly
+    with pytest.raises(ConfigurationError, match="written by Bast only: it cannot also be ChangeLogged"):
 
-    with pytest.raises(ConfigurationError, match="append-only"):
-
-        class Ledger(bast.ChangeLogged, AppendOnly):  # pyright: ignore[reportUnusedClass]
+        class Ledger(bast.ChangeLogged, ChangeEntry, abstract=True):  # pyright: ignore[reportUnusedClass]
             amount: int
 
             class Meta:

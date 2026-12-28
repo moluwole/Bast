@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from bast._action_chain import ActionMiddleware, CallNext
     from bast._after_actions import AfterAction, Finished
     from bast.middleware import ActionCall, Middleware
-    from bast.models import ChangeLogged, Check, HasMany, Index, Lower, Model, SoftDelete, Trigger, field
+    from bast.models import AppendOnly, ChangeLogged, Check, HasMany, Index, Lower, Model, SoftDelete, Trigger, field
     from bast.models.query import OffsetPage, Page, Q, Query
     from bast.output_types import graphql_name
     from bast.notifications import InAppContent, MailContent, Notification, notify
@@ -58,6 +58,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "ActionSpec": "bast.actions",
     "AfterAction": "bast._after_actions",
     "Actor": "bast._context",
+    "AppendOnly": "bast.models",
     "AuditEntry": "bast.audit",
     "DEFAULT_AUDIT_REDACTION": "bast._redaction",
     "ChangeEntry": "bast.change_log",
@@ -163,6 +164,7 @@ __all__ = [
     "ActionSpec",
     "AfterAction",
     "Actor",
+    "AppendOnly",
     "AuditEntry",
     "DEFAULT_AUDIT_REDACTION",
     "Bast",

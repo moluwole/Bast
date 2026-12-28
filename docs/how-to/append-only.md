@@ -181,12 +181,14 @@ an append-only table, do the last two inside the block. For a `currency: str = f
 ```python title="In upgrade(), after the line that adds the column with nullable=True"
     with append_only_lifted(op.get_bind(), "ledger_entries"):
         op.execute("UPDATE ledger_entries SET currency = 'NGN'")
+        currency = sa.String(length=3)  # and the .with_variant(...) calls after it, copied from that line
         with op.batch_alter_table("ledger_entries") as entries:
-            entries.alter_column("currency", existing_type=sa.String(3), nullable=False)
+            entries.alter_column("currency", existing_type=currency, nullable=False)
 ```
 
-Add `from bast import append_only_lifted` to the imports at the top of the file, and copy `existing_type` from the line
-that adds the column. On SQLite, keep these lines above the comment
+Add `from bast import append_only_lifted` to the imports at the top of the file, and copy all
+of the type from the line that adds the column: a part of it is for MySQL, MariaDB and SQL Server, which would change the
+column's text rules without it. On SQLite, keep these lines above the comment
 `# Bast: on SQLite, restore the indexes and triggers of ledger_entries`.
 
 **On SQLite, a `batch_alter_table` you write yourself outside the block loses the triggers**, with no error, because it

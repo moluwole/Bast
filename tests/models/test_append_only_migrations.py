@@ -321,7 +321,7 @@ FILL = """
     with append_only_lifted(op.get_bind(), "order"):
         op.execute(sa.text(f"UPDATE {op.get_bind().dialect.identifier_preparer.quote('order')} SET currency = 'NGN'"))
         with op.batch_alter_table("order") as table:
-            table.alter_column("currency", existing_type=sa.String(3), nullable=False)
+            table.alter_column("currency", existing_type=TYPE, nullable=False)
 
 """
 
@@ -337,11 +337,14 @@ def test_a_required_column_is_added_to_a_table_with_rows(project: Path) -> None:
 
     path = max((project / "migrations" / "versions").glob("*.py"), key=lambda path: path.stat().st_mtime_ns)
     source = path.read_text().replace("nullable=False", "nullable=True", 1)
+    column = re.search(r"sa\.Column\('currency', (.*), nullable=True\)", source)  # its type, as Bast wrote it
+    assert column is not None
+    fill = FILL.replace("TYPE", column.group(1))
     source = source.replace("\nfrom alembic import op\n", "\nfrom alembic import op\nfrom bast import append_only_lifted\n", 1)
     end = source.find("    # Bast: on SQLite, restore")
     if end < 0:
         end = source.index("    # ### end Alembic commands")
-    path.write_text(source[:end] + FILL + source[end:])
+    path.write_text(source[:end] + fill + source[end:])
     ok("migration:run")
     assert _on_database(lambda conn: conn.execute(text(f"SELECT currency FROM {_quoted(conn)}")).scalar_one()) == "NGN"
     assert _protected()

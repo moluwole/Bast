@@ -237,10 +237,12 @@ async def test_a_dead_token_of_a_disabled_account_tells_nothing_of_the_account(d
     assert details["token"][0]["code"] == "invalid_or_expired"
 
 
-async def test_an_organization_deleted_between_the_reads_is_refused(
-    database: Database, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_an_organization_deleted_between_the_reads(database: Database, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Refused where each read sees the latest commit. MySQL and MariaDB read the whole transaction as of its first
+    read (REPEATABLE READ), so there this lookup answers the invitation as it was. The next one is refused everywhere,
+    and so is accepting."""
     _, org_id, token = await _invited()
+    as_it_was = await run(LookupInvitation, {"token": token})
     real = lookup_module._open_invitation  # pyright: ignore[reportPrivateUsage]
 
     async def deleted_after(*args: Any) -> Invitation:
@@ -249,9 +251,17 @@ async def test_an_organization_deleted_between_the_reads_is_refused(
             await (await Organization.find_or_fail(org_id)).soft_delete()
         return found
 
-    monkeypatch.setattr(lookup_module, "_open_invitation", deleted_after)
-    message, details = await _refusal(LookupInvitation, token)
-    assert (message, details["token"][0]["code"]) == ("Invalid or expired invitation", "invalid_or_expired")
+    with monkeypatch.context() as patched:
+        patched.setattr(lookup_module, "_open_invitation", deleted_after)
+        if database.engine.dialect.name in ("mysql", "mariadb"):
+            assert await run(LookupInvitation, {"token": token}) == as_it_was
+        else:
+            message, details = await _refusal(LookupInvitation, token)
+            assert (message, details["token"][0]["code"]) == ("Invalid or expired invitation", "invalid_or_expired")
+
+    for action in (LookupInvitation, AcceptInvitation):
+        message, details = await _refusal(action, token)
+        assert (message, details["token"][0]["code"]) == ("Invalid or expired invitation", "invalid_or_expired")
 
 
 # --- an app's own fields: the `details` hook ------------------------------------------------------------------------

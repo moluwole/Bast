@@ -1472,5 +1472,7 @@ async def test_a_call_that_fails_is_one_error_event(failing: str, fake: FakeDriv
     finally:
         reports.close(1)
         get_hooks().error_reports = None
-    expected = {"rejected": "RequestRejected", "driver_bug": "KeyError", "wrong_vectors": "BastError"}
-    assert [event.type for event in memory.events] == [expected[failing]]
+    causes = {"rejected": ["RequestRejected"], "driver_bug": ["KeyError"], "wrong_vectors": []}
+    [event] = memory.events
+    assert event.logger == "bast.rest"
+    assert [each.type for each in event.exceptions] == ["BastError", *causes[failing]]

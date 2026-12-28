@@ -701,13 +701,19 @@ class LoggedError:
         return str, (self.type,)
 
 
-UNREPORTED: Final = "__bast_unreported__"
+CAUSE: Final = "__bast_cause__"
 
 
-def unreported[E: BaseException](error: E) -> E:
-    """`error`, marked so that error reporting leaves it out: it stands for a failure the log already told of, with
-    the frames that explain it."""
-    BaseException.__setattr__(error, UNREPORTED, True)  # past a class's own `__setattr__`
+def caused_by[E: BaseException](error: E, cause: BaseException) -> E:
+    """`error`, raised in the place of `cause`, whose text may quote a prompt or a password and must go no further.
+    While the app reports its errors, `error` keeps the class and frames of `cause` for them, as plain values: never
+    its text, nor the exception itself. The log call beside it says `logged(cause, report=False)`: whoever logs
+    `error` in the end reports the failure, once, and knows whether a job is to be retried."""
+    from bast.hooks import get_hooks  # bast.hooks imports this module
+
+    reports = get_hooks().error_reports
+    if reports is not None:
+        BaseException.__setattr__(error, CAUSE, reports.outline(cause))  # past a class's own `__setattr__`
     return error
 
 

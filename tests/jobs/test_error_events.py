@@ -76,6 +76,28 @@ async def test_a_job_that_fails_three_times_is_one_event(case: Case) -> None:
     assert SECRET_DETAIL not in repr(event)
 
 
+async def test_a_job_stopped_by_an_ai_fault_is_one_event(case: Case, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The AI call logs each fault, and raises an error of Bast's own: only the parked job is reported."""
+    from bast.ai.usage_store import DatabaseUsage
+
+    class Broken(DatabaseUsage):
+        def __init__(self) -> None: ...
+
+        async def _limit_for(self, organization_id: int | None) -> Any:
+            raise KeyError(MARK)
+
+    async def handle(self: Any, ctx: Any) -> None:
+        await Broken().check(None)
+
+    await case.app()
+    monkeypatch.setattr(shop().AlwaysFails, "handle", handle)
+    await shop().AlwaysFails.dispatch()
+    assert await run_pending() == 3
+    [event] = case.sent()
+    assert (event.logger, event.job, event.attempt) == ("bast.jobs", "always_fails", 3)
+    assert [each.type for each in event.exceptions] == ["BastError", "KeyError"]
+
+
 async def test_a_job_that_succeeds_on_its_second_try_is_no_event(case: Case) -> None:
     await case.app()
     shop().controls.failures = 1

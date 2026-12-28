@@ -9,15 +9,18 @@ turned on.
 import linecache
 import socket
 import sys
+import sysconfig
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from logging import CRITICAL, ERROR, LogRecord
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from types import FrameType, TracebackType
 from typing import Any, Final, Literal, cast
 from weakref import WeakKeyDictionary
+
+from bast.errors import CAUSE
 
 type Include = Literal["exception_messages", "log_arguments", "source_lines", "actor_ids", "server_name"]
 """What an app may add to its events (`ERROR_REPORTS_INCLUDE`)."""
@@ -226,6 +229,12 @@ def _message(record: LogRecord, rules: EventRules, *, arguments: bool) -> str:
     return template
 
 
+_LIBRARY: Final = tuple(
+    f"{each}/".replace("\\", "/") for each in (Path(__file__).parents[1], sysconfig.get_path("stdlib"))
+)
+"""Bast's own directory and the standard library's: a record names its file, but not the module."""
+
+
 def _logged_in(record: LogRecord) -> ErrorFrame | None:
     """The frame of the log call; None for a record that does not say."""
     if not record.pathname:
@@ -236,8 +245,13 @@ def _logged_in(record: LogRecord) -> ErrorFrame | None:
         function=record.funcName or "",
         line=record.lineno,
         module=None,
-        in_app=_in_app(path, record.name),  # a logger is named after its module
+        in_app=not path.startswith(_LIBRARY) and _in_app(path, None),
     )
+
+
+def outline(error: BaseException, rules: EventRules) -> tuple[ErrorException, ...]:
+    """The classes and frames of `error` and its causes, without their messages, whatever `rules` say."""
+    return _exceptions(error, False, "source_lines" in rules.include)
 
 
 def _exceptions(error: BaseException, messages: bool, source: bool) -> tuple[ErrorException, ...]:
@@ -260,6 +274,10 @@ def _chain(
             members = cast("BaseExceptionGroup[BaseException]", current).exceptions
             for member in members[:_GROUP]:
                 _chain(member, messages, source, found, seen)
+        kept: tuple[ErrorException, ...] | None = vars(current).get(CAUSE)
+        if kept is not None:
+            found.extend(kept[: _EXCEPTIONS - len(found)])
+            return
         if current.__cause__ is not None:
             current = current.__cause__
         else:

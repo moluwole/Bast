@@ -7,10 +7,12 @@ import sys
 import types
 from collections.abc import Callable, Mapping
 from dataclasses import fields
+from pathlib import Path
 from typing import Any, get_args
 
 import pytest
 
+import bast
 from bast.error_reports.event import ErrorEvent, EventRules, Include, TemplateKeeper, build_event, keep_template
 
 MARK = "s3cret-mark"
@@ -302,6 +304,23 @@ def test_an_error_without_an_exception_says_where_it_was_logged() -> None:
     assert event.logged_in is not None
     assert (event.logged_in.file, event.logged_in.line, event.logged_in.in_app) == ("test_event.py", 1, True)
     assert built(raising(ValueError())).logged_in is None
+
+
+@pytest.mark.parametrize(
+    "path,in_app",
+    [
+        (__file__, True),
+        (logging.__file__, False),
+        (pytest.__file__, False),
+        (str(Path(bast.__file__).parent / "rest.py"), False),
+    ],
+)
+def test_a_log_call_is_the_apps_own_by_its_file_and_not_by_its_loggers_name(path: str, in_app: bool) -> None:
+    """`report_error` logs on a logger of Bast's, and an app may name one `queue`."""
+    for name in ("bast.error_reports.app", "queue", "shop"):
+        record = logging.LogRecord(name, logging.ERROR, path, 1, "x", (), None)
+        event = build_event(record, {}, EventRules(service="shop", environment="test"), error=None)
+        assert event.logged_in is not None and event.logged_in.in_app is in_app
 
 
 def test_a_record_that_cannot_be_remembered_does_not_fail_the_log_call() -> None:

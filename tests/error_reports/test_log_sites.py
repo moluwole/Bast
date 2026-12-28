@@ -140,7 +140,7 @@ async def test_a_mail_that_is_too_old_is_one_event(monkeypatch: pytest.MonkeyPat
         assert [event.logger for event in events.sent()] == ["bast.jobs"]
 
 
-async def test_a_usage_check_that_fails_is_one_event() -> None:
+async def test_a_usage_check_that_fails_is_one_event_that_names_the_action() -> None:
     from bast.ai.usage_store import DatabaseUsage
     from bast.errors import BastError
 
@@ -148,11 +148,16 @@ async def test_a_usage_check_that_fails_is_one_event() -> None:
         def __init__(self) -> None: ...
 
         async def _limit_for(self, organization_id: int | None) -> Any:
-            raise KeyError(MARK)
+            async with context(actor=system("ai"), org=None, label="ai.usage"):
+                raise KeyError(MARK)
 
     with reported() as events:
         reporting_app()
         with pytest.raises(BastError) as caught:
-            await Broken().check(None)
+            async with context(actor=system("test"), org=None, label="summarise"):
+                await Broken().check(None)
         logging.getLogger("bast.rest").error("Server error in action %s", "x", exc_info=caught.value)
-        assert [(event.logger, event.type) for event in events.sent()] == [("bast.ai.usage_store", "KeyError")]
+        [event] = events.sent()
+    assert (event.logger, event.action) == ("bast.rest", "summarise")
+    assert [each.type for each in event.exceptions] == ["BastError", "KeyError"]
+    assert event.exceptions[1].frames[-1].function == "_limit_for" and MARK not in repr(event)

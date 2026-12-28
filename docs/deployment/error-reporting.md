@@ -42,7 +42,9 @@ will be retried: a job sends one event, when it is finally parked as `failed`, w
 whose policy refuses it is a refusal, so it sends none.
 
 One failure is one event. The web server may log an error again after Bast did, but the same exception logged twice
-within 5 seconds is reported once.
+within 5 seconds is reported once. Where Bast logs what went wrong and then raises an error of its own (an AI call whose
+driver failed, say), the error it raises is the event, with the cause's class and frames in it. If your code catches that
+error, there is no event: report it yourself if you want one.
 
 For an error your code handles but you still want to hear about, call `report_error`. It logs the error and reports it:
 
@@ -61,8 +63,8 @@ except WarehouseDown as exc:
     If your logging setup leaves out `"disable_existing_loggers": False`, Python switches Bast's loggers off, and
     their errors with them. With error reporting on, the app refuses to start and names the loggers.
 
-    Set logging up when the app is imported. Bast adds a handler to the root logger once the app serves, and
-    `logging.basicConfig(...)` does nothing after that.
+    Set logging up when the app is imported, a log record factory of your own included. Bast adds a handler to the root
+    logger once the app serves, and `logging.basicConfig(...)` does nothing after that.
 
 !!! note "A script of your own"
     An app reports once it serves or runs a `panther` command. A script that only imports the app reports what it hands
@@ -151,7 +153,7 @@ were not sent.
 service is `APP_NAME`.
 
 Bast sets every option of the Sentry SDK itself, so the SDK's other `SENTRY_*` variables (`SENTRY_DEBUG`,
-`SENTRY_SPOTLIGHT`) have no effect on it.
+`SENTRY_SPOTLIGHT`) have no effect on it. One does: `SENTRY_PRINT_ENVELOPES=1` makes the SDK print each event it sends.
 
 ## Add tags, or drop an event
 
@@ -177,7 +179,7 @@ def error_report_hook(event: ErrorEvent, error: BaseException | None) -> ErrorEv
   other field is ignored.
 - `error` is the real exception, with its message. Do not copy its text into a tag: tags are sent as they are.
 - It runs where the error was logged, so keep it quick. It cannot be async.
-- An event you drop does not count as a repeat: the next error from that line comes to your function again.
+- After an event you drop, the next error from that line comes to your function again.
 - If it raises, the event is sent without its tags, and with the tag `hook_failed`.
 
 ## Your own reporter

@@ -15,7 +15,7 @@ import pytest
 
 from bast import Action, Actor, Bast, Context, InvalidInput, context, policy, system
 from bast._context import origin_of
-from bast.errors import LoggedError, logged
+from bast.errors import LoggedError, caused_by, logged
 from bast.logging import JsonFormatter
 from bast.settings import Settings
 from tests.support.error_reports import Events, reported, reporting_app
@@ -206,15 +206,45 @@ def test_a_record_sent_to_another_process_holds_only_the_class(error: BaseExcept
         assert (got if isinstance(got, dict) else vars(got))["bast_error"] == type(error).__name__
 
 
-async def test_an_exception_raised_again_later_names_its_new_context(
-    reporting: Events, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_an_exception_raised_again_names_its_new_context(reporting: Events) -> None:
     """An app may keep one exception and raise it for ever."""
-    kept, now = ValueError(), [100.0]
-    monkeypatch.setattr("bast._context.monotonic", lambda: now[0])
-    for label in ("first", "second"):
-        now[0] += 6
-        with pytest.raises(ValueError):
-            async with context(actor=system("test"), org=None, label=label):
-                raise kept
-        assert origin_of(kept)["action"] == label
+    kept = ValueError()
+    async with context(actor=system("outer"), org=None, label="outer"):
+        for label in ("first", "second"):
+            await failing(kept, label)
+            assert origin_of(kept)["action"] == label
+    await failing(kept, "third")
+    assert origin_of(kept)["action"] == "third"
+
+
+async def test_the_innermost_context_wins_through_several(reporting: Events) -> None:
+    exc = ValueError()
+    with pytest.raises(ValueError):
+        async with context(actor=system("a"), org=None, label="a"):
+            async with context(actor=system("b"), org=None, label="b"):
+                async with context(actor=system("c"), org=None, label="c"):
+                    raise exc
+    assert origin_of(exc)["action"] == "c"
+
+
+async def test_a_cause_kept_for_reporting_holds_no_exception(reporting: Events) -> None:
+    """Bast raises its own error so that the cause, whose text can quote a prompt, goes no further."""
+
+    class Cause(Exception): ...
+
+    async def fails() -> BaseException:
+        held = Cause(MARK)
+        gone.append(weakref.ref(held))
+        try:
+            raise held
+        except Cause as exc:
+            return caused_by(ValueError(), exc)
+
+    gone: list[weakref.ref[Cause]] = []
+    error = await fails()
+    gc.collect()
+    assert gone[0]() is None and MARK not in repr(vars(error))
+
+
+def test_no_cause_is_kept_without_reporting() -> None:
+    assert vars(caused_by(ValueError(), KeyError())) == {}

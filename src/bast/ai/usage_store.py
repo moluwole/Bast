@@ -30,7 +30,7 @@ from decimal import ROUND_CEILING, Decimal
 from typing import Any, Final, Literal, Protocol
 
 from bast._context import OWN_SAVEPOINT_KEY, Actor, Context, current_context, open_context, system
-from bast.errors import AiLimitReached, AiUnavailable, BastError, ConfigurationError, InvalidInput, MissingContextError, logged, unreported
+from bast.errors import AiLimitReached, AiUnavailable, BastError, ConfigurationError, InvalidInput, MissingContextError, caused_by, logged
 
 logger = logging.getLogger(__name__)
 
@@ -1030,9 +1030,9 @@ class DatabaseUsage:
                 logger.error(
                     "AI usage limit check failed (%s), not an outage: the call is refused",
                     type(exc).__name__,
-                    extra=logged(exc),
+                    extra=logged(exc, report=False),
                 )
-                raise unreported(BastError()) from None
+                raise caused_by(BastError(), exc) from None
             self._outages.refused(exc)
             raise AiUnavailable(retry_after=OUTAGE_RETRY_AFTER) from None
         if limit_reached(total, limit):

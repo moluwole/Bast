@@ -24,7 +24,7 @@ from bast.error_reports import ErrorEvent
 from bast.error_reports.event import EventRules
 from bast.error_reports.reporters.memory import MemoryReporter
 from bast.error_reports.runtime import QUEUE_SIZE, ErrorReports
-from bast.errors import logged, unreported
+from bast.errors import caused_by, logged
 
 MARK = "s3cret-mark"
 
@@ -67,10 +67,10 @@ def one_place(exc: BaseException | None = None) -> BaseException:
         return caught
 
 
-def another_place() -> BaseException:
+def another_place(exc: BaseException | None = None) -> BaseException:
     try:
-        raise KeyError(MARK)
-    except KeyError as caught:
+        raise exc or KeyError(MARK)
+    except BaseException as caught:  # noqa: BLE001
         return caught
 
 
@@ -465,10 +465,19 @@ def test_no_thread_runs_before_the_first_error() -> None:
     assert threading.active_count() == before
 
 
-def test_an_error_whose_failure_was_already_reported_is_no_event() -> None:
+def test_two_causes_behind_one_raising_line_do_not_hide_each_other() -> None:
+    """Bast raises its own error for whatever failed underneath, from one line."""
     case = Case()
-    case.log(unreported(one_place()))
-    assert case.sent == []
+    bast_hooks.get_hooks().error_reports = case.reports
+    try:
+        for cause in (KeyError(MARK), ValueError(MARK), KeyError(MARK)):
+            case.log(one_place(caused_by(RuntimeError(), another_place(cause))))
+    finally:
+        bast_hooks.get_hooks().error_reports = None
+    assert [[each.type for each in event.exceptions] for event in case.sent] == [
+        ["RuntimeError", "KeyError"], ["RuntimeError", "ValueError"],
+    ]  # fmt: skip
+    assert MARK not in repr(case.sent)
 
 
 @pytest.mark.parametrize("gone", [ClientDisconnect(), WebSocketDisconnect()])
@@ -510,7 +519,7 @@ def test_a_close_says_how_many_events_were_lost(caplog: pytest.LogCaptureFixture
         case.log(one_place())
     case.reports.close(0.05)
     stop.set()
-    assert f"The app stopped with {QUEUE_SIZE + 7} error events not sent" in caplog.text
+    assert f"The app stopped with {QUEUE_SIZE + 8} error events not sent" in caplog.text
 
 
 def test_a_thread_that_cannot_start_is_tried_again(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -532,3 +541,49 @@ def test_a_forked_child_can_flush_before_its_first_error(monkeypatch: pytest.Mon
     old = case.reports._queue  # pyright: ignore[reportPrivateUsage]
     monkeypatch.setattr(os, "getpid", lambda: -1)  # as in a child, where the parent's thread does not run
     assert case.reports.flush(5) and case.reports._queue is not old  # pyright: ignore[reportPrivateUsage]
+
+
+def test_a_dropped_event_leaves_the_count_for_the_next() -> None:
+    case = Case(hook=lambda event, error: None if "noise" in str(error) else event)  # pyright: ignore
+    for text in ("real", "real", "real"):
+        case.log(one_place(KeyError(text)))
+    case.clock.now += 61
+    case.log(one_place(KeyError("noise")))
+    case.log(one_place(KeyError("real")))
+    assert [event.repeats for event in case.sent] == [0, 2]
+
+
+def test_a_dropped_event_leaves_the_count_for_the_close() -> None:
+    case = Case(hook=lambda event, error: None if "noise" in str(error) else event)  # pyright: ignore
+    for text in ("real", "real"):
+        case.log(one_place(KeyError(text)))
+    case.clock.now += 61
+    case.log(one_place(KeyError("noise")))
+    case.reports.close(5)
+    assert [event.repeats for event in case.memory.events] == [0, 1]
+
+
+def test_a_reporter_that_comes_back_late_does_not_close_the_next_ones() -> None:
+    began, stop = threading.Event(), threading.Event()
+
+    class Slow(MemoryReporter):
+        def send(self, event: ErrorEvent) -> None:
+            began.set()
+            stop.wait(5)
+
+        def close(self, timeout: float) -> None:
+            closed.append(self)
+
+    closed: list[Slow] = []
+    first, second = Slow(), Slow()
+    case = Case(window=0, reporters={"slow": first})
+    case.reports._reopen = lambda: {"slow": second}  # pyright: ignore[reportPrivateUsage]
+    case.log(one_place())
+    assert began.wait(5)
+    thread = case.reports._thread  # pyright: ignore[reportPrivateUsage]
+    assert thread is not None
+    case.reports.close(0.05)
+    case.reports.start()
+    stop.set()
+    thread.join(5)
+    assert closed == [first]

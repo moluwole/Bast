@@ -44,8 +44,9 @@ WARN_EVERY: Final = 60.0
 MAX_TAGS: Final = 20
 MAX_TAG: Final = 200
 
-_IGNORED: Final = ("bast.error_reports", "sentry_sdk", "urllib3", "opentelemetry")
-"""Loggers of the reporters' own tools: a tracker that cannot be reached must not report that to itself."""
+_IGNORED: Final = ("bast.error_reports", "sentry_sdk", "urllib3", "opentelemetry", "_granian.utils")
+"""Loggers of the reporters' own tools: a tracker that cannot be reached must not report that to itself. Granian uses
+its one only for an error that left the app, as text with no exception: `escaped` has already reported it."""
 _REPORTED: Final = "__bast_reported__"
 
 
@@ -116,6 +117,12 @@ class ErrorReports:
             self._capture(record)
         except Exception as exc:  # noqa: BLE001  # the app's own error handling goes on
             self._warn("capture", "An error could not be reported: %s", type(exc).__name__)
+
+    def escaped(self, error: Exception) -> None:
+        """`error` is about to leave the app for its server, which logs it in its own way. Nothing in Bast may have
+        logged it (an error in a middleware on a WebSocket), so it is reported here; one already reported is not."""
+        about = (type(error), error, error.__traceback__)
+        self.capture(LogRecord("bast", logging.ERROR, __file__, 0, "An error left the app", None, about))
 
     def _capture(self, record: LogRecord) -> None:
         handed = getattr(record, "bast_error", None)

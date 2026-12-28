@@ -660,7 +660,12 @@ class Bast:
                 await self._database.engine.dispose()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        await self._capped(scope, receive, send)
+        try:
+            await self._capped(scope, receive, send)
+        except Exception as exc:
+            if self._hooks.error_reports is not None:
+                self._hooks.error_reports.escaped(exc)
+            raise
 
 
 _GUARDED_DOORS: Final = frozenset({"rest", "graphql", "storage"})

@@ -3,6 +3,7 @@
 import asyncio
 import gc
 import logging
+import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -218,14 +219,45 @@ async def test_an_apps_own_log_call_hides_its_argument(
     assert run.shop.MARKS["input"] not in repr(event)
 
 
+def _as_granian_logs(error: BaseException) -> None:
+    """Granian logs an error that left the app from Rust: the traceback is in the text, and no exception is given."""
+    text = "".join(traceback.format_exception(error))
+    logging.getLogger("_granian.utils").error(f"Application callable raised an exception\n{text}")
+
+
+def _as_uvicorn_logs(error: BaseException) -> None:
+    logging.getLogger("uvicorn.error").error("Exception in ASGI application\n", exc_info=error)
+
+
+@pytest.mark.parametrize("server_logs", [_as_granian_logs, _as_uvicorn_logs])
 async def test_a_middleware_error_logged_again_by_the_server_is_one_event(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    server_logs: Callable[[BaseException], None], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async with running(tmp_path, monkeypatch) as run:
         with pytest.raises(RuntimeError) as caught:
             await run.client.rest.get("/health", headers={"X-Break": "1"})
-        logging.getLogger("_granian").error("Application callable raised an exception", exc_info=caught.value)
+        server_logs(caught.value)
         assert [event.logger for event in run.sent()] == ["bast.rest"]
+
+
+@pytest.mark.parametrize("server_logs", [_as_granian_logs, _as_uvicorn_logs])
+async def test_a_middleware_error_on_a_websocket_is_one_event(
+    server_logs: Callable[[BaseException], None], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the server logs this one: Starlette's own error handling is for HTTP."""
+
+    async def nothing(*_: object) -> Any:
+        raise AssertionError("the app neither reads nor answers")
+
+    async with running(tmp_path, monkeypatch) as run:
+        scope = {"type": "websocket", "path": "/realtime", "headers": [(b"x-break", b"1")], "subprotocols": []}
+        with pytest.raises(RuntimeError) as caught:
+            await run.app(scope, nothing, nothing)
+        server_logs(caught.value)
+        [event] = run.sent()
+    assert (event.logger, event.type, event.message) == ("bast", "RuntimeError", "An error left the app")
+    assert event.exceptions[0].frames[-1].function == "__call__"
+    assert run.shop.MARKS["message"] not in repr(event)
 
 
 async def test_an_error_in_a_task_nobody_awaits_is_one_event(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

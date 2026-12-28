@@ -102,6 +102,8 @@ a feature apply only when that feature is on in `config/app.py`.
 
 - [ ] Logging is configured for the `bast` logger and goes somewhere you read, and tracebacks in it
       are kept private. [Configure logging](observability.md#configure-logging)
+- [ ] Errors reach someone: `SENTRY_DSN` is set for the app, the workers and the scheduler, one test error has arrived, and
+      anything in `ERROR_REPORTS_INCLUDE` is there on purpose. [Error reporting](error-reporting.md)
 - [ ] The load balancer uses `GET /health` for liveness, and you know it checks only that the process is
       alive, not the database or Redis. With `observability` on, readiness uses `GET /ready`, which does.
       [The health and ready endpoints](observability.md#the-health-and-ready-endpoints)

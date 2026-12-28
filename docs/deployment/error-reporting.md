@@ -1,0 +1,244 @@
+# Error reporting
+
+Bast can send your app's errors to a tracking tool: Sentry, a server that takes Sentry's events, or a tool of your
+own. You set one variable. Every door, job and schedule is covered, and an event holds nothing personal unless you
+ask for it.
+
+It is off until you set it up, and it needs no entry in `features`.
+
+## Turn it on
+
+```sh
+pip install "Bast[sentry]"
+```
+
+```sh
+SENTRY_DSN=https://KEY@HOST/PROJECT
+```
+
+Copy the DSN from your project's settings, under "Client Keys". Restart the app, the workers and the scheduler: each
+reports its own errors.
+
+Do not call `sentry_sdk.init` for errors as well. Bast has a client of its own, so an app with both sends each error
+twice, and the second copy is not scrubbed by Bast. To send traces to Sentry, see [Traces](#traces).
+
+A DSN that is not valid stops the app at start-up, and so does a DSN without the `sentry` extra. The message never
+quotes the DSN.
+
+## What is reported
+
+Every `ERROR` and `CRITICAL` log record becomes one event: those Bast writes, those of your own code
+(`log.exception(...)`) and those of the libraries you use. That includes:
+
+- a server error (5xx) on REST, GraphQL, MCP, a page, or a WebSocket;
+- an error in your middleware, an event handler or a subscription;
+- a job that failed for good, or a schedule entry that could not be queued;
+- an exception in an asyncio task that nothing awaited.
+
+A client's mistake (a 4xx: invalid input, not signed in, not allowed, not found) is no event. Nor is a job attempt that
+will be retried: a job sends one event, when it is finally parked as `failed`, with the number of attempts. A job
+whose policy refuses it is a refusal, so it sends none.
+
+One failure is one event. The web server may log an error again after Bast did, but the same exception logged twice
+within 5 seconds is reported once.
+
+For an error your code handles but you still want to hear about, call `report_error`. It logs the error and reports it:
+
+<!-- skip: next "part of an action" -->
+```python
+import bast
+
+try:
+    await warehouse.reserve(order)
+except WarehouseDown as exc:
+    bast.report_error(exc)
+    order.status = "waiting"
+```
+
+!!! note "Bast reads the log, so the log must be on"
+    If your logging setup leaves out `"disable_existing_loggers": False`, Python switches Bast's loggers off, and
+    their errors with them. With error reporting on, the app refuses to start and names the loggers.
+
+## What an event holds
+
+Bast builds each event itself, field by field, before any tool sees it. It never copies a request, a local variable
+or an exception's text, so there is nothing to remove afterwards.
+
+| Always in the event | Only if you ask for it | Never, whatever you set |
+|---|---|---|
+| Each exception's class and module, with its causes and group members | `exception_messages`: the exceptions' text | Local variables |
+| Each frame's file (from its package down, never the full path), function and line, and whether it is your code | `source_lines`: the line of code of each frame | Request headers, bodies, cookies, query strings and form values |
+| The logger, and the log call's template for Bast's loggers (`Unhandled error in action %s`) | `log_arguments`: the values put into the template | SQL statements, GraphQL documents and variables, job inputs |
+| The action, how the work arrived (`rest`, `graphql`, `tool`, `page`, `websocket`, `job`, `internal`) and the actor's type | `actor_ids`: the actor's id and the organization's | The client's address, user agent and email |
+| The job, its id and the attempt | `server_name`: the machine's name | Notes added to an exception (`add_note`) |
+| The request id, trace id and span id, the service, environment and release, and how many repeats were held back | | |
+
+Ask with `ERROR_REPORTS_INCLUDE`:
+
+```sh
+ERROR_REPORTS_INCLUDE=actor_ids,source_lines
+```
+
+!!! warning "Exception messages can hold anything"
+    `exception_messages` sends the text of every exception, which can quote a row, an address, a token or, for a
+    database error, the parameters of the SQL statement. "Never" in the table is about what Bast collects: with this
+    item on, those values can still arrive inside a message. The same goes for `log_arguments` and the values your code
+    logs. `LOG_EXCEPTION_MESSAGES` does not turn messages on here: a private log and another company's server are
+    different places. Where Bast itself logged only an error's class, because its text can hold a password or a URL,
+    the text is left out even with this item on.
+
+### Your own log messages
+
+The template of your own `log.error(...)` is left out, and the event says `shop.orders: (message removed)`. In
+`log.error(f"no stock for {customer}")` the value is already in the template, and Bast cannot tell. The exception and
+its frames are still there.
+
+Name the loggers whose calls keep values out of the template, and their templates are sent:
+
+```sh
+ERROR_REPORTS_LOGGERS=shop
+```
+
+`shop` covers `shop.orders` and every logger under it. Their arguments still stay out: `log.error("no stock for %s",
+customer)` is sent as `no stock for %s`.
+
+## Repeated errors
+
+A database that goes down can fail a thousand requests a minute. Bast sends the first error from a line of code and
+counts the others for `ERROR_REPORTS_WINDOW` seconds (60). The next event after that carries the count in `repeats`, and
+counts still held are sent when the app stops. Two errors are the same when the logger, the exception's class and the
+line that raised it are the same. `0` sends every one.
+
+Each process counts for itself: four workers can send four events a minute for one broken line.
+
+## Slow or unreachable tools
+
+Reporting never slows a request. Events wait in a queue, and one background thread sends them. When 100 are waiting, new
+ones are dropped, and the logger `bast.error_reports` warns with the number. A tool that fails is logged there too, by
+the class of its error. When the app stops, it waits at most 2 seconds for the last events.
+
+## Settings
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SENTRY_DSN` | none | The project to send to. Unset or blank: the `sentry` reporter is off |
+| `SENTRY_ENVIRONMENT` | `APP_ENV` | The environment named in each event |
+| `SENTRY_RELEASE` | none | The release named in each event, such as a version or a commit |
+| `ERROR_REPORTERS` | `sentry` | Where events go, comma-separated: `sentry`, `memory` (for tests) or [your own](#your-own-reporter). Blank: nowhere |
+| `ERROR_REPORTS_INCLUDE` | none | What to add to events: `exception_messages`, `log_arguments`, `source_lines`, `actor_ids`, `server_name` |
+| `ERROR_REPORTS_WINDOW` | `60` | Seconds in which errors from one line are sent once; `0` sends every one |
+| `ERROR_REPORTS_LOGGERS` | none | Your loggers whose message templates may be sent |
+
+`SENTRY_ENVIRONMENT` and `SENTRY_RELEASE` name the environment and release for every reporter, not only Sentry. The
+service is `APP_NAME`.
+
+Bast sets every option of the Sentry SDK itself, so the SDK's other `SENTRY_*` variables (`SENTRY_DEBUG`,
+`SENTRY_SPOTLIGHT`) have no effect on it.
+
+## Add tags, or drop an event
+
+Give the app a function. It gets the event and the exception, and returns the event, with tags added, or `None` to
+drop it:
+
+```python title="config/app.py"
+from dataclasses import replace
+
+from bast.error_reports import ErrorEvent
+
+
+def error_report_hook(event: ErrorEvent, error: BaseException | None) -> ErrorEvent | None:
+    if event.type == "ClientWentAway":
+        return None
+    team = "payments" if (event.action or "").startswith("charge") else "core"
+    return replace(event, tags={**event.tags, "team": team})
+```
+
+`Bast(error_report_hook=...)` takes the same function.
+
+- Only the tags are taken from what you return, at most 20, each name and value cut at 200 characters. A change to any
+  other field is ignored.
+- `error` is the real exception, with its message. Do not copy its text into a tag: tags are sent as they are.
+- It runs where the error was logged, so keep it quick. It cannot be async.
+- If it raises, the event is sent without its tags, and with the tag `hook_failed`.
+
+## Your own reporter
+
+A reporter is a class with two methods. Register it by a name, before the app is built, and put the name in
+`ERROR_REPORTERS`:
+
+```python
+import httpx
+
+from bast.error_reports import ErrorEvent, register_error_reporter
+
+
+class TeamChat:
+    def send(self, event: ErrorEvent) -> None:
+        text = f"{event.type} in {event.action or event.job or event.logger} ({event.environment})"
+        httpx.post("https://chat.example.com/hooks/errors", json={"text": text}, timeout=5)
+
+    def close(self, timeout: float) -> None:
+        pass
+
+
+register_error_reporter("team_chat", lambda settings: TeamChat())
+```
+
+```sh
+ERROR_REPORTERS=sentry,team_chat
+```
+
+Bast calls both methods on its background thread, so plain blocking code is right, but give each call a timeout: while
+one event is being sent, the others wait. An exception from either is logged by its class and stops nothing else. The
+event has already been scrubbed and throttled, and is the same for every reporter.
+[`ErrorEvent`](../reference/bast.md#error-reporting) lists its fields.
+
+A package can add a reporter without being imported by the app: publish the factory as an entry point in the group
+`bast.error_reporters`.
+
+## In a test
+
+The `memory` reporter keeps the events. `flush()` waits until every event so far has arrived:
+
+```python
+from bast import Bast, report_error
+from bast.error_reports import MemoryReporter, flush, register_error_reporter
+from bast.settings import Settings
+
+reporter = MemoryReporter()
+register_error_reporter("memory", lambda settings: reporter)
+app = Bast(settings=Settings(error_reporters=["memory"]))
+
+report_error(LookupError("order 7 of ada@example.com"))
+
+assert flush()
+[event] = reporter.events
+assert event.type == "LookupError"
+assert "ada@example.com" not in repr(event)
+```
+
+## Other tools that take a Sentry DSN
+
+These say they accept events from the Sentry SDK, so their DSN goes into `SENTRY_DSN`. This is from their documentation,
+read in December 2026. Bast is tested against the bytes the SDK sends, not against these servers, so send yourself one
+error first.
+
+| Tool | What it says |
+|---|---|
+| [GlitchTip](https://glitchtip.com/sdkdocs/python) | Works with the Sentry SDK for Python |
+| [Bugsink](https://www.bugsink.com/connect-any-application/) | Works with the Sentry SDK; errors only, no traces |
+| [Better Stack](https://betterstack.com/docs/errors/collecting-errors/sentry-sdk/) | Sentry SDK for Python 2.0.0 or later; Bast uses 3.x |
+| [Datadog](https://docs.datadoghq.com/error_tracking/guides/sentry_sdk/) | A DSN from Datadog, with Error Tracking for Logs on. They tested 2.26.1, and Bast uses 3.x. It needs a `service` tag, which Bast sends: set `APP_NAME` |
+
+## Traces
+
+Bast sends errors to Sentry, not traces. For traces, turn on the [`observability`
+feature](observability.md#opentelemetry), whose spans hold no values, and point its OpenTelemetry exporter at Sentry,
+which [takes them directly](https://docs.sentry.io/concepts/otlp/direct/). An error event carries the trace id and span
+id of the request it happened in.
+
+## Related
+
+- [Observability](observability.md): logs, request ids, metrics and health checks.
+- [Failed jobs](observability.md#failed-jobs)
+- [Settings reference](../reference/settings.md#error-reporting)

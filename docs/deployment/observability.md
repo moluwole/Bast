@@ -83,7 +83,8 @@ configures them all, and you can set one subtree (`bast.jobs`) on its own.
 | `bast.mail` | A message that could not be sent, and (with the `console` mailer) each message it would have sent, at `INFO`. |
 | `bast.storage` | The start-up warning that `APP_URL` is still the default, and a disk that failed to close. |
 | `bast.health` | With `observability`: a `/ready` check that failed, as `Readiness check database failed: OperationalError` (the check's name and the exception's class, at `WARNING`). |
-| `bast.jobs` | Worker and scheduler trouble: a job that could not be reserved or reported, a schedule entry that was skipped or not queued, a job handed out again. |
+| `bast.jobs` | Worker and scheduler trouble: a job that could not be reserved or reported, a schedule entry that was skipped or not queued, a job handed out again. Every failed attempt, and every job parked as `failed`, has an `ERROR` line with the class of its error. |
+| `bast.error_reports` | With [error reporting](error-reporting.md): a tool that could not be reached, and events dropped because it is too slow. Errors your code hands to `bast.report_error` are on `bast.error_reports.app`. |
 
 The clients never see these details. A server error is answered with the fixed message
 `Internal server error` (code `internal_error`) and the real error goes to `bast.rest` or
@@ -110,47 +111,13 @@ A database refusal's `database` names its class, the driver's code and the const
 (see [Errors](../reference/errors.md#a-database-refusal)). A mail error's message names smtplib's
 class and the SMTP reply code.
 
-An error reporter can still find those values in another place: the local variables of each frame of
+A tool that collects errors by itself can still find those values in another place: the local variables of each frame of
 a traceback. While the error was handled, the row, the statement's parameters and the recipient list
-were local variables. A reporter that captures frame locals sends them with the report.
-Sentry captures them by default. Turn that off, together with the request bodies, the SQL parameters
-on database spans, GraphQL variables and personal data. The option names changed in Sentry's SDK 3.0,
-and an option an SDK does not know stops `sentry_sdk.init` with a `TypeError`, so use the block for
-your version:
+were local variables, and Sentry's SDK captures them by default, with request bodies and SQL parameters.
 
-=== "sentry-sdk 3.x"
-
-    ```python title="app.py"
-    import sentry_sdk
-
-    sentry_sdk.init(
-        dsn="...",
-        max_request_body_size="never",  # request bodies: passwords, tokens, form values
-        data_collection={
-            "stack_frame_variables": False,  # frame locals: the rows, inputs and addresses being handled
-            "database_query_data": False,  # the SQL parameters on database spans: the row's values
-            "http_bodies": [],  # request and response bodies
-            "graphql": {"variables": False},  # GraphQL variables: a mutation's inputs, passwords included
-            "user_info": False,  # the user's IP address and identity
-        },
-    )
-    ```
-
-=== "sentry-sdk 2.x"
-
-    ```python title="app.py"
-    import sentry_sdk
-
-    sentry_sdk.init(
-        dsn="...",
-        include_local_variables=False,  # frame locals: the rows, inputs and addresses being handled
-        max_request_body_size="never",  # request bodies: passwords, tokens, form values
-        send_default_pii=False,  # the 2.x default: no cookies, user IPs or SQL parameters on spans
-    )
-    ```
-
-Other reporters have the same switch under another name. Look for "local variables", "frame locals"
-or "capture locals" in their settings, and turn it off.
+Use Bast's own [error reporting](error-reporting.md) instead of `sentry_sdk.init`: it sends none of these, and has no
+switch that would. If you set up another tool yourself, look for "local variables", "frame locals" or "capture locals"
+in its settings, and turn it off.
 
 ## Configure logging
 
@@ -401,29 +368,9 @@ test checks that no log call in Bast's source writes a caught exception as text.
 `log.error("failed: %s", exc)` writes `str(exc)` into it, and the setting cannot see that: log the class
 (`type(exc).__qualname__`) and pass `exc_info=exc` instead.
 
-**Sentry.** Its logging integration turns each `ERROR` record into an event built from the exception
-itself, so the event's exception value is the message, whatever the formatter does. The same goes for
-the exceptions Sentry captures on its own, such as an error that escapes the app. To leave messages out
-of Sentry too, clear them in `before_send`, alongside the [frame locals](#error-reporters-and-frame-locals).
-Sentry's frames also carry the source lines around each frame (`context_line`, `pre_context` and
-`post_context`); the example clears those too, as Bast's formatters leave source lines out:
-
-<!-- skip: next "needs sentry-sdk" -->
-```python
-import sentry_sdk
-
-
-def without_messages(event, hint):
-    for value in event.get("exception", {}).get("values", []):
-        value["value"] = ""  # the exception's message; its class stays in "type"
-        for frame in (value.get("stacktrace") or {}).get("frames", []):
-            for key in ("context_line", "pre_context", "post_context"):
-                frame.pop(key, None)  # source lines: a literal in the code can be a value
-    return event
-
-
-sentry_sdk.init(dsn="...", before_send=without_messages)
-```
+**Error reporting.** The events Bast sends to Sentry or another tool have a setting of their own, off by default:
+`exception_messages` in [`ERROR_REPORTS_INCLUDE`](error-reporting.md#what-an-event-holds). `LOG_EXCEPTION_MESSAGES`
+does not change them. A tool you set up yourself reads the exception, message and all.
 
 **OpenTelemetry.** Bast's own spans never record an exception (see [Spans](#spans)), so they carry no
 message. Two other things can:
@@ -741,6 +688,7 @@ check with no options asks its own `/health`. See
 | The app process is up | `GET /health` from the load balancer or an uptime monitor | A dead or hung process. |
 | The app can reach its dependencies | `GET /ready` (with `observability`), as a readiness probe | The database or Redis is down or too slow. `bast.health` warnings name which. |
 | Server errors | The 5xx rate at your proxy, `http.server.request.duration` by `http.response.status_code` (with `observability`), and `ERROR` records from `bast.rest` and `bast.graphql` | A bug, or a dependency (database, Redis) that is down. |
+| Errors, with where they happened | [Error reporting](error-reporting.md) to Sentry or another tool | One place for the errors of the app, the workers and the scheduler, which can alert you. |
 | Slow requests and actions | The `http.server.request.duration` and `bast.action.duration` histograms (with `observability` and an SDK), by route and by action | A slow route or action. Open a slow request's trace to see which action it ran. |
 | One failing request | Its `X-Request-ID` response header, searched in your logs (the `request_id` field), or its `trace_id` | Finding the log lines and the trace of the request a user reports. |
 | 503 responses | The proxy's 503 count; `bast.rest` warnings about a busy database; `bast.rate_limits` warnings that the rate-limit store is unavailable | The database is holding locks longer than `DATABASE_LOCK_TIMEOUT`, or the [rate-limit store](../features/rate-limiting.md) is unreachable and a limit fails closed (the built-in sign-in limits do). Both carry a `Retry-After` header. The store outage is logged at most once a minute, not per request. |
@@ -753,7 +701,8 @@ check with no options asks its own `/health`. See
 ### Failed jobs
 
 A job that fails for good, or whose policy refuses it, is parked. It is not retried, and nothing
-tells you unless you look. `panther jobs:failed` lists the parked jobs (it reads Redis, so it needs
+tells you unless you look, or have [error reporting](error-reporting.md) on, which sends an event for each job that
+failed for good. `panther jobs:failed` lists the parked jobs (it reads Redis, so it needs
 `QUEUE_DRIVER=redis` and the same settings as the app):
 
 ```sh
@@ -777,7 +726,7 @@ rest), fix it, and run `panther jobs:retry JOB_ID`. See [Jobs](../features/jobs.
 
 ### What Bast does not watch for you
 
-Bast has no queue-depth command and no alerting. With `observability` it records
+Bast has no queue-depth command and no alerting of its own. With `observability` it records
 [request, action and job metrics](#metrics), but nothing reads them for you. A job's status can be read
 with the `job_status` action (see [Jobs](../features/jobs.md)); statuses are kept for
 `JOB_STATUS_RETENTION` seconds (seven days by default). For queue depth, use Redis's own tools.

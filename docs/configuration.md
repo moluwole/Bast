@@ -185,7 +185,7 @@ and `SPACES_PATH_STYLE` are not in it). The tables below explain them all.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `APP_NAME` | `Bast` | The app's name. Bast itself does not use it yet; your code can read it |
+| `APP_NAME` | `Bast` | The app's name, and the `service` of each error event ([error reporting](deployment/error-reporting.md)) |
 | `APP_KEY` | none | Signs access tokens, signed links and job envelopes. At least 32 bytes. See [`APP_KEY`](#app_key) |
 | `DEBUG` | `false` | Local development: turns on the GraphiQL playground (see `GRAPHQL_IDE`) and GraphQL's "Did you mean" suggestions for unknown names. `panther new` sets it to `true` in the project's `.env`, not in `.env.example`; keep it off in production. Error details are never sent to clients either way |
 
@@ -280,6 +280,11 @@ On by default. See [Refuse cross-site requests (CSRF)](how-to/csrf.md).
 | `MAIL_JOB_MAX_AGE` | `86400` | With `mail` and `jobs`: seconds after it was queued that a mail may still be sent; an older one is parked as `MailExpired` (at least 3600) |
 | `AI_MODEL` | none | With `ai`: the default named model, a name defined in `config/ai.py`; unset, the model named `default`. See [AI](features/ai.md#configuring-configaipy) |
 | `AI_USAGE_LIMIT` | none | With `ai`: the most an organization may spend on AI in a calendar month, in your own currency; `0` or unset means no limit. Every model then needs a `price`, and a store shared across processes (`database`, or `jobs` on Redis) |
+| `SENTRY_DSN` | none | Send the app's errors to this Sentry project; see [Error reporting](deployment/error-reporting.md), also for `SENTRY_ENVIRONMENT` and `SENTRY_RELEASE` |
+| `ERROR_REPORTERS` | `sentry` | Where errors are sent: `sentry` (off until `SENTRY_DSN` is set), `memory` (for tests) or your own reporter |
+| `ERROR_REPORTS_INCLUDE` | none | What error events hold besides the private defaults: `exception_messages`, `log_arguments`, `source_lines`, `actor_ids`, `server_name` |
+| `ERROR_REPORTS_WINDOW` | `60` | Seconds in which errors from one line of code are sent once (`0`: every one) |
+| `ERROR_REPORTS_LOGGERS` | none | Your own loggers whose message templates may be sent |
 | `APP_URL` | `http://127.0.0.1:8000` | Where the app is reached; local storage links point here. Its origin is the only one `/mcp` accepts, and one the cross-site guard trusts |
 | `STORAGE_DISK` | `local` | The default disk; see [Storage](features/storage.md) for `STORAGE_ROOT` and the `SPACES_*` settings |
 | `STORAGE_ALLOW_HTTP_ENDPOINT` | `false` | Development only: allow a plain-http S3 endpoint to a host other than this machine, such as `http://s3:8333` in Docker Compose. Needs `DEBUG=true`; with `DEBUG` off the app refuses to start. See [a server in a Compose network](features/storage.md#a-server-in-a-compose-network) |

@@ -25,6 +25,7 @@ PUBLIC_PACKAGES: tuple[str, ...] = (
     "bast.testing",
     "bast.views",
     "bast.ai",
+    "bast.error_reports",
 )
 
 

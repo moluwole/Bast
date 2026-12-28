@@ -556,7 +556,9 @@ plus `JOB_VISIBILITY_MARGIN`, and that counts too: past the limit the job is par
 with the error `AttemptsExhausted`, without running (see `panther jobs:failed`), and audited once:
 a worker that hung on it and wakes after another worker parked it writes nothing. A failing run is
 logged with its traceback at ERROR on the `bast.jobs` logger (the traceback can hold values, as
-in the REST log; the job's inputs are never logged by Bast itself).
+in the REST log; the job's inputs are never logged by Bast itself). A job parked as `failed` without a retry has an ERROR
+line too, with the class of its error alone. With [error reporting](../deployment/error-reporting.md) on, a job
+sends one event, when it is parked as `failed`; an attempt that will be retried sends none.
 
 Delivery is at least once, so write jobs that can safely run twice. In particular, a job cancelled
 at its time limit while its transaction is committing may already have committed: its attempt is

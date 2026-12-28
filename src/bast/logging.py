@@ -53,28 +53,33 @@ class ContextFilter(Filter):
 
     @staticmethod
     def _add(record: LogRecord) -> None:
-        fields: dict[str, Any] = {}
-        request = _request_id.request_id()
-        if request is not None:
-            fields["request_id"] = request
-        ctx = _current.get()
-        if ctx is not None:
-            fields.update(context_facts(ctx))
-        if "bast.jobs.runtime" in sys.modules:
-            from bast.jobs.runtime import current_job
-
-            job = current_job()
-            if job is not None:
-                fields["job"], fields["job_id"], fields["attempt"] = job
-        if "opentelemetry.trace" in sys.modules:
-            from opentelemetry import trace
-
-            span = trace.get_current_span().get_span_context()
-            if span.is_valid:
-                fields["trace_id"] = format(span.trace_id, "032x")
-                fields["span_id"] = format(span.span_id, "016x")
-        for name, value in fields.items():
+        for name, value in current_facts().items():
             setattr(record, name, value)
+
+
+def current_facts() -> dict[str, Any]:
+    """The `CONTEXT_FIELDS` that have a value where this is called."""
+    fields: dict[str, Any] = {}
+    request = _request_id.request_id()
+    if request is not None:
+        fields["request_id"] = request
+    ctx = _current.get()
+    if ctx is not None:
+        fields.update(context_facts(ctx))
+    if "bast.jobs.runtime" in sys.modules:
+        from bast.jobs.runtime import current_job
+
+        job = current_job()
+        if job is not None:
+            fields["job"], fields["job_id"], fields["attempt"] = job
+    if "opentelemetry.trace" in sys.modules:
+        from opentelemetry import trace
+
+        span = trace.get_current_span().get_span_context()
+        if span.is_valid:
+            fields["trace_id"] = format(span.trace_id, "032x")
+            fields["span_id"] = format(span.span_id, "016x")
+    return fields
 
 
 _GROUP_WIDTH: Final = 15

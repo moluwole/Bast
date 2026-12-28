@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import pytest
 import sqlalchemy as sa
 
-from bast import Check, Index, Model, field
+from bast import AppendOnly, Check, Index, Model, field
 from bast.auth.models import ApiKey, User
 from bast.errors import ConfigurationError
 from bast.models import registry
@@ -610,3 +610,18 @@ def test_organization_column_reads_the_models_own_declaration() -> None:
     assert organization_column(XtBranch) == "home_id"
     assert organization_column(User) is None
     assert organization_column(Organization) is None
+
+
+class Kept(AppendOnly, abstract=True):
+    kept_note: str | None = None
+
+
+class KeptThroughABase(Kept, abstract=True):
+    other_note: str | None = None
+
+
+@pytest.mark.parametrize("extension", [Kept, KeptThroughABase])
+def test_an_append_only_extension_is_refused(extension: type[Model]) -> None:
+    """Its fields would be added and its protection dropped without a word (17tnw2bwru7)."""
+    with pytest.raises(ConfigurationError, match=f"^{extension.__name__}: an extension cannot be AppendOnly.*User"):
+        registry.configure(features=ALL, extensions={User: (extension,)})

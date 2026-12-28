@@ -176,9 +176,10 @@ def _expected_on_delete(database: str, action: str) -> set[str | None]:
 
 def _schema_objects(url: str) -> set[str]:
     """The names of the item table's indexes and triggers the database has (Bast's own catalog queries)."""
-    from bast.models.migrate import _INDEX_NAMES, _TRIGGER_NAMES, _names  # pyright: ignore[reportPrivateUsage]
+    from bast.models.ddl import trigger_names
+    from bast.models.migrate import _INDEX_NAMES, _names  # pyright: ignore[reportPrivateUsage]
 
-    return _on_database(url, lambda conn: _names(conn, _INDEX_NAMES, "od_items") | _names(conn, _TRIGGER_NAMES, "od_items"))
+    return _on_database(url, lambda conn: _names(conn, _INDEX_NAMES, "od_items") | trigger_names(conn, "od_items"))
 
 
 def test_a_new_table_gets_the_clause_and_a_second_create_is_empty(project: Path) -> None:

@@ -385,8 +385,8 @@ class Product(Model):
 - **`Check(sql, name)`** is a CHECK constraint named `ck_<table>_<name>`: the database refuses a row that
   breaks it.
 - **`Trigger(name, create, drop)`** is a trigger, made by the `create` statements and removed by the `drop`
-  ones (a migration's downgrade). Each is one statement or a list of them. An append-only ledger, for
-  example: a trigger that refuses every `UPDATE` of the table.
+  ones (a migration's downgrade). Each is one statement or a list of them. For rows that must never change, inherit
+  [`AppendOnly`](../how-to/append-only.md) instead of writing the triggers yourself.
 - **`external`** names indexes, constraints and triggers on the table that a migration made by hand.
   `migration:create` never creates or drops them (without it, it writes a `drop_index` for an index the
   models do not declare).
@@ -416,7 +416,8 @@ the table does not have yet. Run it again with no model change and it finds noth
 `ck_<table>_...` and an index named `uq_...` or `ix_...` that the models no longer declare (Alembic drops a
 plain index itself; SQLite and MySQL hide expression indexes from it, so Bast drops those, with a warning that
 names each one); it never drops a
-trigger, or a name in `external`. It does not compare definitions: to change a `where`, a check's SQL or a
+trigger of yours, or a name in `external`. The triggers Bast made for an [append-only](../how-to/append-only.md) model it
+drops, with a warning, once the model no longer is. It does not compare definitions: to change a `where`, a check's SQL or a
 trigger, give it a new name (and drop the old one by hand, for a trigger). The revision holds each database's
 SQL and picks the one it runs on, so it runs on another database than it was written against, and stops with
 the reason on one that cannot have the form. The one exception is the downgrade of a dropped check or index:

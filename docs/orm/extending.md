@@ -73,8 +73,9 @@ ConfigurationError: Named is an abstract model: it has no table; declare a concr
 - A model can inherit several abstract models: `class Product(Named, Priced)`.
 - An abstract model can inherit another one. Write `abstract=True` on each.
 - A relation in an abstract model gives each child its own column. It cannot point **at** an abstract model.
-- `SoftDelete`, `UserStamps` and `ChangeLogged` are abstract models that Bast gives you. See [Soft delete and
-  stamps](../how-to/soft-delete-and-stamps.md) and [Change log](../how-to/change-log.md).
+- `SoftDelete`, `UserStamps`, `AppendOnly` and `ChangeLogged` are abstract models that Bast gives you. See [Soft delete and
+  stamps](../how-to/soft-delete-and-stamps.md), [Keep rows that never change](../how-to/append-only.md) and
+  [Change log](../how-to/change-log.md).
 
 ## Share the settings too
 

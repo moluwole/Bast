@@ -21,6 +21,7 @@ import httpx
 import pytest
 from click.testing import CliRunner, Result
 from sqlalchemy import Connection, MetaData, inspect, pool, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from bast import cli
@@ -386,6 +387,87 @@ def test_backfill_downgrade_restores_global_state(project_db: Path) -> None:
         assert len(listed.json()["items"]) == 3
 
     _http(use)
+
+
+LEDGER_SOURCE = """
+
+from bast import AppendOnly
+
+
+class LedgerEntry(AppendOnly):
+    memo: str = field(unique=True, max_length=40)
+"""
+
+
+def _refuses_a_change() -> bool:
+    refused: set[bool] = set()
+    for statement in ("UPDATE ledger_entries SET memo = 'b'", "DELETE FROM ledger_entries"):
+        try:
+            _in_database(_url(), lambda conn, sql=statement: conn.execute(text(sql)))
+        except DBAPIError as exc:
+            assert "ledger_entries is append-only" in str(exc)
+            refused.add(True)
+        else:
+            refused.add(False)
+    return refused == {True}
+
+
+def test_an_append_only_models_rows_move_too_and_it_stays_append_only(project_db: Path) -> None:
+    with (project_db / "bfmodels.py").open("a") as models:
+        models.write(LEDGER_SOURCE)
+    _project_with_rows(project_db)
+    _in_database(
+        _url(),
+        lambda conn: conn.execute(
+            text(
+                "INSERT INTO ledger_entries (memo, created_at, updated_at) "
+                "VALUES ('a', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            )
+        ),
+    )
+    assert _refuses_a_change()
+
+    _backfilled(project_db)
+    [(organization_id,)] = _rows("SELECT id FROM organizations")
+    assert _rows("SELECT memo, organization_id FROM ledger_entries") == [("a", organization_id)]
+    assert _refuses_a_change()
+    assert "No changes detected" in _ok("migration:create", "-m", "nothing").output
+
+    _ok("migration:rollback")
+    assert "organization_id" not in _columns("ledger_entries")
+    assert _rows("SELECT memo FROM ledger_entries") == [("a",)]
+    assert _refuses_a_change()
+
+
+CONSENT_SOURCE = """
+
+from bast import AppendOnly
+
+
+class LedgerEntry(AppendOnly):
+    memo: str = field(unique=True, max_length=40)
+
+    class Meta:
+        requires = ["organizations"]
+"""
+
+
+def test_an_append_only_model_that_needs_organizations_starts_append_only(project_db: Path) -> None:
+    with (project_db / "bfmodels.py").open("a") as models:
+        models.write(CONSENT_SOURCE)
+    _project_with_rows(project_db)
+    _backfilled(project_db)
+    _in_database(
+        _url(),
+        lambda conn: conn.execute(
+            text(
+                "INSERT INTO ledger_entries (organization_id, memo, created_at, updated_at) "
+                "SELECT id, 'a', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM organizations"
+            )
+        ),
+    )
+    assert _refuses_a_change()
+    assert "No changes detected" in _ok("migration:create", "-m", "nothing").output
 
 
 def test_backfill_downgrade_refuses_while_another_organization_owns_rows(project_db: Path) -> None:

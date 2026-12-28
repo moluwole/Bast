@@ -56,7 +56,8 @@ from sqlalchemy.sql.schema import ColumnCollectionConstraint
 from sqlalchemy.types import TypeEngine
 
 from bast.database.dialect import _ddl_warning as ddl_warning  # pyright: ignore[reportPrivateUsage]
-from bast.models.ddl import schema_object, switched_off_indexes, table_schema_of
+from bast.models.append_only import append_only_triggers
+from bast.models.ddl import schema_object, switched_off_indexes, table_schema_of, trigger_names
 from bast.models.table_schema import Trigger, statements
 from bast.models.fields import (
     ID_TYPE,
@@ -1271,7 +1272,25 @@ def _keep_sqlite_objects(operations: list[Any], tables: set[str]) -> list[Any]:
     return kept
 
 
-def _trigger_ops(model: str, table: Table, trigger: Trigger) -> SchemaObjectOp:
+def _undeclared_append_only(table: str, triggers: set[str]) -> list[Trigger]:
+    """Those Bast makes for an append-only `table` (`bast.models.append_only`) among `triggers`, the names of the
+    triggers the database has on it and no model declares."""
+    return [trigger for trigger in append_only_triggers(table) if trigger.name in triggers]
+
+
+def _with_append_only_drops(connection: Connection, operations: list[Any]) -> list[Any]:
+    """`operations` with the triggers of an append-only table dropped just before the table is: a DROP TABLE leaves
+    PostgreSQL's function behind, and the downgrade that creates the table again must protect it again."""
+    kept: list[Any] = []
+    for op in operations:
+        if isinstance(op, alembic_ops.DropTableOp) and op.schema is None:
+            for trigger in _undeclared_append_only(op.table_name, trigger_names(connection, op.table_name)):
+                kept.append(_trigger_ops(op.table_name, op.table_name, trigger).reverse())
+        kept.append(op)
+    return kept
+
+
+def _trigger_ops(model: str, table: str, trigger: Trigger) -> SchemaObjectOp:
     label = f"{model}.Meta.triggers: {trigger.name}"
     create = statements(label, trigger.create, "create")
     drop = statements(label, trigger.drop, "drop")
@@ -1281,8 +1300,8 @@ def _trigger_ops(model: str, table: Table, trigger: Trigger) -> SchemaObjectOp:
         if database not in create
     }
     return _paired(
-        SchemaObjectOp(table.name, "trigger", trigger.name, "create", create, refused),
-        SchemaObjectOp(table.name, "trigger", trigger.name, "drop", drop, refused),
+        SchemaObjectOp(table, "trigger", trigger.name, "create", create, refused),
+        SchemaObjectOp(table, "trigger", trigger.name, "drop", drop, refused),
     )
 
 
@@ -1338,21 +1357,7 @@ _INDEX_NAMES: Final = {
     "mysql": "SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table",
     "mssql": "SELECT name FROM sys.indexes WHERE object_id = OBJECT_ID(:table) AND name IS NOT NULL",
 }
-_TRIGGER_NAMES: Final = {
-    "postgresql": (
-        "SELECT t.tgname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
-        "JOIN pg_namespace n ON n.oid = c.relnamespace "
-        "WHERE NOT t.tgisinternal AND c.relname = :table AND n.nspname = current_schema()"
-    ),
-    "sqlite": "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = :table",
-    "mysql": (
-        "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS "
-        "WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = :table"
-    ),
-    "mssql": "SELECT name FROM sys.triggers WHERE parent_id = OBJECT_ID(:table)",
-}
-"""The names the database has for a table's indexes (expression indexes too, which reflection skips on some
-databases) and triggers. MariaDB reads MySQL's."""
+"""The names of a table's indexes (expression indexes too, which reflection skips on some databases)."""
 
 
 def _names(connection: Connection, queries: dict[str, str], table: str) -> set[str]:
@@ -1413,8 +1418,9 @@ def compare_table_schema(autogen_context: Any, upgrade_ops: Any, schemas: Any) -
 
     Alembic's own changes to names Bast manages are taken out; then, by name, against the database's catalog:
     a declared index, check or trigger the table lacks is created (on a table this revision creates, all of them);
-    a `ck_<table>_*` check the models no longer declare is dropped; nothing else is dropped, and a trigger never is.
-    `external` names are left alone. Definitions are compared by name only: to change one, rename it.
+    a `ck_<table>_*` check the models no longer declare is dropped, and so are the triggers Bast made for a model that
+    is no longer append-only, or whose table this revision drops (`_undeclared_append_only`); nothing else is dropped,
+    and an app's own trigger never is. `external` names are left alone. Definitions are compared by name only: to change one, rename it.
 
     Registered on Alembic's shared comparators when this module is imported, which every project's `env.py` does,
     so no `env.py` needs changing."""
@@ -1428,6 +1434,7 @@ def compare_table_schema(autogen_context: Any, upgrade_ops: Any, schemas: Any) -
         found = table_schema_of(table)
         if found is not None and table.schema is None:
             tables[table.name] = (table, found[0], found[1])
+    upgrade_ops.ops = _with_append_only_drops(connection, upgrade_ops.ops)
     if not tables:
         return PriorityDispatchResult.CONTINUE
     switched_off = {name: switched_off_indexes(table) for name, (table, _, _) in tables.items()}
@@ -1460,6 +1467,7 @@ def compare_table_schema(autogen_context: Any, upgrade_ops: Any, schemas: Any) -
     inspector = sa_inspect(connection)
     existing = set(inspector.get_table_names())
     added: list[Any] = []
+    lifted: list[Any] = []
     for name, (table, model, schema) in tables.items():
         if name not in created and name not in existing:
             continue  # left out by the app's include_object
@@ -1467,7 +1475,7 @@ def compare_table_schema(autogen_context: Any, upgrade_ops: Any, schemas: Any) -
             continue  # the app's include_object leaves this table alone
         new = name in created
         indexes: set[str] = set() if new else _names(connection, _INDEX_NAMES, name)
-        triggers: set[str] = set() if new or not schema.triggers else _names(connection, _TRIGGER_NAMES, name)
+        triggers: set[str] = set() if new else trigger_names(connection, name)
         reflected_checks = {} if new else _check_constraints(connection, inspector, name)
         for check in table.constraints:
             if isinstance(check, CheckConstraint) and schema_object(check) is not None:
@@ -1517,7 +1525,18 @@ def compare_table_schema(autogen_context: Any, upgrade_ops: Any, schemas: Any) -
                 added.append(_index_ops(shadow, index).reverse())
         for trigger in schema.triggers:
             if trigger.name not in triggers:
-                added.append(_trigger_ops(model, table, trigger))
+                added.append(_trigger_ops(model, name, trigger))
+        gone = _undeclared_append_only(name, triggers - {t.name for t in schema.triggers} - set(schema.external))
+        if gone:
+            ended = " and ".join("changed" if t.name.endswith("_no_update") else "deleted" for t in gone)
+            warnings.warn(
+                f"{name}: {model} is no longer append-only: this revision drops the triggers Bast made for it, "
+                f"{', '.join(t.name for t in gone)}, and saved rows can be {ended} once it has run "
+                "(name them in Meta.external to keep them)",
+                stacklevel=2,
+            )
+            lifted += [_trigger_ops(model, name, trigger).reverse() for trigger in gone]
+    upgrade_ops.ops[:0] = lifted  # before any change of the table, so the downgrade puts them back last
     upgrade_ops.ops.extend(added)
     return PriorityDispatchResult.CONTINUE
 

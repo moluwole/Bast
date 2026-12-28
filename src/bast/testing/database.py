@@ -185,8 +185,9 @@ async def empty_tables(engine: "AsyncEngine", *, allowed_root: Path | None = Non
       that has been used (reseeding an unused one would make the next id 0).
     - SQLite: `DELETE`, children first, and `sqlite_sequence` when it exists.
 
-    The change log's table (`bast_changes`) refuses `DELETE` by trigger: MySQL, MariaDB and SQL Server `TRUNCATE` it,
-    which no row trigger stops, and SQLite (no `TRUNCATE`) drops its triggers, deletes, then creates them again."""
+    An append-only table (`bast.AppendOnly`, the change log's too) refuses `DELETE` by trigger: MySQL and MariaDB
+    `TRUNCATE` it, which no row trigger stops; SQL Server disables its triggers around the `DELETE` (it refuses to
+    truncate a table a foreign key references); and SQLite drops its triggers, deletes, then creates them again."""
     from bast.models import registry
 
     _check_safe(engine.url, allowed_root)
@@ -205,6 +206,8 @@ async def empty_tables(engine: "AsyncEngine", *, allowed_root: Path | None = Non
 def _empty(conn: "Connection", tables: "list[Table]") -> None:
     from sqlalchemy import text
 
+    from bast.models.append_only import guards_of
+
     backend = conn.dialect.name
     preparer = conn.dialect.identifier_preparer
     names = [preparer.format_table(table) for table in tables]
@@ -212,9 +215,13 @@ def _empty(conn: "Connection", tables: "list[Table]") -> None:
         conn.execute(text(f"TRUNCATE {', '.join(names)} RESTART IDENTITY CASCADE"))
         return
     for table, name in zip(tables, names, strict=True):
-        if table.name == APPEND_ONLY_TABLE and backend == "mssql":
-            conn.execute(text(f"TRUNCATE TABLE {name}"))  # no foreign key references it; reseeds its identity
-        elif table.name == APPEND_ONLY_TABLE and backend == "sqlite":
+        guards = guards_of(table)
+        if guards and backend == "mssql":
+            listed = ", ".join(preparer.quote(trigger.name) for trigger in guards)
+            conn.exec_driver_sql(f"ALTER TABLE {name} DISABLE TRIGGER {listed}")
+            conn.exec_driver_sql(f"DELETE FROM {name}")
+            conn.exec_driver_sql(f"ALTER TABLE {name} ENABLE TRIGGER {listed}")
+        elif guards and backend == "sqlite":
             _delete_around_triggers(conn, table, name)
         else:
             conn.execute(text(f"DELETE FROM {name}"))
@@ -235,12 +242,8 @@ def _empty(conn: "Connection", tables: "list[Table]") -> None:
             conn.execute(text("DELETE FROM sqlite_sequence"))
 
 
-APPEND_ONLY_TABLE: Final = "bast_changes"
-"""The change log's table, whose triggers refuse `DELETE` (`bast.change_log`)."""
-
-
 def _delete_around_triggers(conn: "Connection", table: "Table", name: str) -> None:
-    """SQLite: empty the change log's table with its triggers dropped, then create them again, in the same
+    """SQLite: empty an append-only table with its triggers dropped, then create them again, in the same
     transaction, from the SQL the database holds for them."""
     from sqlalchemy import text
 
@@ -248,10 +251,10 @@ def _delete_around_triggers(conn: "Connection", table: "Table", name: str) -> No
         text("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = :table"), {"table": table.name}
     ).all()
     for trigger, _sql in rows:
-        conn.execute(text(f'DROP TRIGGER "{trigger}"'))
-    conn.execute(text(f"DELETE FROM {name}"))
+        conn.exec_driver_sql(f"DROP TRIGGER {conn.dialect.identifier_preparer.quote(trigger)}")
+    conn.exec_driver_sql(f"DELETE FROM {name}")
     for _trigger, sql in rows:
-        conn.execute(text(sql))
+        conn.exec_driver_sql(sql)
 
 
 def _empty_mysql(conn: "Connection", tables: "list[Table]") -> None:
@@ -262,12 +265,14 @@ def _empty_mysql(conn: "Connection", tables: "list[Table]") -> None:
     dead) is invalidated so the pool never hands it out again, and the original error is raised."""
     from sqlalchemy import text
 
+    from bast.models.append_only import guards_of
+
     preparer = conn.dialect.identifier_preparer
     try:
         conn.execute(text("SET FOREIGN_KEY_CHECKS = 0"))
         for table in tables:
             name = preparer.format_table(table)
-            if table.name == APPEND_ONLY_TABLE:
+            if guards_of(table):
                 conn.execute(text(f"TRUNCATE TABLE {name}"))  # resets AUTO_INCREMENT; no row trigger fires
                 continue
             conn.execute(text(f"DELETE FROM {name}"))

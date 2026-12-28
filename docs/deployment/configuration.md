@@ -366,6 +366,9 @@ Each database grants differently:
     GRANT SELECT, INSERT ON dbo.bast_changes TO app_runtime;
     ```
 
+A model of your own that is [append-only](../how-to/append-only.md) is protected the same way: grant the runtime role only
+`SELECT` and `INSERT` on its table too.
+
 To trim or erase entries, see [Retention and erasure](../how-to/change-log.md#retention-and-erasure).
 
 ## `READY_TIMEOUT`

@@ -288,8 +288,11 @@ but every page reads all the related records the caller can see.
 - `Sum` is given a field that is not a number, or `Min` or `Max` a `bool`, a `UUID` or JSON;
 - the query is locked with `for_update()`;
 - `paginate()` is asked to sort by the `Sum` of a `float` field;
-- the related rows belong to an organization and the model you sort does not, as from `User` to `Membership`: then the
-  query must filter `organization_id`.
+- the related rows belong to an organization and the model you sort does not, as from `User` to `Membership`. For a total,
+  pass a `query` that filters `organization_id`. A field sort, or such a model in the middle of a path, takes no query and
+  is always refused.
+
+A `Sum` of an `int` field must fit in 64 bits, as the field itself does.
 
 ```python title="Query"
 from bast import Related

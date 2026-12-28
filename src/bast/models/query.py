@@ -829,6 +829,7 @@ def _coerce(python_type: Any, value: Any) -> Any:
         return as_uuid(value)
     if python_type is str or literal_values(python_type) is not None:
         if isinstance(value, str):
+            value.encode()  # a UnicodeEncodeError is a ValueError: half a character, which no driver can send
             return value
         raise TypeError("not text")
     raise TypeError("this field cannot be compared")  # JSON fields: only `isnull` / `=None`

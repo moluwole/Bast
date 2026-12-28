@@ -97,6 +97,9 @@ titles = sorted(titles)
   its value is still in the cursor.
 - You can [sort by something related](queries.md#sort-by-something-related), but not by the `Sum` of a `float` field: two
   reads can add floats up to slightly different results. Use a `Decimal` field, or `page()`.
+- A total changes when the records it adds up change. If that happens between two pages, a record can be skipped or come
+  back twice, as it can when you sort by any field that changes.
+- Sort by short text. A cursor for a model with a public id, or sorted through one, is refused above 4,096 characters.
 
 ## Page 3 of 12: `page()`
 

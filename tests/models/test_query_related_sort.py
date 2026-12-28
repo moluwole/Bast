@@ -8,7 +8,7 @@ how many times.
 import base64
 import json
 from collections.abc import Iterator
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
@@ -58,6 +58,7 @@ def m() -> Iterator[_Models]:
             name: str = field(max_length=50)
             rank: int | None = None
             open: bool = False
+            price: Decimal | None = None
             code: str = field(default="", max_length=50, hidden=True)
             tags: dict[str, Any] | None = None
             parent: "RsShelf | None"
@@ -681,6 +682,25 @@ async def test_a_forged_total_is_refused(m: _Models, database: Database, total: 
     async with context(actor=SYSTEM, org=1):
         with pytest.raises(InvalidInput, match="Invalid cursor"):
             await m.Book.query().order_by(Related("pages", total)).paginate(after=_forged(value))
+
+
+async def test_text_that_is_not_unicode_is_refused_in_a_cursor(m: _Models, database: Database) -> None:
+    """Half a character: valid JSON, and no database driver can write it."""
+    async with context(actor=SYSTEM, org=1):
+        for order in ("title", Related("shelf", "name"), Related("pages", Max("tag"))):
+            with pytest.raises(InvalidInput, match="Invalid cursor"):
+                await m.Book.query().order_by(order).paginate(after=_forged("\ud800"))
+
+
+async def test_a_parents_date_and_decimal(m: _Models, database: Database) -> None:
+    org = await make_org("one")
+    made = await library(m, org)
+    for name, rank in (("Beta", 2), ("Alpha", 1), ("Bare", 0)):
+        await set_raw(m.Shelf, made[name], created_at=datetime(2026, 1, 1, 0, 0, rank, 123457, tzinfo=UTC), price=Decimal(f"{rank}.10"))
+    for by in ("created_at", "price"):
+        query = m.Book.where(shelf=m.Shelf.query())
+        assert await names(query.order_by(Related("shelf", by)), org) == "a1 b1 b2"
+        assert await names(query.order_by(-Related("shelf", by)), org) == "b1 b2 a1"
 
 
 async def test_a_total_adds_no_statement(m: _Models, database: Database) -> None:

@@ -476,6 +476,29 @@ both ways.
     short. It is fine for thousands of records. When a list grows past that, keep the total in a field of the notebook and
     sort by the field.
 
+### Let a client choose the order
+
+The generated lists never sort by something related. To offer it in an action of your own, keep a list of the orders you
+allow, and look up what the client asked for:
+
+```python title="Query"
+from bast import Related
+from bast.models.aggregate import Count
+
+ORDERS = {"name": "name", "busiest": -Related("notes", Count())}
+sort = "busiest"  # an input of your action, such as `sort: Literal["name", "busiest"]`
+
+notebooks = await Notebook.query().order_by(ORDERS[sort]).limit(1).get()
+```
+
+```python title="Response"
+[
+    Notebook(id=2, name="Home"),
+]
+```
+
+Do not pass a client's text to `Related` itself: it would reach every field of the other model that is not `hidden`.
+
 ### Sort by a total further away
 
 ```python title="Model"
@@ -539,8 +562,8 @@ products = await Product.query().order_by(-Related("variants.stock_levels", Sum(
 ]
 ```
 
-Every step must be a `HasMany`. The third argument is a query of the last model, and [filters by the
-relation](#filter-by-a-relation) to reach the one in the middle:
+Every step must be a `HasMany`. The third argument is a query of the last model. To filter the model in the middle,
+[filter by the relation](#filter-by-a-relation) inside that query:
 
 <!-- statements: 1 -->
 ```python title="Query"

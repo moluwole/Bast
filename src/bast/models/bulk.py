@@ -38,14 +38,17 @@ clash) is InvalidInput, as for a save. The count is the rows the WHERE matched: 
 
 from typing import TYPE_CHECKING, Any, Final, cast
 
-from sqlalchemy import BinaryExpression, BooleanClauseList, ColumnElement, CursorResult, update
+from sqlalchemy import BinaryExpression, BooleanClauseList, CursorResult, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.sql import operators
 
 from bast._context import current_context
+from bast._dialects import MYSQL_FAMILY
 from bast._missing_organization import refuse
+from bast.database.dialect import dialect_name
 from bast.database.refusal import is_constraint_refusal, refused_input, refusal_of
 from bast.errors import ConfigurationError, FieldError, InvalidInput, PolicyDenied
+from bast.models.relations import Condition, ConditionGroup
 from bast.models.values import value_rules
 
 if TYPE_CHECKING:
@@ -86,7 +89,7 @@ async def update_rows(query: "Query[Any]", values: dict[str, Any]) -> int:
         written[stamp.column] = stamp_user_id(ctx)
     statement = (
         update(model)
-        .where(*query._scoped_conditions(ctx))  # pyright: ignore[reportPrivateUsage]
+        .where(*query._scoped_conditions(ctx, derived=dialect_name(ctx.session) in MYSQL_FAMILY))  # pyright: ignore[reportPrivateUsage]
         .values(**written)
         .execution_options(synchronize_session="fetch", **{SEARCH_SAFE: True})
     )
@@ -138,7 +141,7 @@ def refuse_unheld_organization(query: "Query[Any]", operation: str) -> None:
     and does not filter that column to one organization (`=` or `in`, outside any OR): `operation` (`update`, or
     `for_update`, `Query.for_update`'s lock) would then reach every organization's rows."""
     owned_by = _organization_column(query.model)
-    if owned_by is not None and not _holds_to_one_organization(query, owned_by):
+    if owned_by is not None and not holds_to_one_organization(query, owned_by):
         raise ConfigurationError(
             f"{query.model.__name__} rows belong to an organization through {owned_by}, and a global model gets no "
             f"organization filter: {operation}() needs the query to filter {owned_by} (`where({owned_by}=...)`)"
@@ -153,14 +156,17 @@ def _organization_column(model: type["Model"]) -> str | None:
     return None if model.__bast__.tenant else organization_column(model)
 
 
-def _holds_to_one_organization(query: "Query[Any]", column_name: str) -> bool:
+def holds_to_one_organization(query: "Query[Any]", column_name: str) -> bool:
     """Whether the query's own filters fix `column_name` with `=` or `in`: a condition every row must meet,
     so one outside any OR (an AND of them is looked into)."""
     column = query.model.__table__.c[column_name]
-    pending: list[ColumnElement[Any]] = list(query._conditions)  # pyright: ignore[reportPrivateUsage]
+    pending: list[Condition] = list(query._conditions)  # pyright: ignore[reportPrivateUsage]
     while pending:
         condition = pending.pop()
-        if isinstance(condition, BooleanClauseList) and condition.operator is operators.and_:
+        if isinstance(condition, ConditionGroup):
+            if condition.operator == "and":
+                pending.extend(condition.parts)
+        elif isinstance(condition, BooleanClauseList) and condition.operator is operators.and_:
             pending.extend(condition.clauses)  # pyright: ignore[reportArgumentType]
         elif (
             isinstance(condition, BinaryExpression)

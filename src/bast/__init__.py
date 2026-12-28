@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from bast.middleware import ActionCall, Middleware
     from bast.models import AppendOnly, ChangeLogged, Check, HasMany, Index, Lower, Model, SoftDelete, Trigger, append_only_lifted, field
     from bast.models.query import OffsetPage, Page, Q, Query
+    from bast.models.related_sort import Related
     from bast.output_types import graphql_name
     from bast.notifications import InAppContent, MailContent, Notification, notify
     from bast.pipeline import run_action
@@ -97,6 +98,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "RateLimit": "bast.rate_limits",
     "RateLimitResult": "bast.rate_limits",
     "RateLimited": "bast.errors",
+    "Related": "bast.models.related_sort",
     "RelationNotLoaded": "bast.errors",
     "Schedule": "bast.jobs",
     "Settings": "bast.settings",
@@ -204,6 +206,7 @@ __all__ = [
     "RateLimit",
     "RateLimitResult",
     "RateLimited",
+    "Related",
     "RelationNotLoaded",
     "Schedule",
     "Settings",

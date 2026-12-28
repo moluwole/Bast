@@ -37,6 +37,7 @@ from sqlalchemy import (
     bindparam,
     false,
     func,
+    literal,
     or_,
     select,
     true,
@@ -52,6 +53,7 @@ from bast.database.refusal import is_constraint_refusal, is_refused_value, refus
 from bast.errors import ConfigurationError, FieldError, InvalidInput, NotFound
 from bast.json_depth import too_deep
 from bast.models.fields import as_uuid, is_json_dict, literal_values
+from bast.models.related_sort import Related, RelatedSort, related_sort
 from bast.models.relations import Condition, build_condition, group_of, reaches_related, related_filter
 from bast.settings import get_settings
 
@@ -188,7 +190,19 @@ def page_bounds(number: Any, size: Any) -> tuple[int, int]:
 
 @dataclass(frozen=True)
 class _Ordering:
+    """One key of `order_by()`: a field of the model, or something related (`related`; `column` is then its field)."""
+
     column: str
+    descending: bool
+    related: RelatedSort | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _SortKey:
+    """One key of the ORDER BY as SQL; a nullable one sorts its nulls last."""
+
+    expression: ColumnElement[Any]
+    nullable: bool
     descending: bool
 
 
@@ -245,17 +259,23 @@ class Query[M: "Model"]:
         """This query with one more SQL `condition` (for Bast's own code; apps use `where`)."""
         return Query(self._model, self._conditions + (condition,), self._ordering, self._limit, self._deleted, self._offset, self._lock)
 
-    def order_by(self, *fields: str) -> "Query[M]":
-        """Replace the ordering: `order_by("-total", "id")`; `-` sorts descending. Nulls sort last."""
-        ordering: list[_Ordering] = []
-        for spec in fields:
-            descending = spec.startswith("-")
-            name = spec[1:] if descending else spec
-            column = self._column(name, f"Cannot order by {spec!r}")
-            if is_json_dict(self._python_type(column.name)):
-                raise InvalidInput(f"Cannot order by {name!r}", details={name: FieldError(code="not_orderable", message="Not orderable")})
-            ordering.append(_Ordering(column.name, descending))
-        return Query(self._model, self._conditions, tuple(ordering), self._limit, self._deleted, self._offset, self._lock)
+    def order_by(self, *fields: str | Related) -> "Query[M]":
+        """Replace the ordering: `order_by("-total", "id")`; `-` sorts descending. Nulls sort last.
+
+        `bast.Related` sorts by a field of a parent, or by a total of the records it has:
+        `order_by(Related("notebook", "name"))`, `order_by(-Related("tasks", Count()))`."""
+        return Query(self._model, self._conditions, tuple(map(self._order_of, fields)), self._limit, self._deleted, self._offset, self._lock)
+
+    def _order_of(self, spec: str | Related) -> _Ordering:
+        if isinstance(spec, Related):
+            sort, descending = related_sort(self._model, spec)
+            return _Ordering("" if sort.column is None else sort.column.name, descending, sort)
+        descending = spec.startswith("-")
+        name = spec[1:] if descending else spec
+        column = self._column(name, f"Cannot order by {spec!r}")
+        if is_json_dict(self._python_type(column.name)):
+            raise InvalidInput(f"Cannot order by {name!r}", details={name: FieldError(code="not_orderable", message="Not orderable")})
+        return _Ordering(column.name, descending)
 
     def limit(self, n: int) -> "Query[M]":
         """Return at most `n` rows from `get()` (ignored by `paginate()`, which has its own page size)."""
@@ -351,8 +371,8 @@ class Query[M: "Model"]:
         organization, only the current organization's records.
         """
         ctx = current_context()
-        ordering = self._order_clauses(self._full_ordering(), dialect_name(ctx.session))
-        statement = self._select(ctx).order_by(*ordering)
+        statement, keys = self._sorted(ctx, self._select(ctx))
+        statement = statement.order_by(*_order_clauses(keys, dialect_name(ctx.session)))
         if self._limit is not None:
             statement = statement.limit(self._limit)
         if self._offset:
@@ -386,8 +406,8 @@ class Query[M: "Model"]:
         table = self._model.__table__
         inner = select(table.c.id).where(*self._scoped_conditions(ctx))
         if self._limit is not None or self._offset:
-            ordering = self._order_clauses(self._full_ordering(), dialect_name(ctx.session))
-            inner = inner.order_by(*ordering).limit(self._limit).offset(self._offset or None)
+            inner, keys = self._sorted(ctx, inner)
+            inner = inner.order_by(*_order_clauses(keys, dialect_name(ctx.session))).limit(self._limit).offset(self._offset or None)
         result = await _execute(ctx.session, select(func.count()).select_from(inner.subquery()))
         return int(result.scalar_one())
 
@@ -403,14 +423,15 @@ class Query[M: "Model"]:
         size = min(size, settings.max_page_size)
 
         ctx = current_context()
-        ordering = self._full_ordering()
-        statement = self._select(ctx)
+        statement, keys = self._sorted(ctx, self._select(ctx))
         if after is not None:
-            statement = statement.where(self._after(ordering, self._decode_cursor(after)))
-        statement = statement.order_by(*self._order_clauses(ordering, dialect_name(ctx.session))).limit(size + 1)
-        rows = cast(list[M], list((await self._run(ctx, statement)).scalars().all()))
-        items = rows[:size]
-        next_cursor = self._encode_cursor(items[-1]) if len(rows) > size else None
+            statement = statement.where(_after(keys, self._decode_cursor(after)))
+        # What a cursor needs and the record does not hold: the related value of each `Related` key.
+        related = [key.expression.label(f"sort_{n}") for n, (key, order) in enumerate(zip(keys, self._full_ordering())) if order.related]
+        statement = statement.add_columns(*related).order_by(*_order_clauses(keys, dialect_name(ctx.session))).limit(size + 1)
+        rows = (await self._run(ctx, statement)).all()
+        items = [cast(M, row[0]) for row in rows[:size]]
+        next_cursor = self._encode_cursor(items[-1], rows[size - 1][1:]) if len(rows) > size else None
         return Page(items=items, next_cursor=next_cursor)
 
     async def page(self, number: int = 1, size: int | None = None) -> OffsetPage[M]:
@@ -619,59 +640,61 @@ class Query[M: "Model"]:
 
     def _full_ordering(self) -> tuple[_Ordering, ...]:
         """The ordering plus `id` as the final tie-breaker, so the order is total."""
-        if any(order.column == "id" for order in self._ordering):
+        if any(order.column == "id" and order.related is None for order in self._ordering):
             return self._ordering
         return (*self._ordering, _Ordering("id", descending=False))
 
-    def _order_clauses(self, ordering: Sequence[_Ordering], dialect: str) -> list[ColumnElement[Any]]:
-        """ORDER BY keys: a nullable column sorts its nulls last in either direction (`nulls_last`)."""
-        clauses: list[ColumnElement[Any]] = []
-        for order in ordering:
-            column = self._model.__table__.c[order.column]
-            clause = column.desc() if order.descending else column.asc()
-            clauses.extend(nulls_last(clause, dialect) if column.nullable else (clause,))
-        return clauses
-
-    def _after(self, ordering: Sequence[_Ordering], values: Sequence[Any]) -> ColumnElement[bool]:
-        """Rows strictly after `values` in `ordering` (keyset pagination).
-
-        Compares key by key in the order `_order_clauses` sorts: for a nullable column, its null
-        rank (non-null before null, the first key of `nulls_last`) and then its value in the
-        requested direction. So a row after a non-null value is one beyond it or a null, and after
-        a null only a null with a later tie-breaker. The predicates are plain comparisons and
-        `IS NULL` tests (index-friendly), the same on every database."""
-        alternatives: list[ColumnElement[bool]] = []
-        equal_so_far: list[ColumnElement[bool]] = []
-        for order, value in zip(ordering, values, strict=True):
-            column = self._model.__table__.c[order.column]
-            if value is None:  # nothing sorts after a null except the following keys
-                equal_so_far.append(column.is_(None))
+    def _sorted[S: Select[Any]](self, ctx: Context, statement: S) -> tuple[S, list[_SortKey]]:
+        """`statement` with a LEFT JOIN for each `Related` key (at most one row for each record), and its sort keys."""
+        keys: list[_SortKey] = []
+        for order in self._full_ordering():
+            if order.related is None:
+                column = self._model.__table__.c[order.column]
+                keys.append(_SortKey(column, bool(column.nullable), order.descending))
                 continue
-            beyond = column < value if order.descending else column > value
-            if column.nullable:
-                beyond = or_(beyond, column.is_(None))
-            alternatives.append(and_(*equal_so_far, beyond))
-            equal_so_far.append(column == value)
-        return or_(*alternatives) if alternatives else false()
+            if self._lock is not None:  # MariaDB cannot lock the rows of one joined table only
+                raise ConfigurationError("for_update() cannot order by Related: it would lock the related rows too")
+            table, on, value = order.related.joined(ctx, dialect_name(ctx.session))
+            statement = statement.outerjoin(table, on)
+            keys.append(_SortKey(value, order.related.nullable, order.descending))
+        return statement, keys
 
     def _refuse_order_no_cursor_may_carry(self) -> None:
-        """`ConfigurationError` for an ordering by a hidden field: its value would be in the cursor (17tnw2bwhac)."""
+        """`ConfigurationError` for an ordering by a hidden field, whose value would be in the cursor (17tnw2bwhac), or
+        by a sum of floats. (`Related` takes no hidden field at all.)"""
         from bast._redaction import _hidden_names_of  # pyright: ignore[reportPrivateUsage]
 
         hidden = _hidden_names_of(self._model)
         for order in self._ordering:
-            if order.column in hidden:
+            if order.related is not None:
+                if order.related.inexact is not None:
+                    raise ConfigurationError(
+                        f"paginate() cannot order by a Sum of floats ({order.related.inexact}): two reads may differ in a "
+                        "last digit, and a cursor would skip or repeat records; use page()"
+                    )
+            elif order.column in hidden:
                 raise ConfigurationError(
                     f"{self._model.__name__}.{order.column} is hidden: paginate() cannot order by it, because the cursor "
                     "would show its value; use page()"
                 )
 
-    def _encode_cursor(self, item: M) -> str:
+    def _seals_cursors(self) -> bool:
+        """Whether a primary key could be in a cursor and must not be read there: the model has a public id, or a model
+        it is sorted by has one."""
+        related = (order.related for order in self._ordering)
+        return self._model.__bast__.public_id is not None or any(sort is not None and sort.sealed for sort in related)
+
+    def _encode_cursor(self, item: M, related: Sequence[Any]) -> str:
+        """The cursor after `item`; `related` holds the values of its `Related` keys, in order."""
         payload: dict[str, Any] = {"id": item.id}
         if self._ordering:
-            payload["v"] = [_to_json(getattr(item, order.column)) for order in self._ordering]
+            values = iter(related)
+            payload["v"] = [
+                _to_json(getattr(item, order.column) if order.related is None else order.related.shown(next(values)))
+                for order in self._ordering
+            ]
         raw = json.dumps(payload, separators=(",", ":")).encode()
-        if self._model.__bast__.public_id is not None:  # the primary key never leaves the server unsealed
+        if self._seals_cursors():
             from bast.models.ids import seal_cursor
 
             return seal_cursor(self._model, raw)
@@ -683,7 +706,7 @@ class Query[M: "Model"]:
         if not isinstance(cursor, str):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise invalid()
         try:
-            if self._model.__bast__.public_id is not None:  # sealed (`_encode_cursor`)
+            if self._seals_cursors():
                 from bast.models.ids import open_cursor
 
                 opened = open_cursor(self._model, cursor)
@@ -715,10 +738,44 @@ class Query[M: "Model"]:
         raw_values = cast(list[Any], raw_values)
         if len(raw_values) != len(self._ordering):
             raise invalid()
-        values = [self._coerce(order.column, raw, invalid) for order, raw in zip(self._ordering, raw_values)]
+        values = [
+            self._coerce(order.column, raw, invalid) if order.related is None else order.related.read(raw, invalid)
+            for order, raw in zip(self._ordering, raw_values)
+        ]
         if len(self._full_ordering()) > len(self._ordering):
             values.append(last_id)
         return values
+
+
+def _order_clauses(keys: Sequence[_SortKey], dialect: str) -> list[ColumnElement[Any]]:
+    """ORDER BY keys: a nullable one sorts its nulls last in either direction (`nulls_last`)."""
+    clauses: list[ColumnElement[Any]] = []
+    for key in keys:
+        clause = key.expression.desc() if key.descending else key.expression.asc()
+        clauses.extend(nulls_last(clause, dialect) if key.nullable else (clause,))
+    return clauses
+
+
+def _after(keys: Sequence[_SortKey], values: Sequence[Any]) -> ColumnElement[bool]:
+    """Rows strictly after `values` in the order of `keys` (keyset pagination).
+
+    Compares key by key in the order `_order_clauses` sorts: for a nullable one, its null rank (non-null before null, the
+    first key of `nulls_last`) and then its value in the requested direction. So a row after a non-null value is one beyond
+    it or a null, and after a null only a null with a later tie-breaker. The predicates are plain comparisons and
+    `IS NULL` tests (index-friendly), the same on every database."""
+    alternatives: list[ColumnElement[bool]] = []
+    equal_so_far: list[ColumnElement[bool]] = []
+    for key, value in zip(keys, values, strict=True):
+        if value is None:  # nothing sorts after a null except the following keys
+            equal_so_far.append(key.expression.is_(None))
+            continue
+        bound = literal(value, key.expression.type)  # SQLAlchemy refuses `>` with a plain True or False
+        beyond = key.expression < bound if key.descending else key.expression > bound
+        if key.nullable:
+            beyond = or_(beyond, key.expression.is_(None))
+        alternatives.append(and_(*equal_so_far, beyond))
+        equal_so_far.append(key.expression == value)
+    return or_(*alternatives) if alternatives else false()
 
 
 def _is_int(value: Any) -> bool:

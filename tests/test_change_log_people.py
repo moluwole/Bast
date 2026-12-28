@@ -10,12 +10,13 @@ from typing import Any, Final
 
 import pytest
 
-from bast import Q, Settings, scope
+from bast import Q, Related, Settings, scope
 from bast._context import Actor, context, system
 from bast.auth import issue_access_token
 from bast.change_log import ChangeEntry, record_event
 from bast.errors import ConfigurationError, InvalidInput
 from bast.mcp import tokens as _tokens  # noqa: F401  # pyright: ignore[reportUnusedImport]  # registered once, outside any `fresh_process`
+from bast.models.aggregate import Count
 from bast.models.changes import permit_insert
 from bast.models.query import Query
 from bast.testing import TestClient, Via
@@ -390,6 +391,13 @@ async def test_ordering_by_the_person_is_refused(shop: Shop, name: str) -> None:
         for spec in (name, f"-{name}"):
             with pytest.raises(ConfigurationError, match=r"ChangeEntry\.where\(\.\.\.\)"):
                 ChangeEntry.for_record(shop.plan).order_by("action", spec)
+
+
+async def test_ordering_by_something_related_is_refused(shop: Shop) -> None:
+    async with context(actor=SYSTEM, org=shop.acme):
+        for spec in (Related("organization", "name"), -Related("anything", Count())):
+            with pytest.raises(ConfigurationError, match=r"ChangeEntry\.where\(\.\.\.\)"):
+                ChangeEntry.for_record(shop.plan).order_by(spec)
 
 
 # --- the copies --------------------------------------------------------------------------------------------------

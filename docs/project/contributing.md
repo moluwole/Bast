@@ -45,7 +45,8 @@ This creates `.venv` from the committed `uv.lock`. If you change dependencies in
 CI runs these on every pull request. Eight checks are required to merge: `test-sqlite (3.12)`,
 `test-sqlite (3.13)`, `test-postgres (3.12)` and `test-postgres (3.13)` with the second half of each
 (`shard 2/2`), `typecheck` and `json-cost`. They report on every pull request, and a skipped required check
-counts as passing. SQLite's suite runs in three parts, and its check passes only when every part did. `checks` (the lockfile, the architecture
+counts as passing. SQLite's suite runs in three parts, and its check passes only when every part did, or
+when the pull request does not run that Python. `checks` (the lockfile, the architecture
 rules, the docs build and its examples, known advisories), `integration` (S3, the Docker image and the
 mail rules), MySQL, MariaDB and SQL Server also run, but they are not required.
 

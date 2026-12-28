@@ -146,6 +146,7 @@ def test_each_matrix_job_runs_its_shard_in_parallel_then_its_serial_tests(name: 
     job = _ci_jobs()[name]
     count = MATRIX_JOBS[name]
     assert job["strategy"]["matrix"]["shard"] == list(range(1, count + 1)), "shards are numbered 1..N"
+    assert set(job["strategy"]["matrix"]) <= {"python-version", "shard"}, "an `exclude` would drop a part"
     assert f"shard ${{{{ matrix.shard }}}}/{count}" in job["name"]
     assert job["strategy"]["fail-fast"] is False, "a failing shard must not cancel the others"
     runs = [" ".join(run.split()) for run in _pytest_runs(job)]
@@ -211,6 +212,8 @@ def test_the_json_cost_tests_run_once_per_python_and_in_no_database_job() -> Non
 
 
 def _assert_serial_step_runs_after_a_failure(job: dict[str, Any]) -> None:
+    (parallel_step,) = [step for step in job["steps"] if "-n auto" in str(step.get("run", ""))]
+    assert "if" not in parallel_step, "a skipped step would leave its tests out of a green job"
     (serial_step,) = [step for step in job["steps"] if re.search(r"-m serial\b", str(step.get("run", "")))]
     assert serial_step["if"] == "${{ !cancelled() }}", "the serial tests run after a parallel failure too"
 

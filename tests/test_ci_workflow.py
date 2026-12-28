@@ -239,6 +239,7 @@ def test_the_explicit_legs_match_pr_python(database: str) -> None:
     for version, job in legs.items():
         part = ", shard ${{ matrix.shard }}/3" if database == "sqlite" else ""
         assert job["name"] == f"test-{database} ({version}{part})"
+        assert job["timeout-minutes"] == 30
         uv = [step for step in job["steps"] if str(step.get("uses", "")).startswith("astral-sh/setup-uv@")]
         assert len(uv) == 1 and uv[0]["with"]["python-version"] == "${{ env.PYTHON_VERSION }}"
         if version == ci_plan.PR_PYTHON[database]:
@@ -272,6 +273,7 @@ def _gate_passes(gate: str, parts: str, plan: str, outputs: dict[str, str]) -> b
     done = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]], env=env, capture_output=True, text=True, check=False)
     assert done.returncode in (0, 1), done.stderr
     assert ("::error" in done.stdout) is (done.returncode == 1), "a failed gate says why"
+    assert ("not run" in done.stdout) is (done.returncode == 0 and parts == "skipped"), "a green gate says when no test ran"
     return done.returncode == 0
 
 
@@ -292,6 +294,7 @@ def test_each_gate_answers_for_its_leg_under_the_required_name(gate: str) -> Non
     assert job["needs"] == (["plan", GATES[gate]] if "needs" in leg else GATES[gate])
     assert job["runs-on"] == "ubuntu-latest" and job["timeout-minutes"] == 5
     (step,) = job["steps"]
+    assert set(step) == {"name", "shell", "run"} and step["shell"] == "bash", "an `if` could skip the step, and the gate would pass"
     assert "${{" not in step["run"], "values reach the script through env, not expressions"
     if "needs" in leg:  # the output the leg's own `if` reads, so the two cannot disagree
         assert leg["if"] == FULL_IF and job["env"]["WANTED"] == "${{ needs.plan.outputs.full }}"

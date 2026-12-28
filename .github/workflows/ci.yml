@@ -239,7 +239,10 @@ jobs:
         run: |
           echo "parts: ${PARTS:-no result}; plan: $PLAN; wanted: ${WANTED:-no answer}"
           if [ "$PARTS" = success ]; then exit 0; fi
-          if [ "$PARTS" = skipped ] && [ "$PLAN" = success ] && [ "$WANTED" = false ]; then exit 0; fi
+          if [ "$PARTS" = skipped ] && [ "$PLAN" = success ] && [ "$WANTED" = false ]; then
+            echo "not run: the plan left this Python out of the pull request"
+            exit 0
+          fi
           echo "::error title=Test parts::not every part of this suite passed: see its shard jobs"
           exit 1
 

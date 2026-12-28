@@ -435,8 +435,8 @@ def role_name(role: str) -> str:
     try:
         return _role(role)
     except PydanticCustomError as refused:
-        code, message = refused.type, refused.message()
-    raise InvalidInput(message, details={"role": FieldError(code=code, message=message)})
+        message = refused.message()
+    raise InvalidInput(message, details={"role": FieldError(code="not_a_role_name", message=message)})
 
 
 async def check_grantable(ctx: Context, role: str) -> None:

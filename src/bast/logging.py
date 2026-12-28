@@ -26,7 +26,7 @@ from types import TracebackType
 from typing import Any, Final, Literal
 
 from bast import _request_id
-from bast._context import _current  # pyright: ignore[reportPrivateUsage]
+from bast._context import _current, context_facts  # pyright: ignore[reportPrivateUsage]
 
 CONTEXT_FIELDS: Final[tuple[str, ...]] = (
     "request_id", "action", "via", "actor_type", "actor_id", "organization_id",
@@ -36,8 +36,9 @@ CONTEXT_FIELDS: Final[tuple[str, ...]] = (
 
 _STANDARD: Final = frozenset(
     vars(LogRecord("", 0, "", 0, "", None, None))
-) | {"message", "asctime", "taskName"}
-"""The attributes every record has: anything else on a record came from `extra=`."""
+) | {"message", "asctime", "taskName", "bast_error"}
+"""The attributes every record has, and the one `bast.errors.logged` adds for error reporting: anything else on a
+record came from `extra=`."""
 
 
 class ContextFilter(Filter):
@@ -58,14 +59,7 @@ class ContextFilter(Filter):
             fields["request_id"] = request
         ctx = _current.get()
         if ctx is not None:
-            if ctx.label != "context":
-                fields["action"] = ctx.label
-            fields["via"] = ctx.via
-            fields["actor_type"] = ctx.actor.type
-            if ctx.actor.id is not None:
-                fields["actor_id"] = ctx.actor.id
-            if ctx.organization_id is not None:
-                fields["organization_id"] = ctx.organization_id
+            fields.update(context_facts(ctx))
         if "bast.jobs.runtime" in sys.modules:
             from bast.jobs.runtime import current_job
 

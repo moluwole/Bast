@@ -253,6 +253,49 @@ class Context:
 _current: ContextVar[Context | None] = ContextVar("bast_context", default=None)
 
 
+def context_facts(ctx: Context) -> dict[str, str | int]:
+    """What a log line or an error event says of `ctx`: its label as `action`, `via`, and the actor's type and id and
+    the organization's id where there is one. Plain values, never `ctx` or anything it holds."""
+    facts: dict[str, str | int] = {}
+    if ctx.label != "context":
+        facts["action"] = ctx.label
+    facts["via"] = ctx.via
+    facts["actor_type"] = ctx.actor.type
+    if ctx.actor.id is not None:
+        facts["actor_id"] = ctx.actor.id
+    if ctx.organization_id is not None:
+        facts["organization_id"] = ctx.organization_id
+    return facts
+
+
+_ORIGIN: Final = "__bast_origin__"
+_ORIGIN_LINKS: Final = 10
+"""How far along an exception's causes `origin_of` looks."""
+
+
+def _remember_origin(exc: BaseException, ctx: Context) -> None:
+    """Keep on `exc`, as it leaves `ctx`, which action, door and actor it failed in: whoever logs it does so after the
+    context has closed. Only while the app reports its errors, and only the innermost context's facts."""
+    from bast.hooks import get_hooks  # bast.hooks imports this module
+
+    if get_hooks().error_reports is not None and _ORIGIN not in vars(exc):
+        BaseException.__setattr__(exc, _ORIGIN, context_facts(ctx))  # past a class's own `__setattr__` (a frozen dataclass)
+
+
+def origin_of(exc: BaseException) -> Mapping[str, str | int]:
+    """The `context_facts` of the context `exc`, or an error it was raised from or while handling, failed in; empty
+    when none is known."""
+    current: BaseException | None = exc
+    for _ in range(_ORIGIN_LINKS):
+        if current is None:
+            break
+        found: Mapping[str, str | int] | None = vars(current).get(_ORIGIN)
+        if found is not None:
+            return found
+        current = current.__cause__ or current.__context__
+    return {}
+
+
 _job_context: ContextVar[Context | None] = ContextVar("bast_job_context", default=None)
 
 
@@ -380,6 +423,9 @@ async def open_context(
                 ctx, read_only=read_only, audit_writes=audit_writes, join_request=join_request
             ):
                 yield ctx
+    except BaseException as exc:
+        _remember_origin(exc, ctx)
+        raise
     finally:
         _current.reset(token)
     if hooks.search is not None and ctx.search_changes:  # else nothing to apply
@@ -477,6 +523,9 @@ async def child_context(parent: Context, *, actor: Actor, organization_id: int) 
         yield ctx
         if session is not None:
             await session.flush()  # under the child's checks: what it wrote is its organization's
+    except BaseException as exc:
+        _remember_origin(exc, ctx)
+        raise
     finally:
         _current.reset(token)
         if session is not None and owner_key is not None:

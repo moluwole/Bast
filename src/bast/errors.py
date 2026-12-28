@@ -676,3 +676,27 @@ def public_code(code: str) -> str:
     from bast.settings import get_settings  # not at import: the settings module imports this one
 
     return get_settings().error_codes.get(code, code)
+
+
+class LoggedError:
+    """An error handed to error reporting by a log call that writes only its class (see `logged`). Whatever formats the
+    record sees the class name: the call left the message out because it can hold a password, a token or a URL."""
+
+    __slots__ = ("error", "facts", "report", "type")
+
+    def __init__(self, error: BaseException | str, report: bool, facts: Mapping[str, object]) -> None:
+        self.error = None if isinstance(error, str) else error
+        self.type = error if isinstance(error, str) else type(error).__name__
+        self.report = report
+        """False: the log line stands, and no event is made of it."""
+        self.facts = facts
+        """What the log call knows of where it failed, by the names of `bast.logging.CONTEXT_FIELDS`."""
+
+    def __repr__(self) -> str:
+        return self.type
+
+
+def logged(error: BaseException | str, *, report: bool = True, **facts: object) -> dict[str, LoggedError]:
+    """The `extra=` of a log call that names an error by its class alone: error reporting gets the exception's frames
+    from it, and never sends its message. `error` is a name where there is no exception."""
+    return {"bast_error": LoggedError(error, report, facts)}

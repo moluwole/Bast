@@ -62,3 +62,11 @@ def clean_path(path: str) -> str:
     if path.endswith(RESERVED_SUFFIX):
         raise ValueError(f"a storage path cannot end with {RESERVED_SUFFIX!r} (reserved for writes in progress)")
     return path
+
+
+def clean_copy(source: str, target: str) -> tuple[str, str]:
+    """Both paths of a copy, each through `clean_path`; `ValueError` when they are the same path."""
+    cleaned = clean_path(source), clean_path(target)
+    if cleaned[0] == cleaned[1]:
+        raise ValueError("a file cannot be copied onto itself: source and target are the same path")
+    return cleaned

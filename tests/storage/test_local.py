@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import hashlib
 import os
 import stat
@@ -7,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from bast.storage.base import Disk
-from bast.storage.local import LocalDisk
+from bast.storage.base import Disk, FileChanged
+from bast.storage.local import LocalDisk, OpenFile
 from bast.storage.testing import DiskContract
 
 KEY = b"k" * 32
@@ -289,3 +290,82 @@ async def test_local_os_errors_name_only_the_storage_path(tmp_path: Path) -> Non
 
 def test_local_disk_repr_does_not_show_the_key(tmp_path: Path) -> None:
     assert "kkkk" not in repr(_disk(tmp_path))
+
+
+async def test_local_the_same_bytes_put_again_are_a_new_version(tmp_path: Path) -> None:
+    disk = _disk(tmp_path)
+    await disk.put("a.txt", b"same")
+    version = (await disk.info("a.txt")).version
+    await disk.put("b.txt", b"same")  # holds the inode a deleted file could give back
+    await disk.put("a.txt", b"same")
+    assert (await disk.info("a.txt")).version != version
+    with pytest.raises(FileChanged) as caught:
+        await disk.copy("a.txt", "kept.txt", version=version)
+    assert str(tmp_path) not in str(caught.value)
+
+
+async def test_local_a_copy_that_fails_to_land_keeps_the_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    disk = _disk(tmp_path)
+    await disk.put("in.txt", b"new", content_type="text/plain")
+    await disk.put("kept.txt", b"kept")
+    before = _files_under(tmp_path / "root")
+
+    def refuse(*_: object) -> None:
+        raise OSError(errno.ENOSPC, "full", str(tmp_path))
+
+    monkeypatch.setattr(LocalDisk, "_commit", staticmethod(refuse))
+    for target in ("kept.txt", "new.txt"):
+        with pytest.raises(OSError) as caught:
+            await disk.copy("in.txt", target)
+        assert str(tmp_path) not in str(caught.value)
+    assert await disk.read("kept.txt") == b"kept"
+    assert _files_under(tmp_path / "root") == before
+
+
+async def test_local_a_cancelled_copy_leaves_nothing_behind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    disk = _disk(tmp_path)
+    await disk.put("in.bin", b"x" * (3 * 1024 * 1024))
+    before = _files_under(tmp_path / "root")
+    writing = asyncio.Event()
+    real = OpenFile.chunks
+
+    async def stalled(self: OpenFile) -> AsyncIterator[bytes]:
+        async for chunk in real(self):
+            yield chunk
+            writing.set()
+            await asyncio.sleep(60)
+
+    monkeypatch.setattr(OpenFile, "chunks", stalled)
+    task = asyncio.create_task(disk.copy("in.bin", "out.bin"))
+    await asyncio.wait_for(writing.wait(), 10)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert _files_under(tmp_path / "root") == before
+
+
+async def test_local_a_put_during_a_copy_does_not_mix_two_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    disk = _disk(tmp_path)
+    size = 3 * 1024 * 1024
+    await disk.put("in.bin", b"a" * size)
+    version = (await disk.info("in.bin")).version
+    real = OpenFile.chunks
+
+    async def replaced(self: OpenFile) -> AsyncIterator[bytes]:
+        async for chunk in real(self):
+            yield chunk
+            await disk.put("in.bin", b"b" * size)
+
+    monkeypatch.setattr(OpenFile, "chunks", replaced)
+    await disk.copy("in.bin", "out.bin", version=version)
+    assert await disk.read("out.bin") == b"a" * size
+
+
+async def test_local_a_copy_onto_a_folder_is_an_oserror_and_leaves_no_temp_file(tmp_path: Path) -> None:
+    disk = _disk(tmp_path)
+    await disk.put("in.txt", b"x")
+    await disk.put("folder/inner.txt", b"y")
+    before = _files_under(tmp_path / "root")
+    with pytest.raises(OSError):
+        await disk.copy("in.txt", "folder")
+    assert _files_under(tmp_path / "root") == before

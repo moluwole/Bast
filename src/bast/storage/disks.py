@@ -74,7 +74,7 @@ from bast._missing_organization import refuse
 from bast._net import endpoint_allowed, endpoint_refusal
 from bast.errors import ConfigurationError, MissingContextError, PolicyDenied, logged
 from bast.settings import DEFAULT_APP_URL, Settings
-from bast.storage.base import DEFAULT_LINK_LIFETIME, Disk, StoredFile, UploadLink, check_max_bytes
+from bast.storage.base import DEFAULT_LINK_LIFETIME, Disk, FileInfo, StoredFile, UploadLink, check_max_bytes
 from bast.storage.local import LocalDisk
 from bast.storage.paths import clean_path
 
@@ -146,7 +146,7 @@ class DiskView:
         """Where `path` in this view is on the disk itself: under `org-<id>/` for an organization's view."""
         return self._path(path)
 
-    def _seen(self, stored: StoredFile) -> StoredFile:
+    def _seen[T: StoredFile](self, stored: T) -> T:
         return dataclasses.replace(stored, path=stored.path.removeprefix(self._prefix))
 
     async def put(
@@ -155,14 +155,24 @@ class DiskView:
         """Store `data` at `path` in this view, replacing any file there; see `Disk.put`."""
         return self._seen(await self._disk.put(self._path(path), data, content_type=content_type))
 
-    async def read(self, path: str) -> bytes:
-        """The whole file at `path` in this view; see `Disk.read`."""
-        return await self._disk.read(self._path(path))
+    async def copy(
+        self, source: str, target: str, *, version: str | None = None, content_type: str | None = None
+    ) -> StoredFile:
+        """Copy the file at `source` to `target`, both in this view; see `Disk.copy`."""
+        return self._seen(
+            await self._disk.copy(self._path(source), self._path(target), version=version, content_type=content_type)
+        )
 
-    async def stream(self, path: str, *, chunk_size: int = 65536) -> AsyncIterator[bytes]:
+    async def read(self, path: str, *, version: str | None = None) -> bytes:
+        """The whole file at `path` in this view; see `Disk.read`."""
+        return await self._disk.read(self._path(path), version=version)
+
+    async def stream(
+        self, path: str, *, chunk_size: int = 65536, version: str | None = None
+    ) -> AsyncIterator[bytes]:
         # A generator, like the drivers' streams: a bad path is refused on the first iteration.
         """The file at `path` in this view, in chunks; see `Disk.stream`."""
-        async for chunk in self._disk.stream(self._path(path), chunk_size=chunk_size):
+        async for chunk in self._disk.stream(self._path(path), chunk_size=chunk_size, version=version):
             yield chunk
 
     async def exists(self, path: str) -> bool:
@@ -173,8 +183,8 @@ class DiskView:
         """The size in bytes of the file at `path` in this view; see `Disk.size`."""
         return await self._disk.size(self._path(path))
 
-    async def info(self, path: str) -> StoredFile:
-        """The size and content type of the file at `path` in this view; see `Disk.info`."""
+    async def info(self, path: str) -> FileInfo:
+        """The size, content type and version of the file at `path` in this view; see `Disk.info`."""
         return self._seen(await self._disk.info(self._path(path)))
 
     async def delete(self, path: str) -> None:

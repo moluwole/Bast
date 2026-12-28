@@ -19,7 +19,7 @@ from datetime import timedelta
 
 import pytest
 
-from bast.storage.base import Disk, StoredFile
+from bast.storage.base import Disk, FileChanged, FileInfo, StoredFile
 
 _TRAVERSAL_PATHS = (
     "../escape.txt",
@@ -141,7 +141,8 @@ class DiskContract:
             stored = await disk.put("c.json", b"{}", content_type="application/json")
             assert stored.content_type == "application/json"
             info = await disk.info("c.json")
-            assert info == StoredFile(disk=disk.name, path="c.json", size=2, content_type="application/json")
+            assert (info.disk, info.path, info.size) == (disk.name, "c.json", 2)
+            assert info.content_type == "application/json"
             await disk.put("c.json", b"{}")
             assert (await disk.info("c.json")).content_type is None
         finally:
@@ -269,6 +270,10 @@ class DiskContract:
                 with pytest.raises(ValueError):
                     await disk.delete(bad)
                 with pytest.raises(ValueError):
+                    await disk.copy(bad, "target.txt")
+                with pytest.raises(ValueError):
+                    await disk.copy("source.txt", bad)
+                with pytest.raises(ValueError):
                     await disk.download_link(bad)
                 with pytest.raises(ValueError):
                     await disk.upload_link(bad, content_type="text/plain", max_bytes=10, size=1)
@@ -375,3 +380,128 @@ class DiskContract:
         disk = self.make_disk()
         await disk.close()
         await disk.close()
+
+    async def test_info_gives_a_version_that_stays_until_the_file_is_replaced(self) -> None:
+        disk = self.make_disk()
+        try:
+            await disk.put("v.txt", b"first", content_type="text/plain")
+            info = await disk.info("v.txt")
+            assert isinstance(info, FileInfo)
+            assert isinstance(info.version, str) and info.version
+            assert (await disk.info("v.txt")).version == info.version
+            await disk.put("v.txt", b"other", content_type="text/plain")  # the same size
+            assert (await disk.info("v.txt")).version != info.version
+        finally:
+            await disk.close()
+
+    async def test_copy_keeps_the_content_the_type_and_the_source(self) -> None:
+        disk = self.make_disk()
+        try:
+            await disk.put("in/a.csv", b"id,name", content_type="text/csv")
+            copied = await disk.copy("in/a.csv", "kept/b.csv")
+            assert copied == StoredFile(disk=disk.name, path="kept/b.csv", size=7, content_type="text/csv")
+            assert await disk.read("kept/b.csv") == b"id,name"
+            info = await disk.info("kept/b.csv")
+            assert (info.size, info.content_type) == (7, "text/csv")
+            assert await disk.read("in/a.csv") == b"id,name"
+        finally:
+            await disk.close()
+
+    async def test_copy_of_an_empty_file_and_of_one_without_a_type(self) -> None:
+        disk = self.make_disk()
+        try:
+            await disk.put("empty", b"")
+            assert await disk.copy("empty", "empty-2") == StoredFile(
+                disk=disk.name, path="empty-2", size=0, content_type=None
+            )
+            assert await disk.read("empty-2") == b""
+            assert (await disk.info("empty-2")).content_type is None
+        finally:
+            await disk.close()
+
+    async def test_copy_of_a_large_file(self) -> None:
+        disk = self.make_disk()
+        block = bytes(range(256)) * 4096  # 1 MiB
+
+        async def source() -> AsyncIterator[bytes]:
+            for _ in range(20):
+                yield block
+
+        try:
+            await disk.put("big.bin", source())
+            checked = await disk.info("big.bin")
+            assert (await disk.copy("big.bin", "big-2.bin", version=checked.version)).size == 20 * len(block)
+            assert await disk.read("big-2.bin") == block * 20
+        finally:
+            await disk.close()
+
+    async def test_copy_can_set_the_content_type(self) -> None:
+        disk = self.make_disk()
+        try:
+            await disk.put("a", b"%PDF", content_type="application/octet-stream")
+            assert (await disk.copy("a", "a.pdf", content_type="application/pdf")).content_type == "application/pdf"
+            assert (await disk.info("a.pdf")).content_type == "application/pdf"
+            assert (await disk.info("a")).content_type == "application/octet-stream"
+            with pytest.raises(ValueError):
+                await disk.copy("a", "b.pdf", content_type="text/html,image/png")
+            assert not await disk.exists("b.pdf")
+        finally:
+            await disk.close()
+
+    async def test_copy_replaces_a_file_at_the_target(self) -> None:
+        disk = self.make_disk()
+        try:
+            await disk.put("new.txt", b"new")
+            await disk.put("old.txt", b"old and longer", content_type="text/plain")
+            await disk.copy("new.txt", "old.txt")
+            assert await disk.read("old.txt") == b"new"
+            assert (await disk.info("old.txt")).content_type is None
+        finally:
+            await disk.close()
+
+    async def test_copy_of_a_missing_file_raises_and_keeps_the_target(self) -> None:
+        disk = self.make_disk()
+        try:
+            await disk.put("kept.txt", b"kept")
+            with pytest.raises(FileNotFoundError, match="missing.txt"):
+                await disk.copy("missing.txt", "kept.txt")
+            with pytest.raises(FileNotFoundError):
+                await disk.copy("missing.txt", "kept.txt", version="anything")
+            assert await disk.read("kept.txt") == b"kept"
+        finally:
+            await disk.close()
+
+    async def test_copy_onto_itself_is_refused(self) -> None:
+        disk = self.make_disk()
+        try:
+            await disk.put("a.txt", b"x")
+            with pytest.raises(ValueError, match="same path"):
+                await disk.copy("a.txt", "a.txt")
+        finally:
+            await disk.close()
+
+    async def test_a_version_pins_read_stream_and_copy_to_one_file(self) -> None:
+        disk = self.make_disk()
+        try:
+            await disk.put("in.txt", b"good", content_type="text/plain")
+            await disk.put("kept.txt", b"kept")
+            version = (await disk.info("in.txt")).version
+            assert await disk.read("in.txt", version=version) == b"good"
+            assert b"".join([chunk async for chunk in disk.stream("in.txt", version=version)]) == b"good"
+            await disk.copy("in.txt", "first.txt", version=version)
+            assert await disk.read("first.txt") == b"good"
+
+            await disk.put("in.txt", b"evil", content_type="text/plain")  # the same size and type
+            with pytest.raises(FileChanged, match="in.txt"):
+                await disk.read("in.txt", version=version)
+            with pytest.raises(FileChanged, match="in.txt"):
+                async for _ in disk.stream("in.txt", version=version):
+                    raise AssertionError("a changed file gave out bytes")
+            with pytest.raises(FileChanged, match="in.txt"):
+                await disk.copy("in.txt", "kept.txt", version=version)
+            with pytest.raises(FileChanged):
+                await disk.copy("in.txt", "new.txt", version="")  # an empty version pins nothing that exists
+            assert await disk.read("kept.txt") == b"kept"
+            assert not await disk.exists("new.txt")
+        finally:
+            await disk.close()

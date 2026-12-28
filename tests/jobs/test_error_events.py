@@ -276,5 +276,3 @@ async def test_a_job_that_could_not_be_queued_is_an_event_with_frames(
     assert (event.type, event.job) == ("ConnectionError", "record_run")
     assert event.exceptions[0].frames[-1].function == "refuse"
     assert MARK not in repr(event) and MARK not in case.caplog.text
-
-

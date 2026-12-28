@@ -109,7 +109,11 @@ def test_the_worker_and_the_scheduler_are_the_long_running_commands(
         return []
 
     app = SimpleNamespace(config_package=None)
-    monkeypatch.setattr(cli, "_queue_app", lambda ctx, what: ("shop:app", app))
+
+    def queue_app(ctx: Any, what: str) -> tuple[str, Any]:
+        return "shop:app", app
+
+    monkeypatch.setattr(cli, "_queue_app", queue_app)
     monkeypatch.setattr(cli, "_closing", closing)
     monkeypatch.setattr(import_module("bast.jobs.runtime"), "runtime", lambda: SimpleNamespace(schedule=["entry"]))
     result = CliRunner().invoke(cli.main, arguments)

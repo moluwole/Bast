@@ -27,6 +27,26 @@ Bast now reads `SENTRY_DSN` and reports the app's errors itself, with no persona
 app refuses to start: install `Bast[sentry]`. Then remove your own `sentry_sdk.init`, or each error arrives twice. To keep your own
 and leave Bast's off, set `ERROR_REPORTERS=[]`. See [Error reporting](docs/deployment/error-reporting.md).
 
+### An open invitation can be edited, and `InvitationDraft.resend_of` is `invitation_id`
+
+**Likelihood of impact: low.** For an app whose `InviteMember` override reads `draft.resend_of`, that has an action of its own
+named `edit_invitation`, or that keeps its own rules or data with an invitation. There is no migration.
+
+Bast now serves `edit_invitation`, which changes the role of an invitation nobody has accepted yet. The link already mailed
+keeps working, and Bast does not tell the person.
+
+- **Rename `draft.resend_of` to `draft.invitation_id`** in `InviteMember.check`. It is still None on a new invitation, and is
+  now set on an edit as well as on a resend. On an edit, `draft.role` is the new role, so a limit on roles in `check` holds
+  there without a change.
+- **If `CancelInvitation.check` has a rule of yours, add it to `EditInvitation.check`**, or someone may edit an invitation they
+  cannot cancel. If your own rows depend on the role, change them in `EditInvitation.edited`.
+- **To leave it out,** set `organization_actions = {"edit_invitation": False}`. It is already off in an app that turns
+  `invite_member` off, unless you name it. An `edit_invitation` action of your own needs it off too.
+- An action of yours that writes `Invitation.role` can call `change_invitation_role(ctx, invitation_id, role)` instead, which
+  checks who may give which role.
+
+See [Editing an invitation](docs/features/organizations.md#editing-an-invitation).
+
 ### `roles.grant` and `members.act_on` are policies Bast asks
 
 **Likelihood of impact: low.** Only for an app that already registers a policy named `roles.grant` or
@@ -817,8 +837,8 @@ with its own invite flow does.
 - To replace Bast's, turn it off in `config/app.py` (or with `Bast(organization_actions=...)`) and define yours:
   `organization_actions = {"invite_member": False, "accept_invitation": False}`. `True` serves them all, `False`
   none. The names are `invite_member`, `accept_invitation`, `list_members`, `remove_member`, `suspend_member`,
-  `reinstate_member`, `list_invitations`, `resend_invitation` and `cancel_invitation`; `resend_invitation`
-  follows `invite_member` unless you name it, so turning `invite_member` off turns it off too. It is separate from `auth_actions`, which does not turn them off. To drop Bast's invitation
+  `reinstate_member`, `list_invitations`, `resend_invitation`, `cancel_invitation` and `edit_invitation`. `resend_invitation`
+  and `edit_invitation` follow `invite_member` unless you name them, so turning `invite_member` off turns them off too. The switch is separate from `auth_actions`, which does not turn them off. To drop Bast's invitation
   flow, turn both `invite_member` and `accept_invitation` off.
 - Turning `invite_member` off alone only logs a start-up warning: Bast's `accept_invitation` stays public, and
   invitations already issued stay redeemable until they expire (`INVITATION_LIFETIME`, seven days by default).

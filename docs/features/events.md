@@ -266,6 +266,7 @@ Bast raises some events of its own. Their names are taken: do not emit an event 
 handlers run for both:
 
 - `member.removed`, raised when someone [removes a member](organizations.md#members).
+- `invitation.role_changed`, raised when someone [changes the role of an invitation](organizations.md#editing-an-invitation).
 - `member.suspended` and `member.reinstated`, raised when someone
   [suspends or reinstates a member](organizations.md#suspending-members). Emit `member.suspended` yourself only
   for a suspension your own code makes, to close the person's open connections at once.

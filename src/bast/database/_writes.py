@@ -14,7 +14,8 @@ database reads it (where its string literals, quoted identifiers and comments be
   READ ONLY;
 - with no word that writes anywhere outside literals and comments: `INSERT`, `UPDATE`, `DELETE`,
   `MERGE`, `TRUNCATE`, `CREATE`, `DROP`, `ALTER`, `GRANT`, `REVOKE`, `INTO`, `EXEC`, `EXECUTE`, or a
-  row lock (`FOR UPDATE`, `FOR [KEY] SHARE`, `LOCK IN SHARE MODE`); on PostgreSQL also a function that
+  row lock (`FOR UPDATE`, `FOR [KEY] SHARE`, `LOCK IN SHARE MODE`; on SQL Server a table hint that holds a lock to
+  the end of the transaction, `WITH (UPDLOCK)`: `_TSQL_LOCK_HINTS`); on PostgreSQL also a function that
   changes the session past the transaction or reaches outside it (`set_config`, session advisory
   locks, `dblink`, ...: `_POSTGRES_WRITE_WORDS`, quoted or not), which its READ ONLY allows. A
   function of the app's own that calls one of them is not seen;
@@ -35,9 +36,10 @@ write when any reading finds one.
 
 What no reading of the text can see: a function that writes (`SELECT nextval('s')`,
 `SELECT my_procedure()`). PostgreSQL refuses those itself in a read-only transaction (see
-`bast.database.session`). Not supported: PostgreSQL with `standard_conforming_strings = off`, where a backslash
+`bast.database.session`). Nor is SQL Server's old hint with a quoted name seen (`FROM t ([UPDLOCK])`): it reads as a column. Not supported: PostgreSQL with `standard_conforming_strings = off`, where a backslash
 escapes in plain `'...'` literals (off by default since PostgreSQL 9.1). Accepted false refusals: on MySQL, a column named `merge`; anywhere, a
-column or function named like a write word that the database lets go unquoted (`execute`), and on
+column or function named like a write word that the database lets go unquoted (`execute`), on SQL Server a column
+named like a lock hint, written without its table (`serializable`, not `t.serializable`), and on
 PostgreSQL `set_config(..., true)`, harmless but not told apart from `set_config(..., false)`.
 """
 
@@ -107,6 +109,10 @@ Not `END`: it closes `CASE`."""
 _TSQL_BEFORE_CONVERSATION: Final = frozenset({"END", "MOVE", "GET"})
 """SQL Server: `CONVERSATION` after one of these is a Service Broker statement (`END CONVERSATION`,
 `MOVE CONVERSATION`, `GET CONVERSATION GROUP`)."""
+
+_TSQL_LOCK_HINTS: Final = frozenset({"UPDLOCK", "XLOCK", "TABLOCKX", "HOLDLOCK", "SERIALIZABLE", "REPEATABLEREAD"})
+"""SQL Server: the table hints that make a read hold its locks to the end of the transaction (seen in
+`sys.dm_tran_locks`). The others hold none after the read: `ROWLOCK`, `PAGLOCK`, `TABLOCK`, `READPAST`, `NOWAIT`."""
 
 _MYSQL_FUNCTIONS: Final = frozenset({"INSERT", "TRUNCATE"})
 """MySQL functions named like a write word: `insert(...)`, `truncate(...)` right before `(` are calls."""
@@ -316,7 +322,9 @@ def _writes(words: list[str] | None, rules: _Rules) -> bool:
         if word == "SHARE" and previous in _LOCK_BEFORE_SHARE:
             return True
         if rules.tsql and (
-            word in _TSQL_STATEMENT_WORDS or (word == "CONVERSATION" and previous in _TSQL_BEFORE_CONVERSATION)
+            word in _TSQL_STATEMENT_WORDS
+            or (word == "CONVERSATION" and previous in _TSQL_BEFORE_CONVERSATION)
+            or (word in _TSQL_LOCK_HINTS and previous != ".")  # after a `.` it is a column
         ):
             return True
         previous = word

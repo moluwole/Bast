@@ -16,9 +16,7 @@ from bast.auth.actions import Refresh, RequestPasswordReset, ResetPassword, lock
 from bast.database import Database
 from bast.errors import InvalidInput, Unauthenticated
 from bast.models.base import Model
-from bast.organizations.actions import AcceptInvitation, InviteMember
-from tests.auth.test_auth_actions import PASSWORD, outbox, register, run, token_in, user_actor
-from tests.auth.test_auth_actions import _owner_org  # pyright: ignore[reportPrivateUsage]
+from tests.auth.test_auth_actions import outbox, register, run, token_in
 
 SYSTEM = system("test")
 
@@ -61,16 +59,9 @@ async def _reset_token() -> dict[str, Any]:
     return {"token": token_in(outbox()[-1].text or ""), "password": "an entirely new passphrase"}
 
 
-async def _invitation_token() -> dict[str, Any]:
-    owner_id, org_id = await _owner_org()
-    await run(InviteMember, {"email": "new@example.com", "role": "member"}, actor=user_actor(owner_id, "owner"), org=org_id)
-    return {"token": token_in(outbox()[-1].text or ""), "password": PASSWORD, "name": "New"}
-
-
 CALLERS = {
     "refresh": (Refresh, _refresh_token, Unauthenticated),
     "reset_password": (ResetPassword, _reset_token, InvalidInput),
-    "accept_invitation": (AcceptInvitation, _invitation_token, InvalidInput),
 }
 
 

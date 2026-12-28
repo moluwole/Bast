@@ -255,8 +255,8 @@ re-check. Beyond those:
   (called from a `SELECT`) is not caught there; on PostgreSQL the database refuses it. A connection you
   open yourself from the engine, and the driver's own connection (`get_raw_connection()`), are outside
   any context and not checked. Some reads are refused because they look like writes: a row lock,
-  transaction control other than a savepoint, and a column or function named like a write word that
-  the database lets go unquoted (`merge` on MySQL). PostgreSQL with `standard_conforming_strings = off`
+  transaction control other than a savepoint, and a column or function named like a write word or, on SQL Server, a
+  lock hint, that the database lets go unquoted (`merge` on MySQL, `serializable` on SQL Server; `t.serializable` is fine). PostgreSQL with `standard_conforming_strings = off`
   (not the default since 9.1) is not supported: its SQL is read as if the setting were on. A function
   of your own (or a built-in that runs SQL from a string that Bast does not know) that changes the session (calls `set_config(..., false)` or takes a session advisory
   lock) runs in a read-only action on PostgreSQL: `READ ONLY` allows it, and the state stays on the

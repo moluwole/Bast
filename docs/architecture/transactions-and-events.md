@@ -48,7 +48,8 @@ Textual SQL is read fail-safe: only what is recognisably a read counts as one. T
 statement starting with `SELECT`, `WITH`, `VALUES`, `TABLE`, `SHOW`, `EXPLAIN` or a read-only SQLite
 `PRAGMA`, or a savepoint (`SAVEPOINT x`, `RELEASE x`, `ROLLBACK TO x`: how `begin_nested` works), with
 no write word anywhere outside its literals and comments. So `WITH x AS (INSERT ... RETURNING id) SELECT ...`,
-`EXPLAIN ANALYZE DELETE ...`, `SELECT ... INTO`, a row lock (`FOR UPDATE`, `FOR SHARE`) and
+`EXPLAIN ANALYZE DELETE ...`, `SELECT ... INTO`, a row lock (`FOR UPDATE`, `FOR SHARE`, or on SQL Server a hint that
+holds a lock until the transaction ends, such as `WITH (UPDLOCK)`) and
 `SELECT 1; CALL p()` are all writes. So is any other transaction control (`COMMIT`, a bare `ROLLBACK`,
 `BEGIN`, `START TRANSACTION`): a read-only context cannot end its own transaction and carry on outside
 it. On PostgreSQL, functions that change the session beyond the transaction or reach outside it
@@ -134,15 +135,24 @@ The built-in actions follow two lock orders, which never cross:
   `SuspendMember` cancels the invitations the member sent (`cancel_invitations_sent_by`, which locks the organization
   row itself) before it locks the membership.
   `RemoveMember`, `SuspendMember` and `ReinstateMember` lock the organization row before the membership, so a
-  removal and an invitation in one organization take turns. `AcceptInvitation` locks the invitation, then the
-  user, then writes the membership. It takes no organization lock, so an accept never waits behind an owner's
-  invitations.
+  removal and an invitation in one organization take turns. `AcceptInvitation` locks the organization, the
+  invitation and an existing account's user row, then writes the membership. One exception: soft-deleting a user
+  locks the user, then the invitations they sent, without the organization.
 - **Sign-in:** refresh token, then user. `Refresh` locks the token, then the user; `ChangePassword` revokes the
   tokens, then locks the user.
 
-An invitation hook of your own runs with the organization and the invitation already locked: it may lock rows
-that come later in the order (a user, a membership, your own tables), never the organization of another
-invitation.
+Accepting an invitation is public, so it checks the token, and verifies or hashes the password, before it
+locks anything. An unknown, expired or cancelled token is refused there, without a lock. Under the locks it
+checks again what may have changed meanwhile: that the invitation is still open, that an existing account is
+still active, with the same address and password, and that nobody registered the address. It takes the locks
+in a new transaction, so that it sees what other requests saved while it waited. If a [password
+rule](../features/auth.md#password-policy) of yours wrote something first, the transaction stays the same, and
+the write is saved or undone with the accept.
+
+An invitation hook of your own runs with the organization and the invitation already locked. It may lock that
+organization again (with `key_share=True`), then rows that come later in the order (a membership, your own tables),
+never another organization or its invitations. See
+[what a hook may lock](../features/organizations.md#extending-the-invitation-flow).
 Bast gives you no optimistic-locking or version column. Two actions that read then write the same row
 race, and the last one wins.
 

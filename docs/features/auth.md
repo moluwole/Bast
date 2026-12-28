@@ -524,9 +524,20 @@ or input that is not text), and an action's input refuses it as `string_unicode`
 character before this check keeps it: sign-in, the current password of change password and change email, and an
 invitation's proof still accept it, so the user signs in and is refused only when they set a new one.
 
-Reset password and accepting an invitation check the password while they hold a row lock on the token, so
-keep an async rule quick and give its network call a timeout of its own: a slow breached-password service
-holds that lock, and a database connection, until it answers.
+Reset password checks the password while it holds a row lock on the token, so keep an async rule quick and give its
+network call a timeout of its own: a slow breached-password service holds that lock, and a database connection, until
+it answers. Accepting an invitation checks it before it locks anything, but still holds a connection.
+
+A rule should only read. What it writes through the current context is saved or undone with the action that checks the
+password, with two limits when that is accepting an invitation:
+
+- On MySQL and MariaDB, a rule that writes or locks rows makes the rest of the accept read other rows as they were when
+  the accept began. The invitation, the organization and an existing account are always read as they are now. If someone
+  registers the invited address meanwhile, the accept is refused with the general "conflicts with existing data" error
+  instead of `proof_required`.
+- A write Bast cannot see, such as a `SELECT` of a database function that writes, is undone even when the accept
+  succeeds. So is a setting such a function makes for the transaction only, such as the tenant that a PostgreSQL
+  row-security policy reads: do not set that in a rule.
 
 Your own actions that set a password call the same check: `await check_new_password(password, user)` (from
 `bast.auth`; pass `field="..."` to name another input).

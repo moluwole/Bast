@@ -35,6 +35,18 @@ Your subclasses ask them too, whatever `policy` they have, unless they replace B
 on people with one. Register your own `roles.grant` and `members.act_on` that allow what those callers may do. See
 [Replacing Bast's own policies](docs/policies.md#replacing-basts-own-policies).
 
+### SQL Server: a row lock counts as a write
+
+**Likelihood of impact: low.** Only on SQL Server, for code that locks rows with a table hint.
+
+On the other databases a row lock (`SELECT ... FOR UPDATE`) already counts as a write. On SQL Server the hint that does the
+same was not noticed. Now a hint that holds a lock until the transaction ends counts as one: `UPDLOCK`, `XLOCK`,
+`TABLOCKX`, `HOLDLOCK`, `SERIALIZABLE` and `REPEATABLEREAD`. What changes:
+
+- **A read-only action (`mutates = False`) that sends one is refused**, with the same `ConfigurationError` as any write.
+  Drop `mutates = False`, or the hint. `Query.for_update()` was already refused there.
+- **A plain `bast.context()` that only locks rows is now audited**, as on the other databases.
+
 ### `save()` refuses a value its field does not hold
 
 **Likelihood of impact: high** for every app that uses the `database` feature.
@@ -823,6 +835,19 @@ See [Turning built-in actions off](docs/features/organizations.md#turning-built-
 
 See [Extending the invitation flow](docs/features/organizations.md#extending-the-invitation-flow) and
 [Extending sign-in](docs/features/auth.md#extending-sign-in).
+
+### Accepting an invitation locks the organization first
+
+**Likelihood of impact: low.** Only an app that overrides `AcceptInvitation` with `override=True` has anything to check.
+There is no migration.
+
+- `check`, `new_account` and `accepted` now run with the invitation's organization locked, as `InviteMember`'s hooks do.
+  Other invites, accepts, suspensions and removals in that organization wait for them, so move a slow call (a
+  provider's API, say) out of them.
+- An `accepted` hook may now lock that organization safely. It must not lock another one. See
+  [What a hook may lock](docs/features/organizations.md#extending-the-invitation-flow).
+- An address registered while its invitation is being accepted answers `proof_required` on `password`; the invitation
+  stays open, and that account can accept it.
 
 ### Two default error codes changed, and a setting to rename codes
 

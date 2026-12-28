@@ -29,16 +29,16 @@ and leave Bast's off, set `ERROR_REPORTERS=[]`. See [Error reporting](docs/deplo
 
 ### `lookup_invitation` is a built-in action
 
-**Likelihood of impact: low.** Only for an app with `organizations` and `mail` that has an action of its own named
-`lookup_invitation`, or one served at the same REST path or GraphQL field.
+**Likelihood of impact: low.** Only for an app with `organizations` and `mail` that serves Bast's `accept_invitation`
+and has an action of its own named `lookup_invitation`, or one served at the same REST path or GraphQL field.
 
 Bast now serves `lookup_invitation` (`POST /api/auth/invitations/lookup`): what an invitation link is for, read before
 accepting it.
 
 - Such an app does not start until you rename yours or move it, or turn Bast's off with
   `organization_actions = {"lookup_invitation": False}`.
-- It is off whenever `accept_invitation` is turned off. To keep it beside your own accept action, name it:
-  `organization_actions = {"accept_invitation": False, "lookup_invitation": True}`.
+- It is off whenever `accept_invitation` is turned off, so an app that did that has nothing to change. To keep it beside
+  your own accept action, name it: `organization_actions = {"accept_invitation": False, "lookup_invitation": True}`.
 
 See [What a link is for, before accepting](docs/features/organizations.md#what-a-link-is-for-before-accepting).
 

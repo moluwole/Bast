@@ -9,6 +9,7 @@ import sys
 from collections.abc import AsyncGenerator, Iterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import pytest
@@ -149,6 +150,15 @@ def test_resend_follows_invite_member_unless_named() -> None:
     assert checked_organization_actions({"resend_invitation": False}, "here") == {"resend_invitation"}
 
 
+@pytest.mark.parametrize(
+    ("leader", "follower"), [("accept_invitation", "lookup_invitation"), ("invite_member", "resend_invitation")]
+)
+def test_a_mapping_that_is_not_a_dict_follows_too(leader: str, follower: str) -> None:
+    assert checked_organization_actions(MappingProxyType({leader: False}), "here") == {leader, follower}
+    named = MappingProxyType({leader: False, follower: True})
+    assert checked_organization_actions(named, "here") == {leader}
+
+
 # --- what is served ---------------------------------------------------------------------------------------
 
 
@@ -163,6 +173,12 @@ def test_auth_actions_false_keeps_organization_actions(settings: Settings, tmp_p
     app = _app(settings, tmp_path, features=(*FEATURES, "views"), auth_actions=False)
     assert app.organization_actions_off == frozenset()
     assert set(TEN) <= _names(app)
+
+
+def test_lookup_needs_mail_as_accept_does(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
+    app = _app(settings, tmp_path, features=tuple(name for name in FEATURES if name != "mail"))
+    assert not {"accept_invitation", "lookup_invitation"} & _names(app)
+    assert "/api/auth/invitations/lookup" not in _rest_paths(app)
 
 
 async def test_switched_off_vanish_from_every_door(settings: Settings, tmp_path: Path, fresh_process: None) -> None:

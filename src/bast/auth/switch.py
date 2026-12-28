@@ -126,9 +126,10 @@ def checked_organization_actions(value: object, where: str) -> frozenset[str]:
     an app that no longer accepts Bast's invitations does not keep a public reader of them (one whose own accept takes
     Bast's tokens names it `True`)."""
     off = checked_switch(value, where, "organization_actions")
-    if not isinstance(value, dict):
+    if not isinstance(value, Mapping):
         return off
-    follows = {follower for follower, leader in _FOLLOWS.items() if leader in off and follower not in value}
+    named = cast(Mapping[object, object], value)
+    follows = {follower for follower, leader in _FOLLOWS.items() if leader in off and follower not in named}
     return off | follows
 
 

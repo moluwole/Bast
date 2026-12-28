@@ -1204,7 +1204,8 @@ InvalidInput: This Note conflicts with existing data or is missing a required va
 SQL the database runs by itself when a row changes: a list of `Trigger(name, create=..., drop=...)`. Give the SQL for each
 database you use: on one you leave out, `panther migration:run` stops and names the trigger. A migration creates it once:
 to change it later, give it a new name, and drop the old one yourself.
-This one refuses every update of a saved row. It does not stop a delete:
+This one refuses every update of a saved row. It does not stop a delete. To refuse both on every database, inherit
+[`AppendOnly`](../how-to/append-only.md), which writes the triggers for you:
 
 ```python title="Model"
 from bast import Model, Trigger, field

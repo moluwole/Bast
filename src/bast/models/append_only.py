@@ -18,7 +18,7 @@ and back after it.
 
 import logging
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Final
@@ -174,7 +174,7 @@ def _trigger(table: str, event: str) -> Trigger:
 
 
 @contextmanager
-def append_only_lifted(connection: Connection, table: str) -> Iterator[None]:
+def append_only_lifted(connection: Connection, table: str) -> Generator[None]:
     """Let `connection` change and delete saved rows of the append-only `table` inside the block, for a migration that
     must correct them:
 

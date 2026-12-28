@@ -5,7 +5,9 @@ back. On the test database (SQLite file, or `TEST_DATABASE_URL`)."""
 
 import asyncio
 import os
+import re
 import sys
+import textwrap
 import warnings
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -270,6 +272,52 @@ def test_external_keeps_them(project: Path) -> None:
     _write(project, "Model", meta=f"\n        external = {names!r}")
     assert _nothing_left()
     assert NAMES <= _triggers()
+
+
+def _add_revision(project: Path, body: str) -> Path:
+    """A hand-written revision after the newest one, whose `upgrade` runs `body` (lines, unindented)."""
+    versions = project / "migrations" / "versions"
+    down = re.search(r"^revision(?:: str)? = ['\"](\w+)['\"]", _newest(project), re.MULTILINE)
+    assert down is not None
+    path = versions / "correct_the_codes.py"
+    path.write_text(
+        "from alembic import op\n\nfrom bast import append_only_lifted\n\n"
+        f"revision = 'c0rrect'\ndown_revision = {down.group(1)!r}\nbranch_labels = None\ndepends_on = None\n\n\n"
+        "def upgrade() -> None:\n" + textwrap.indent(body, "    ") + "\n\ndef downgrade() -> None:\n    pass\n"
+    )
+    return path
+
+
+CORRECTION = """
+quoted = op.get_bind().dialect.identifier_preparer.quote("order")
+with append_only_lifted(op.get_bind(), "order"):
+    op.execute(f"UPDATE {quoted} SET code = 'right'")
+"""
+
+
+def test_a_migration_corrects_saved_rows(project: Path) -> None:
+    _migrate("initial")
+    _insert("wrong")
+    _add_revision(project, CORRECTION)
+    ok("migration:run")
+    assert _on_database(lambda conn: conn.execute(text(f"SELECT code FROM {_quoted(conn)}")).scalar_one()) == "right"
+    assert _protected()
+
+
+def test_a_migration_that_fails_in_the_block_can_be_run_again(project: Path) -> None:
+    _migrate("initial")
+    _insert("wrong")
+    path = _add_revision(project, CORRECTION + "    raise RuntimeError('stopped')\n")
+    with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+        _purge()
+        assert CliRunner().invoke(cli.main, ["migration:run"]).exit_code != 0
+    assert _on_database(lambda conn: conn.execute(text(f"SELECT code FROM {_quoted(conn)}")).scalar_one()) == "wrong"
+    assert _protected()
+    path.unlink()
+    _add_revision(project, CORRECTION)
+    ok("migration:run")
+    assert _on_database(lambda conn: conn.execute(text(f"SELECT code FROM {_quoted(conn)}")).scalar_one()) == "right"
+    assert _protected()
 
 
 def test_a_trigger_missing_on_one_server_is_put_back(project: Path) -> None:

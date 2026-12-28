@@ -234,6 +234,8 @@ teaches it with examples.
 [What is refused, and when](orm/extending.md#what-is-refused-and-when) shows the errors. In full:
 
 - A concrete model cannot be subclassed. It may use several abstract models.
+- `AppendOnly` is an abstract model whose rows are never changed or deleted once saved. See
+  [Keep rows that never change](how-to/append-only.md).
 - A plain mixin cannot declare fields or a `Meta`. One with only methods, private names or `ClassVar`s is fine.
 - A field is declared once. Declaring it again in the same way is allowed, a different type or option is refused.
 - `id`, `created_at` and `updated_at` cannot be declared on a base. `organization_id: int` can, as a type hint for your

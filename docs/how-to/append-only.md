@@ -1,0 +1,181 @@
+# Keep rows that never change
+
+Some rows are records of what happened: a ledger entry, a stock movement, a signed consent. A mistake in one is
+corrected by adding another row, never by editing or deleting it. This page makes a model append-only: a saved row is
+never changed or deleted by your app. It says what Bast refuses, how to correct saved rows in a migration when you
+must, and what append-only does not stop.
+
+## Before you start
+
+- An app with the `database` feature on.
+- On MySQL and MariaDB with binary logging on, which is MySQL's default, creating a trigger needs the server setting
+  `log_bin_trust_function_creators=1`, or a migration user with `SUPER`.
+
+## Turn it on for a model
+
+1. **Inherit `AppendOnly` instead of `Model`:**
+
+    ```python
+    from decimal import Decimal
+
+    from bast import AppendOnly, Model, field
+
+
+    class Account(Model):
+        name: str = field(max_length=100)
+
+
+    class LedgerEntry(AppendOnly):
+        account: Account = field(on_delete="restrict")
+        amount: Decimal
+        memo: str = field(max_length=200)
+
+        class Meta:
+            expose = ["list", "get", "create"]
+    ```
+
+    An abstract base can inherit it too, and every model built on the base is then append-only.
+
+2. **Migrate.** Run `panther migration:create` and `panther migration:run`. The table gets two triggers,
+   `ledger_entries_bast_no_update` and `ledger_entries_bast_no_delete`, on every database Bast supports. A model that
+   already has a table and rows gets them the same way, and its rows are kept as they are.
+
+3. **Work out every value before the first `save()`.** A second `save()` of the same record is refused, even when
+   nothing changed:
+
+    ```python
+    from bast import ConfigurationError
+
+
+    async def pay(account: Account) -> None:
+        entry = LedgerEntry(account=account, amount=Decimal("12.50"), memo="Invoice 7")
+        await entry.save()
+
+        entry.memo = "Invoice 8"
+        try:
+            await entry.save()
+        except ConfigurationError as error:
+            print(error)  # LedgerEntry is append-only: a saved one is never changed or deleted
+            entry.memo = "Invoice 7"  # put it back: the change would otherwise be refused again at the commit
+    ```
+
+4. **Correct a mistake with a new row.** Here, an entry that takes the wrong one back, then the right one:
+
+    ```python
+    async def correct(wrong: LedgerEntry, amount: Decimal) -> None:
+        await LedgerEntry(account_id=wrong.account_id, amount=-wrong.amount, memo=f"Reverses {wrong.id}").save()
+        await LedgerEntry(account_id=wrong.account_id, amount=amount, memo=f"Corrects {wrong.id}").save()
+    ```
+
+## What is refused
+
+**In Python, before any SQL runs**, with a `ConfigurationError`: `save()` of a saved record, `delete()`,
+`Model.query().update()`, and any change a commit would write, such as an attribute you set and never saved.
+
+**In the database**, by the triggers: an `UPDATE` or `DELETE` from raw SQL, a script or a database console, and an
+upsert that would change a saved row. A trigger's refusal is the database's own error, such as SQLAlchemy's `IntegrityError`.
+
+**When the class is defined**, with a `ConfigurationError` that names the fix, because it could only fail later:
+
+| On an append-only model | Why | Instead |
+|---|---|---|
+| `SoftDelete` | A soft delete changes the row | Add a row that cancels it |
+| A belongs-to with `on_delete="set_null"` or `"cascade"` | Deleting the target would change or delete the row | `on_delete="restrict"`, or none |
+| `update` or `delete` in `Meta.expose` or `Meta.tools` | The action could only fail | `list`, `get` and `create` |
+| `updated` or `deleted` in `Meta.subscriptions` | It never happens | `created`; `subscriptions = True` means `created` only |
+
+`set_null` and `cascade` are refused, and not left to the triggers, because MySQL and MariaDB fire no trigger for what a
+foreign key does by itself: the row would change or disappear with no error.
+
+## Record who created a row
+
+`CreatedBy` works with `AppendOnly`, and is the stamp to use:
+
+```python
+from bast import AppendOnly, CreatedBy, field
+
+
+class StockMovement(CreatedBy, AppendOnly):
+    sku: str = field(max_length=40)
+    quantity: int
+```
+
+`UserStamps` is accepted too, but its `updated_by` only ever names the user who created the row.
+
+On other models, hard-deleting a user clears the stamp. Clearing it would change a saved row, so here the stamp's
+foreign key is `restrict`: **a user who has created a row in an append-only model cannot be hard-deleted.** Deactivate or
+[soft-delete](soft-delete-and-stamps.md#the-built-in-models) the user. To erase a person who asks for it, clear their
+details on the user row (the name, the email address) and keep the row: the entries still point at it, and it no longer
+says who it was. Keep personal details out of the append-only rows themselves, because you cannot clear them there without
+a migration.
+
+## Record it in the change log
+
+`class LedgerEntry(ChangeLogged, AppendOnly)` writes one `created` entry for each row to the
+[change log](change-log.md). There is never an `updated` or `deleted` one.
+
+## Correct saved rows in a migration
+
+Sometimes the rows themselves must change: a new column needs a value, or a code was stored wrongly for years. Do it in a
+migration, inside `append_only_lifted`:
+
+```python title="migrations/versions/..._currency_codes.py"
+from alembic import op
+
+from bast import append_only_lifted
+
+
+def upgrade() -> None:
+    with append_only_lifted(op.get_bind(), "ledger_entries"):
+        op.execute("UPDATE ledger_entries SET currency = 'NGN' WHERE currency = 'NIG'")
+```
+
+It drops the table's triggers, runs the block, and puts them back. Give it the table's name, and use SQL in the block: a
+model's `save()` and `delete()` still refuse there.
+
+- **It needs the role that owns the tables**, the one your migrations run as. An app role with only `INSERT` and `SELECT`
+  is refused by the database. See [Database roles](../deployment/configuration.md#database-roles-for-the-change-log).
+- **On PostgreSQL, SQLite and SQL Server** an error in the block undoes what the block did and leaves the triggers as they
+  were, and no other connection ever sees the table without them. Other connections wait for the table until the migration
+  commits, so keep the block short on a busy one.
+- **On MySQL and MariaDB** each trigger change commits by itself, so:
+    - While the block is open, **other connections can change and delete rows too**. Stop the app's writes first if that
+      matters.
+    - What the migration wrote before the block is committed when the block starts, and the block's rows are committed
+      when it ends. An error in the block undoes the block's rows and puts the triggers back.
+    - **If the process dies inside the block**, the table is left without its triggers. Run `panther migration:create`: it
+      finds what is missing. Then run `panther migration:run`, which puts it back. The new revision also runs on your
+      other servers, which never lost them.
+- **On a table without the triggers** it changes nothing, logs a warning and runs the block.
+
+## When a model stops being append-only
+
+Inherit `Model` again and run `panther migration:create`. The revision drops the two triggers, and a warning says so, because
+once it has run anyone can change and delete the rows. Rolling it back puts them back. Only the triggers Bast made are
+dropped, never one from your own `Meta.triggers`. To keep them, name them in `Meta.external`.
+
+## Turning organizations on
+
+`panther organizations:backfill` gives every existing row its organization, append-only rows too. The migration it writes
+drops the triggers for that and creates them again.
+
+## What append-only does not stop
+
+Append-only protects rows from your app's mistakes. It does not prove that nobody changed them:
+
+- **Whoever administers the database.** The role that owns the table can drop or disable a trigger, `TRUNCATE` the
+  table or drop it, and a PostgreSQL superuser can turn triggers off for its session. Run the app as a role with only
+  `SELECT` and `INSERT` on the table, as in
+  [Database roles](../deployment/configuration.md#database-roles-for-the-change-log).
+- **New rows.** Anyone who can insert can add a false row. Check who may create one in the model's
+  [policy](../policies.md).
+- **A foreign key you made by hand on MySQL or MariaDB.** One with `ON DELETE CASCADE` or `SET NULL` changes rows without
+  firing a trigger.
+- **`INSERT OR REPLACE` in raw SQL on SQLite.** One that repeats a saved row's id is refused. One that repeats another unique
+  value replaces the saved row.
+
+## See also
+
+- [Soft delete and stamps](soft-delete-and-stamps.md), for rows that can be hidden and brought back.
+- [Record changes in the change log](change-log.md), for a history of rows that do change.
+- [Indexes, checks and triggers](../features/database.md#indexes-checks-and-triggers), for a trigger of your own.

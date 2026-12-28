@@ -518,3 +518,51 @@ async def test_local_a_copy_onto_another_name_of_the_same_file_is_refused(tmp_pa
         with pytest.raises(ValueError, match="same file"):
             await disk.copy("in.pdf", name)
     assert await disk.read("in.pdf") == b"checked"
+
+
+async def test_local_a_file_written_in_place_can_still_be_looked_at(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Something outside Bast appends to it: the same file, so there is nothing to open again."""
+    disk = _disk(tmp_path)
+    _, path = await _checked(disk, tmp_path)
+    real = LocalDisk._read_content_type
+    looks = 0
+
+    def appended(meta: Path) -> str | None:
+        nonlocal looks
+        looks += 1
+        if looks < 50:
+            with path.open("ab") as handle:
+                handle.write(b"+")
+        return real(meta)
+
+    monkeypatch.setattr(LocalDisk, "_read_content_type", staticmethod(appended))
+    assert (await disk.info("in.pdf")).size == len(b"checked")
+    assert looks == 1
+
+
+async def test_local_a_file_replaced_at_every_look_is_file_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    disk = _disk(tmp_path)
+    _, path = await _checked(disk, tmp_path)
+    opened: list[IO[bytes]] = []
+    real_open, real_type = LocalDisk._open_read, LocalDisk._read_content_type
+
+    def recorded(target: Path) -> IO[bytes]:
+        opened.append(real_open(target))
+        return opened[-1]
+
+    def replaced(meta: Path) -> str | None:
+        if len(opened) < 200:  # so that a disk without a limit fails instead of hanging
+            (tmp_path / "next").write_bytes(b"next")
+            os.replace(tmp_path / "next", path)
+        return real_type(meta)
+
+    monkeypatch.setattr(LocalDisk, "_open_read", staticmethod(recorded))
+    monkeypatch.setattr(LocalDisk, "_read_content_type", staticmethod(replaced))
+    with pytest.raises(FileChanged) as caught:
+        await disk.info("in.pdf")
+    assert caught.value.filename == "in.pdf"
+    assert len(opened) < 200 and all(handle.closed for handle in opened)

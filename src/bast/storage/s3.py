@@ -115,6 +115,8 @@ MAX_COPY_BYTES: Final = 5 * 1024**3
 """The largest object one `CopyObject` takes (S3's limit)."""
 COPY_TRIES: Final = 5
 """How often a copy without a version starts again, while its source keeps being replaced."""
+SCRATCH_DELETE_TIMEOUT: Final = 5.0
+"""Seconds to wait for a scratch file to be deleted: a cancelled copy waits for it too."""
 _NO_ETAG: Final = '"' + "0" * 32 + '"'
 """A well-formed ETag no object has: a copy on this condition must be refused."""
 CANNED_ACLS: Final = frozenset(
@@ -564,9 +566,10 @@ class S3Disk:
         """Delete a scratch file that may be there; False, and a warning naming it, when that fails."""
         done = False
         try:
-            await self._delete_object(scratch)
+            async with asyncio.timeout(SCRATCH_DELETE_TIMEOUT):
+                await self._delete_object(scratch)
             done = True
-        except OSError:
+        except Exception:  # whatever it is, the caller's own error matters more
             pass
         finally:  # a cancelled delete too
             if not done:

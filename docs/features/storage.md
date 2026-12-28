@@ -125,7 +125,7 @@ kept = await disk().copy("incoming/7.pdf", "invoices/7.pdf", version=info.versio
 **`version` pins one file.** `info()` returns a `FileInfo`: a `StoredFile` with a `version`, an opaque string
 that changes when the file is replaced, or its content type is. Pass it to `read`, `stream` or `copy` and you get that
 file, or `FileChanged` (from `bast.storage`) if the path holds another one by now. A string can also be stored, or sent
-to a job. Without `version`, `copy` takes the file it finds, never a mix of two. If a client keeps replacing the source, an
+to a job. Without `version`, `copy` takes the file it finds, never the bytes of two. If a client keeps replacing the source, an
 S3 disk starts again, and raises `FileChanged` after five tries.
 
 Pin the read as well as the copy. Otherwise a client whose upload link still works can swap the file between your

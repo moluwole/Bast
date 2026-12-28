@@ -1286,3 +1286,46 @@ async def test_s3_a_scratch_file_is_removed_when_the_answer_is_lost(
         await disk.copy("a.txt", "b.txt")
     assert _scratch(client)[-1] in caplog.text
     await disk.close()
+
+
+@pytest.mark.parametrize("failure", [_error("AccessDenied", 403, "CopyObject"), _error("NoSuchKey", 404, "CopyObject")])
+async def test_s3_a_refused_scratch_copy_leaves_nothing_to_delete(fake: list[FakeClient], failure: ClientError) -> None:
+    disk = _disk()
+    await disk.put("warm", b"x")
+    fake[0].failures["copy_object"] = failure
+    with pytest.raises(OSError):
+        await disk.copy("a.txt", "b.txt")
+    assert len(_scratch(fake[0])) == 1 and fake[0].params("delete_object") == []
+    await disk.close()
+
+
+@pytest.mark.parametrize("how", ["hangs", "fails", "cancelled"])
+async def test_s3_a_cancelled_copy_ends_as_cancelled_whatever_its_clean_up_does(
+    fake: list[FakeClient], caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    monkeypatch.setattr(s3_module, "SCRATCH_DELETE_TIMEOUT", 0.05)
+    disk = _disk()
+    await disk.put("warm", b"x")
+    client = fake[0]
+
+    async def delete(**params: Any) -> None:
+        if how == "hangs":
+            await asyncio.sleep(5)
+        raise RuntimeError("the disk has been closed") if how == "fails" else asyncio.CancelledError()
+
+    client.delete_object = delete  # type: ignore[method-assign, assignment]
+    client.failures["copy_object"] = asyncio.CancelledError()
+    started = asyncio.get_running_loop().time()
+    with pytest.raises(asyncio.CancelledError):
+        await disk.copy("a.txt", "b.txt")
+    assert asyncio.get_running_loop().time() - started < 3
+    assert _scratch(client)[0] in caplog.text
+    await disk.close()
+
+
+async def test_s3_a_content_type_that_is_not_text_still_has_a_version(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    await disk.put("warm", b"x")
+    fake[0].objects["odd"] = {"ContentType": "text/\udcff"}
+    assert (await disk.info("odd")).version != (await disk.info("warm")).version
+    await disk.close()

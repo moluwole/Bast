@@ -57,7 +57,7 @@ disk.
 
 
     def path_for(note: Note) -> str:
-        return f"attachments/note-{note.id}.pdf"  # name files by id, never by a person's data
+        return f"uploads/note-{note.id}.pdf"  # name files by id, never by a person's data
 
 
     class StartAttachmentUpload(Action):
@@ -104,7 +104,7 @@ disk.
     ```
 
     ```json
-    {"url":"http://127.0.0.1:8000/storage/local/attachments/note-2.pdf?expires=1796430351&content_type=application%2Fpdf&max_bytes=2000000&signature=...","method":"PUT","headers":{"Content-Type":"application/pdf"},"fields":{}}
+    {"url":"http://127.0.0.1:8000/storage/local/uploads/note-2.pdf?expires=1796430351&content_type=application%2Fpdf&max_bytes=2000000&signature=...","method":"PUT","headers":{"Content-Type":"application/pdf"},"fields":{}}
     ```
 
     A local link is a `PUT`: the file is the body, and the client sends every header in `headers`.
@@ -125,7 +125,7 @@ disk.
     ```
 
     ```json
-    {"url":"http://127.0.0.1:8000/storage/local/attachments/note-2.pdf?expires=1796430051&filename=note-2.pdf&signature=...","expires_in":300}
+    {"url":"http://127.0.0.1:8000/storage/local/uploads/note-2.pdf?expires=1796430051&filename=note-2.pdf&signature=...","expires_in":300}
     ```
 
     ```sh
@@ -286,7 +286,9 @@ swapped for another. To keep the one you checked, copy it to a path no link was 
 checked:
 
 ```python
-# actions/invoices.py
+# actions/checked.py
+from datetime import timedelta
+
 from pydantic import BaseModel
 
 from bast import Action, Context
@@ -301,35 +303,58 @@ class Kept(BaseModel):
     size: int
 
 
+class CheckedLink(BaseModel):
+    url: str
+    expires_in: int
+
+
+def checked_path(note: Note) -> str:
+    return f"checked/note-{note.id}.pdf"  # never make an upload link for this path
+
+
 class KeepAttachment(Action):
     """Check a note's uploaded PDF, then keep it."""
 
     policy = "notes.update"
 
     async def handle(self, ctx: Context, note: Note) -> Kept:
-        incoming = f"incoming/note-{note.id}.pdf"  # make the upload link for this path
+        incoming = f"uploads/note-{note.id}.pdf"  # the path StartAttachmentUpload makes links for
         try:
             info = await disk().info(incoming)
             data = await disk().read(incoming, version=info.version)
             if not data.startswith(b"%PDF-"):
                 raise InvalidInput("This is not a PDF")
-            kept = await disk().copy(incoming, f"attachments/note-{note.id}.pdf", version=info.version)
+            kept = await disk().copy(incoming, checked_path(note), version=info.version)
         except FileNotFoundError:
             raise NotFound("This note has no attachment") from None
         except FileChanged:
             raise InvalidInput("The file was replaced while it was being checked. Try again") from None
         await disk().delete(incoming)
         return Kept(path=kept.path, size=kept.size)
+
+
+class CheckedAttachmentLink(Action):
+    """Get a five-minute link to download a note's checked attachment."""
+
+    policy = "notes.get"
+    mutates = False
+
+    async def handle(self, ctx: Context, note: Note) -> CheckedLink:
+        path = checked_path(note)
+        if not await disk().exists(path):
+            raise NotFound("This note has no checked attachment")
+        url = await disk().download_link(path, expires_in=timedelta(minutes=5), filename=f"note-{note.id}.pdf")
+        return CheckedLink(url=url, expires_in=300)
 ```
 
-- **Make the upload link for the `incoming/` path**, and download links for the `attachments/` one. `AttachmentLink` above
-  then finds only files that passed the check.
+- **Only `KeepAttachment` writes under `checked/`**, so `CheckedAttachmentLink` gives out only files that passed the check.
+  `AttachmentLink` gives out the upload as it came.
 - **Pass `info.version` to the read and to the copy.** Then all three calls are about one file, or raise `FileChanged`.
 - On S3 the provider does the copying: only the check reads the bytes. A check that needs no bytes (the size, the content
   type) can use `info` alone.
 - A job can do the check. Give it the path, and let it call `info()` itself: a retry then checks the file that is there
   now. A job given an old `version` fails with `FileChanged` on every retry.
-- After `delete`, the link can still put a new file at the incoming path. Nothing reads it, and the kept file is safe.
+- After `delete`, the link can still put a new file at the upload path. The kept file stays as it is.
 
 ### What a version can miss on S3
 
@@ -345,7 +370,7 @@ is what you keep:
 
 <!-- skip: next "the body of an action's handle: needs a built app" -->
 ```python
-kept = f"kept/{secrets.token_hex(16)}.pdf"      # a new path each time, so an unchecked file replaces nothing
+kept = f"checked/{secrets.token_hex(16)}.pdf"   # a new path each time, so an unchecked file replaces nothing
 try:
     await disk().copy(incoming, kept)
 except FileNotFoundError:

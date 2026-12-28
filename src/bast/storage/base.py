@@ -48,7 +48,8 @@ class FileChanged(OSError):
 
 def type_tag(content_type: str | None) -> str:
     """A content type as a short part of a version."""
-    return hashlib.sha256((content_type or "").encode()).hexdigest()[:16]
+    # surrogatepass: a type stored by another tool can hold bytes that are not UTF-8
+    return hashlib.sha256((content_type or "").encode(errors="surrogatepass")).hexdigest()[:16]
 
 
 def file_changed(path: str) -> FileChanged:
@@ -98,7 +99,7 @@ class Disk(Protocol):
         copy; `source` stays. An S3 disk copies inside the bucket: the bytes never reach the app.
 
         With `version` (from `info`), that file (see `FileInfo.version`): `FileChanged` when `source`
-        holds another one by now. Without it, the file the copy finds there, never a mix of two. The
+        holds another one by now. Without it, the file the copy finds there, never the bytes of two. The
         copy has the source's content type, or `content_type`, and nothing else an uploader stored
         with the file. `FileNotFoundError` when there is no source; `ValueError` when both paths are
         the same file. A copy that fails leaves the target as it was."""

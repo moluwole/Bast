@@ -68,6 +68,10 @@ MIN_KEY_BYTES: Final = 32
 COPY_CHUNK: Final = 1024 * 1024
 
 
+OPEN_TRIES: Final = 20
+"""How often a file is opened again, while it keeps being replaced. Two is a lot in practice."""
+
+
 def _create_temp(directory: Path) -> tuple[int, Path]:
     """A new empty temp file in `directory`, created `0o666` so the kernel applies the umask."""
     while True:
@@ -366,16 +370,17 @@ class LocalDisk:
 
     def _open(self, cleaned: str, version: str | None) -> tuple[IO[bytes], FileInfo]:
         """The file, open for reading, and what `info` says of it: `FileChanged` when it is not the
-        one `version` names. Both come from the open handle, so they are true of the bytes it gives. The
-        content type is in a file of its own, so when the path holds another file once the type has
-        been read, the type may be that one's, and the new file is opened instead."""
-        while True:
+        one `version` names. The size and the version are those of the open handle. The content type is
+        in a file of its own, so when the path holds another file once the type has been read, the type
+        may be that one's, and the new file is opened instead. A put moves the bytes into place before
+        the type: in between, the new bytes still have the old type."""
+        for _ in range(OPEN_TRIES):
             target = self._existing(cleaned)
             handle = self._open_read(target)
             try:
                 stat = os.fstat(handle.fileno())
                 content_type = self._read_content_type(self._meta(cleaned))
-                if _identity(self._existing(cleaned).stat()) != _identity(stat):
+                if not os.path.samestat(self._existing(cleaned).stat(), stat):
                     handle.close()
                     continue
                 current = f"{_identity(stat)}-{type_tag(content_type)}"
@@ -387,6 +392,7 @@ class LocalDisk:
             return handle, FileInfo(
                 disk=self.name, path=cleaned, size=stat.st_size, content_type=content_type, version=current
             )
+        raise file_changed(cleaned)
 
     def _read(self, cleaned: str, version: str | None) -> bytes:
         if version is None:

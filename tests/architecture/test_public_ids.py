@@ -617,6 +617,15 @@ async def walk_members(world: Builtins) -> list[Any]:
     return [invited, accepted, members, guessed.json(), removed, registered]
 
 
+async def walk_invitation_lookup(world: Builtins) -> list[Any]:
+    from tests.auth.test_auth_actions import outbox, token_in
+
+    await world.post("/auth/invitations", world.owner, email="looked-up@shop.io", role="member")
+    looked_up = await world.post("/auth/invitations/lookup", None, token=token_in(outbox()[-1].text or ""))
+    assert looked_up.status_code == 200 and looked_up.json()["email"] == "looked-up@shop.io", looked_up.text
+    return [looked_up.json()]
+
+
 async def walk_notifications(world: Builtins) -> list[Any]:
     from bast._context import context
     from bast.notifications.models import InAppNotification
@@ -673,6 +682,7 @@ async def walk_search(world: Builtins) -> list[Any]:
 BUILTIN_WALKS: Final[dict[str, BuiltinWalk]] = {
     "bast.auth.actions": walk_api_keys,
     "bast.organizations.actions": walk_members,
+    "bast.organizations.lookup": walk_invitation_lookup,
     "bast.notifications.actions": walk_notifications,
     "bast.mcp.actions": walk_mcp_tokens,
     "bast.search.database": walk_search,

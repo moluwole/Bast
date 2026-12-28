@@ -22,11 +22,11 @@ from logging import LogRecord
 from queue import Empty, SimpleQueue
 from typing import Any, Final, cast
 
-from bast._context import origin_of
+from bast._context import origin_of, take_span
 from bast.error_reports.event import ErrorEvent, EventRules, ErrorException, build_event, frame_in_app, keep_template, outline, under
 from bast.error_reports.reporter import ErrorReporter, ErrorReportHook
 from bast.errors import CAUSE, LoggedError
-from bast.logging import current_facts
+from bast.logging import current_facts, current_span
 
 logger = logging.getLogger("bast.error_reports")
 
@@ -330,6 +330,9 @@ def _facts(error: BaseException | None, given: LoggedError | None) -> dict[str, 
         for name in ("action", "via", "actor_type", "actor_id", "organization_id"):
             facts.pop(name, None)
         facts.update(origin)
+    span = (None if error is None else take_span(error)) or current_span()
+    if span is not None:  # the action's span if it failed in one, though that has ended; else the one it is logged in
+        facts["trace_id"], facts["span_id"], facts["trace_sampled"] = span
     if given is not None:
         facts = {**given.facts, **facts, **{name: value for name, value in given.facts.items() if name != "action"}}
     return facts

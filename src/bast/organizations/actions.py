@@ -32,6 +32,7 @@ from bast.auth.actions import (
     locked_lookup,
     locked_user,
     require_organization,
+    role_name,
     user_id_of,
     utcnow,
     verify_password_async,
@@ -80,16 +81,17 @@ INVITATION_TTL: Final = timedelta(days=7)
 
 @dataclass(frozen=True)
 class InvitationDraft:
-    """The invitation `InviteMember` is about to save, as its `check` hook sees it."""
+    """The invitation `InviteMember` is about to save, as its `check` hook sees it: also one about to be resent, or
+    edited (`role` is then the role it is to have)."""
 
     organization_id: int
     email: str
     role: str
     invited_by_id: int | None
-    """The inviting user's id; None for an API key, an agent or the system."""
-    resend_of: int | None = None
-    """On a resend, the id of the invitation being resent (it already exists: a seat count leaves it out); None on a
-    new invitation."""
+    """The calling user's id; None for an API key, an agent or the system."""
+    invitation_id: int | None = None
+    """On a resend or an edit, the id of the invitation it is about (it already exists: a seat count leaves it out);
+    None on a new invitation."""
 
 
 class InviteMember(Action):
@@ -114,7 +116,10 @@ class InviteMember(Action):
 
     async def check(self, ctx: Context, draft: InvitationDraft, extra: ExtraInput) -> None:
         """Hook: after Bast's checks, before the invitation is saved, with the organization row locked. Raise a
-        refusal (`InvalidInput`, `PolicyDenied`, `NotFound`, `Busy`) to refuse the invitation; nothing is saved."""
+        refusal (`InvalidInput`, `PolicyDenied`, `NotFound`, `Busy`) to refuse the invitation; nothing is saved.
+
+        It runs on a resend and an edit too: `draft.invitation_id` is then the invitation, so leave it out of a count,
+        and `extra` holds only defaults."""
 
     async def created(self, ctx: Context, invitation: Invitation, extra: ExtraInput) -> None:
         """Hook: after the invitation is saved, before its mail, in the same transaction (write the app's own rows
@@ -122,7 +127,9 @@ class InviteMember(Action):
 
     async def hold(self, ctx: Context, invitation: Invitation) -> bool:
         """Hook: after `created`, with the organization locked. True keeps the mail back: the invitation stays
-        `held`, with no expiry and no usable token, until `release_invitations` delivers it. Must return a bool."""
+        `held`, with no expiry and no usable token, until `release_invitations` delivers it. Must return a bool.
+
+        An edit that gives an invitation already mailed another role asks it too: True refuses the edit."""
         return False
 
     async def before_delivery(self, ctx: Context, invitation: Invitation) -> None:
@@ -335,14 +342,16 @@ async def _spend(ctx: Context, invitation: Invitation, now: datetime) -> None:
 
     The row lock makes a concurrent accept wait and then read the invitation as accepted; this guard covers
     databases without row locks (SQLite), where the loser is refused here and writes nothing (as ConfirmEmail
-    spends its link). It re-asserts the token presented (a resend replaces it), the cancel and the expiry as well,
-    so a resend or a cancel that committed between accept's read and this write wins there too."""
+    spends its link). It re-asserts the token presented (a resend replaces it), the role (an edit replaces it), the
+    cancel and the expiry as well, so a resend, an edit or a cancel that committed between accept's read and this write
+    wins there too."""
     table = Invitation.__table__
     spent = await ctx.session.execute(
         update(table)
         .where(
             table.c.id == invitation.id,
             table.c.token_hash == invitation.token_hash,
+            table.c.role == invitation.role,
             table.c.accepted_at.is_(None),
             table.c.cancelled_at.is_(None),
             table.c.expires_at > now,
@@ -562,9 +571,9 @@ async def _locked_invitation_by_key(ctx: Context, organization_id: int, key: int
     return found
 
 
-def _resend_extra(inviter: InviteMember) -> ExtraInput:
-    """The `extra` a resend gives the override's `check`: its `Extra` with every field at its default, or an empty
-    `ExtraInput` when it declares none or one with a field that has no default (a resend takes no extra input)."""
+def _default_extra(inviter: InviteMember) -> ExtraInput:
+    """The `extra` a resend or an edit gives the override's `check`: its `Extra` with every field at its default, or an
+    empty `ExtraInput` when it declares none or one with a field that has no default (neither takes its input)."""
     declared: object = getattr(type(inviter), "Extra", None)
     if isinstance(declared, type) and issubclass(declared, ExtraInput):
         try:
@@ -574,9 +583,33 @@ def _resend_extra(inviter: InviteMember) -> ExtraInput:
     return ExtraInput()
 
 
+async def _check_as_invite(ctx: Context, inviter: InviteMember, invitation: Invitation, role: str) -> None:
+    """The app's own rules on inviting (a role ceiling, a seat count: the served override's `check`), asked again about
+    `invitation` with `role`, the caller as the inviter. The built-in has none."""
+    if override_of(type(inviter)) is None:
+        return
+    draft = InvitationDraft(
+        organization_id=invitation.organization_id, email=invitation.email, role=role,
+        invited_by_id=user_id_of(ctx.actor), invitation_id=invitation.id,
+    )  # fmt: skip
+    await inviter.check(ctx, draft, _default_extra(inviter))
+
+
 async def _still_held(inviter: InviteMember, ctx: Context, invitation: Invitation) -> bool:
     """Whether the served `InviteMember`'s `hold` still keeps `invitation` back: only an override has the hook."""
     return override_of(type(inviter)) is not None and _held(await inviter.hold(ctx, invitation))
+
+
+async def _claim_delivery(ctx: Context, invitation: Invitation) -> None:
+    """`Busy` unless `invitation` is still open with the role that was read and checked, just before it is delivered.
+    The row lock keeps an edit, an accept and a cancel out; SQLite has none, and there this write takes its one lock."""
+    table = Invitation.__table__
+    unchanged = (table.c.role == invitation.role, table.c.accepted_at.is_(None), table.c.cancelled_at.is_(None))
+    claimed = await ctx.session.execute(
+        update(table).where(table.c.id == invitation.id, *unchanged).values(role=invitation.role)
+    )
+    if cast(CursorResult[Any], claimed).rowcount != 1:
+        raise Busy("The invitation changed while being sent; try again")
 
 
 def _refuse_closed(invitation: Invitation) -> None:
@@ -610,12 +643,7 @@ class ResendInvitation(Action):
             await check_owner_free(organization_id)
         await _check_invitable(ctx, organization_id, invitation.email, besides=invitation.id)
         inviter = served_invite_member()()
-        if override_of(type(inviter)) is not None:  # the app's own rules (a role ceiling, seats) as on a new invite
-            draft = InvitationDraft(
-                organization_id=organization_id, email=invitation.email, role=invitation.role,
-                invited_by_id=user_id_of(ctx.actor), resend_of=invitation.id,
-            )  # fmt: skip
-            await inviter.check(ctx, draft, _resend_extra(inviter))
+        await _check_as_invite(ctx, inviter, invitation, invitation.role)
         if invitation.delivery_status == DeliveryStatus.HELD and await _still_held(inviter, ctx, invitation):
             raise InvalidInput(
                 "This invitation is held until the app releases it", details={"invitation_id": FieldError(code="held", message="Held")}
@@ -627,6 +655,7 @@ class ResendInvitation(Action):
                 busy = Busy("This invitation was just sent; try again shortly")
                 busy.retry_after = max(1, math.ceil(cooldown - waited))
                 raise busy
+        await _claim_delivery(ctx, invitation)
         await deliver(ctx, inviter, invitation, organization)
         return {"ok": True, "expires_at": None if invitation.expires_at is None else invitation.expires_at.isoformat()}
 
@@ -664,6 +693,164 @@ class CancelInvitation(Action):
             invitation.cancelled_at = utcnow()
             await invitation.save()
         return {"ok": True}
+
+
+async def _editable(ctx: Context, organization_id: int, key: int | None, role: str | None) -> tuple[Invitation, str]:
+    """The invitation with this primary key, locked (its organization is locked already), and the role it is to have
+    (`role`, or its own for None), once the caller may make that change: only what cancelling it and inviting the
+    address again would let them.
+
+    So the old role is asked of `roles.grant` as a cancel asks it, and the new one of every rule an invite has:
+    `check_grantable`, one owner per organization, and the app's own `InviteMember.check`."""
+    invitation = await _locked_invitation_by_key(ctx, organization_id, key)
+    _refuse_closed(invitation)
+    wanted = invitation.role if role is None else role
+    if wanted != invitation.role:
+        await check_policy(GRANT_POLICY, ctx.actor, invitation.role)
+    await check_grantable(ctx, wanted)
+    if wanted == "owner":  # with ORGANIZATION_OWNERS=one, it could not be accepted
+        await check_owner_free(organization_id)
+    await _check_as_invite(ctx, served_invite_member()(), invitation, wanted)
+    return invitation, wanted
+
+
+async def _write_role(ctx: Context, invitation: Invitation, role: str) -> str:
+    """Give `invitation` the role `role`, and the caller as its sender; the role it had. Emits
+    "invitation.role_changed" when the two roles differ.
+
+    The caller becomes the sender (`invited_by_id`, None for an API key, an agent or the system) even when the role
+    stays, for the app may widen the invitation in its own rows: suspending or removing whoever last decided what it
+    gives must end it.
+
+    Written with a guard: the row lock keeps an accept, a cancel, a delivery and another edit out, but SQLite has none, and there
+    the one that committed first wins (`Busy`)."""
+    previous = invitation.role
+    inviter = served_invite_member()()
+    if role != previous and invitation.delivery_status != DeliveryStatus.HELD and override_of(type(inviter)) is not None:
+        # `hold` reads the role from the row, and an app may catch its refusal: the savepoint takes the write back.
+        try:
+            async with ctx.session.begin_nested():
+                await _store_edit(ctx, invitation, role)
+                if _held(await inviter.hold(ctx, invitation)):  # its link is out: the role would be given at once
+                    message = "An invitation with this role is held until the app releases it: cancel this one and invite again"
+                    raise InvalidInput(message, details={"role": FieldError(code="held", message="Held")})
+        except (InvalidInput, PolicyDenied, NotFound, Busy):
+            await ctx.session.refresh(invitation)  # taking the write back expired it, and the app may still read it
+            raise
+    else:
+        await _store_edit(ctx, invitation, role)
+    if role != previous:
+        ctx.emit(
+            "invitation.role_changed",
+            {
+                "organization_id": invitation.organization_id,
+                "invitation_id": invitation.id,
+                "role": role,
+                "previous_role": previous,
+            },
+        )
+    return previous
+
+
+async def _store_edit(ctx: Context, invitation: Invitation, role: str) -> None:
+    table, editor = Invitation.__table__, user_id_of(ctx.actor)
+    written = await ctx.session.execute(
+        update(table)
+        .where(
+            table.c.id == invitation.id,
+            table.c.role == invitation.role,
+            table.c.deliveries == invitation.deliveries,  # read as held, and released since: `hold` was not asked
+            table.c.accepted_at.is_(None),
+            table.c.cancelled_at.is_(None),
+        )
+        .values(role=role, invited_by_id=editor)
+    )
+    if cast(CursorResult[Any], written).rowcount != 1:
+        raise Busy("The invitation changed while being edited; try again")
+    invitation.role, invitation.invited_by_id = role, editor
+    await invitation.save()
+
+
+class EditInvitation(Action):
+    """Change the role of an invitation of the current organization that nobody has accepted: held, sent or expired.
+
+    The link already mailed keeps working, and whoever accepts it gets the new role. The expiry does not change, and
+    nobody is told: the mail already sent still names the old role (`ResendInvitation` mails the new one). An accepted
+    or cancelled invitation is refused. The caller must be one who could cancel the invitation and invite the address
+    with the new role: `roles.grant` is asked about both roles, and an app's own `InviteMember.check` about the new
+    one. A role its `hold` keeps back is refused for an invitation already mailed. Without `role`, the role stays.
+
+    The caller becomes the sender (`invited_by`), as if they had cancelled it and invited again: suspending or removing
+    them cancels it.
+
+    Emits "invitation.role_changed" (`organization_id`, `invitation_id`, `role`, `previous_role`) when the role
+    changed: the audit entry, holding only the input, does not have the old one.
+
+    An app's override (`override=True`) adds its own rule (`check`) and edits its own data with the invitation
+    (`edited`), from the fields of its `Extra`."""
+
+    __bast_switch__ = "edit_invitation"
+    __bast_hooks__: ClassVar[tuple[str, ...]] = ("check", "edited")
+    policy = "members.invite"
+    requires = ("auth", "organizations")
+    path = "/auth/invitations/edit"
+
+    async def check(self, ctx: Context, invitation: Invitation, role: str, extra: ExtraInput) -> None:
+        """Hook: after Bast's checks, before the invitation is changed, with the organization and the invitation
+        locked. `invitation.role` is the role it has, `role` the one it is to have (the same when the caller named
+        none). Raise a refusal (`InvalidInput`, `PolicyDenied`, `NotFound`, `Busy`) to refuse the edit; nothing is
+        saved."""
+
+    async def edited(self, ctx: Context, invitation: Invitation, previous_role: str, extra: ExtraInput) -> None:
+        """Hook: after the role is written, in the same transaction, whether or not it changed: `invitation.role` is
+        the role it has now, `previous_role` the one it had. Change the app's own rows for the invitation here. A
+        refusal rolls everything back."""
+
+    async def handle(self, ctx: Context, invitation_id: InvitationId, role: Role | None = None) -> dict[str, Any]:
+        organization_id = require_organization(ctx)
+        await _locked_organization(ctx, organization_id)  # before `key_of`, a read with public ids
+        invitation, wanted = await _editable(ctx, organization_id, await key_of(Invitation, invitation_id), role)
+        # The hooks run only for an app's override (`override=True`); the built-in itself runs none.
+        hooked = override_of(type(self)) is not None
+        extra = extra_of(self)
+        if hooked:
+            await self.check(ctx, invitation, wanted, extra)
+        previous = await _write_role(ctx, invitation, wanted)
+        if hooked:
+            await self.edited(ctx, invitation, previous, extra)
+        return {"ok": True, "role": wanted}
+
+
+def _primary_key(value: object, function: str, name: str, record: str) -> int:
+    """`value`, given by app code as the primary key of a `record`; `TypeError` for anything but an int."""
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise TypeError(f"{function} takes the {name}'s primary key, an int ({record}.id), not {type(value).__name__}")
+    return value
+
+
+async def change_invitation_role(ctx: Context, invitation_id: int, role: str) -> tuple[Invitation, str]:
+    """Change the role of an open invitation in `ctx`'s organization: `(invitation, previous_role)`. For an action of
+    yours that changes several things at once; `EditInvitation` runs the same code.
+
+    It checks the caller in `ctx` as `EditInvitation` does: `roles.grant` for the role the invitation has and for the
+    new one, only an owner for `owner`, and your own `InviteMember.check` and `hold` with the new role. The caller
+    becomes the invitation's sender. It refuses what is no role
+    name, an accepted or cancelled invitation, and one that is not in this organization ("Invitation not found"). The
+    link already mailed keeps working, and nobody is told. It emits "invitation.role_changed" when the role changed.
+
+    It does not ask `members.invite`: your action's own policy says who may call it. Nor does it run the hooks of an
+    `EditInvitation` override (`check`, `edited`), which take that action's `Extra`: apply the same rule yourself.
+
+    `invitation_id` is the primary key (`invitation.id`), never the public id a client sends: anything but an int is a
+    `TypeError`. It runs in `ctx`'s transaction and locks the organization row, then the invitation. Lock order:
+    organization, invitation, user, membership. So call it before you lock or write a user or a membership. On MySQL and
+    MariaDB, a count in your `InviteMember.check` misses what was saved after your action's first read of the database,
+    if that came before this call."""
+    key = _primary_key(invitation_id, "change_invitation_role", "invitation", "invitation")
+    organization_id = require_organization(ctx)
+    await _locked_organization(ctx, organization_id)
+    invitation, wanted = await _editable(ctx, organization_id, key, role_name(role))
+    return invitation, await _write_role(ctx, invitation, wanted)
 
 
 RELEASE_EVENT: Final = "bast.invitations.release"
@@ -742,6 +929,7 @@ async def deliver_held(ctx: Context, invitation_id: int) -> dict[str, Any]:
             invitation.delivery_failure = "owner_taken"
             await invitation.save()
             return {"delivered": False}
+    await _claim_delivery(ctx, invitation)
     try:
         await deliver(ctx, inviter, invitation, organization)
     except DeliveryRefused as refused:  # raised by `before_delivery`, before Bast wrote anything
@@ -1169,11 +1357,7 @@ async def cancel_invitations_sent_by(ctx: Context, user_id: int) -> int:
     afterwards; and on MySQL and MariaDB one that got the lock first is not seen if `ctx` had already read anything
     (their snapshot starts at the first read, and a locking read of the ids can lock other organizations' rows). List
     the invitations once `ctx` has committed if that matters."""
-    given = cast(object, user_id)
-    if not isinstance(given, int) or isinstance(given, bool):
-        raise TypeError(
-            f"cancel_invitations_sent_by takes the user's primary key, an int (user.id), not {type(given).__name__}"
-        )
+    _primary_key(user_id, "cancel_invitations_sent_by", "user", "user")
     organization_id = require_organization(ctx)
     await _locked_organization(ctx, organization_id)
     table = Invitation.__table__
@@ -1377,6 +1561,7 @@ __all__ = [
     "INVITATION_TTL",
     "AcceptInvitation",
     "CancelInvitation",
+    "EditInvitation",
     "ListInvitations",
     "ResendInvitation",
     "InviteMember",
@@ -1385,6 +1570,7 @@ __all__ = [
     "RemoveMember",
     "SuspendMember",
     "cancel_invitations_sent_by",
+    "change_invitation_role",
     "release_invitations",
 ]
 

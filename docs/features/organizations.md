@@ -274,7 +274,8 @@ themselves. See [Replacing Bast's own policies](../policies.md#replacing-basts-o
 
 Bast records which user sent each invitation, so [removing that user](#members) cancels it. The
 sender is stored in the `invited_by_id` column, and `list_invitations` shows it as `invited_by`. An invitation sent with
-an API key, by an agent or by the system records no sender.
+an API key, by an agent or by the system records no sender. Whoever [edits an invitation](#editing-an-invitation)
+becomes its sender, so `invited_by` names the person who last decided what it gives. A resend does not change it.
 
 The invitee sends the token from the mail to `POST /api/auth/invitations/accept`.
 
@@ -661,7 +662,7 @@ background send finishes without `jobs`, and when the `mail.send` job succeeds o
 that never comes back (a worker that crashed, say) leaves the row `queued`; once `INVITATION_RECEIPT_TIMEOUT` has
 passed since the delivery, the list shows it as `failed` with `stale`, so an owner can resend it.
 
-Three actions manage the invitations of the current organization. An invitation id from another organization is
+Four actions manage the invitations of the current organization. An invitation id from another organization is
 `404` `Invitation not found`.
 
 ```sh
@@ -675,6 +676,9 @@ curl -s localhost:8000/api/auth/invitations/resend -H "Authorization: Bearer $TO
 curl -s localhost:8000/api/auth/invitations/cancel -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1" \
   -H 'content-type: application/json' -d '{"invitation_id": 1}'
 # {"ok": true}
+curl -s localhost:8000/api/auth/invitations/edit -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1" \
+  -H 'content-type: application/json' -d '{"invitation_id": 1, "role": "manager"}'
+# {"ok": true, "role": "manager"}
 ```
 
 - **`list_invitations`** (`members.manage`, an audited read) lists every invitation here, newest first, accepted
@@ -714,12 +718,92 @@ store cannot be reached, `RATE_LIMIT_FAIL` decides: `open` lets the mail go, `cl
   already cancelled answers `{"ok": true}` again; an accepted one is refused (`422`). `roles.grant` decides
   which: by default an owner or admin may cancel any invitation, and anyone else your `members.invite` lets in, only one
   to a role they hold. An override's `check` can [refuse more](#extending-the-invitation-flow).
+- **`edit_invitation`** (`members.invite`) changes the role of an open invitation: see
+  [Editing an invitation](#editing-an-invitation).
 
 **Expiry.** `INVITATION_EXPIRY_STARTS=queued` (the default) starts the lifetime when the mail is handed over, which
 for an invitation that is not held is when it is created. `sent` starts it when the provider accepts the mail: until
 the receipt, `expires_at` is null and the invitation cannot be accepted. `InviteMember` answers `expires_at: null` for
 an invitation that is held, or whose lifetime starts at sending. Such an invitation still counts as open, `failed`
 included: the address cannot be invited again until it is resent or cancelled.
+
+### Editing an invitation
+
+`edit_invitation` corrects the role of an invitation you already sent. The link in the first mail keeps working, and
+whoever accepts it gets the new role. The expiry and the delivery status do not change.
+
+**The person is not told.** Bast sends no mail for an edit, so the mail they already have still names the old role. There
+are two ways to tell them:
+
+- call `resend_invitation` afterwards. It mails the new role with a new link, the old link stops working, and the lifetime
+  starts again. The resend cooldown and the [mail caps](#mail-caps) apply;
+- send a mail of your own from the [`edited` hook](#extending-the-invitation-flow).
+
+**Which invitations.** Any that is neither accepted nor cancelled. A [held](#held-invitations) one stays held, and its mail
+names the new role once you release it. An expired one stays expired until you resend it. An accepted or cancelled one is
+refused (`422`).
+
+**Who may.** Whoever could cancel the invitation and invite the address again with the new role:
+
+- `roles.grant` is asked about the role the invitation has and about the new one;
+- only an owner can give the `owner` role, and with `ORGANIZATION_OWNERS=one` nobody can while there is an owner;
+- an override's `InviteMember.check` runs with the new role, as it does on a resend, so a limit on roles there holds here;
+- an override's `InviteMember.hold` is asked about the new role when the invitation was mailed already. If it answers
+  `True`, the edit is refused (`422`, code `held`), because the link is out and would give the role at once. Cancel the
+  invitation and invite again: the new one waits for your release. A rule in `hold` about your own fields must be in
+  `EditInvitation.check` too: `hold` is not asked when the role stays, and it runs before `edited` writes your rows.
+
+Two hooks are not asked: `InviteMember.before_delivery`, since nothing is delivered, and `CancelInvitation.check`. Put a rule
+you keep there in `EditInvitation.check` too.
+
+**Who answers for it.** Whoever edits an invitation becomes its sender (`invited_by`), whether or not the role changed, as if
+they had cancelled it and invited again. So removing or suspending them cancels it, and removing the person who sent it first
+no longer does. An edit by an API key, an agent or the system leaves no sender. The [audit log](audit.md) has the first sender, and everyone who
+edited it.
+
+Leave `role` out, or send `null`, to keep the role. The same checks then run on the role it has. That is how an app edits
+only [its own fields](#extending-the-invitation-flow).
+
+When the role changed, Bast raises the event `invitation.role_changed` after the commit, with the payload
+`{"organization_id": 1, "invitation_id": 1, "role": "manager", "previous_role": "clerk"}`. The [audit](audit.md) entry
+records only the new role, so [handle the event](events.md) to keep the old one.
+
+**From an action of your own.** To change the role together with other things, call
+`change_invitation_role(ctx, invitation_id, role)`. It returns the invitation and the role it had:
+
+```python title="myapp/team.py"
+from bast import Action, Context
+from bast.organizations import Invitation, change_invitation_role
+
+
+class MoveInvitee(Action):
+    """Give someone who has not joined yet another role and another desk."""
+
+    policy = "members.invite"
+
+    async def handle(self, ctx: Context, invitation: Invitation, role: str, desk_id: int) -> dict:
+        invitation, previous = await change_invitation_role(ctx, invitation.id, role)  # first: it takes the locks
+        await assign_desk(invitation, desk_id)
+        return {"ok": True, "previous_role": previous}
+```
+
+A client names the invitation by the id `list_invitations` shows, as `POST /api/invitations/{id}/move-invitee` with
+`{"role": "clerk", "desk_id": 4}`. Bast finds the [record](../actions.md#record-parameters) in the current organization, by its
+public id if you turned [public ids](../models.md#public-ids) on.
+
+- **It makes every check above,** for the caller in `ctx`, and refuses a string that is no role name. The caller becomes the
+  sender. It does not ask
+  `members.invite`: your action's policy says who may call it.
+- **It does not run the hooks of an `EditInvitation` override.** If yours has a rule in `check`, apply it here too.
+- **It takes the invitation's primary key** (`invitation.id`), not a public id. Anything but an `int` is a `TypeError`.
+- **On MySQL and MariaDB, a count in your `InviteMember.check`** can miss an invitation saved after your action's first read
+  of the database, and finding the record above is one. If a limit must be exact there, use an `EditInvitation` override
+  instead: it reads nothing before the lock.
+- **Call it first.** It locks the organization, then the invitation. Call it before you lock or write a user or a
+  membership, to keep Bast's [lock order](../architecture/transactions-and-events.md#isolation-and-locking). It runs in your
+  action's transaction, so if the action fails, the role stays as it was.
+
+Do not write `Invitation.role` yourself: that skips the rules about who may give which role.
 
 ### Held invitations
 
@@ -760,8 +844,8 @@ the deliveries of one organization run one after another however many workers th
 
 ## Extending the invitation flow
 
-An app whose invitations are close to Bast's but not the same subclasses `InviteMember`, `AcceptInvitation` or
-`CancelInvitation` with `override=True` and overrides named hooks. The subclass is served under the built-in's name, path and policy, in its
+An app whose invitations are close to Bast's but not the same subclasses `InviteMember`, `AcceptInvitation`,
+`CancelInvitation` or `EditInvitation` with `override=True` and overrides named hooks. The subclass is served under the built-in's name, path and policy, in its
 place; Bast's own `handle` still runs, and calls the hooks at fixed points. A subclass without `override=True` is a
 separate action of its own, as before.
 
@@ -777,7 +861,8 @@ class ShopInvite(InviteMember, override=True):
         project_ids: list[int] = []
 
     async def check(self, ctx: Context, draft: InvitationDraft, extra: ExtraInput) -> None:
-        if await seats_left(ctx, draft.organization_id) == 0:
+        # A resend and an edit ask too: do not count the invitation they are about.
+        if await seats_left(ctx, draft.organization_id, besides=draft.invitation_id) == 0:
             raise InvalidInput("No seats left", details={"email": "No seats left"})
 
     async def created(self, ctx: Context, invitation: Invitation, extra: ExtraInput) -> None:
@@ -788,9 +873,9 @@ class ShopInvite(InviteMember, override=True):
 
 | Hook | When | Gets |
 |---|---|---|
-| `InviteMember.check` | after Bast's checks (the role ceiling), before the invitation is saved; the organization row is locked, so invites to one organization queue (tenant writes do not) | `ctx`, an `InvitationDraft` (organization, email, role, inviter), `extra` |
+| `InviteMember.check` | after Bast's checks (the role ceiling), before the invitation is saved, and again on each resend and edit; the organization row is locked, so invites to one organization queue (tenant writes do not) | `ctx`, an `InvitationDraft` (organization, email, role, inviter, and the invitation's id on a resend or an edit), `extra` |
 | `InviteMember.created` | after the invitation is saved (as `held`, with no expiry), before its mail | `ctx`, the saved `Invitation`, `extra` |
-| `InviteMember.hold` | after `created`; return `True` to keep the invitation back, `False` (the default) to mail it now. Anything else is a `TypeError` | `ctx`, the `Invitation` |
+| `InviteMember.hold` | after `created`; return `True` to keep the invitation back, `False` (the default) to mail it now. Anything else is a `TypeError`. Asked again on a resend or a release of a held one, and on an edit that changes the role of one already mailed: `True` refuses that edit | `ctx`, the `Invitation` |
 | `InviteMember.before_delivery` | before each delivery: on invite, resend and release; the organization and the invitation are locked | `ctx`, the `Invitation` |
 | `InviteMember.credentials` | after Bast mints the new token, to add values of the app's own to the mail | `ctx`, the `Invitation`, the `Credentials` |
 | `InviteMember.message` | to write the mail; return an `InvitationMail(subject, text, html=None)` (anything else is a `TypeError`). The default is Bast's mail | `ctx`, the `Invitation`, the `Organization`, the `Credentials` |
@@ -799,6 +884,8 @@ class ShopInvite(InviteMember, override=True):
 | `AcceptInvitation.new_account` | only when Bast creates the account, before it is saved; the organization and the invitation are locked | `ctx`, the `Invitation`, the unsaved `User`, `extra` |
 | `AcceptInvitation.accepted` | after the invitation is spent and the account and membership are written; the same rows are locked | `scoped`, the `Invitation`, the `User`, the `Membership`, `extra` |
 | `CancelInvitation.check` | after Bast's checks (`roles.grant` last), before the invitation is cancelled; the organization and the invitation are locked | `ctx`, the `Invitation`, `extra` |
+| `EditInvitation.check` | after Bast's checks, before the role is written; the organization and the invitation are locked | `ctx`, the `Invitation` (with the role it has), `role` (the one it is to have), `extra` |
+| `EditInvitation.edited` | after the role is written, changed or not; the same rows are locked | `ctx`, the `Invitation` (with its new role), `previous_role`, `extra` |
 
 Every hook runs inside the action's transaction. To refuse, raise `InvalidInput`, `PolicyDenied`, `NotFound` or
 `Busy`: everything rolls back, Bast's own writes included, and no mail goes out. A delivery hook may instead raise
@@ -811,9 +898,11 @@ in a release, the invitation stays held with the reason in `delivery_failure`, a
 rolls back in a release too, and the invitation stays as it was.
 
 The delivery hooks run on resend and release too, which have no `Extra` input, so they get no `extra`. A resend also
-runs `check`, as a new invite would, with an `InvitationDraft` naming the caller as the inviter and `resend_of` the
-id of the invitation being resent (None on a new invite), so a seat count can leave it out; its `extra` is the
-override's `Extra` with every field at its default (an empty `ExtraInput` when a field has none). On release,
+runs `check`, as a new invite would, and so does an edit. The `InvitationDraft` then names the caller as the inviter, and
+its `invitation_id` is the invitation being resent or edited (None on a new invite), so a seat count can leave it out. On an
+edit its `role` is the new one. The `extra` is the override's `Extra` with every field at its default, never what the
+client sent. When a field has no default it is an empty `ExtraInput`, so check with `isinstance` before you read a field. On
+release,
 `ctx` is the system actor's (`invitations`), in the invitation's organization.
 
 **Who may cancel.** `CancelInvitation.check` is where an app that keeps its own data with an invitation says who may
@@ -840,13 +929,63 @@ class ShopCancel(CancelInvitation, override=True):
   [`cancel_invitations_sent_by`](#cancelling-the-invitations-a-member-sent) cancel without asking, so a refusal cannot
   keep open the invitations of someone who has lost access.
 
-!!! warning "A plain subclass does not run the override's `check`"
-    A subclass of `CancelInvitation` without `override=True` is an action of its own, and runs no hooks. That includes
-    one you offer as an MCP tool (`tool = True`): neither the built-in nor its override is a tool. Apply the same rule in
-    that subclass's own `handle`, or it cancels what the override refuses.
+**Editing the app's own fields.** An `EditInvitation` override takes them in its `Extra`, and writes them in `edited`:
 
-**What a hook may lock.** `created`, the delivery hooks, all three `AcceptInvitation` hooks and `CancelInvitation.check` run with the
-invitation's organization and the invitation locked; `InviteMember.check` runs with the organization locked. A hook
+```python title="myapp/team.py"
+from bast import Context, ExtraInput, PolicyDenied, record_event
+from bast.organizations import EditInvitation, Invitation
+
+
+class ShopEdit(EditInvitation, override=True):
+    """Edit an invitation: its role, its projects, or both."""
+
+    class Extra(ExtraInput):
+        project_ids: list[int] | None = None  # None: leave the projects as they are
+
+    async def check(self, ctx: Context, invitation: Invitation, role: str, extra: ExtraInput) -> None:
+        assert isinstance(extra, ShopEdit.Extra)
+        rows = await InvitationProject.where(invitation_id=invitation.id).get()
+        for project_id in [*(row.project_id for row in rows), *(extra.project_ids or [])]:
+            if not await works_on(ctx.actor, project_id):
+                raise PolicyDenied("You do not work on this project")
+
+    async def edited(self, ctx: Context, invitation: Invitation, previous_role: str, extra: ExtraInput) -> None:
+        assert isinstance(extra, ShopEdit.Extra)
+        rows = await InvitationProject.where(invitation_id=invitation.id).get()
+        before = sorted(row.project_id for row in rows)
+        after = before if extra.project_ids is None else sorted(set(extra.project_ids))
+        for row in rows:
+            if row.project_id not in after:
+                await row.delete()
+        for project_id in after:
+            if project_id not in before:
+                await InvitationProject(invitation_id=invitation.id, project_id=project_id).save()
+        if (previous_role, before) != (invitation.role, after):
+            await record_event(
+                "invitation.edited",
+                invitation,
+                before={"role": previous_role, "project_ids": before},
+                after={"role": invitation.role, "project_ids": after},
+            )
+```
+
+- **Both hooks see the old and the new role.** Your own old values are in your own rows: read them before you write, as
+  above.
+- **Both run when the role stays the same too,** so a client may send only your fields. Give each field a default that means
+  "not sent".
+- **Bast writes nothing to the [change log](../how-to/change-log.md) for an edit.** `record_event`, as above, keeps the
+  old and the new value of what changed. It needs the `audit` feature.
+- **Check the fields you are sent in `EditInvitation.check`,** as above. `InviteMember.check` runs too, but sees only the
+  defaults of its own `Extra`, never these fields.
+- **A rule on who may cancel belongs in `EditInvitation.check` too,** or someone may edit an invitation they cannot cancel.
+
+!!! warning "A plain subclass does not run the override's `check`"
+    A subclass of `CancelInvitation` or `EditInvitation` without `override=True` is an action of its own, and runs no hooks. That includes
+    one you offer as an MCP tool (`tool = True`): neither the built-in nor its override is a tool. Apply the same rule in
+    that subclass's own `handle`, or it does what the override refuses.
+
+**What a hook may lock.** `created`, the delivery hooks, all three `AcceptInvitation` hooks, `CancelInvitation.check` and both `EditInvitation`
+hooks run with the invitation's organization and the invitation locked; `InviteMember.check` runs with the organization locked. A hook
 may:
 
 - lock the same organization again, which it already holds, to count seats or read a plan:
@@ -857,7 +996,7 @@ may:
   memberships, then the app's own tables, always in the same order.
 
 It must not lock another organization, or an invitation of one: two hooks that each hold their own and want the
-other's would deadlock. Every invite, resend, cancel, accept, suspension and removal in the organization waits while
+other's would deadlock. Every invite, resend, edit, cancel, accept, suspension and removal in the organization waits while
 a hook runs, so keep slow calls (a provider's API, say) out of them.
 
 **`Credentials`** holds the token Bast minted (`credentials.token`, read-only) and the app's own values:
@@ -910,8 +1049,8 @@ organization_actions = {
 ```
 
 To drop Bast's invitation flow, turn **both** `invite_member` and `accept_invitation` off, as the example does.
-`resend_invitation` follows `invite_member` unless you name it: it delivers through `InviteMember`'s delivery, so
-turning `invite_member` off turns it off too. `list_invitations` and `cancel_invitation` stay, for the invitations
+`resend_invitation` and `edit_invitation` follow `invite_member` unless you name them, so turning `invite_member` off
+turns them off too: a resend delivers through `InviteMember`'s delivery, and an edit goes by its rules. `list_invitations` and `cancel_invitation` stay, for the invitations
 already in the table.
 `organization_actions` takes:
 
@@ -934,6 +1073,7 @@ set of names turned off.
 | `list_invitations` | `listInvitations` | `/auth/invitations/list` |
 | `resend_invitation` | `resendInvitation` | `/auth/invitations/resend` |
 | `cancel_invitation` | `cancelInvitation` | `/auth/invitations/cancel` |
+| `edit_invitation` | `editInvitation` | `/auth/invitations/edit` |
 
 The switch is separate from [`auth_actions`](auth.md#turning-built-in-actions-off): `auth_actions=False` does not
 turn an organization action off, and `organization_actions=False` leaves the auth actions alone.
@@ -1151,8 +1291,10 @@ app = Bast(membership_check=membership_check)
 | `The invitation could not be delivered now` | 422 | a delivery hook raised `DeliveryRefused` |
 | `Too many invitation mails to this address today; try again later` | 422 (`invitation_mail_limit`) | over `INVITATION_MAILS_PER_ADDRESS_PER_DAY` |
 | `This organization has sent too many invitation mails today; try again later` | 422 (`invitation_mail_limit`) | over `INVITATION_MAILS_PER_ORGANIZATION_PER_DAY` |
-| `This invitation has been accepted` | 422 | resending or cancelling an accepted invitation |
-| `This invitation has been cancelled` | 422 | resending a cancelled invitation |
+| `This invitation has been accepted` | 422 | resending, editing or cancelling an accepted invitation |
+| `This invitation has been cancelled` | 422 | resending or editing a cancelled invitation |
+| `An invitation with this role is held until the app releases it: ...` (`held`) | 422 | editing an invitation already mailed to a role the override's `hold` keeps back: cancel it and invite again |
+| `The invitation changed while being edited; try again`, `The invitation changed while being sent; try again` | 503 | someone accepted, cancelled, edited or resent it at the same moment (SQLite); nothing was changed or sent |
 | `This invitation is held until the app releases it` | 422 | resending a held invitation while the override's `hold` answers `True` |
 | `This invitation was just sent; try again shortly` | 503 | a resend within `INVITATION_RESEND_COOLDOWN` of the last delivery |
 | `Invitation not found` | 404 | the id does not exist in this organization |

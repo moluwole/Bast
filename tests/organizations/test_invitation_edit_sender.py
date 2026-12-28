@@ -190,6 +190,23 @@ async def test_an_edit_that_keeps_a_held_role_is_not_asked(database: Database) -
     assert (await run(EditInvitation, {"invitation_id": invitation_id}, actor=owner, org=org_id))["role"] == "admin"
 
 
+async def test_a_release_that_lost_a_race_mails_nothing(database: Database, monkeypatch: pytest.MonkeyPatch) -> None:
+    owner, org_id, invitation_id = await _invite("viewer")
+    await _set(delivery_status=DeliveryStatus.HELD)
+    before, real = await _row(), organization_actions._claim_delivery  # pyright: ignore[reportPrivateUsage]
+
+    async def raced(ctx: Context, invitation: Invitation) -> None:
+        await ctx.session.execute(update(Invitation.__table__).values(role="admin"))
+        await real(ctx, invitation)
+
+    monkeypatch.setattr(organization_actions, "_claim_delivery", raced)
+    with pytest.raises(Busy, match="The invitation changed while being sent; try again"):
+        async with context(actor=owner, org=org_id) as ctx:
+            await organization_actions.deliver_held(ctx, invitation_id)
+    assert await _row() == before
+    assert len(outbox()) == 1
+
+
 async def test_an_edit_that_met_a_release_is_refused(database: Database, monkeypatch: pytest.MonkeyPatch) -> None:
     """It read the invitation as held, so it did not ask `hold`; the link has gone out since (SQLite: no row locks)."""
     _holding_admins()
@@ -235,13 +252,13 @@ async def test_a_resend_that_lost_a_race_mails_nothing(
     """The resender was checked for the role it read; the mail must not hand out another (SQLite: no row locks)."""
     owner, org_id, invitation_id = await _invite("viewer")
     await _set(last_delivered_at=None)
-    before, real = await _row(), organization_actions.deliver
+    before, real = await _row(), organization_actions._claim_delivery  # pyright: ignore[reportPrivateUsage]
 
-    async def raced(ctx: Context, *args: Any) -> None:
+    async def raced(ctx: Context, invitation: Invitation) -> None:
         await ctx.session.execute(update(Invitation.__table__).values(**values))
-        await real(ctx, *args)
+        await real(ctx, invitation)
 
-    monkeypatch.setattr(organization_actions, "deliver", raced)
+    monkeypatch.setattr(organization_actions, "_claim_delivery", raced)
     with pytest.raises(Busy, match="The invitation changed while being sent; try again"):
         await run(ResendInvitation, {"invitation_id": invitation_id}, actor=owner, org=org_id)
     assert await _row() == before

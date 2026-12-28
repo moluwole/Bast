@@ -600,6 +600,18 @@ async def _still_held(inviter: InviteMember, ctx: Context, invitation: Invitatio
     return override_of(type(inviter)) is not None and _held(await inviter.hold(ctx, invitation))
 
 
+async def _claim_delivery(ctx: Context, invitation: Invitation) -> None:
+    """`Busy` unless `invitation` is still open with the role that was read and checked, just before it is delivered.
+    The row lock keeps an edit, an accept and a cancel out; SQLite has none, and there this write takes its one lock."""
+    table = Invitation.__table__
+    unchanged = (table.c.role == invitation.role, table.c.accepted_at.is_(None), table.c.cancelled_at.is_(None))
+    claimed = await ctx.session.execute(
+        update(table).where(table.c.id == invitation.id, *unchanged).values(role=invitation.role)
+    )
+    if cast(CursorResult[Any], claimed).rowcount != 1:
+        raise Busy("The invitation changed while being sent; try again")
+
+
 def _refuse_closed(invitation: Invitation) -> None:
     if invitation.accepted_at is not None:
         raise InvalidInput("This invitation has been accepted", details={"invitation_id": FieldError(code="already_accepted", message="Already accepted")})
@@ -643,6 +655,7 @@ class ResendInvitation(Action):
                 busy = Busy("This invitation was just sent; try again shortly")
                 busy.retry_after = max(1, math.ceil(cooldown - waited))
                 raise busy
+        await _claim_delivery(ctx, invitation)
         await deliver(ctx, inviter, invitation, organization)
         return {"ok": True, "expires_at": None if invitation.expires_at is None else invitation.expires_at.isoformat()}
 
@@ -916,6 +929,7 @@ async def deliver_held(ctx: Context, invitation_id: int) -> dict[str, Any]:
             invitation.delivery_failure = "owner_taken"
             await invitation.save()
             return {"delivered": False}
+    await _claim_delivery(ctx, invitation)
     try:
         await deliver(ctx, inviter, invitation, organization)
     except DeliveryRefused as refused:  # raised by `before_delivery`, before Bast wrote anything

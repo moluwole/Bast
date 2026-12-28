@@ -12,13 +12,11 @@ receipt carries that count, so the receipt of an older delivery changes nothing.
 import re
 from collections.abc import Iterator
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any, Final, cast
-
-from sqlalchemy import CursorResult, update
+from typing import TYPE_CHECKING, Final
 
 from bast._context import Context
 from bast.auth.tokens import new_opaque_token
-from bast.errors import Busy, FieldError, InvalidInput
+from bast.errors import FieldError, InvalidInput
 from bast.mail.receipts import Receipt
 from bast.organizations.models import DeliveryStatus, Invitation, Organization
 from bast.settings import get_settings
@@ -141,7 +139,7 @@ async def deliver(ctx: Context, action: "InviteMember", invitation: Invitation, 
     """Deliver `invitation` now, in the caller's transaction: `before_delivery`; a new token; `credentials`;
     `message`; the mail handed over with its receipt; the delivery recorded (`queued`, `last_delivered_at`, the
     expiry when it starts at the hand-over); `delivered`. The caller has locked the organization, then the
-    invitation, and checked it is open and its role is one to deliver. A refusal anywhere rolls the caller back."""
+    invitation, and checked it is open. A refusal anywhere rolls the caller back."""
     if closed(invitation):
         raise InvalidInput("This invitation is accepted or cancelled", details={"invitation_id": FieldError(code="not_open", message="Accepted or cancelled")})
     await action.before_delivery(ctx, invitation)
@@ -157,12 +155,6 @@ async def deliver(ctx: Context, action: "InviteMember", invitation: Invitation, 
 async def _deliver_after_check(
     ctx: Context, action: "InviteMember", invitation: Invitation, organization: Organization
 ) -> None:
-    # The row lock keeps an edit, a cancel and an accept out; SQLite has none, and this write is where they are seen.
-    table = Invitation.__table__
-    unchanged = (table.c.role == invitation.role, table.c.accepted_at.is_(None), table.c.cancelled_at.is_(None))
-    found = await ctx.session.execute(update(table).where(table.c.id == invitation.id, *unchanged).values(role=invitation.role))
-    if cast(CursorResult[Any], found).rowcount != 1:
-        raise Busy("The invitation changed while being sent; try again")
     plaintext, token_hash = new_opaque_token()
     invitation.token_hash = token_hash
     invitation.deliveries = (invitation.deliveries or 0) + 1

@@ -186,6 +186,9 @@ notes = await Note.where(notebook=Notebook.where(name="Home")).get()
 ]
 ```
 
+A note with no notebook, where the link [may be empty](relations.md#a-link-that-may-be-empty), never matches a query of notebooks. Find those with
+`notebook_id__isnull=True`.
+
 Do not `await` the inner query or call `get()` on it. It is a part of the outer one, so this is one statement.
 
 The inner query finds only what it would find on its own. A notebook this user [may not see](hidden-rows.md) matches

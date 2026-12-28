@@ -10,7 +10,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import and_, update
 
 from bast import HasMany, Model, Q, SoftDelete, field
 from bast._context import ANONYMOUS, Actor, context, open_context, system
@@ -374,6 +374,11 @@ def test_a_hidden_field_is_refused_across_a_relation(m: _Models) -> None:
     assert m.Shelf.where(code="x") is not None  # a model's own filter on it stays
 
 
+def test_is_deleted_across_a_relation_names_what_to_use(m: _Models) -> None:
+    with pytest.raises(ConfigurationError, match=r"RfShelf.is_deleted is hidden: .*, use only_deleted\(\) or with_deleted\(\)"):
+        m.Book.where(shelf=m.Shelf.where(is_deleted=True))
+
+
 def test_a_query_given_to_a_field_names_the_relation_to_use(m: _Models) -> None:
     for key in ("shelf_id", "shelf_id__in"):
         with pytest.raises(ConfigurationError, match=f"{key} takes a value, not a query: use shelf=<a query of RfShelf>"):
@@ -477,6 +482,18 @@ async def test_update_writes_the_rows_a_related_filter_matches(m: _Models, datab
         assert await m.Shelf.where(books=m.Book.where(title="d")).update(name="busy") == 1
     async with context(actor=SYSTEM, org=other):
         assert await m.Book.where(title="moved").count() == 0
+
+
+async def test_a_derived_related_filter_reads_through_a_table_of_its_own(m: _Models, database: Database) -> None:
+    """The SQL an `update()` sends on MySQL and MariaDB, checked on every database."""
+    query = m.Shelf.where(Q(parent=m.Shelf.where(name="root")) | Q(name="x"))
+    async with context(actor=SYSTEM, org=1) as ctx:
+        plain, derived = [
+            " ".join(str(and_(*query._scoped_conditions(ctx, derived=wrap))).split())  # pyright: ignore[reportPrivateUsage]
+            for wrap in (False, True)
+        ]
+    assert "FROM (SELECT" not in plain
+    assert "FROM (SELECT" in derived
 
 
 async def test_update_through_a_link_back_to_the_same_table(m: _Models, database: Database) -> None:

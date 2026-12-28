@@ -141,8 +141,9 @@ def _refuse_hidden(query: "Query[Any]") -> None:
     for condition in _sql_parts(query._conditions):  # pyright: ignore[reportPrivateUsage]
         for element in visitors.iterate(condition):
             if isinstance(element, Column) and element.table is table and element.name in hidden:
+                use = ", use only_deleted() or with_deleted()" if element.name == "is_deleted" else ""
                 raise ConfigurationError(
-                    f"{query.model.__name__}.{element.name} is hidden: a filter through a relation cannot use it"
+                    f"{query.model.__name__}.{element.name} is hidden: a filter through a relation cannot use it{use}"
                 )
 
 

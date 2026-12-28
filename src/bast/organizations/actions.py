@@ -87,7 +87,7 @@ class InvitationDraft:
     role: str
     invited_by_id: int | None
     """The inviting user's id; None for an API key, an agent or the system."""
-    resend_of: int | None = None
+    invitation_id: int | None = None
     """On a resend, the id of the invitation being resent (it already exists: a seat count leaves it out); None on a
     new invitation."""
 
@@ -335,14 +335,16 @@ async def _spend(ctx: Context, invitation: Invitation, now: datetime) -> None:
 
     The row lock makes a concurrent accept wait and then read the invitation as accepted; this guard covers
     databases without row locks (SQLite), where the loser is refused here and writes nothing (as ConfirmEmail
-    spends its link). It re-asserts the token presented (a resend replaces it), the cancel and the expiry as well,
-    so a resend or a cancel that committed between accept's read and this write wins there too."""
+    spends its link). It re-asserts the token presented (a resend replaces it), the role (an edit replaces it), the
+    cancel and the expiry as well, so a resend, an edit or a cancel that committed between accept's read and this write
+    wins there too."""
     table = Invitation.__table__
     spent = await ctx.session.execute(
         update(table)
         .where(
             table.c.id == invitation.id,
             table.c.token_hash == invitation.token_hash,
+            table.c.role == invitation.role,
             table.c.accepted_at.is_(None),
             table.c.cancelled_at.is_(None),
             table.c.expires_at > now,
@@ -613,7 +615,7 @@ class ResendInvitation(Action):
         if override_of(type(inviter)) is not None:  # the app's own rules (a role ceiling, seats) as on a new invite
             draft = InvitationDraft(
                 organization_id=organization_id, email=invitation.email, role=invitation.role,
-                invited_by_id=user_id_of(ctx.actor), resend_of=invitation.id,
+                invited_by_id=user_id_of(ctx.actor), invitation_id=invitation.id,
             )  # fmt: skip
             await inviter.check(ctx, draft, _resend_extra(inviter))
         if invitation.delivery_status == DeliveryStatus.HELD and await _still_held(inviter, ctx, invitation):

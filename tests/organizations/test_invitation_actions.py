@@ -292,7 +292,7 @@ async def test_a_seat_count_in_check_can_leave_out_the_invitation_being_resent(d
             async def check(self, ctx: Any, draft: InvitationDraft, extra: Any) -> None:
                 pending = [
                     row for row in await Invitation.where(organization_id=draft.organization_id).get()
-                    if row.accepted_at is None and row.cancelled_at is None and row.id != draft.resend_of
+                    if row.accepted_at is None and row.cancelled_at is None and row.id != draft.invitation_id
                 ]  # fmt: skip
                 if pending:
                     raise InvalidInput("No seats left", details={"email": "No seats left"})

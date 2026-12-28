@@ -6,10 +6,11 @@ request's changed files (scripts/ci_plan.py) and the other jobs read its outputs
 - A pull request runs each database on one Python (``PR_PYTHON``); push to main, the weekly schedule and a manual
   run take the whole ``PYTHONS`` matrix. A pull request that only touches docs runs typecheck, ``checks``,
   ``json-cost`` and the SQLite leg alone; one that also changes the benchmark's code adds the Postgres leg, where its parity tests run.
-- Every database suite runs as a matrix of parts. Branch protection requires checks by name, and a skipped matrix
-  loses its expanded names, so each SQLite and Postgres leg has a gate: a ``<job>-passed`` job that carries the
-  required name, always runs, and fails unless every part passed or ``plan`` left the leg out. Workflow-level
-  ``paths`` would leave required checks "Expected" forever.
+- Branch protection requires eight checks by name (``REQUIRED``). GitHub reports a job skipped by a job-level ``if``
+  as passing under its ``name:``, while a skipped matrix leg loses its expanded name. So the Postgres legs are
+  explicit jobs, and each SQLite leg, a matrix of parts, has a gate: a ``<job>-passed`` job that carries the required
+  name, always runs, and fails unless every part passed or ``plan`` left the leg out. Workflow-level ``paths`` would
+  leave required checks "Expected" forever.
 - It fails open: each gated job runs on ``!cancelled()`` and compares the plan's outputs with ``!= 'false'``, so
   if ``plan`` fails (empty outputs) everything runs.
 
@@ -37,10 +38,16 @@ ROOT = Path(__file__).resolve().parent.parent
 CI = ROOT / ".github" / "workflows" / "ci.yml"
 SCRIPT = ROOT / "scripts" / "ci_plan.py"
 
-REQUIRED = ("test-sqlite (3.12)", "test-sqlite (3.13)", "test-postgres (3.12)", "test-postgres (3.13)", "typecheck", "json-cost")
+REQUIRED = (
+    "test-sqlite (3.12)", "test-sqlite (3.13)", "test-postgres (3.12)", "test-postgres (3.13)", "typecheck", "json-cost",
+    "test-postgres (3.12, shard 2/2)", "test-postgres (3.13, shard 2/2)",
+)
+"""The checks main's branch protection requires: a name here that no job reports would hold up every pull request."""
 EXPLICIT = {"sqlite": ("test-sqlite-312", "test-sqlite-313"), "postgres": ("test-postgres-312", "test-postgres-313")}
-GATES = {f"{leg}-passed": leg for legs in EXPLICIT.values() for leg in legs}
-"""The job that carries each leg's required name, and the leg whose parts it answers for."""
+SECOND_HALVES = {"sqlite": (), "postgres": tuple(f"{key}-2" for key in EXPLICIT["postgres"])}
+"""The second shard of a split leg: a job of its own, gated exactly as the first."""
+GATES = {f"{leg}-passed": leg for leg in EXPLICIT["sqlite"]}
+"""The job that carries each SQLite leg's required name, and the leg whose parts it answers for."""
 MATRIX_JOBS = {"mysql": "test-mysql", "mariadb": "test-mariadb", "mssql": "test-mssql"}
 FOLDED = ("checks", "integration")
 GONE = ("lockfile", "audit", "architecture", "docs", "test-s3", "docker", "test-mail-py3123", "test-sqlite", "test-postgres")
@@ -177,14 +184,16 @@ def test_a_failed_plan_runs_everything() -> None:
 
 
 def test_a_docs_only_pull_request_reports_every_required_check() -> None:
-    """Every required check runs, whatever the plan leaves out: a gate always does, and passes for a leg left out."""
+    """Every required check either runs or is skipped by a job-level `if` (reported as passing); none waits."""
     outputs = ci_plan.plan("pull_request", ["docs/index.md", "README.md"])
     assert outputs["full"] == "false" and outputs["suites"] == "false"
     jobs = _jobs()
     running = _running(outputs)
     for required in REQUIRED:
         (key,) = [key for key, job in jobs.items() if _name(key, job) == required]
-        assert key in running, required
+        job = jobs[key]
+        assert "strategy" not in job, required
+        assert job.get("if") in (None, ALWAYS_IF) or not _runs(job["if"], outputs), f"{required} is neither unconditional nor skipped by its `if`"
     sqlite = f"test-sqlite-{ci_plan.PR_PYTHON['sqlite'].replace('.', '')}"
     assert running == {"plan", "checks", "typecheck", "json-cost", sqlite, *GATES}
 
@@ -195,7 +204,7 @@ def test_a_bench_only_pull_request_adds_the_postgres_leg() -> None:
     assert outputs["full"] == "false" and outputs["suites"] == "false" and outputs["postgres"] == "true"
     sqlite = f"test-sqlite-{ci_plan.PR_PYTHON['sqlite'].replace('.', '')}"
     postgres = f"test-postgres-{ci_plan.PR_PYTHON['postgres'].replace('.', '')}"
-    assert _running(outputs) == {"plan", "checks", "typecheck", "json-cost", sqlite, postgres, *GATES}
+    assert _running(outputs) == {"plan", "checks", "typecheck", "json-cost", sqlite, postgres, f"{postgres}-2", *GATES}
 
 
 def test_a_code_pull_request_runs_one_python_per_database() -> None:
@@ -205,6 +214,8 @@ def test_a_code_pull_request_runs_one_python_per_database() -> None:
     for database, keys in EXPLICIT.items():
         ran = [key for key in keys if key in running]
         assert [jobs[key]["env"]["PYTHON_VERSION"] for key in ran] == [ci_plan.PR_PYTHON[database]], database
+        halves = [f"{key}-2" for key in ran if SECOND_HALVES[database]]
+        assert [key for key in SECOND_HALVES[database] if key in running] == halves, database
     for database, key in MATRIX_JOBS.items():
         assert key in running
         assert _pythons(jobs[key], outputs) == [ci_plan.PR_PYTHON[database]], database
@@ -226,7 +237,8 @@ def test_the_explicit_legs_match_pr_python(database: str) -> None:
     legs = {jobs[key]["env"]["PYTHON_VERSION"]: jobs[key] for key in EXPLICIT[database]}
     assert sorted(legs) == sorted(ci_plan.PYTHONS)
     for version, job in legs.items():
-        assert job["name"] == f"test-{database} ({version}, shard ${{{{ matrix.shard }}}}/5)"
+        part = ", shard ${{ matrix.shard }}/3" if database == "sqlite" else ""
+        assert job["name"] == f"test-{database} ({version}{part})"
         uv = [step for step in job["steps"] if str(step.get("uses", "")).startswith("astral-sh/setup-uv@")]
         assert len(uv) == 1 and uv[0]["with"]["python-version"] == "${{ env.PYTHON_VERSION }}"
         if version == ci_plan.PR_PYTHON[database]:
@@ -282,8 +294,7 @@ def test_each_gate_answers_for_its_leg_under_the_required_name(gate: str) -> Non
     (step,) = job["steps"]
     assert "${{" not in step["run"], "values reach the script through env, not expressions"
     if "needs" in leg:  # the output the leg's own `if` reads, so the two cannot disagree
-        output = {FULL_IF: "full", POSTGRES_IF: "postgres"}[leg["if"]]
-        assert job["env"]["WANTED"] == f"${{{{ needs.plan.outputs.{output} }}}}"
+        assert leg["if"] == FULL_IF and job["env"]["WANTED"] == "${{ needs.plan.outputs.full }}"
 
 
 @needs_bash

@@ -19,11 +19,13 @@ from tests.support.selection import SERIAL, is_serial, parse_shard, shard_of
 
 ROOT = Path(__file__).resolve().parents[1]
 CI = ROOT / ".github" / "workflows" / "ci.yml"
-DATABASE_JOBS = ("test-sqlite-312", "test-sqlite-313", "test-postgres-312", "test-postgres-313", "test-mysql", "test-mariadb", "test-mssql")
-PARTS = 5
-"""Every database job is a matrix of this many parts, the same everywhere: a hash of the test id (tests/conftest.py's
-`--shard`). SQLite and Postgres have a job per Python, each with a `<job>-passed` job that carries the required name
-(tests/test_ci_workflow.py)."""
+MATRIX_JOBS = {"test-sqlite-312": 3, "test-sqlite-313": 3, "test-mysql": 4, "test-mariadb": 2, "test-mssql": 3}
+"""Sharded by a matrix, each into this many parts: enough that a slow run stays well inside its time limits. The parts are
+the same everywhere: a hash of the test id (tests/conftest.py's `--shard`). SQLite has a job per Python, each with a
+`<job>-passed` job that carries the required name (tests/test_ci_workflow.py)."""
+SPLIT_JOBS = ("test-postgres-312", "test-postgres-313")
+"""The first of two shards, one job per Python, each under its required name; `<job>-2` is the second. Not a matrix: a
+job skipped by its `if` keeps its name (tests/test_ci_workflow.py)."""
 JSON_COST = "tests/test_json_cost.py"
 """Times the JSON codec and touches no database, so it runs once per Python, in the `json-cost` job, not in every
 database job."""
@@ -82,7 +84,7 @@ def test_parse_shard_refuses_what_is_not_k_of_n(value: str) -> None:
 
 def test_every_test_is_in_exactly_one_shard_and_the_shards_are_near_even() -> None:
     ids = [f"tests/test_m{m}.py::test_{t}[{p}]" for m in range(40) for t in range(25) for p in ("a", "b")]
-    for count in (1, 2, 3, 4, 5):
+    for count in (1, 2, 3, 4):
         shards = [shard_of(nodeid, count) for nodeid in ids]
         assert set(shards) == set(range(1, count + 1))
         sizes = [shards.count(k) for k in range(1, count + 1)]
@@ -139,14 +141,15 @@ def _pytest_runs(job: dict[str, Any]) -> list[str]:
     return [step["run"] for step in job["steps"] if "pytest" in str(step.get("run", ""))]
 
 
-@pytest.mark.parametrize("name", DATABASE_JOBS)
-def test_each_database_job_runs_its_shard_in_parallel_then_its_serial_tests(name: str) -> None:
+@pytest.mark.parametrize("name", MATRIX_JOBS)
+def test_each_matrix_job_runs_its_shard_in_parallel_then_its_serial_tests(name: str) -> None:
     job = _ci_jobs()[name]
-    assert job["strategy"]["matrix"]["shard"] == list(range(1, PARTS + 1)), "shards are numbered 1..N"
-    assert f"shard ${{{{ matrix.shard }}}}/{PARTS}" in job["name"]
+    count = MATRIX_JOBS[name]
+    assert job["strategy"]["matrix"]["shard"] == list(range(1, count + 1)), "shards are numbered 1..N"
+    assert f"shard ${{{{ matrix.shard }}}}/{count}" in job["name"]
     assert job["strategy"]["fail-fast"] is False, "a failing shard must not cancel the others"
     runs = [" ".join(run.split()) for run in _pytest_runs(job)]
-    shard = f"--shard ${{{{ matrix.shard }}}}/{PARTS}"
+    shard = f"--shard ${{{{ matrix.shard }}}}/{count}"
     parallel = [run for run in runs if "-n auto" in run]
     serial = [run for run in runs if re.search(r"-m serial\b", run)]
     assert len(parallel) == 1 and '-m "not serial"' in parallel[0] and shard in parallel[0], runs
@@ -158,6 +161,33 @@ def test_each_database_job_runs_its_shard_in_parallel_then_its_serial_tests(name
         f"uv run pytest -m serial {shard} --ignore={JSON_COST}",
     ], "the whole shard, but for the JSON cost tests"
     _assert_serial_step_runs_after_a_failure(job)
+
+
+@pytest.mark.parametrize("name", SPLIT_JOBS)
+def test_each_split_job_and_its_second_half_run_the_two_shards(name: str) -> None:
+    """Branch protection requires `test-postgres (3.12)` and `test-postgres (3.13)` by name: the first shard
+    carries the name, the second says it is one. The two are the same job but for the shard."""
+    jobs = _ci_jobs()
+    first, second = jobs[name], jobs[f"{name}-2"]
+    database, version = name.rsplit("-", 1)
+    python = f"{version[0]}.{version[1:]}"
+    assert first["name"] == f"{database} ({python})"
+    assert second["name"] == f"{database} ({python}, shard 2/2)"
+    assert [job["env"]["SHARD"] for job in (first, second)] == ["1/2", "2/2"]
+    for job in (first, second):
+        assert "strategy" not in job
+        runs = [" ".join(run.split()) for run in _pytest_runs(job)]
+        assert runs == [
+            'uv run pytest -n auto -m "not serial" --shard "$SHARD"',
+            f'uv run pytest -m serial --shard "$SHARD" --ignore={JSON_COST}',
+        ], runs
+        _assert_serial_step_runs_after_a_failure(job)
+
+    def but_for_the_shard(job: dict[str, Any]) -> dict[str, Any]:
+        rest = {key: value for key, value in job.items() if key != "name"}
+        return {**rest, "env": {key: value for key, value in job["env"].items() if key != "SHARD"}}
+
+    assert but_for_the_shard(first) == but_for_the_shard(second)
 
 
 def test_the_json_cost_tests_run_once_per_python_and_in_no_database_job() -> None:
@@ -187,8 +217,9 @@ def _assert_serial_step_runs_after_a_failure(job: dict[str, Any]) -> None:
 
 def test_every_database_job_is_in_ci() -> None:
     jobs = _ci_jobs()
-    gates = {f"{name}-passed" for name in DATABASE_JOBS if name.startswith(("test-sqlite-", "test-postgres-"))}
-    assert {name for name in jobs if name.startswith("test-")} == {*DATABASE_JOBS, *gates}
+    halves = {f"{name}-2" for name in SPLIT_JOBS}
+    gates = {f"{name}-passed" for name in MATRIX_JOBS if name.startswith("test-sqlite-")}
+    assert {name for name in jobs if name.startswith("test-")} == {*MATRIX_JOBS, *SPLIT_JOBS, *halves, *gates}
 
 
 def test_the_sql_server_proofs_run_once_each_and_on_their_own() -> None:

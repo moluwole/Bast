@@ -30,6 +30,14 @@ part limit caps a streamed object at about 80 GB.
 A file stored without a content type is sent as `binary/octet-stream` (what S3 itself assumes), and
 reads back as no content type; a file stored with that exact type reads back the same way.
 
+A copy is one `CopyObject` inside the bucket, always on the condition that the source still has the
+ETag its `HeadObject` gave (`x-amz-copy-source-if-match`), so the size, the type and the bytes are of
+one object. It sends the content type and nothing else (`MetadataDirective=REPLACE`): no header an
+uploader stored reaches the copy. ACL and encryption are left to the bucket, as for a put. Before the
+first copy the disk asks for one whose condition cannot hold, to a scratch key ending in `.bast-tmp`:
+a server that makes that copy ignores conditions, and the disk refuses to copy on it. One copy takes
+at most 5 GB. A version is the ETag and the last-modified time (in whole seconds, as S3 gives it).
+
 Download links are presigned `GetObject` URLs. They override the response headers the way the local
 disk's links do, and sign every one so a holder of an upload link cannot choose them:
 `ResponseContentType` is the stored type normalised by `bast.storage.headers.response_content_type`
@@ -74,6 +82,7 @@ import importlib
 import logging
 import math
 import re
+import secrets
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
@@ -82,14 +91,17 @@ from bast.errors import ConfigurationError
 from bast._net import endpoint_allowed, endpoint_refusal, is_safe_endpoint
 from bast.storage.base import (
     DEFAULT_LINK_LIFETIME,
+    FileChanged,
+    FileInfo,
     StoredFile,
     UploadLink,
     check_content_type,
     check_filename,
     check_link_lifetime,
     check_max_bytes,
+    file_changed,
 )
-from bast.storage.paths import clean_path
+from bast.storage.paths import MAX_PATH_BYTES, RESERVED_SUFFIX, clean_copy, clean_path
 from bast.storage.headers import attachment, response_content_type, served_inline
 
 logger = logging.getLogger("bast.storage")
@@ -97,6 +109,10 @@ logger = logging.getLogger("bast.storage")
 PART_SIZE: Final = 8 * 1024 * 1024
 """Streams larger than this are sent as a multipart upload in parts of this size (S3's minimum is 5 MiB)."""
 _UNTYPED: Final = "binary/octet-stream"
+MAX_COPY_BYTES: Final = 5 * 1024**3
+"""The largest object one `CopyObject` takes (S3's limit)."""
+_NO_ETAG: Final = '"' + "0" * 32 + '"'
+"""A well-formed ETag no object has: a copy on this condition must be refused."""
 CANNED_ACLS: Final = frozenset(
     {
         "private", "public-read", "public-read-write", "authenticated-read", "aws-exec-read",
@@ -187,6 +203,10 @@ def _translate(error: BaseException, path: str) -> OSError:
         if isinstance(metadata, dict):
             raw: Any = metadata.get("HTTPStatusCode")  # type: ignore[reportUnknownMemberType]
             status = raw if isinstance(raw, int) else None
+    if code == "PreconditionFailed" or status == 412:
+        return file_changed(path)
+    if code == "NotImplemented" or status == 501:
+        return _unsupported("the storage server does not support this request (NotImplemented)", path)
     if code in _MISSING_CODES or (status == 404 and code != "NoSuchBucket" and code != "NoSuchUpload"):
         return FileNotFoundError(errno.ENOENT, "No such file or directory", path)
     if code in _DENIED_CODES or status in (401, 403) or type(error).__name__ == "NoCredentialsError":
@@ -196,6 +216,19 @@ def _translate(error: BaseException, path: str) -> OSError:
     if status is not None:
         reason = f"{reason}, {status}"
     return OSError(errno.EIO, f"storage request failed ({reason})", path)
+
+
+def _unsupported(message: str, path: str) -> OSError:
+    return OSError(errno.ENOTSUP, message, path)
+
+
+def _version(response: dict[str, Any], path: str) -> str:
+    """The version of the object a `HeadObject` or `GetObject` answered for: its ETag and time. Both,
+    because an ETag is usually an MD5, which two different files can share."""
+    etag, modified = response.get("ETag"), response.get("LastModified")
+    if not isinstance(etag, str) or not etag or not isinstance(modified, datetime):
+        raise _unsupported("the storage server sent no ETag or Last-Modified, so the file has no version", path)
+    return f"{etag.strip('"')}-{int(modified.timestamp())}"
 
 
 async def _close_body(body: Any) -> None:
@@ -274,6 +307,7 @@ class S3Disk:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._lock: asyncio.Lock | None = None
         self._closed = False
+        self._checks_conditions: bool | None = None  # whether the server honours them on a copy; None: not known yet
 
     def __repr__(self) -> str:
         return f"S3Disk(name={self.name!r}, bucket={self._bucket!r})"
@@ -440,25 +474,92 @@ class S3Disk:
         except Exception:
             logger.warning("could not abort a multipart upload for %s; a bucket lifecycle rule will clean it", key)
 
-    async def read(self, path: str) -> bytes:
-        key = clean_path(path)
+    async def copy(
+        self, source: str, target: str, *, version: str | None = None, content_type: str | None = None
+    ) -> StoredFile:
+        """See `Disk.copy`, and the module docstring for how. `ValueError` over 5 GB. Cancelling cannot
+        stop a copy the server has already accepted: the target may still appear, whole."""
+        origin, key = clean_copy(source, target)
+        if content_type is not None:
+            check_content_type(content_type)
+        head = await self._head(origin)
+        current = _version(head, origin)
+        if version is not None and current != version:
+            raise file_changed(origin)
+        size = int(head["ContentLength"])
+        if size > MAX_COPY_BYTES:
+            raise ValueError(
+                "an S3 disk copies files of at most 5 GB; send a larger one through the app: put(target, stream(source))"
+            )
+        await self._require_conditions(origin, key)
+        kept = _stored_type(head) if content_type is None else content_type
+        await self._copy_object(origin, key, head["ETag"], kept or _UNTYPED)
+        return StoredFile(disk=self.name, path=key, size=size, content_type=kept)
 
-        async def work(client: Any) -> bytes:
-            response = await client.get_object(Bucket=self._bucket, Key=key)
-            body = response["Body"]
+    async def _copy_object(self, source: str, key: str, etag: str, content_type: str) -> None:
+        """One `CopyObject`, on the condition that the source's ETag is `etag` (else `FileChanged`)."""
+        await self._run(
+            source,
+            lambda client: client.copy_object(
+                Bucket=self._bucket,
+                Key=key,
+                CopySource={"Bucket": self._bucket, "Key": source},
+                CopySourceIfMatch=etag,
+                MetadataDirective="REPLACE",
+                ContentType=content_type,
+            ),
+        )
+
+    async def _require_conditions(self, source: str, target: str) -> None:
+        """Refuse (`OSError`, ENOTSUP) a server that ignores the condition on a copy, found out by asking
+        for a copy that must be refused. Only a clear answer is remembered; any other failure is raised."""
+        leftover = ""
+        if self._checks_conditions is None:
+            beside = target.encode()[: MAX_PATH_BYTES - 32].decode(errors="ignore")  # so the key fits
+            scratch = f"{beside}.{secrets.token_hex(8)}{RESERVED_SUFFIX}"
             try:
-                return await body.read()
-            finally:
-                await _close_body(body)
+                await self._copy_object(source, scratch, _NO_ETAG, _UNTYPED)
+            except FileChanged:
+                self._checks_conditions = True
+            else:
+                self._checks_conditions = False
+                try:
+                    await self._delete_object(scratch)
+                except OSError:
+                    leftover = f"; its scratch file {scratch!r} could not be deleted, delete it by hand"
+        if not self._checks_conditions:
+            raise _unsupported(
+                f"the storage server does not check conditions on a copy, so Bast will not copy on it{leftover}", source
+            )
 
-        return await self._run(key, work)
+    async def read(self, path: str, *, version: str | None = None) -> bytes:
+        key = clean_path(path)
+        body = await self._get(key, version)
+        try:
+            return await self._run(key, lambda _client: body.read())
+        finally:
+            await _close_body(body)
 
-    async def stream(self, path: str, *, chunk_size: int = 65536) -> AsyncIterator[bytes]:
+    async def _get(self, key: str, version: str | None) -> Any:
+        """The body of the object, not yet read; `FileChanged` when it is not the one `version` names.
+        The version comes from the same answer as the bytes."""
+        response = await self._run(key, lambda client: client.get_object(Bucket=self._bucket, Key=key))
+        body = response["Body"]
+        try:
+            if version is not None and _version(response, key) != version:
+                raise file_changed(key)
+        except BaseException:
+            await _close_body(body)
+            raise
+        return body
+
+    async def stream(
+        self, path: str, *, chunk_size: int = 65536, version: str | None = None
+    ) -> AsyncIterator[bytes]:
         key = clean_path(path)
         if chunk_size <= 0:
             raise ValueError("chunk_size must be positive")
-        response = await self._run(key, lambda client: client.get_object(Bucket=self._bucket, Key=key))
-        body = response["Body"]
+        body = await self._get(key, version)
         failure: OSError | None = None
         try:
             async for chunk in body.iter_chunks(chunk_size):
@@ -484,13 +585,18 @@ class S3Disk:
     async def size(self, path: str) -> int:
         return int((await self._head(clean_path(path)))["ContentLength"])
 
-    async def info(self, path: str) -> StoredFile:
+    async def info(self, path: str) -> FileInfo:
         key = clean_path(path)
         head = await self._head(key)
-        return StoredFile(disk=self.name, path=key, size=int(head["ContentLength"]), content_type=_stored_type(head))
+        return FileInfo(
+            disk=self.name, path=key, size=int(head["ContentLength"]), content_type=_stored_type(head),
+            version=_version(head, key),
+        )
 
     async def delete(self, path: str) -> None:
-        key = clean_path(path)
+        await self._delete_object(clean_path(path))
+
+    async def _delete_object(self, key: str) -> None:
         await self._run(key, lambda client: client.delete_object(Bucket=self._bucket, Key=key))
 
     # links

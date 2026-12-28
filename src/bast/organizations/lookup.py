@@ -24,8 +24,8 @@ class LookupInvitation(Action):
 
     It writes nothing and is not audited.
 
-    An app's override (`override=True`) adds fields of its own under `details` (the hook of that name; `{}` without
-    one)."""
+    An app's override (`override=True`) adds fields of its own under `details` (the hook of that name; empty
+    without one)."""
 
     __bast_switch__ = "lookup_invitation"
     __bast_hooks__: ClassVar[tuple[str, ...]] = ("details",)

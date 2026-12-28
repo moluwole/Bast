@@ -197,7 +197,7 @@ Bast picks the limits for an action in this order and stops at the first that ap
 
 1. the action's entry in `limits` in `config/rate_limits.py`;
 2. the action's own `rate_limits`;
-3. the [built-in auth limits](#the-built-in-auth-limits), for those nine actions;
+3. the [built-in auth limits](#the-built-in-auth-limits), for those ten actions;
 4. `default` in `config/rate_limits.py`.
 
 `()` means no limit at all, and it wins like any other entry, so it is how you turn a built-in limit off.
@@ -248,6 +248,7 @@ store is down, an attacker does not get unlimited guesses.
 | `request_password_reset` | 5 an hour per address; 3 an hour per email |
 | `reset_password` | 10 an hour per address |
 | `accept_invitation` | 20 a minute per address; 10 an hour per invitation token |
+| `lookup_invitation` | 20 a minute per address, counted apart from `accept_invitation` |
 | `sign_in` (the [cookie sign-in](sign-in.md)) | `login`'s limits, **and `login`'s counters** while Bast's `login` is served: a guess through the sign-in form and one through `POST /api/auth/login` count against the same budget. It follows `login` when you change it too: an override of `login` in `config/rate_limits.py` applies to `sign_in` (unless you give `sign_in` one of its own) |
 | `change_password` | 10 an hour per caller |
 

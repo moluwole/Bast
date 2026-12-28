@@ -750,14 +750,15 @@ refused (`422`).
 - an override's `InviteMember.check` runs with the new role, as it does on a resend, so a limit on roles there holds here;
 - an override's `InviteMember.hold` is asked about the new role when the invitation was mailed already. If it answers
   `True`, the edit is refused (`422`, code `held`), because the link is out and would give the role at once. Cancel the
-  invitation and invite again: the new one waits for your release.
+  invitation and invite again: the new one waits for your release. A rule in `hold` about your own fields must be in
+  `EditInvitation.check` too: `hold` is not asked when the role stays, and it runs before `edited` writes your rows.
 
 Two hooks are not asked: `InviteMember.before_delivery`, since nothing is delivered, and `CancelInvitation.check`. Put a rule
 you keep there in `EditInvitation.check` too.
 
 **Who answers for it.** Whoever edits an invitation becomes its sender (`invited_by`), whether or not the role changed, as if
 they had cancelled it and invited again. So removing or suspending them cancels it, and removing the person who sent it first
-no longer does. An edit with an API key leaves no sender. The [audit log](audit.md) has the first sender, and everyone who
+no longer does. An edit by an API key, an agent or the system leaves no sender. The [audit log](audit.md) has the first sender, and everyone who
 edited it.
 
 Leave `role` out, or send `null`, to keep the role. The same checks then run on the role it has. That is how an app edits
@@ -1293,7 +1294,7 @@ app = Bast(membership_check=membership_check)
 | `This invitation has been accepted` | 422 | resending, editing or cancelling an accepted invitation |
 | `This invitation has been cancelled` | 422 | resending or editing a cancelled invitation |
 | `An invitation with this role is held until the app releases it: ...` (`held`) | 422 | editing an invitation already mailed to a role the override's `hold` keeps back: cancel it and invite again |
-| `The invitation changed while being edited; try again`, `The invitation changed while being sent; try again` | 503 | someone accepted, cancelled or edited it at the same moment (SQLite); nothing was changed or sent |
+| `The invitation changed while being edited; try again`, `The invitation changed while being sent; try again` | 503 | someone accepted, cancelled, edited or resent it at the same moment (SQLite); nothing was changed or sent |
 | `This invitation is held until the app releases it` | 422 | resending a held invitation while the override's `hold` answers `True` |
 | `This invitation was just sent; try again shortly` | 503 | a resend within `INVITATION_RESEND_COOLDOWN` of the last delivery |
 | `Invitation not found` | 404 | the id does not exist in this organization |

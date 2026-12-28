@@ -3,6 +3,7 @@
 again."""
 
 from collections.abc import Iterator
+from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -144,10 +145,21 @@ async def _invite(role: str) -> tuple[Actor, int, Any]:
     return owner, org_id, (await run(cls, {"email": "new@example.com", "role": role}, actor=owner, org=org_id))["id"]
 
 
-async def test_a_mailed_invitation_is_not_edited_to_a_role_the_app_holds_back(database: Database) -> None:
-    """Its link is out already: the new role would be given with no approval."""
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"delivery_status": DeliveryStatus.QUEUED},
+        {"delivery_status": DeliveryStatus.SENT},
+        {"delivery_status": DeliveryStatus.FAILED, "delivery_failure": "mail"},
+        {"expires_at": utcnow() - timedelta(days=1)},
+    ],
+    ids=["queued", "sent", "failed", "expired"],
+)
+async def test_a_mailed_invitation_is_not_edited_to_a_role_the_app_holds_back(database: Database, values: dict[str, Any]) -> None:
+    """Its link is out already (and a resend of an expired one does not ask): the role would be given with no approval."""
     _holding_admins()
     owner, org_id, invitation_id = await _invite("viewer")
+    await _set(**values)
     before = await _row()
     with pytest.raises(InvalidInput) as refused:
         await run(EditInvitation, {"invitation_id": invitation_id, "role": "admin"}, actor=owner, org=org_id)
@@ -163,8 +175,35 @@ async def test_an_app_that_catches_the_refusal_keeps_the_old_role(database: Data
     owner, org_id, invitation_id = await _invite("viewer")
     before = await _row()
     async with context(actor=owner, org=org_id) as ctx:
+        invitation = await Invitation.find_or_fail(invitation_id)  # as a record parameter loads it
         with pytest.raises(InvalidInput):
             await change_invitation_role(ctx, invitation_id, "admin")
+        assert (invitation.role, invitation.email) == ("viewer", "new@example.com")
+    assert await _row() == before
+
+
+async def test_an_edit_that_keeps_a_held_role_is_not_asked(database: Database) -> None:
+    """The app let it go already; an edit of the app's own fields does not need it to again."""
+    _holding_admins()
+    owner, org_id, invitation_id = await _invite("admin")
+    await _set(delivery_status=DeliveryStatus.SENT)
+    assert (await run(EditInvitation, {"invitation_id": invitation_id}, actor=owner, org=org_id))["role"] == "admin"
+
+
+async def test_an_edit_that_met_a_release_is_refused(database: Database, monkeypatch: pytest.MonkeyPatch) -> None:
+    """It read the invitation as held, so it did not ask `hold`; the link has gone out since (SQLite: no row locks)."""
+    _holding_admins()
+    owner, org_id, invitation_id = await _invite("viewer")
+    await _set(delivery_status=DeliveryStatus.HELD, deliveries=0)
+    before, real = await _row(), organization_actions._store_edit  # pyright: ignore[reportPrivateUsage]
+
+    async def raced(ctx: Context, invitation: Invitation, role: str) -> None:
+        await ctx.session.execute(update(Invitation.__table__).values(delivery_status=DeliveryStatus.QUEUED, deliveries=1))
+        await real(ctx, invitation, role)
+
+    monkeypatch.setattr(organization_actions, "_store_edit", raced)
+    with pytest.raises(Busy, match="The invitation changed while being edited; try again"):
+        await run(EditInvitation, {"invitation_id": invitation_id, "role": "admin"}, actor=owner, org=org_id)
     assert await _row() == before
 
 

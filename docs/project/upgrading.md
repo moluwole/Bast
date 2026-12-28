@@ -56,7 +56,10 @@ keeps working, and Bast does not tell the person.
   field has no default: test for that before you read a field.
 - **If you have your own rule on who may cancel, add it to `EditInvitation.check`**, whether it is in `CancelInvitation.check` or
   in a cancel action of your own. Otherwise someone may edit an invitation they cannot cancel. A rule about roles in
-  `InviteMember.before_delivery` belongs there too; `InviteMember.hold` is asked by itself.
+  `InviteMember.before_delivery` belongs there too.
+- **`InviteMember.hold` can now be called on an edit:** when the role of an invitation already mailed changes. `True` refuses the
+  edit (`422`, `held`), because the link is out and would give the role with no approval. A rule in `hold` about your own fields
+  must be in `EditInvitation.check` too.
 - **If your own rows depend on the role**, change them in `EditInvitation.edited`.
 - **Whoever edits an invitation becomes its sender** (`invited_by`): removing or suspending them cancels it.
 - **To leave it out,** set `organization_actions = {"edit_invitation": False}`. It is already off in an app that turns

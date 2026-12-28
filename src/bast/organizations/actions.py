@@ -709,17 +709,21 @@ async def _write_role(ctx: Context, invitation: Invitation, role: str) -> str:
     stays, for the app may widen the invitation in its own rows: suspending or removing whoever last decided what it
     gives must end it.
 
-    Written with a guard: the row lock keeps an accept, a cancel and another edit out, but SQLite has none, and there
+    Written with a guard: the row lock keeps an accept, a cancel, a delivery and another edit out, but SQLite has none, and there
     the one that committed first wins (`Busy`)."""
     previous = invitation.role
     inviter = served_invite_member()()
     if role != previous and invitation.delivery_status != DeliveryStatus.HELD and override_of(type(inviter)) is not None:
         # `hold` reads the role from the row, and an app may catch its refusal: the savepoint takes the write back.
-        async with ctx.session.begin_nested():
-            await _store_edit(ctx, invitation, role)
-            if _held(await inviter.hold(ctx, invitation)):  # its link is out: the role would be given at once
-                message = "An invitation with this role is held until the app releases it: cancel this one and invite again"
-                raise InvalidInput(message, details={"role": FieldError(code="held", message="Held")})
+        try:
+            async with ctx.session.begin_nested():
+                await _store_edit(ctx, invitation, role)
+                if _held(await inviter.hold(ctx, invitation)):  # its link is out: the role would be given at once
+                    message = "An invitation with this role is held until the app releases it: cancel this one and invite again"
+                    raise InvalidInput(message, details={"role": FieldError(code="held", message="Held")})
+        except (InvalidInput, PolicyDenied, NotFound, Busy):
+            await ctx.session.refresh(invitation)  # taking the write back expired it, and the app may still read it
+            raise
     else:
         await _store_edit(ctx, invitation, role)
     if role != previous:
@@ -742,6 +746,7 @@ async def _store_edit(ctx: Context, invitation: Invitation, role: str) -> None:
         .where(
             table.c.id == invitation.id,
             table.c.role == invitation.role,
+            table.c.deliveries == invitation.deliveries,  # read as held, and released since: `hold` was not asked
             table.c.accepted_at.is_(None),
             table.c.cancelled_at.is_(None),
         )

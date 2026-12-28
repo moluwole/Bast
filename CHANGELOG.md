@@ -22,6 +22,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   else only for a role they hold; an app's own subclasses that keep Bast's `handle` ask them too. Only an owner grants `owner`, removes an owner or touches an owner's key, whatever an
   app's policies say. See
   [Replacing Bast's own policies](https://bast.readthedocs.io/en/latest/policies/#replacing-basts-own-policies).
+- **An app adds its own check to cancelling an invitation** (17tnw2bwp08): `CancelInvitation` takes `override=True`, with a
+  `check(ctx, invitation, extra)` hook that runs after Bast's checks with the invitation locked; a refusal saves nothing. See
+  [Extending the invitation flow](https://bast.readthedocs.io/en/latest/features/organizations/#extending-the-invitation-flow).
 - **Cancel the invitations a member sent, from your own action** (17tnw2bwm44):
   `bast.organizations.cancel_invitations_sent_by(ctx, user_id)` cancels the open invitations that user sent in the
   organization in context, as `suspend_member` does, and returns how many. See

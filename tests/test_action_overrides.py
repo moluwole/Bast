@@ -13,7 +13,7 @@ from bast.actions import ActionSpec, _registry_snapshot  # pyright: ignore[repor
 from bast.auth.actions import Login
 from bast.database import engine as bast_db
 from bast.errors import ConfigurationError
-from bast.organizations.actions import AcceptInvitation, InviteMember, ListMembers
+from bast.organizations.actions import AcceptInvitation, CancelInvitation, InviteMember, ListMembers
 from bast.testing.database import test_database_url
 
 FEATURES = ("database", "auth", "audit", "organizations", "mail")
@@ -172,7 +172,7 @@ def test_override_and_abstract_together_are_refused() -> None:
 
 
 def test_override_of_a_builtin_without_hooks_is_refused() -> None:
-    with _refused("InviteMember, AcceptInvitation, Login, Register or RegisterWithoutOrganizations"):
+    with _refused("InviteMember, AcceptInvitation, CancelInvitation, Login, Register or RegisterWithoutOrganizations"):
 
         class Listing(ListMembers, override=True):  # pyright: ignore[reportUnusedClass]
             """Listing."""
@@ -266,6 +266,16 @@ def test_a_hook_keeps_the_builtins_parameter_names() -> None:
                 return None
 
 
+def test_the_cancel_check_keeps_its_parameter_names() -> None:
+    with _refused(r"`check`.*\(ctx, invitation, extra\)"):
+
+        class Renamed(CancelInvitation, override=True):  # pyright: ignore[reportUnusedClass]
+            """Renamed."""
+
+            async def check(self, ctx: Context, invite: Any, extra: Any) -> None:  # type: ignore[override]
+                return None
+
+
 @pytest.mark.parametrize("wrapper", [staticmethod, classmethod, property])
 def test_a_hook_must_be_a_plain_method(wrapper: Any) -> None:
     async def check(self: Any, ctx: Context, draft: Any, extra: Any) -> None:
@@ -280,8 +290,9 @@ def test_hooks_are_listed_with_their_parameters() -> None:
         "check", "created", "hold", "before_delivery", "credentials", "message", "delivered",
     )  # fmt: skip
     assert AcceptInvitation.__bast_hooks__ == ("check", "new_account", "accepted")
+    assert CancelInvitation.__bast_hooks__ == ("check",)
     assert Login.__bast_hooks__ == ("credentials", "confirm", "admit")
-    for cls in (InviteMember, AcceptInvitation, Login):
+    for cls in (InviteMember, AcceptInvitation, CancelInvitation, Login):
         for hook in cls.__bast_hooks__:
             assert inspect.iscoroutinefunction(getattr(cls, hook)), (cls, hook)
 
@@ -314,6 +325,14 @@ def test_switching_the_builtin_off_turns_the_override_off(settings: Settings, tm
 
     app = _app(settings, tmp_path, organization_actions={"invite_member": False})
     assert "invite_member" not in {spec.name for spec in app.specs}
+
+
+def test_switching_cancel_off_turns_its_override_off(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
+    class OffCancel(CancelInvitation, override=True):  # pyright: ignore[reportUnusedClass]
+        """Off."""
+
+    app = _app(settings, tmp_path, organization_actions={"cancel_invitation": False})
+    assert "cancel_invitation" not in {spec.name for spec in app.specs}
 
 
 def test_the_link_checks_treat_the_override_as_the_builtin(settings: Settings, tmp_path: Path, fresh_process: None) -> None:

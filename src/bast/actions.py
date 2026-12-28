@@ -254,7 +254,9 @@ _SEALED: Final = (
 pipeline relies on, and every attribute the spec is read from. Checked across the whole MRO (`inspect.getattr_static`),
 so a mixin placed before the built-in cannot replace one either."""
 
-_OVERRIDABLE: Final = "InviteMember, AcceptInvitation, Login, Register or RegisterWithoutOrganizations"
+_OVERRIDABLE: Final = (
+    "InviteMember, AcceptInvitation, CancelInvitation, Login, Register or RegisterWithoutOrganizations"
+)
 _ABSENT: Final = object()
 
 

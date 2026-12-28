@@ -849,6 +849,21 @@ There is no migration.
 - An address registered while its invitation is being accepted answers `proof_required` on `password`; the invitation
   stays open, and that account can accept it.
 
+### An app's own check on cancelling an invitation
+
+**Likelihood of impact: low.** Nothing changes for an app that does not use it. There is no migration.
+
+`CancelInvitation` can now be overridden with `override=True`, as `InviteMember` and `AcceptInvitation` can. Its one hook,
+`check(self, ctx, invitation, extra)`, runs after Bast's own checks, with the organization and the invitation locked; a
+refusal from it refuses the cancel, and nothing is saved.
+
+- If you turned `cancel_invitation` off to serve one of your own with an extra rule, you can go back to Bast's and move the
+  rule into `check`.
+- A subclass without `override=True`, one offered as an MCP tool included, does not run the override's `check`: apply the
+  rule in it too.
+
+See [Extending the invitation flow](docs/features/organizations.md#extending-the-invitation-flow).
+
 ### Two default error codes changed, and a setting to rename codes
 
 **Likelihood of impact: medium** for a client that branches on `code`. Two of Bast's default codes changed.

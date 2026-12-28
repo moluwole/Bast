@@ -16,8 +16,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 - **Copy a stored file inside a disk: `disk().copy(source, target)`** (17tnw2bwru8). On S3 and Spaces the provider copies, so
   the bytes do not pass through the app. `info()` now returns a `FileInfo` with a `version`, and `read`, `stream` and
-  `copy` take `version=`: an app gets exactly the file it checked, or `FileChanged` if a client replaced it through an upload
-  link. The copy keeps the content type (or takes `content_type=`) and no other header an uploader stored. A server that
+  `copy` take `version=`: an app gets the file it checked, or `FileChanged` if a client replaced it through an upload
+  link (on S3, see [what a version can miss](https://bast.readthedocs.io/en/latest/how-to/files/#what-a-version-can-miss-on-s3)). The copy keeps the content type (or takes `content_type=`) and no other header an uploader stored. A server that
   ignores the condition on a copy is refused with an error. See
   [Check a file, then keep it](https://bast.readthedocs.io/en/latest/how-to/files/#check-a-file-then-keep-it).
 - **Error reporting: `SENTRY_DSN` sends the app's errors to Sentry** (17tnw2bu8h6), with the new `sentry` extra. Every

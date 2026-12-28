@@ -46,7 +46,7 @@ result of `info()` with a `StoredFile`.
 
 - **Add `copy(source, target, *, version=None, content_type=None)`** to your disk.
 - **Take `version: str | None = None`** in `read` and `stream`, and raise `FileChanged` when the file is not that version.
-- **Return a `FileInfo` from `info()`**: a `StoredFile` with a `version` that changes when the file is replaced.
+- **Return a `FileInfo` from `info()`**: a `StoredFile` with a `version` that changes when the file or its content type is replaced.
 - **Compare fields, not objects.** A `FileInfo` is not equal to a `StoredFile` with the same values.
 
 `bast.storage.testing.DiskContract` tests all of it. See [Copying a file](../features/storage.md#copying-a-file).

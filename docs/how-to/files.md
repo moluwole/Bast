@@ -307,13 +307,13 @@ class KeepAttachment(Action):
     policy = "notes.update"
 
     async def handle(self, ctx: Context, note: Note) -> Kept:
-        incoming = f"attachments/note-{note.id}.pdf"  # the path the upload link was made for
+        incoming = f"incoming/note-{note.id}.pdf"  # make the upload link for this path
         try:
             info = await disk().info(incoming)
             data = await disk().read(incoming, version=info.version)
             if not data.startswith(b"%PDF-"):
                 raise InvalidInput("This is not a PDF")
-            kept = await disk().copy(incoming, f"kept/note-{note.id}.pdf", version=info.version)
+            kept = await disk().copy(incoming, f"attachments/note-{note.id}.pdf", version=info.version)
         except FileNotFoundError:
             raise NotFound("This note has no attachment") from None
         except FileChanged:
@@ -322,18 +322,23 @@ class KeepAttachment(Action):
         return Kept(path=kept.path, size=kept.size)
 ```
 
+- **Make the upload link for the `incoming/` path**, and download links for the `attachments/` one. `AttachmentLink` above
+  then finds only files that passed the check.
 - **Pass `info.version` to the read and to the copy.** Then all three calls are about one file, or raise `FileChanged`.
 - On S3 the provider does the copying: only the check reads the bytes. A check that needs no bytes (the size, the content
   type) can use `info` alone.
-- A job can do the check. Give it the path and `info.version`: both are strings.
+- A job can do the check. Give it the path, and let it call `info()` itself: a retry then checks the file that is there
+  now. A job given an old `version` fails with `FileChanged` on every retry.
 - After `delete`, the link can still put a new file at the incoming path. Nothing reads it, and the kept file is safe.
 
 ### What a version can miss on S3
 
-On a local disk, every replacement is a new version. On S3 a version is the object's ETag and its last-modified time.
+On a local disk, every replacement is a new version. On S3 a version is the object's ETag, its last-modified time and its
+content type.
 An ETag is usually an MD5 of the content, and MD5 is not safe against someone who sets out to make two different files
-match. The time closes most of that gap, but S3 gives it in whole seconds. So a replacement built to match is missed if it lands
-in the same second as the upload you checked, or in the moment while the copy starts.
+match. The time closes most of that gap, but S3 gives it in whole seconds. So a replacement built to match is missed if S3 gives
+it the same second as the upload you checked, or if it lands in the moment while the copy starts. (This was run on SeaweedFS,
+which gives the time an upload finished. A service that gives the time it started leaves more room.)
 
 If your uploaders may go to that length, copy first and check the copy. No link writes to the new path, so what you check
 is what you keep:
@@ -341,7 +346,12 @@ is what you keep:
 <!-- skip: next "the body of an action's handle: needs a built app" -->
 ```python
 kept = f"kept/{secrets.token_hex(16)}.pdf"      # a new path each time, so an unchecked file replaces nothing
-await disk().copy(incoming, kept)
+try:
+    await disk().copy(incoming, kept)
+except FileNotFoundError:
+    raise NotFound("This note has no attachment") from None
+except FileChanged:  # replaced again and again while it was being copied
+    raise InvalidInput("The file keeps being replaced. Try again") from None
 if not (await disk().read(kept)).startswith(b"%PDF-"):
     await disk().delete(kept)
     raise InvalidInput("This is not a PDF")

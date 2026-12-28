@@ -118,14 +118,15 @@ The source stays. On an S3 disk the provider does the copying, so the bytes neve
 <!-- skip: next "the body of an action's handle: needs a built app" -->
 ```python
 info = await disk().info("incoming/7.pdf")
-data = await disk().read("incoming/7.pdf", version=info.version)                     # exactly that file
-kept = await disk().copy("incoming/7.pdf", "invoices/7.pdf", version=info.version)   # exactly that file
+data = await disk().read("incoming/7.pdf", version=info.version)                     # that file
+kept = await disk().copy("incoming/7.pdf", "invoices/7.pdf", version=info.version)   # the same one
 ```
 
 **`version` pins one file.** `info()` returns a `FileInfo`: a `StoredFile` with a `version`, an opaque string
-that changes when the file is replaced. Pass it to `read`, `stream` or `copy` and you get that file, or
-`FileChanged` (from `bast.storage`) if the path holds another one by now. A string can also be stored, or sent to a
-job. Without `version`, `copy` takes the file that is there when it starts, never a mix of two.
+that changes when the file is replaced, or its content type is. Pass it to `read`, `stream` or `copy` and you get that
+file, or `FileChanged` (from `bast.storage`) if the path holds another one by now. A string can also be stored, or sent
+to a job. Without `version`, `copy` takes the file it finds, never a mix of two. If a client keeps replacing the source, an
+S3 disk starts again, and raises `FileChanged` after five tries.
 
 Pin the read as well as the copy. Otherwise a client whose upload link still works can swap the file between your
 calls, and you check one file and keep another. The full recipe is in
@@ -135,9 +136,9 @@ calls, and you check one file and keep another. The full recipe is in
 | Case | What `copy` does |
 |---|---|
 | No file at `source` | `FileNotFoundError` |
-| The source was replaced | `FileChanged`, and the target is untouched. It is an `OSError`, so a job retries it |
+| The source was replaced | `FileChanged`, and the target is untouched. It is an `OSError`, so a job is retried: call `info()` in the job, since the same `version` fails every time |
 | A file at `target` | replaces it, as `put` does |
-| `source` and `target` are the same path | `ValueError` |
+| `source` and `target` are the same file | `ValueError` |
 | A path Bast refuses, on either side | `ValueError` |
 | It fails or is interrupted | the target is what it was, never half a file. A copy that S3 had already accepted may still appear, whole |
 
@@ -146,14 +147,15 @@ calls, and you check one file and keep another. The full recipe is in
 - **In an organization**, both paths are in that organization's files. A copy cannot take from, or write to,
   another organization.
 - **On S3, a copy takes at most 5 GB**, S3's limit for one copy; a larger file is a `ValueError`. Send it through your
-  app: `await disk().put(target, disk().stream(source))`. A copy the server answers only when it is done can take longer
+  app, still pinned: `put(target, stream(source, version=info.version), content_type=info.content_type)`. A copy the server answers only when it is done can take longer
   than the disk's `timeout` (30 seconds): raise the option if you copy very large files.
 - **ACL and encryption are what a `put` would get.** Bast sends neither, so the bucket's own default encryption applies.
   AWS copies an object's tags too. Bast never sets any.
 - **The server must check the condition Bast puts on a copy** ("only if the source is still this file"). Before its first
   copy, each disk asks for one that must be refused, to a scratch key beside the target that ends in `.bast-tmp`. A correct
   server writes nothing. If the server makes that copy, Bast deletes it and raises `OSError` (`does not check
-  conditions on a copy`), and names the scratch key if it could not delete it. A server that has no copy at all is an
+  conditions on a copy`), and names the scratch key if it could not delete it. If the first copy gets no answer (a
+  timeout, say), Bast deletes the scratch key in case, and logs it if that fails. A server that has no copy at all is an
   `OSError` too. Bast never falls back to an unchecked copy. Which services were run is in
   [Use S3, Spaces or MinIO](../how-to/s3.md#copying-a-file).
 

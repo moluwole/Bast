@@ -36,7 +36,8 @@ one object. It sends the content type and nothing else (`MetadataDirective=REPLA
 uploader stored reaches the copy. ACL and encryption are left to the bucket, as for a put. Before the
 first copy the disk asks for one whose condition cannot hold, to a scratch key ending in `.bast-tmp`:
 a server that makes that copy ignores conditions, and the disk refuses to copy on it. One copy takes
-at most 5 GB. A version is the ETag and the last-modified time (in whole seconds, as S3 gives it).
+at most 5 GB. A copy asked for without a version starts again when the source is replaced under it.
+A version is the ETag, the last-modified time (in whole seconds, as S3 gives it) and the content type.
 
 Download links are presigned `GetObject` URLs. They override the response headers the way the local
 disk's links do, and sign every one so a holder of an upload link cannot choose them:
@@ -100,6 +101,7 @@ from bast.storage.base import (
     check_link_lifetime,
     check_max_bytes,
     file_changed,
+    type_tag,
 )
 from bast.storage.paths import MAX_PATH_BYTES, RESERVED_SUFFIX, clean_copy, clean_path
 from bast.storage.headers import attachment, response_content_type, served_inline
@@ -111,6 +113,8 @@ PART_SIZE: Final = 8 * 1024 * 1024
 _UNTYPED: Final = "binary/octet-stream"
 MAX_COPY_BYTES: Final = 5 * 1024**3
 """The largest object one `CopyObject` takes (S3's limit)."""
+COPY_TRIES: Final = 5
+"""How often a copy without a version starts again, while its source keeps being replaced."""
 _NO_ETAG: Final = '"' + "0" * 32 + '"'
 """A well-formed ETag no object has: a copy on this condition must be refused."""
 CANNED_ACLS: Final = frozenset(
@@ -223,12 +227,12 @@ def _unsupported(message: str, path: str) -> OSError:
 
 
 def _version(response: dict[str, Any], path: str) -> str:
-    """The version of the object a `HeadObject` or `GetObject` answered for: its ETag and time. Both,
-    because an ETag is usually an MD5, which two different files can share."""
+    """The version of the object a `HeadObject` or `GetObject` answered for: its ETag, time
+    and content type. Not the ETag alone: it is usually an MD5, which two different files can share."""
     etag, modified = response.get("ETag"), response.get("LastModified")
     if not isinstance(etag, str) or not etag or not isinstance(modified, datetime):
         raise _unsupported("the storage server sent no ETag or Last-Modified, so the file has no version", path)
-    return f"{etag.strip('"')}-{int(modified.timestamp())}"
+    return f"{etag.strip('"')}-{int(modified.timestamp())}-{type_tag(_stored_type(response))}"
 
 
 async def _close_body(body: Any) -> None:
@@ -381,16 +385,21 @@ class S3Disk:
                     with contextlib.suppress(Exception):
                         await context.__aexit__(None, None, None)
 
-    async def _run[T](self, path: str, work: Callable[[Any], Awaitable[T]], *, links: bool = False) -> T:
+    async def _run[T](
+        self, path: str, work: Callable[[Any], Awaitable[T]], *, links: bool = False, target: str | None = None
+    ) -> T:
         """Run `work(client)`; a failure is re-raised as `_translate` makes it, outside the `except`
         block so the provider's exception (which can hold URLs) is neither chained nor in the context.
-        `links` runs it on the client that signs links (see `public_endpoint`)."""
+        `links` runs it on the client that signs links (see `public_endpoint`). A copy gives its `target`
+        too, which any failure but a missing or changed source names."""
         client = await (self._link_client_for_this_loop() if links else self._client_for_this_loop())
         failure: OSError | None = None
         try:
             return await work(client)
         except _failure_types() as error:
             failure = _translate(error, path)
+            if target is not None and not isinstance(failure, FileNotFoundError | FileChanged):
+                failure = _translate(error, target)
         raise failure
 
     # files
@@ -482,22 +491,37 @@ class S3Disk:
         origin, key = clean_copy(source, target)
         if content_type is not None:
             check_content_type(content_type)
-        head = await self._head(origin)
-        current = _version(head, origin)
-        if version is not None and current != version:
-            raise file_changed(origin)
-        size = int(head["ContentLength"])
-        if size > MAX_COPY_BYTES:
-            raise ValueError(
-                "an S3 disk copies files of at most 5 GB; send a larger one through the app: put(target, stream(source))"
-            )
-        await self._require_conditions(origin, key)
-        kept = _stored_type(head) if content_type is None else content_type
-        await self._copy_object(origin, key, head["ETag"], kept or _UNTYPED)
-        return StoredFile(disk=self.name, path=key, size=size, content_type=kept)
+        for left in reversed(range(COPY_TRIES)):
+            head = await self._head_to_copy(origin, version)
+            if self._checks_conditions is not True:  # the disk's first copy: then look at the source again
+                await self._require_conditions(origin, key)
+                head = await self._head_to_copy(origin, version)
+            kept = _stored_type(head) if content_type is None else content_type
+            try:
+                await self._copy_object(origin, key, head["ETag"], kept or _UNTYPED, target=key)
+            except FileChanged:
+                if version is not None or not left:
+                    raise
+                continue
+            return StoredFile(disk=self.name, path=key, size=int(head["ContentLength"]), content_type=kept)
+        raise AssertionError("unreachable")
 
-    async def _copy_object(self, source: str, key: str, etag: str, content_type: str) -> None:
-        """One `CopyObject`, on the condition that the source's ETag is `etag` (else `FileChanged`)."""
+    async def _head_to_copy(self, source: str, version: str | None) -> dict[str, Any]:
+        """The source's `HeadObject`; `FileChanged` when it is not `version`, `ValueError` over 5 GB."""
+        head = await self._head(source)
+        current = _version(head, source)
+        if version is not None and current != version:
+            raise file_changed(source)
+        if int(head["ContentLength"]) > MAX_COPY_BYTES:
+            raise ValueError(
+                "an S3 disk copies files of at most 5 GB; send a larger one through the app: "
+                "put(target, stream(source, version=info.version), content_type=info.content_type)"
+            )
+        return head
+
+    async def _copy_object(self, source: str, key: str, etag: str, content_type: str, *, target: str) -> None:
+        """One `CopyObject` to `key`, on the condition that the source's ETag is `etag` (else
+        `FileChanged`). A failed write names `target`, the path the caller asked for."""
         await self._run(
             source,
             lambda client: client.copy_object(
@@ -508,6 +532,7 @@ class S3Disk:
                 MetadataDirective="REPLACE",
                 ContentType=content_type,
             ),
+            target=target,
         )
 
     async def _require_conditions(self, source: str, target: str) -> None:
@@ -518,19 +543,35 @@ class S3Disk:
             beside = target.encode()[: MAX_PATH_BYTES - 32].decode(errors="ignore")  # so the key fits
             scratch = f"{beside}.{secrets.token_hex(8)}{RESERVED_SUFFIX}"
             try:
-                await self._copy_object(source, scratch, _NO_ETAG, _UNTYPED)
+                await self._copy_object(source, scratch, _NO_ETAG, _UNTYPED, target=target)
             except FileChanged:
                 self._checks_conditions = True
-            else:
-                self._checks_conditions = False
-                try:
-                    await self._delete_object(scratch)
-                except OSError:
-                    leftover = f"; its scratch file {scratch!r} could not be deleted, delete it by hand"
+                return
+            except (FileNotFoundError, PermissionError):  # refused: nothing was written
+                raise
+            except BaseException:  # no answer: the server may have made the copy all the same
+                await self._discard(scratch)
+                raise
+            self._checks_conditions = False
+            if not await self._discard(scratch):
+                leftover = f"; its scratch file {scratch!r} could not be deleted, delete it by hand"
         if not self._checks_conditions:
             raise _unsupported(
-                f"the storage server does not check conditions on a copy, so Bast will not copy on it{leftover}", source
+                f"the storage server does not check conditions on a copy, so Bast will not copy on it{leftover}", target
             )
+
+    async def _discard(self, scratch: str) -> bool:
+        """Delete a scratch file that may be there; False, and a warning naming it, when that fails."""
+        done = False
+        try:
+            await self._delete_object(scratch)
+            done = True
+        except OSError:
+            pass
+        finally:  # a cancelled delete too
+            if not done:
+                logger.warning("a scratch file of a copy may be left at %s: delete it by hand", scratch)
+        return done
 
     async def read(self, path: str, *, version: str | None = None) -> bytes:
         key = clean_path(path)

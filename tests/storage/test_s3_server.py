@@ -395,23 +395,39 @@ async def test_s3_a_file_replaced_through_its_link_after_the_check_is_not_copied
     assert _keys(bucket) == ["in/a.txt", "kept/1.txt"]  # and no scratch file
 
 
-async def test_s3_the_server_itself_refuses_a_source_replaced_after_the_head(bucket: str) -> None:
-    """The swap in the moment between the disk's HEAD and its copy: the condition on the copy catches it."""
+@pytest.mark.parametrize("pinned", [True, False])
+async def test_s3_the_server_itself_refuses_a_source_replaced_after_the_head(bucket: str, pinned: bool) -> None:
+    """The swap in the moment between the disk's last HEAD and its copy: the condition on the copy catches it.
+    A pinned copy fails; one without a version starts again, and takes the new file."""
     disk = S3Disk("s3", bucket=bucket, **_settings())
-    real = disk._require_conditions
+    real = disk._copy_object
+    answers: list[str] = []
 
-    async def swapped(source: str, target: str) -> None:
-        await real(source, target)
-        await disk.put("in/a.txt", b"evil", content_type="text/plain")
+    async def swapped(source: str, key: str, etag: str, content_type: str, *, target: str) -> None:
+        if key == "kept.txt" and not answers:
+            await disk.put("in/a.txt", b"evil", content_type="text/html")
+        try:
+            await real(source, key, etag, content_type, target=target)
+        except FileChanged:
+            if key == "kept.txt":
+                answers.append("refused")
+            raise
+        answers.append("copied")
 
     try:
         await disk.put("in/a.txt", b"good", content_type="text/plain")
-        disk._require_conditions = swapped  # type: ignore[method-assign]
-        with pytest.raises(FileChanged):
-            await disk.copy("in/a.txt", "kept.txt")
+        version = (await disk.info("in/a.txt")).version
+        disk._copy_object = swapped  # type: ignore[method-assign]
+        if pinned:
+            with pytest.raises(FileChanged):
+                await disk.copy("in/a.txt", "kept.txt", version=version)
+        else:
+            assert (await disk.copy("in/a.txt", "kept.txt")).content_type == "text/html"
+            assert await disk.read("kept.txt") == b"evil"
     finally:
         await disk.close()
-    assert _keys(bucket) == ["in/a.txt"]
+    assert answers == (["refused"] if pinned else ["refused", "copied"])
+    assert _keys(bucket) == (["in/a.txt"] if pinned else ["in/a.txt", "kept.txt"])
 
 
 async def test_s3_a_copy_drops_the_headers_the_uploader_chose(bucket: str) -> None:

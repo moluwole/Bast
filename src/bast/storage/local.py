@@ -47,6 +47,7 @@ from urllib.parse import quote, urlencode
 from bast.errors import ConfigurationError
 from bast.storage.base import (
     DEFAULT_LINK_LIFETIME,
+    FileChanged,
     FileInfo,
     StoredFile,
     UploadLink,
@@ -55,6 +56,7 @@ from bast.storage.base import (
     check_link_lifetime,
     check_max_bytes,
     file_changed,
+    type_tag,
 )
 from bast.storage.links import sign_link, verify_link
 from bast.storage.paths import RESERVED_SUFFIX, clean_copy, clean_path
@@ -76,9 +78,9 @@ def _create_temp(directory: Path) -> tuple[int, Path]:
             continue
 
 
-def _version(stat: os.stat_result) -> str:
-    """The version of the file `stat` describes. A put always makes a new file, so a replacement has
-    another inode or a later modification time, even with the same bytes."""
+def _identity(stat: os.stat_result) -> str:
+    """Which file `stat` describes. A put always makes a new file, so a replacement has another inode
+    or a later modification time, even with the same bytes."""
     return f"{stat.st_ino:x}-{stat.st_size:x}-{stat.st_mtime_ns:x}"
 
 
@@ -97,6 +99,14 @@ class OpenFile:
                 yield chunk
         finally:
             self.close()
+
+    def is_at(self, target: Path) -> bool:
+        """Whether `target` is another name of the open file (a hard link, or another case of its name
+        on a filesystem that ignores case). A symlink to it is not: replacing that leaves the file."""
+        try:
+            return os.path.samestat(os.fstat(self._handle.fileno()), target.lstat())
+        except FileNotFoundError:
+            return False
 
     def close(self) -> None:
         self._handle.close()
@@ -156,6 +166,8 @@ class LocalDisk:
         failure: OSError | None = None
         try:
             return await asyncio.to_thread(function, *args)
+        except FileChanged:  # names the storage path already
+            raise
         except FileNotFoundError:
             failure = FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), cleaned)
         except OSError as error:
@@ -207,6 +219,8 @@ class LocalDisk:
             check_content_type(content_type)
         opened = await self.open_download(origin, chunk_size=COPY_CHUNK, version=version)
         try:
+            if await self._io(destination, opened.is_at, await asyncio.to_thread(self._file, destination)):
+                raise ValueError("a file cannot be copied onto itself: source and target are the same file")
             kept = opened.info.content_type if content_type is None else content_type
             return await self.put(destination, opened.chunks(), content_type=kept)
         finally:
@@ -214,11 +228,7 @@ class LocalDisk:
 
     async def read(self, path: str, *, version: str | None = None) -> bytes:
         cleaned = self._check(path)
-        handle = await self._opened(cleaned, version)
-        try:
-            return await self._io(cleaned, handle.read)
-        finally:
-            handle.close()
+        return await self._io(cleaned, self._read, cleaned, version)
 
     async def stream(
         self, path: str, *, chunk_size: int = 65536, version: str | None = None
@@ -226,27 +236,15 @@ class LocalDisk:
         if chunk_size <= 0:
             raise ValueError("chunk_size must be positive")
         cleaned = self._check(path)
-        handle = await self._opened(cleaned, version)
+        if version is None:
+            handle = await self._io(cleaned, lambda: self._open_read(self._existing(cleaned)))
+        else:
+            handle, _ = await self._io(cleaned, self._open, cleaned, version)
         try:
             while chunk := await self._io(cleaned, handle.read, chunk_size):
                 yield chunk
         finally:
             handle.close()
-
-    async def _opened(self, cleaned: str, version: str | None) -> IO[bytes]:
-        """The file, open for reading; `FileChanged` when it is not the one `version` names. The
-        version is read from the open handle, so it is the version of the bytes the handle gives."""
-        target = await self._io(cleaned, self._existing, cleaned)
-        handle = await self._io(cleaned, self._open_read, target)
-        if version is None:
-            return handle
-        try:
-            if _version(await self._io(cleaned, os.fstat, handle.fileno())) != version:
-                raise file_changed(cleaned)
-        except BaseException:
-            handle.close()
-            raise
-        return handle
 
     async def open_download(
         self, path: str, *, chunk_size: int = 65536, version: str | None = None
@@ -256,16 +254,7 @@ class LocalDisk:
         handle keeps the file that was opened. `FileNotFoundError` when there is none, `FileChanged`
         when it is not the one `version` names."""
         cleaned = self._check(path)
-        handle = await self._opened(cleaned, version)
-        try:
-            stat = await self._io(cleaned, os.fstat, handle.fileno())
-            content_type = await self._io(cleaned, self._read_content_type, self._meta(cleaned))
-        except BaseException:
-            handle.close()
-            raise
-        info = FileInfo(
-            disk=self.name, path=cleaned, size=stat.st_size, content_type=content_type, version=_version(stat)
-        )
+        handle, info = await self._io(cleaned, self._open, cleaned, version)
         return OpenFile(info, handle, lambda: self._io(cleaned, handle.read, chunk_size))
 
     async def exists(self, path: str) -> bool:
@@ -279,12 +268,13 @@ class LocalDisk:
 
     async def info(self, path: str) -> FileInfo:
         cleaned = self._check(path)
-        target = await self._io(cleaned, self._existing, cleaned)
-        stat = await self._io(cleaned, target.stat)
-        content_type = await self._io(cleaned, self._read_content_type, self._meta(cleaned))
-        return FileInfo(
-            disk=self.name, path=cleaned, size=stat.st_size, content_type=content_type, version=_version(stat)
-        )
+
+        def look() -> FileInfo:
+            handle, info = self._open(cleaned, None)
+            handle.close()
+            return info
+
+        return await self._io(cleaned, look)
 
     async def delete(self, path: str) -> None:
         cleaned = self._check(path)
@@ -373,6 +363,37 @@ class LocalDisk:
         if not target.is_file():
             raise FileNotFoundError(cleaned)
         return target
+
+    def _open(self, cleaned: str, version: str | None) -> tuple[IO[bytes], FileInfo]:
+        """The file, open for reading, and what `info` says of it: `FileChanged` when it is not the
+        one `version` names. Both come from the open handle, so they are true of the bytes it gives. The
+        content type is in a file of its own, so when the path holds another file once the type has
+        been read, the type may be that one's, and the new file is opened instead."""
+        while True:
+            target = self._existing(cleaned)
+            handle = self._open_read(target)
+            try:
+                stat = os.fstat(handle.fileno())
+                content_type = self._read_content_type(self._meta(cleaned))
+                if _identity(self._existing(cleaned).stat()) != _identity(stat):
+                    handle.close()
+                    continue
+                current = f"{_identity(stat)}-{type_tag(content_type)}"
+                if version is not None and current != version:
+                    raise file_changed(cleaned)
+            except BaseException:
+                handle.close()
+                raise
+            return handle, FileInfo(
+                disk=self.name, path=cleaned, size=stat.st_size, content_type=content_type, version=current
+            )
+
+    def _read(self, cleaned: str, version: str | None) -> bytes:
+        if version is None:
+            return self._existing(cleaned).read_bytes()
+        handle, _ = self._open(cleaned, version)
+        with handle:
+            return handle.read()
 
     @staticmethod
     def _open_read(target: Path) -> IO[bytes]:

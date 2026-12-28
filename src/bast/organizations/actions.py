@@ -32,6 +32,7 @@ from bast.auth.actions import (
     locked_lookup,
     locked_user,
     require_organization,
+    role_name,
     user_id_of,
     utcnow,
     verify_password_async,
@@ -676,14 +677,14 @@ class CancelInvitation(Action):
         return {"ok": True}
 
 
-async def _editable(ctx: Context, organization_id: int, invitation_id: Any, role: str | None) -> tuple[Invitation, str]:
-    """The invitation to edit, locked (its organization first), and the role it is to have (`role`, or its own for
-    None), once the caller may make that change: only what cancelling it and inviting the address again would let them.
+async def _editable(ctx: Context, organization_id: int, key: int | None, role: str | None) -> tuple[Invitation, str]:
+    """The invitation with this primary key, locked (its organization is locked already), and the role it is to have
+    (`role`, or its own for None), once the caller may make that change: only what cancelling it and inviting the
+    address again would let them.
 
     So the old role is asked of `roles.grant` as a cancel asks it, and the new one of every rule an invite has:
     `check_grantable`, one owner per organization, and the app's own `InviteMember.check`."""
-    await _locked_organization(ctx, organization_id)
-    invitation = await _locked_invitation(ctx, organization_id, invitation_id)
+    invitation = await _locked_invitation_by_key(ctx, organization_id, key)
     _refuse_closed(invitation)
     wanted = invitation.role if role is None else role
     if wanted != invitation.role:
@@ -761,7 +762,9 @@ class EditInvitation(Action):
         refusal rolls everything back."""
 
     async def handle(self, ctx: Context, invitation_id: InvitationId, role: Role | None = None) -> dict[str, Any]:
-        invitation, wanted = await _editable(ctx, require_organization(ctx), invitation_id, role)
+        organization_id = require_organization(ctx)
+        await _locked_organization(ctx, organization_id)  # before `key_of`, a read with public ids
+        invitation, wanted = await _editable(ctx, organization_id, await key_of(Invitation, invitation_id), role)
         # The hooks run only for an app's override (`override=True`); the built-in itself runs none.
         hooked = override_of(type(self)) is not None
         extra = extra_of(self)
@@ -771,6 +774,35 @@ class EditInvitation(Action):
         if hooked:
             await self.edited(ctx, invitation, previous, extra)
         return {"ok": True, "role": wanted}
+
+
+def _primary_key(value: object, function: str, name: str, record: str) -> int:
+    """`value`, given by app code as the primary key of a `record`; `TypeError` for anything but an int."""
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise TypeError(f"{function} takes the {name}'s primary key, an int ({record}.id), not {type(value).__name__}")
+    return value
+
+
+async def change_invitation_role(ctx: Context, invitation_id: int, role: str) -> tuple[Invitation, str]:
+    """Change the role of an open invitation in `ctx`'s organization: `(invitation, previous_role)`. For an action of
+    yours that changes several things at once; `EditInvitation` runs the same code.
+
+    It checks the caller in `ctx` as `EditInvitation` does: `roles.grant` for the role the invitation has and for the
+    new one, only an owner for `owner`, and your own `InviteMember.check` with the new role. It refuses what is no role
+    name, an accepted or cancelled invitation, and one that is not in this organization ("Invitation not found"). The
+    link already mailed keeps working, and nobody is told. It emits "invitation.role_changed" when the role changed.
+
+    It does not ask `members.invite`: your action's own policy says who may call it. Nor does it run the hooks of an
+    `EditInvitation` override (`check`, `edited`), which take that action's `Extra`: apply the same rule yourself.
+
+    `invitation_id` is the primary key (`invitation.id`), never the public id a client sends: anything but an int is a
+    `TypeError`. It runs in `ctx`'s transaction and locks the organization row, then the invitation. Lock order:
+    organization, invitation, user, membership. So call it before you lock or write a user or a membership."""
+    key = _primary_key(invitation_id, "change_invitation_role", "invitation", "invitation")
+    organization_id = require_organization(ctx)
+    await _locked_organization(ctx, organization_id)
+    invitation, wanted = await _editable(ctx, organization_id, key, role_name(role))
+    return invitation, await _write_role(ctx, invitation, wanted)
 
 
 RELEASE_EVENT: Final = "bast.invitations.release"
@@ -1276,11 +1308,7 @@ async def cancel_invitations_sent_by(ctx: Context, user_id: int) -> int:
     afterwards; and on MySQL and MariaDB one that got the lock first is not seen if `ctx` had already read anything
     (their snapshot starts at the first read, and a locking read of the ids can lock other organizations' rows). List
     the invitations once `ctx` has committed if that matters."""
-    given = cast(object, user_id)
-    if not isinstance(given, int) or isinstance(given, bool):
-        raise TypeError(
-            f"cancel_invitations_sent_by takes the user's primary key, an int (user.id), not {type(given).__name__}"
-        )
+    _primary_key(user_id, "cancel_invitations_sent_by", "user", "user")
     organization_id = require_organization(ctx)
     await _locked_organization(ctx, organization_id)
     table = Invitation.__table__
@@ -1493,6 +1521,7 @@ __all__ = [
     "RemoveMember",
     "SuspendMember",
     "cancel_invitations_sent_by",
+    "change_invitation_role",
     "release_invitations",
 ]
 

@@ -23,6 +23,7 @@ from bast.organizations.actions import (
     SuspendMember,
     add_member,
     cancel_invitations_sent_by,
+    change_invitation_role,
     invitation_rows,
     release_invitations,
 )
@@ -56,6 +57,7 @@ __all__ = [
     "SuspendMember",
     "add_member",
     "cancel_invitations_sent_by",
+    "change_invitation_role",
     "invitation_rows",
     "release_invitations",
 ]

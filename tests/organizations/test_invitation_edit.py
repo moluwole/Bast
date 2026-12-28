@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import select, update
 
 import bast.organizations.actions as organization_actions
-from bast import events, policy
+from bast import Action, events, policy
 from bast._context import Actor, Context, context, system
 from bast.actions import ExtraInput, _registry_snapshot  # pyright: ignore[reportPrivateUsage]
 from bast.audit import AuditEntry
@@ -26,7 +26,9 @@ from bast.organizations import (
     InvitationDraft,
     InviteMember,
     Membership,
+    Organization,
     ResendInvitation,
+    change_invitation_role,
 )
 from tests.auth.test_auth_actions import PASSWORD, _owner_org, outbox, register, run, token_in, user_actor  # pyright: ignore[reportPrivateUsage]
 from tests.auth.test_member_policies import CALLERS, GRANT, _lead, _let_leads_in  # pyright: ignore[reportPrivateUsage]
@@ -241,21 +243,32 @@ async def test_the_apps_own_rule_on_inviting_is_asked_with_the_new_role(database
 
 
 async def test_the_organization_is_locked_then_the_invitation(database: Database, monkeypatch: pytest.MonkeyPatch) -> None:
+    """And nothing is read before the first lock: on MySQL and MariaDB a read fixes what the later ones see, so a seat
+    count in `InviteMember.check` would miss what the wait was for."""
     owner, org_id, invitation_id = await _setup()
     locked: list[str] = []
-    real = organization_actions.for_update
+    real, real_key = organization_actions.for_update, organization_actions.key_of
 
     def recording(statement: Any, table: Any, **options: Any) -> Any:
         locked.append(table.name)
         return real(statement, table, **options)
 
+    async def reading_key(model: Any, value: Any) -> int | None:  # a query, with public ids
+        locked.append("key")
+        return await real_key(model, value)
+
     monkeypatch.setattr(organization_actions, "for_update", recording)
+    monkeypatch.setattr(organization_actions, "key_of", reading_key)
     await run(EditInvitation, {"invitation_id": invitation_id, "role": "editor"}, actor=owner, org=org_id)
-    assert locked == ["organizations", "invitations"]
+    assert locked == ["organizations", "key", "invitations"]
 
 
 @pytest.mark.parametrize("payload", [{"role": "editor"}, {}], ids=["role", "no role"])
-@pytest.mark.parametrize("values", [{"accepted_at": utcnow()}, {"cancelled_at": utcnow()}, {"role": "viewer"}], ids=str)
+@pytest.mark.parametrize(
+    "values",
+    [{"accepted_at": utcnow()}, {"cancelled_at": utcnow()}, {"role": "viewer"}],
+    ids=["accepted", "cancelled", "edited"],
+)
 async def test_an_edit_that_lost_a_race_is_refused(
     database: Database, monkeypatch: pytest.MonkeyPatch, values: dict[str, Any], payload: dict[str, Any]
 ) -> None:
@@ -271,3 +284,83 @@ async def test_an_edit_that_lost_a_race_is_refused(
     with pytest.raises(Busy, match="The invitation changed while being edited; try again"):
         await run(EditInvitation, {"invitation_id": invitation_id, **payload}, actor=owner, org=org_id)
     assert _role_events() == []
+
+
+# --- `change_invitation_role`: the same, inside an app's own action ---------------------------------------------
+
+
+async def test_an_apps_own_action_changes_the_role_with_its_other_work(database: Database) -> None:
+    owner, org_id, invitation_id = await _setup()
+
+    class MoveInvitee(Action):
+        """Change an invitee's role and rename the organization, together."""
+
+        policy = "members.invite"
+
+        async def handle(self, ctx: Context, invitation_id: int, fail: bool = False) -> dict[str, Any]:
+            invitation, previous = await change_invitation_role(ctx, invitation_id, "Editor")
+            organization = await Organization.find_or_fail(invitation.organization_id)
+            organization.name = "Renamed"
+            await organization.save()
+            if fail:
+                raise InvalidInput("Not today")
+            return {"role": invitation.role, "previous": previous}
+
+    with pytest.raises(InvalidInput, match="Not today"):
+        await run(MoveInvitee, {"invitation_id": invitation_id, "fail": True}, actor=owner, org=org_id)
+    assert (await _row())["role"] == "member"  # rolled back with the action
+    assert _role_events() == []
+
+    moved = await run(MoveInvitee, {"invitation_id": invitation_id}, actor=owner, org=org_id)
+    assert moved == {"role": "editor", "previous": "member"}
+    assert (await _row())["role"] == "editor"
+    assert [event["previous_role"] for event in _role_events()] == ["member"]
+
+
+async def test_the_function_checks_the_caller_as_the_action_does(database: Database) -> None:
+    owner, org_id, invitation_id = await _setup()
+    _let_leads_in()
+    lead = await _lead(org_id, "user")
+    with pytest.raises(PolicyDenied, match=GRANT):
+        async with context(actor=lead, org=org_id) as ctx:
+            await change_invitation_role(ctx, invitation_id, "team_lead")  # the old role, member, is not theirs
+    with pytest.raises(PolicyDenied, match="Only an owner"):
+        async with context(actor=Actor(type="user", id=owner.id, roles=frozenset({"admin"})), org=org_id) as ctx:
+            await change_invitation_role(ctx, invitation_id, "owner")
+    with pytest.raises(PolicyDenied):  # no organization
+        async with context(actor=owner, org=None) as ctx:
+            await change_invitation_role(ctx, invitation_id, "editor")
+    assert (await _row())["role"] == "member"
+
+
+async def test_the_function_does_not_run_the_overrides_hooks(database: Database) -> None:
+    class RefusingEdit(EditInvitation, override=True):  # pyright: ignore[reportUnusedClass]
+        """Refuse every edit."""
+
+        async def check(self, ctx: Context, invitation: Invitation, role: str, extra: ExtraInput) -> None:
+            raise PolicyDenied("Never")
+
+    owner, org_id, invitation_id = await _setup()
+    async with context(actor=owner, org=org_id) as ctx:
+        await change_invitation_role(ctx, invitation_id, "editor")
+    assert (await _row())["role"] == "editor"
+
+
+@pytest.mark.parametrize("role", ["*", "", "not a role", "x" * 65])
+async def test_the_function_refuses_what_is_no_role_name(database: Database, role: str) -> None:
+    """Stored, "*" would be a member with every role."""
+    owner, org_id, invitation_id = await _setup()
+    with pytest.raises(InvalidInput) as refused:
+        async with context(actor=owner, org=org_id) as ctx:
+            await change_invitation_role(ctx, invitation_id, role)
+    details: Any = refused.value.details
+    assert details["role"][0]["code"] == "not_a_role_name"
+    assert (await _row())["role"] == "member"
+
+
+@pytest.mark.parametrize("wrong", ["1", None, True])
+async def test_the_function_takes_the_primary_key_only(database: Database, wrong: Any) -> None:
+    owner, org_id, _ = await _setup()
+    with pytest.raises(TypeError, match="primary key"):
+        async with context(actor=owner, org=org_id) as ctx:
+            await change_invitation_role(ctx, wrong, "editor")

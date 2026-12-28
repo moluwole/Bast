@@ -14,6 +14,8 @@ Import these from `bast.organizations` (the `organizations` feature).
 
 ::: bast.organizations.actions.ListMembers
 
+::: bast.organizations.lookup.LookupInvitation
+
 ::: bast.organizations.models.Membership
 
 ::: bast.organizations.models.Organization

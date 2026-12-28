@@ -277,7 +277,8 @@ sender is stored in the `invited_by_id` column, and `list_invitations` shows it 
 an API key, by an agent or by the system records no sender. Whoever [edits an invitation](#editing-an-invitation)
 becomes its sender, so `invited_by` names the person who last decided what it gives. A resend does not change it.
 
-The invitee sends the token from the mail to `POST /api/auth/invitations/accept`.
+The invitee sends the token from the mail to `POST /api/auth/invitations/accept`. An accept page can first ask
+[what the link is for](#what-a-link-is-for-before-accepting).
 
 - **No account has the address yet.** Send `{"token": "...", "password": "...", "name": "..."}`. Bast
   creates the account, stores it as verified, and adds it to the organization. The password must meet
@@ -327,6 +328,43 @@ refused with `Invalid or expired invitation`. A resend gives the invitation a ne
 working. An invitation works once: if two accepts of the same
 invitation run at the same time, one succeeds and the other gets this error. The invitation role is checked like any
 grant (`roles.grant`): only an owner can invite an `owner`, whatever your policies say.
+
+### What a link is for, before accepting
+
+Someone who opens an invitation link often has no account yet, so your accept page has only the token to go on. Send it
+to `lookup_invitation`, which needs no sign-in:
+
+```sh
+curl -s localhost:8000/api/auth/invitations/lookup -H 'content-type: application/json' -d '{"token": "..."}'
+# {"organization": "Acme", "email": "clara@example.com", "role": "clerk", "expires_at": "2026-12-11T23:44:30.535856Z",
+#   "has_account": false, "details": {}}
+```
+
+`has_account` says which form to show: `false`, ask for a password and a name; `true`, ask the person to sign in, or for
+that account's password. `details` holds [your app's own fields](#extending-the-invitation-flow), and is empty until you
+add some. Looking changes nothing: the link can be looked up again, and accepted afterwards.
+
+| The token | The answer |
+|---|---|
+| opens a live invitation | `200`, as above |
+| is unknown, used, cancelled, expired or replaced by a resend, or its invitation is held or not yet sent, or its organization is deleted | `422` `Invalid or expired invitation` (`invalid_or_expired` on `token`) |
+| opens a live invitation, but the account with that address is disabled | `422` `This account is disabled` (`account_disabled` on `token`) |
+
+These are the refusals `accept_invitation` gives. A page cannot tell an expired link from a cancelled one: suggest asking
+for a new invitation.
+
+**What a link reveals.** Whoever holds a live link sees what the invitation says: the organization's name, the invited
+address, the role and the expiry. About the account they learn nothing beyond what `accept_invitation` already tells. A
+link that no longer works reveals nothing.
+
+**Keep the token out of URLs.** Put it in the link after a `#` (`https://app.example.com/invitation#<token>`): a browser
+never sends that part to a server. On the page, read it from `location.hash`, remove it from the address bar with
+`history.replaceState`, and send it in the request body only. Over GraphQL, pass it as a variable of the
+`lookupInvitation` query. Bast writes the token to no log, trace, audit entry or error report.
+
+The call is not audited. With the `rate_limits` feature it is
+[limited](rate-limiting.md#the-built-in-auth-limits) to 20 a minute per client address, counted apart from
+`accept_invitation`. The WebSocket serves it too, and it is not an MCP tool.
 
 ## Members
 
@@ -844,7 +882,7 @@ the deliveries of one organization run one after another however many workers th
 
 ## Extending the invitation flow
 
-An app whose invitations are close to Bast's but not the same subclasses `InviteMember`, `AcceptInvitation`,
+An app whose invitations are close to Bast's but not the same subclasses `InviteMember`, `LookupInvitation`, `AcceptInvitation`,
 `CancelInvitation` or `EditInvitation` with `override=True` and overrides named hooks. The subclass is served under the built-in's name, path and policy, in its
 place; Bast's own `handle` still runs, and calls the hooks at fixed points. A subclass without `override=True` is a
 separate action of its own, as before.
@@ -880,6 +918,7 @@ class ShopInvite(InviteMember, override=True):
 | `InviteMember.credentials` | after Bast mints the new token, to add values of the app's own to the mail | `ctx`, the `Invitation`, the `Credentials` |
 | `InviteMember.message` | to write the mail; return an `InvitationMail(subject, text, html=None)` (anything else is a `TypeError`). The default is Bast's mail | `ctx`, the `Invitation`, the `Organization`, the `Credentials` |
 | `InviteMember.delivered` | after the mail is handed over and the row saved as `queued` | `ctx`, the `Invitation` |
+| `LookupInvitation.details` | for a live token only, after Bast's checks; nothing is locked, and nothing can be written. Return a dict (anything else is a `TypeError`): it is the answer's `details` | `ctx` (read-only, no organization), the `Invitation`, the `Organization`, `extra` |
 | `AcceptInvitation.check` | once the invitation is live and the account proven, before the invitation is spent; the organization, the invitation and an existing account are locked | `ctx` (no organization), the `Invitation`, the `User` (unsaved, `id` None, when Bast is about to create it), `extra` |
 | `AcceptInvitation.new_account` | only when Bast creates the account, before it is saved; the organization and the invitation are locked | `ctx`, the `Invitation`, the unsaved `User`, `extra` |
 | `AcceptInvitation.accepted` | after the invitation is spent and the account and membership are written; the same rows are locked | `scoped`, the `Invitation`, the `User`, the `Membership`, `extra` |
@@ -984,6 +1023,29 @@ class ShopEdit(EditInvitation, override=True):
     one you offer as an MCP tool (`tool = True`): neither the built-in nor its override is a tool. Apply the same rule in
     that subclass's own `handle`, or it does what the override refuses.
 
+**What the accept page shows.** `LookupInvitation.details` adds your app's own fields to
+[the lookup](#what-a-link-is-for-before-accepting):
+
+```python title="myapp/team.py"
+from typing import Any
+
+from bast import Context, ExtraInput
+from bast.organizations import Invitation, LookupInvitation, Organization, invitation_rows
+
+
+class ShopLookup(LookupInvitation, override=True):
+    """Read what an invitation is for, with the projects it gives access to."""
+
+    async def details(
+        self, ctx: Context, invitation: Invitation, organization: Organization, extra: ExtraInput
+    ) -> dict[str, Any]:
+        rows = await invitation_rows(invitation, InvitationProject)
+        return {"projects": len(rows)}
+```
+
+Your fields are under `details`, so they never replace one of Bast's. Anyone who holds the link sees them, signed in or
+not: return only what you would put in the invitation mail.
+
 **What a hook may lock.** `created`, the delivery hooks, all three `AcceptInvitation` hooks, `CancelInvitation.check` and both `EditInvitation`
 hooks run with the invitation's organization and the invitation locked; `InviteMember.check` runs with the organization locked. A hook
 may:
@@ -1050,7 +1112,9 @@ organization_actions = {
 
 To drop Bast's invitation flow, turn **both** `invite_member` and `accept_invitation` off, as the example does.
 `resend_invitation` and `edit_invitation` follow `invite_member` unless you name them, so turning `invite_member` off
-turns them off too: a resend delivers through `InviteMember`'s delivery, and an edit goes by its rules. `list_invitations` and `cancel_invitation` stay, for the invitations
+turns them off too: a resend delivers through `InviteMember`'s delivery, and an edit goes by its rules. `lookup_invitation`
+follows `accept_invitation` the same way; name it `True` if your own accept action takes the tokens Bast mails.
+`list_invitations` and `cancel_invitation` stay, for the invitations
 already in the table.
 `organization_actions` takes:
 
@@ -1066,6 +1130,7 @@ set of names turned off.
 |---|---|---|
 | `invite_member` | `inviteMember` | `/auth/invitations` |
 | `accept_invitation` | `acceptInvitation` | `/auth/invitations/accept` |
+| `lookup_invitation` | `lookupInvitation` | `/auth/invitations/lookup` |
 | `list_members` | `listMembers` | `/auth/members/list` |
 | `remove_member` | `removeMember` | `/auth/members/remove` |
 | `suspend_member` | `suspendMember` | `/auth/members/suspend` |

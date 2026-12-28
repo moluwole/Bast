@@ -172,7 +172,10 @@ def test_override_and_abstract_together_are_refused() -> None:
 
 
 def test_override_of_a_builtin_without_hooks_is_refused() -> None:
-    with _refused("InviteMember, AcceptInvitation, CancelInvitation, EditInvitation, Login, Register or RegisterWithoutOrganizations"):
+    with _refused(
+        "InviteMember, LookupInvitation, AcceptInvitation, CancelInvitation, EditInvitation, Login, Register or "
+        "RegisterWithoutOrganizations"
+    ):
 
         class Listing(ListMembers, override=True):  # pyright: ignore[reportUnusedClass]
             """Listing."""

@@ -46,6 +46,12 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 - **An app adds its own check to cancelling an invitation** (17tnw2bwp08): `CancelInvitation` takes `override=True`, with a
   `check(ctx, invitation, extra)` hook that runs after Bast's checks with the invitation locked; a refusal saves nothing. See
   [Extending the invitation flow](https://bast.readthedocs.io/en/latest/features/organizations/#extending-the-invitation-flow).
+- **An accept page reads what an invitation link is for** (17tnw2bwpbn): `lookup_invitation`, public and read-only, takes the
+  token and answers the organization's name, the invited address, the role, the expiry and whether an account has the
+  address. A token that no longer works gets `accept_invitation`'s own refusal. It is limited to 20 a minute per client
+  address, `organization_actions` turns it off, and `LookupInvitation` takes `override=True` with a `details` hook for an
+  app's own fields. See
+  [What a link is for, before accepting](https://bast.readthedocs.io/en/latest/features/organizations/#what-a-link-is-for-before-accepting).
 - **Cancel the invitations a member sent, from your own action** (17tnw2bwm44):
   `bast.organizations.cancel_invitations_sent_by(ctx, user_id)` cancels the open invitations that user sent in the
   organization in context, as `suspend_member` does, and returns how many. See

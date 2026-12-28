@@ -255,7 +255,8 @@ pipeline relies on, and every attribute the spec is read from. Checked across th
 so a mixin placed before the built-in cannot replace one either."""
 
 _OVERRIDABLE: Final = (
-    "InviteMember, AcceptInvitation, CancelInvitation, EditInvitation, Login, Register or RegisterWithoutOrganizations"
+    "InviteMember, LookupInvitation, AcceptInvitation, CancelInvitation, EditInvitation, Login, Register or "
+    "RegisterWithoutOrganizations"
 )
 _ABSENT: Final = object()
 

@@ -633,12 +633,21 @@ class ResendInvitation(Action):
 
 class CancelInvitation(Action):
     """Cancel an invitation of the current organization: its link stops working, and the address may be invited
-    again. Cancelling a cancelled invitation succeeds and changes nothing; an accepted one is refused."""
+    again. Cancelling a cancelled invitation succeeds and changes nothing; an accepted one is refused.
+
+    An app's override (`override=True`) adds its own rule (`check`)."""
 
     __bast_switch__ = "cancel_invitation"
+    __bast_hooks__: ClassVar[tuple[str, ...]] = ("check",)
     policy = "members.invite"
     requires = ("auth", "organizations")
     path = "/auth/invitations/cancel"
+
+    async def check(self, ctx: Context, invitation: Invitation, extra: ExtraInput) -> None:
+        """Hook: after Bast's checks, before the invitation is cancelled, with the organization and the invitation
+        locked. Raise a refusal (`InvalidInput`, `PolicyDenied`, `NotFound`, `Busy`) to refuse the cancel; nothing is
+        saved. It runs for an invitation already cancelled too (`invitation.cancelled_at` is set), never for an
+        accepted one."""
 
     async def handle(self, ctx: Context, invitation_id: InvitationId) -> dict[str, Any]:
         organization_id = require_organization(ctx)
@@ -648,6 +657,9 @@ class CancelInvitation(Action):
             raise InvalidInput("This invitation has been accepted", details={"invitation_id": FieldError(code="already_accepted", message="Already accepted")})
         # The role as in a resend, but not Bast's owner rule: an admin may take an owner's invitation back.
         await check_policy(GRANT_POLICY, ctx.actor, invitation.role)
+        # The hook runs only for an app's override (`override=True`); the built-in itself runs none.
+        if override_of(type(self)) is not None:
+            await self.check(ctx, invitation, extra_of(self))
         if invitation.cancelled_at is None:
             invitation.cancelled_at = utcnow()
             await invitation.save()

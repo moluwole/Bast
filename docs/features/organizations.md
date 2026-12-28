@@ -713,7 +713,7 @@ store cannot be reached, `RATE_LIMIT_FAIL` decides: `open` lets the mail go, `cl
 - **`cancel_invitation`** (`members.invite`) sets `cancelled_at`, so the token stops working. Cancelling one
   already cancelled answers `{"ok": true}` again; an accepted one is refused (`422`). `roles.grant` decides
   which: by default an owner or admin may cancel any invitation, and anyone else your `members.invite` lets in, only one
-  to a role they hold.
+  to a role they hold. An override's `check` can [refuse more](#extending-the-invitation-flow).
 
 **Expiry.** `INVITATION_EXPIRY_STARTS=queued` (the default) starts the lifetime when the mail is handed over, which
 for an invitation that is not held is when it is created. `sent` starts it when the provider accepts the mail: until
@@ -760,8 +760,8 @@ the deliveries of one organization run one after another however many workers th
 
 ## Extending the invitation flow
 
-An app whose invitations are close to Bast's but not the same subclasses `InviteMember` or `AcceptInvitation` with
-`override=True` and overrides named hooks. The subclass is served under the built-in's name, path and policy, in its
+An app whose invitations are close to Bast's but not the same subclasses `InviteMember`, `AcceptInvitation` or
+`CancelInvitation` with `override=True` and overrides named hooks. The subclass is served under the built-in's name, path and policy, in its
 place; Bast's own `handle` still runs, and calls the hooks at fixed points. A subclass without `override=True` is a
 separate action of its own, as before.
 
@@ -798,6 +798,7 @@ class ShopInvite(InviteMember, override=True):
 | `AcceptInvitation.check` | once the invitation is live and the account proven, before the invitation is spent; the organization, the invitation and an existing account are locked | `ctx` (no organization), the `Invitation`, the `User` (unsaved, `id` None, when Bast is about to create it), `extra` |
 | `AcceptInvitation.new_account` | only when Bast creates the account, before it is saved; the organization and the invitation are locked | `ctx`, the `Invitation`, the unsaved `User`, `extra` |
 | `AcceptInvitation.accepted` | after the invitation is spent and the account and membership are written; the same rows are locked | `scoped`, the `Invitation`, the `User`, the `Membership`, `extra` |
+| `CancelInvitation.check` | after Bast's checks (`roles.grant` last), before the invitation is cancelled; the organization and the invitation are locked | `ctx`, the `Invitation`, `extra` |
 
 Every hook runs inside the action's transaction. To refuse, raise `InvalidInput`, `PolicyDenied`, `NotFound` or
 `Busy`: everything rolls back, Bast's own writes included, and no mail goes out. A delivery hook may instead raise
@@ -815,7 +816,36 @@ id of the invitation being resent (None on a new invite), so a seat count can le
 override's `Extra` with every field at its default (an empty `ExtraInput` when a field has none). On release,
 `ctx` is the system actor's (`invitations`), in the invitation's organization.
 
-**What a hook may lock.** `created`, the delivery hooks and all three `AcceptInvitation` hooks run with the
+**Who may cancel.** `CancelInvitation.check` is where an app that keeps its own data with an invitation says who may
+take it back:
+
+```python title="myapp/team.py"
+from bast import Context, ExtraInput, PolicyDenied
+from bast.organizations import CancelInvitation, Invitation
+
+
+class ShopCancel(CancelInvitation, override=True):
+    """Cancel an invitation, only to projects the caller works on."""
+
+    async def check(self, ctx: Context, invitation: Invitation, extra: ExtraInput) -> None:
+        for row in await InvitationProject.where(invitation_id=invitation.id).get():
+            if not await works_on(ctx.actor, row.project_id):
+                raise PolicyDenied("This invitation is to a project you do not work on")
+```
+
+- **Already cancelled: the hook runs again**, so a caller it refuses gets the same answer before and after someone
+  else's cancel. `invitation.cancelled_at` is then set: a hook that writes or counts must look at it first.
+- **Missing, another organization's, or accepted: the hook does not run.** Bast has answered already.
+- **Only `cancel_invitation` runs it.** Removing or suspending a member, deleting an account and
+  [`cancel_invitations_sent_by`](#cancelling-the-invitations-a-member-sent) cancel without asking, so a refusal cannot
+  keep open the invitations of someone who has lost access.
+
+!!! warning "A plain subclass does not run the override's `check`"
+    A subclass of `CancelInvitation` without `override=True` is an action of its own, and runs no hooks. That includes
+    one you offer as an MCP tool (`tool = True`): neither the built-in nor its override is a tool. Apply the same rule in
+    that subclass's own `handle`, or it cancels what the override refuses.
+
+**What a hook may lock.** `created`, the delivery hooks, all three `AcceptInvitation` hooks and `CancelInvitation.check` run with the
 invitation's organization and the invitation locked; `InviteMember.check` runs with the organization locked. A hook
 may:
 

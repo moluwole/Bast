@@ -738,16 +738,38 @@ class EditInvitation(Action):
     one. Without `role`, the role stays.
 
     Emits "invitation.role_changed" (`organization_id`, `invitation_id`, `role`, `previous_role`) when the role
-    changed: the audit entry, holding only the input, does not have the old one."""
+    changed: the audit entry, holding only the input, does not have the old one.
+
+    An app's override (`override=True`) adds its own rule (`check`) and edits its own data with the invitation
+    (`edited`), from the fields of its `Extra`."""
 
     __bast_switch__ = "edit_invitation"
+    __bast_hooks__: ClassVar[tuple[str, ...]] = ("check", "edited")
     policy = "members.invite"
     requires = ("auth", "organizations")
     path = "/auth/invitations/edit"
 
+    async def check(self, ctx: Context, invitation: Invitation, role: str, extra: ExtraInput) -> None:
+        """Hook: after Bast's checks, before the invitation is changed, with the organization and the invitation
+        locked. `invitation.role` is the role it has, `role` the one it is to have (the same when the caller named
+        none). Raise a refusal (`InvalidInput`, `PolicyDenied`, `NotFound`, `Busy`) to refuse the edit; nothing is
+        saved."""
+
+    async def edited(self, ctx: Context, invitation: Invitation, previous_role: str, extra: ExtraInput) -> None:
+        """Hook: after the role is written, in the same transaction, whether or not it changed: `invitation.role` is
+        the role it has now, `previous_role` the one it had. Change the app's own rows for the invitation here. A
+        refusal rolls everything back."""
+
     async def handle(self, ctx: Context, invitation_id: InvitationId, role: Role | None = None) -> dict[str, Any]:
         invitation, wanted = await _editable(ctx, require_organization(ctx), invitation_id, role)
-        await _write_role(ctx, invitation, wanted)
+        # The hooks run only for an app's override (`override=True`); the built-in itself runs none.
+        hooked = override_of(type(self)) is not None
+        extra = extra_of(self)
+        if hooked:
+            await self.check(ctx, invitation, wanted, extra)
+        previous = await _write_role(ctx, invitation, wanted)
+        if hooked:
+            await self.edited(ctx, invitation, previous, extra)
         return {"ok": True, "role": wanted}
 
 

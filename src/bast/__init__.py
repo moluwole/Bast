@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from bast._action_chain import ActionMiddleware, CallNext
     from bast._after_actions import AfterAction, Finished
     from bast.middleware import ActionCall, Middleware
-    from bast.models import AppendOnly, ChangeLogged, Check, HasMany, Index, Lower, Model, SoftDelete, Trigger, field
+    from bast.models import AppendOnly, ChangeLogged, Check, HasMany, Index, Lower, Model, SoftDelete, Trigger, append_only_lifted, field
     from bast.models.query import OffsetPage, Page, Q, Query
     from bast.output_types import graphql_name
     from bast.notifications import InAppContent, MailContent, Notification, notify
@@ -108,6 +108,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "Upload": "bast.uploads",
     "UserError": "bast.problems",
     "UserStamps": "bast.auth.stamps",
+    "append_only_lifted": "bast.models",
     "context": "bast._context",
     "daily": "bast.jobs",
     "every_minutes": "bast.jobs",
@@ -214,6 +215,7 @@ __all__ = [
     "UserError",
     "UserStamps",
     "__version__",
+    "append_only_lifted",
     "context",
     "daily",
     "every_minutes",

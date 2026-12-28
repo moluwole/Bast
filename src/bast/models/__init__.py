@@ -1,6 +1,7 @@
 """Model declarations, mapped onto SQLAlchemy behind the scenes."""
 
 from bast.models import registry
+from bast.models.append_only import append_only_lifted
 from bast.models.base import HasMany, Model, ModelInfo, Relation
 from bast.models.changes import AppendOnly, ChangeLogged
 from bast.models.fields import field
@@ -22,6 +23,7 @@ __all__ = [
     "Relation",
     "SoftDelete",
     "Trigger",
+    "append_only_lifted",
     "field",
     "registry",
 ]

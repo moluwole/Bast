@@ -24,6 +24,9 @@ and refuses to start while another organization owns rows of a tenant table (the
 everyone's). It drops the module's tables only when nothing else
 is left in them, so tables an earlier migration created and filled are kept.
 
+The rows of an append-only model (`bast.AppendOnly`) get their organization too: its triggers are dropped before the
+table's changes and created again after them, in both directions.
+
 The tables before and after are the model registry's, configured without and with
 `organizations`, so the migration names every column type and constraint exactly as
 `panther migration:create` would: once it has run, autogenerate finds no difference. Which
@@ -50,7 +53,9 @@ from sqlalchemy.types import TypeEngine
 from bast._dialects import NAIVE_UTC
 from bast.errors import ConfigurationError
 from bast.models import registry
+from bast.models.append_only import guards_of
 from bast.models.migrate import is_utc_now_default, render_item, utc_now_sql
+from bast.models.table_schema import statements
 
 if TYPE_CHECKING:
     from bast.models.extensions import Extensions
@@ -164,6 +169,7 @@ def _bodies(before: dict[str, Table], after: dict[str, Table]) -> tuple[list[str
     up += ["# 3. Every row of every tenant table belongs to it; other tables get the feature's constraints."]
     for table in shared:
         old, new = before[table], after[table]
+        start = len(up)
         retype = _retyped(old, new)
         changes = _constraints_added(old, new)
         if table in tenant_tables:
@@ -178,6 +184,7 @@ def _bodies(before: dict[str, Table], after: dict[str, Table]) -> tuple[list[str
             up += _render([ops.ModifyTableOps(table, [not_null, *changes])])
         elif changes or retype:
             up += [f"if {table!r} in existing:", *_guarded(retype), *_render([ops.ModifyTableOps(table, changes)])]
+        up[start:] = _unguarded(new, up[start:])
     if moves_roles:
         up += ["", "# 4. Every user becomes a member of the organization, keeping an app-wide role."]
         up += ["if 'users' in existing:", "    _memberships_for_users(organization_id, existing)"]
@@ -191,6 +198,7 @@ def _bodies(before: dict[str, Table], after: dict[str, Table]) -> tuple[list[str
     down += ["", "# 3. The organization column and the feature's constraints go."]
     for table in reversed(shared):
         old, new = before[table], after[table]
+        start = len(down)
         changes = _constraints_removed(old, new)
         retype = _retyped(new, old)
         if table in tenant_tables:
@@ -200,12 +208,35 @@ def _bodies(before: dict[str, Table], after: dict[str, Table]) -> tuple[list[str
         if changes or retype:
             down += [f"if {table!r} in existing:", *_render([ops.ModifyTableOps(table, changes)])]
             down += _guarded(retype)
+        down[start:] = _unguarded(new, down[start:])
     down += ["", "# 2 and 1. The organization, and the module's tables when nothing else is in them."]
     down += ["_delete_organization(organization_id, existing)"]
     down += [f"if all(_empty(table) for table in {tuple(module_tables)!r} if table in existing):"]
     for table in reversed(module_tables):
         down += [f"    if {table!r} in existing:", *_render([ops.DropTableOp.from_table(after[table])], indent=8)]
     return up, down, tenant_tables
+
+
+def _unguarded(table: Table, lines: list[str]) -> list[str]:
+    """`lines`, the changes of `table`, between the drop and the create of its append-only triggers, if it has them:
+    they refuse the update of its rows, and SQLite loses a table's triggers when a change rebuilds it."""
+    guards = guards_of(table)
+    if not lines or not guards:
+        return lines
+
+    def run(which: Literal["drop", "create"]) -> list[str]:
+        sql: dict[str, list[str]] = {}
+        for trigger in guards:
+            for database, listed in statements(trigger.name, getattr(trigger, which), which).items():
+                sql.setdefault(database, []).extend(listed)
+        return [f"if {table.name!r} in existing:", f"    _run_sql({sql!r})"]
+
+    return [
+        f"# {table.name} is append-only: its triggers go while the table changes.".encode("unicode_escape").decode("ascii"),
+        *run("drop"),
+        *lines,
+        *run("create"),
+    ]
 
 
 def _create(table: Table) -> list[ops.MigrateOperation]:
@@ -402,6 +433,13 @@ def downgrade() -> None:
 
 def _existing() -> set[str]:
     return set(sa.inspect(op.get_bind()).get_table_names())
+
+
+def _run_sql(sql: dict[str, list[str]]) -> None:
+    """Run the live database's statements, as written."""
+    dialect = op.get_bind().dialect
+    for statement in sql["mariadb" if getattr(dialect, "is_mariadb", False) else dialect.name]:
+        op.get_bind().exec_driver_sql(statement)
 
 
 def _organization_column(table: str) -> sa.ColumnClause[int]:

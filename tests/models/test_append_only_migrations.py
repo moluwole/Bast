@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from bast import cli
 from bast.database import engine as bast_db
 from bast.models import registry
-from bast.models.migrate import _TRIGGER_NAMES, _names  # pyright: ignore[reportPrivateUsage]
+from bast.models.ddl import trigger_names
 
 PROJECT_MODULES = ("aoapp", "aomodels", "config", "config.app")
 APP = """
@@ -150,7 +150,7 @@ def _newest(project: Path) -> str:
 
 
 def _triggers() -> set[str]:
-    return _on_database(lambda conn: _names(conn, _TRIGGER_NAMES, "order"))
+    return _on_database(lambda conn: trigger_names(conn, "order"))
 
 
 def _function_exists() -> bool:

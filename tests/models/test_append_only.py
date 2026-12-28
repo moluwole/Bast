@@ -2,6 +2,7 @@
 before any statement however the change reaches the session, and the database refuses raw SQL. On the test database."""
 
 from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -16,6 +17,7 @@ from bast.database import Database
 from bast.errors import ConfigurationError, InvalidInput
 from bast.models import registry
 from bast.organizations import Organization
+from bast.testing.database import empty_tables
 from tests.conftest import ALL_FEATURES
 
 pytestmark = pytest.mark.filterwarnings("ignore:This declarative base already contains a class")
@@ -40,6 +42,12 @@ class Shapes:
             class Meta:
                 global_model = True
 
+        class AobReceipt(Model):  # a foreign key to an append-only table
+            entry: AobEntry
+
+            class Meta:
+                global_model = True
+
         class AobNote(CreatedBy, AppendOnly):
             text: str = field(max_length=50)
 
@@ -53,7 +61,8 @@ class Shapes:
                 table = "order"
 
         registry.configure(features=frozenset(ALL_FEATURES))
-        self.account, self.entry, self.note, self.movement = AobAccount, AobEntry, AobNote, AobMovement
+        self.account, self.entry, self.receipt = AobAccount, AobEntry, AobReceipt
+        self.note, self.movement = AobNote, AobMovement
 
 
 @pytest.fixture
@@ -212,3 +221,19 @@ async def test_a_table_whose_name_needs_quoting(shapes: Shapes, db: Database) ->
     with pytest.raises(DBAPIError, match="order is append-only"):
         async with db.engine.begin() as conn:
             await conn.execute(shapes.movement.__table__.delete())
+
+
+async def test_the_test_plugin_empties_them_and_leaves_them_protected(
+    shapes: Shapes, db: Database, tmp_path: Path
+) -> None:
+    for _ in range(2):  # the second time, ids have started again at 1
+        entry_id = await _saved(shapes.entry, memo="a")
+        assert entry_id == 1
+        await _saved(shapes.receipt, entry_id=entry_id)
+        await empty_tables(db.engine, allowed_root=tmp_path)
+        assert await _memos(shapes.entry) == []
+    await _saved(shapes.entry, memo="a")
+    for statement in ("UPDATE aob_entries SET memo = 'b'", "DELETE FROM aob_entries"):
+        with pytest.raises(DBAPIError, match="aob_entries is append-only"):
+            async with db.engine.begin() as conn:
+                await conn.execute(sa.text(statement))

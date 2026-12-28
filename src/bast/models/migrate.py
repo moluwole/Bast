@@ -57,7 +57,7 @@ from sqlalchemy.types import TypeEngine
 
 from bast.database.dialect import _ddl_warning as ddl_warning  # pyright: ignore[reportPrivateUsage]
 from bast.models.append_only import append_only_triggers
-from bast.models.ddl import schema_object, switched_off_indexes, table_schema_of
+from bast.models.ddl import schema_object, switched_off_indexes, table_schema_of, trigger_names
 from bast.models.table_schema import Trigger, statements
 from bast.models.fields import (
     ID_TYPE,
@@ -1284,7 +1284,7 @@ def _with_append_only_drops(connection: Connection, operations: list[Any]) -> li
     kept: list[Any] = []
     for op in operations:
         if isinstance(op, alembic_ops.DropTableOp) and op.schema is None:
-            for trigger in _undeclared_append_only(op.table_name, _names(connection, _TRIGGER_NAMES, op.table_name)):
+            for trigger in _undeclared_append_only(op.table_name, trigger_names(connection, op.table_name)):
                 kept.append(_trigger_ops(op.table_name, op.table_name, trigger).reverse())
         kept.append(op)
     return kept
@@ -1357,21 +1357,7 @@ _INDEX_NAMES: Final = {
     "mysql": "SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table",
     "mssql": "SELECT name FROM sys.indexes WHERE object_id = OBJECT_ID(:table) AND name IS NOT NULL",
 }
-_TRIGGER_NAMES: Final = {
-    "postgresql": (
-        "SELECT t.tgname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
-        "JOIN pg_namespace n ON n.oid = c.relnamespace "
-        "WHERE NOT t.tgisinternal AND c.relname = :table AND n.nspname = current_schema()"
-    ),
-    "sqlite": "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = :table",
-    "mysql": (
-        "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS "
-        "WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = :table"
-    ),
-    "mssql": "SELECT name FROM sys.triggers WHERE parent_id = OBJECT_ID(:table)",
-}
-"""The names the database has for a table's indexes (expression indexes too, which reflection skips on some
-databases) and triggers. MariaDB reads MySQL's."""
+"""The names of a table's indexes (expression indexes too, which reflection skips on some databases)."""
 
 
 def _names(connection: Connection, queries: dict[str, str], table: str) -> set[str]:
@@ -1489,7 +1475,7 @@ def compare_table_schema(autogen_context: Any, upgrade_ops: Any, schemas: Any) -
             continue  # the app's include_object leaves this table alone
         new = name in created
         indexes: set[str] = set() if new else _names(connection, _INDEX_NAMES, name)
-        triggers: set[str] = set() if new else _names(connection, _TRIGGER_NAMES, name)
+        triggers: set[str] = set() if new else trigger_names(connection, name)
         reflected_checks = {} if new else _check_constraints(connection, inspector, name)
         for check in table.constraints:
             if isinstance(check, CheckConstraint) and schema_object(check) is not None:

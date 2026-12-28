@@ -11,17 +11,30 @@ Each `create` first drops the trigger of that name, so it also puts back one tha
 
 TRUNCATE, dropping or disabling a trigger, and dropping the table go past them: they stop the app and its database
 role, not whoever owns the table.
+
+`append_only_lifted(connection, table)` is how a migration corrects saved rows: the triggers are gone inside its block
+and back after it.
 """
 
-from collections.abc import Mapping
-from hashlib import sha256
-from typing import TYPE_CHECKING, Final
+import logging
 
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from hashlib import sha256
+from typing import TYPE_CHECKING, Any, Final
+
+from sqlalchemy import Table
+from sqlalchemy.engine import Connection
+
+from bast._dialects import MYSQL_FAMILY
 from bast.errors import ConfigurationError
-from bast.models.table_schema import MAX_NAME, Trigger
+from bast.models.ddl import database_of, table_schema_of, trigger_names
+from bast.models.table_schema import MAX_NAME, Trigger, statements
 
 if TYPE_CHECKING:
     from bast.models.base import Relation
+
+logger: Final = logging.getLogger("bast.models")
 
 CHANGE_LOG_TABLE: Final = "bast_changes"
 """The change log's table: its triggers keep the names they had before app models could be append-only."""
@@ -92,6 +105,15 @@ def append_only_triggers(table: str) -> tuple[Trigger, Trigger]:
     return _trigger(table, "UPDATE"), _trigger(table, "DELETE")
 
 
+def guards_of(table: Table) -> tuple[Trigger, ...]:
+    """The append-only triggers a model gave `table`, or none when it is not append-only."""
+    found = table_schema_of(table)
+    if found is None:
+        return ()
+    names = {trigger.name for trigger in append_only_triggers(table.name)}
+    return tuple(trigger for trigger in found[1].triggers if trigger.name in names)
+
+
 def _trigger(table: str, event: str) -> Trigger:
     name = _name(table, f"no_{event.lower()}")
     refused = f"{table} is append-only".replace("'", "''")
@@ -148,4 +170,73 @@ def _trigger(table: str, event: str) -> Trigger:
             "mariadb": mysql_drop,
             "mssql": mssql_drop,
         },
+    )
+
+
+@contextmanager
+def append_only_lifted(connection: Connection, table: str) -> Iterator[None]:
+    """Let `connection` change and delete saved rows of the append-only `table` inside the block, for a migration that
+    must correct them:
+
+        def upgrade() -> None:
+            with append_only_lifted(op.get_bind(), "ledger_entries"):
+                op.execute("UPDATE ledger_entries SET currency = 'NGN' WHERE currency = 'NIG'")
+
+    It drops the table's triggers and puts them back when the block ends, so it needs the role that owns the table:
+    the app's own role, with INSERT and SELECT only, is refused by the database. Use SQL in the block: a model's
+    `save()` and `delete()` still refuse.
+
+    On PostgreSQL, SQLite and SQL Server the block is a savepoint: an error in it undoes its changes and the drop, and
+    no other connection sees the table unprotected. MySQL and MariaDB commit at every DDL statement, so there what the
+    transaction wrote before the block is committed when it starts, and the block when it ends; an error in it undoes
+    the block's own changes and puts the triggers back; and other connections can change rows while it is open. A
+    process that dies in the block leaves the table without its triggers there: `panther migration:create` finds them
+    missing, and `panther migration:run` puts them back.
+
+    A table with no such triggers is left as it is, with a warning in the log."""
+    database = database_of(connection.dialect)
+    triggers = append_only_triggers(table)
+    if not trigger_names(connection, table) & {trigger.name for trigger in triggers}:
+        logger.warning("%s has no append-only triggers this role can see: there is nothing to lift", table)
+        yield
+        return
+    drops = [sql for trigger in triggers for sql in statements(table, trigger.drop, "drop")[database]]
+    creates = [sql for trigger in triggers for sql in statements(table, trigger.create, "create")[database]]
+    if database not in MYSQL_FAMILY:
+        if database == "sqlite":  # outside a transaction, which its driver begins late, a savepoint's end commits
+            driver: Any = connection.connection.driver_connection
+            if not driver.in_transaction:
+                connection.exec_driver_sql("BEGIN")
+        with connection.begin_nested():
+            _run(connection, drops)
+            yield
+            _run(connection, creates)
+        return
+    try:
+        _run(connection, drops)
+        yield
+    except BaseException:
+        try:
+            connection.exec_driver_sql("ROLLBACK")  # the block's rows: creating a trigger would commit them
+            _run(connection, creates)
+        except Exception:
+            _log_unprotected(table)  # and let the first error be the one raised
+        raise
+    try:
+        _run(connection, creates)
+    except Exception:
+        _log_unprotected(table)
+        raise
+
+
+def _run(connection: Connection, sql: list[str]) -> None:
+    for statement in sql:
+        connection.exec_driver_sql(statement)
+
+
+def _log_unprotected(table: str) -> None:
+    logger.exception(
+        "%s may be without its append-only triggers: 'panther migration:create' finds what is missing, and "
+        "'panther migration:run' puts it back",
+        table,
     )

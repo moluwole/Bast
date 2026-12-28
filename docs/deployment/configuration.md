@@ -55,6 +55,7 @@ environment variable or pass `--app`. See [The Panther CLI](../cli/index.md#how-
 | `MAIL_MAILER`, `MAIL_FROM_ADDRESS` | With `mail`: a real mailer. The default, `console`, only logs messages. |
 | `READY_TIMEOUT` | With `observability`: seconds `GET /ready` waits for each check, `2` by default. Raise it if a healthy database sometimes answers slower than that; see [`READY_TIMEOUT`](#ready_timeout). |
 | `LOG_EXCEPTION_MESSAGES` | Leave it unset (`false`): Bast's log formatters then write an exception's class and frames, never its message, which can quote a row, an address or a token. See [Exception messages](observability.md#exception-messages). |
+| `SENTRY_DSN`, `SENTRY_RELEASE` | To send errors to Sentry or a tool that takes its events: the project's DSN, and the version you deploy. Leave `ERROR_REPORTS_INCLUDE` unset unless you have decided that the values it adds may go to that tool. See [Error reporting](error-reporting.md). |
 | `DEBUG`, `GRAPHQL_IDE` | Leave `DEBUG` unset and `GRAPHQL_IDE` unset or `false`. See [`DEBUG`](#debug) and [`GRAPHQL_IDE`](#graphql_ide). |
 
 Everything else (pool sizes, token lifetimes, page sizes, GraphQL limits, upload size) has a default

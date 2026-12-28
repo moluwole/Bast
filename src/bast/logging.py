@@ -26,7 +26,7 @@ from types import TracebackType
 from typing import Any, Final, Literal
 
 from bast import _request_id
-from bast._context import _current  # pyright: ignore[reportPrivateUsage]
+from bast._context import _current, context_facts  # pyright: ignore[reportPrivateUsage]
 
 CONTEXT_FIELDS: Final[tuple[str, ...]] = (
     "request_id", "action", "via", "actor_type", "actor_id", "organization_id",
@@ -36,8 +36,9 @@ CONTEXT_FIELDS: Final[tuple[str, ...]] = (
 
 _STANDARD: Final = frozenset(
     vars(LogRecord("", 0, "", 0, "", None, None))
-) | {"message", "asctime", "taskName"}
-"""The attributes every record has: anything else on a record came from `extra=`."""
+) | {"message", "asctime", "taskName", "bast_error"}
+"""The attributes every record has, and the one `bast.errors.logged` adds for error reporting: anything else on a
+record came from `extra=`."""
 
 
 class ContextFilter(Filter):
@@ -52,35 +53,33 @@ class ContextFilter(Filter):
 
     @staticmethod
     def _add(record: LogRecord) -> None:
-        fields: dict[str, Any] = {}
-        request = _request_id.request_id()
-        if request is not None:
-            fields["request_id"] = request
-        ctx = _current.get()
-        if ctx is not None:
-            if ctx.label != "context":
-                fields["action"] = ctx.label
-            fields["via"] = ctx.via
-            fields["actor_type"] = ctx.actor.type
-            if ctx.actor.id is not None:
-                fields["actor_id"] = ctx.actor.id
-            if ctx.organization_id is not None:
-                fields["organization_id"] = ctx.organization_id
-        if "bast.jobs.runtime" in sys.modules:
-            from bast.jobs.runtime import current_job
-
-            job = current_job()
-            if job is not None:
-                fields["job"], fields["job_id"], fields["attempt"] = job
-        if "opentelemetry.trace" in sys.modules:
-            from opentelemetry import trace
-
-            span = trace.get_current_span().get_span_context()
-            if span.is_valid:
-                fields["trace_id"] = format(span.trace_id, "032x")
-                fields["span_id"] = format(span.span_id, "016x")
-        for name, value in fields.items():
+        for name, value in current_facts().items():
             setattr(record, name, value)
+
+
+def current_facts() -> dict[str, Any]:
+    """The `CONTEXT_FIELDS` that have a value where this is called."""
+    fields: dict[str, Any] = {}
+    request = _request_id.request_id()
+    if request is not None:
+        fields["request_id"] = request
+    ctx = _current.get()
+    if ctx is not None:
+        fields.update(context_facts(ctx))
+    if "bast.jobs.runtime" in sys.modules:
+        from bast.jobs.runtime import current_job
+
+        job = current_job()
+        if job is not None:
+            fields["job"], fields["job_id"], fields["attempt"] = job
+    if "opentelemetry.trace" in sys.modules:
+        from opentelemetry import trace
+
+        span = trace.get_current_span().get_span_context()
+        if span.is_valid:
+            fields["trace_id"] = format(span.trace_id, "032x")
+            fields["span_id"] = format(span.span_id, "016x")
+    return fields
 
 
 _GROUP_WIDTH: Final = 15

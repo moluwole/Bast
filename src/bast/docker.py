@@ -62,11 +62,11 @@ _FEATURE_EXTRAS = {
 _INCLUDED_EXTRAS = {
     "dev": {
         "all", "bench", "docs", "testing", "postgres", "sqlite", "mysql", "auth", "jobs", "rate-limits", "cache",
-        "mailgun", "resend", "ses", "storage", "s3", "otel", "mcp", "realtime", "views", "database",
+        "mailgun", "resend", "ses", "storage", "s3", "otel", "sentry", "mcp", "realtime", "views", "database",
     },
     "all": {
         "postgres", "sqlite", "mysql", "auth", "jobs", "rate-limits", "cache", "mailgun", "resend", "ses", "storage",
-        "s3", "otel", "mcp", "realtime", "views", "database",
+        "s3", "otel", "sentry", "mcp", "realtime", "views", "database",
     },
     "s3": {"storage"},
     "auth": {"database"},

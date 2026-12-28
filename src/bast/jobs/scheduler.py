@@ -33,6 +33,7 @@ from typing import Final
 
 from bast._context import context, current_context, system
 from bast.actors import ref_of
+from bast.errors import logged
 from bast.jobs.cron import fires_between
 from bast.jobs.job import new_job_id, queue_as
 from bast.jobs.runtime import runtime
@@ -182,13 +183,14 @@ async def _fire(entry: Schedule, fire: datetime, organization: int | None, run: 
         )
     except Exception as exc:
         # Never the inputs or str(exc): it can hold the queue's URL.
-        logger.error("schedule entry %r: a fire was not queued (%s)", entry.name, type(exc).__name__)
+        logger.error("schedule entry %r: a fire was not queued (%s)", entry.name, type(exc).__name__, extra=logged(exc))
         run.unfinished(entry, fire)
         try:
             await jobs.driver.release(key)
         except Exception as release_exc:
             logger.error(
-                "schedule entry %r: its claim was not released (%s)", entry.name, type(release_exc).__name__
+                "schedule entry %r: its claim was not released (%s)", entry.name, type(release_exc).__name__,
+                extra=logged(release_exc),
             )
         return
     if not queued.queued:
@@ -288,7 +290,7 @@ async def _run_entry(entry: Schedule, window: _Window, start: datetime, end: dat
             done.add(fire)
     except Exception as exc:
         # The class only: the message can hold a database or queue URL.
-        logger.error("schedule entry %r: skipped this pass (%s)", entry.name, type(exc).__name__)
+        logger.error("schedule entry %r: skipped this pass (%s)", entry.name, type(exc).__name__, extra=logged(exc))
         run.unfinished(entry, *(fire for fire in fires if fire not in done))
 
 
@@ -371,7 +373,7 @@ async def serve(*, stop: asyncio.Event, report: Callable[[str], None] = _ignore)
         try:
             last = await _due(jobs.schedule, last, now, queued, PASS_BUDGET)
         except Exception as exc:
-            logger.error("scheduler pass failed, retrying next minute (%s)", type(exc).__name__)
+            logger.error("scheduler pass failed, retrying next minute (%s)", type(exc).__name__, extra=logged(exc))
         await _next_minute(jobs.clock, now // 60, stop)
 
 

@@ -13,12 +13,12 @@ its deadline passes.
 
 import asyncio
 import logging
-import re
 from collections.abc import Callable, Sequence
 from typing import Final
 
+from bast.errors import logged
 from bast.jobs.drivers import QueueDriver
-from bast.jobs.envelope import Envelope
+from bast.jobs.envelope import Envelope, clean
 from bast.jobs.runner import run_one
 from bast.jobs.runtime import JobsRuntime, current_instruments
 
@@ -32,20 +32,10 @@ MAX_ERROR_BACKOFF: Final = 10.0
 MAX_CONSECUTIVE_FAILURES: Final = 3
 """How many consecutive failed reserves make `run_pending` (which has nothing to wait for) give up."""
 
-_UNSAFE: Final = re.compile(r"[^\w.:/@+=-]")
-_MAX_FIELD: Final = 200
-
 
 class QueueUnavailable(RuntimeError):
     """The queue could not be reached (`run_pending` gave up after repeated failures). Carries no
     message from the failure: it can hold the Redis URL."""
-
-
-def clean(text: str, *, whole: bool = False) -> str:
-    """`text` fit for one output line: whitespace and control characters (an envelope's name and id
-    are not checked before a worker prints them) become "?", and it is cut short (unless `whole`)."""
-    cleaned = _UNSAFE.sub("?", text)
-    return cleaned if whole else cleaned[:_MAX_FIELD]
 
 
 def error_delay(failures: int) -> float:
@@ -62,7 +52,7 @@ async def reserve(
         return await driver.reserve(queues, wait=wait), 0
     except Exception as exc:
         # Never the message (it can hold the Redis URL), never a traceback.
-        logger.error("Could not reserve a job from %s: %s", ", ".join(queues), type(exc).__name__)
+        logger.error("Could not reserve a job from %s: %s", ", ".join(queues), type(exc).__name__, extra=logged(exc))
         return None, failures + 1
 
 
@@ -130,14 +120,14 @@ async def _loop(
         except Exception as exc:
             logger.error(
                 "Job %s (id %s) could not be settled: %s",
-                clean(envelope.name), clean(envelope.job_id), type(exc).__name__,
+                clean(envelope.name), clean(envelope.job_id), type(exc).__name__, extra=logged(exc),
             )  # fmt: skip
             await _pause(stop, error_delay(1))
             continue
         try:
             report(line)
         except Exception as exc:  # a closed stdout says nothing about the job, which is settled
-            logger.error("Could not report job %s: %s", clean(envelope.job_id), type(exc).__name__)
+            logger.error("Could not report job %s: %s", clean(envelope.job_id), type(exc).__name__, extra=logged(exc))
 
 
 async def _pause(stop: asyncio.Event, seconds: float) -> None:

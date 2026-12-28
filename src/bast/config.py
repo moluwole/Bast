@@ -82,6 +82,16 @@ def find_after_actions(config_package: str = "config") -> object | None:
     return value
 
 
+def find_error_report_hook(config_package: str = "config") -> object | None:
+    """`error_report_hook` of `<config_package>.app` as the file has it (checked by `bast.error_reports.handler` when
+    the app is built): the app's say in each error event. None when it is absent, or there is no such module."""
+    app_config = load_config_module("app", config_package)
+    if app_config is None:
+        return None
+    value: object = getattr(app_config, "error_report_hook", None)
+    return value
+
+
 def find_auth_actions(config_package: str = "config") -> object | None:
     """`auth_actions` of `<config_package>.app` as the file has it (checked by `bast.auth.switch` when the app is
     built): which of Bast's built-in auth actions the app serves. None when it is absent, or there is no such

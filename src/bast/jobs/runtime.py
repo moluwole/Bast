@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Final, Protocol
 
 from bast._context import Context
-from bast.errors import ConfigurationError
+from bast.errors import ConfigurationError, logged
 from bast.events import register_builtin
 from bast.hooks import get_hooks
 from bast.jobs.drivers import QueueDriver
@@ -197,6 +197,7 @@ async def _queue_after_commit(envelope: Envelope) -> None:
         logger.error(
             "Could not queue job %s (id %s) on queue %r: %s",
             envelope.name, envelope.job_id, envelope.queue, type(exc).__name__,
+            extra=logged(exc, job=envelope.name, job_id=envelope.job_id),
         )  # fmt: skip
 
 

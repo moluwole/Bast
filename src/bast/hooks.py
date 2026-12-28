@@ -34,7 +34,8 @@ hook here:
 - `after_actions`: the app's after-action hooks (`Bast(after_actions=...)`, `bast.AfterAction`), run by the
   pipeline once a door's action has succeeded, in order;
 - `client_addresses`: the resolver of the client's address behind trusted proxies, built by the app from
-  `TRUSTED_PROXIES` and `TRUSTED_PROXY_HEADER` (the kernel's, not a module's).
+  `TRUSTED_PROXIES` and `TRUSTED_PROXY_HEADER` (the kernel's, not a module's);
+- `error_reports`: where the app's logged errors are sent, built by the app from its settings (the kernel's too).
 
 A hook left `None` (or no caller steps) means the feature is off: contexts have no session, actions
 take no record parameters, every request is anonymous in no organization, nothing is audited.
@@ -66,6 +67,7 @@ if TYPE_CHECKING:
     from bast.actors import ActorRef
     from bast.ai.state import AiRuntime
     from bast.cache.runtime import CacheRuntime
+    from bast.error_reports.runtime import ErrorReports
     from bast.mail.mailers import Mailers
     from bast.middleware import ActionMiddleware, Middleware
     from bast.rate_limits.limiter import Limiter
@@ -469,6 +471,8 @@ class Hooks:
     """Who the client is behind the trusted proxies (`TRUSTED_PROXIES`, `TRUSTED_PROXY_HEADER`), set by the app
     from its settings: the doors, follow-ups and `bast.middleware.client_address` read this one resolver. The
     default trusts no proxy (the peer is the client)."""
+    error_reports: "ErrorReports | None" = None
+    """Where the app's logged errors go (`bast.error_reports`), set by the app from its settings; None: nowhere."""
 
 
 _hooks: Hooks = Hooks()

@@ -64,7 +64,7 @@ from bast._missing_organization import refuse
 from bast._redaction import SecretText
 from bast._naming import slugify
 from bast.hooks import get_hooks
-from bast.errors import DatabaseRefusal, FieldError, InvalidInput, NotFound, PolicyDenied, Unauthenticated
+from bast.errors import DatabaseRefusal, FieldError, InvalidInput, NotFound, PolicyDenied, Unauthenticated, logged
 from bast.events import CREDENTIALS_CHANGED
 from bast.models.base import Model
 from bast.models.ids import key_of, model_ref, shown_id, shown_key
@@ -750,7 +750,8 @@ async def _hook_credential(flow: Login, ctx: Context, user: User, password: str,
     except Exception as error:
         # By type only, with no traceback: the message may hold the password (`int(password)`'s ValueError does).
         logger.error(
-            "%s.credentials raised %s: answered as invalid credentials", type(flow).__qualname__, type(error).__name__
+            "%s.credentials raised %s: answered as invalid credentials", type(flow).__qualname__, type(error).__name__,
+            extra=logged(error),
         )
         return None
     if found is None or isinstance(found, LoginCredential):
@@ -771,7 +772,8 @@ async def _hook_confirmed(flow: Login, ctx: Context, user: User, credential: Log
     except Exception as error:
         # By type only, with no traceback: the message may hold the password (`int(password)`'s ValueError does).
         logger.error(
-            "%s.confirm raised %s: answered as invalid credentials", type(flow).__qualname__, type(error).__name__
+            "%s.confirm raised %s: answered as invalid credentials", type(flow).__qualname__, type(error).__name__,
+            extra=logged(error),
         )
         return False
     if confirmed is True or confirmed is False:
@@ -938,7 +940,7 @@ class RequestPasswordReset(Action):
             # The stored address, never the typed one: the lookup's equality is the database's to decide.
             await send(user.email, "Reset your password", body)
         except Exception as error:  # never told to the caller: it would say the account exists
-            logger.error("Could not queue the password reset mail: %s", type(error).__name__)
+            logger.error("Could not queue the password reset mail: %s", type(error).__name__, extra=logged(error))
         return {"ok": True}
 
 

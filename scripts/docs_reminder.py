@@ -29,6 +29,7 @@ _RATE_LIMITS = "docs/features/rate-limiting.md"
 _SEARCH = "docs/features/search.md"
 _OBSERVABILITY = "docs/deployment/observability.md"
 _AI = "docs/features/ai.md"
+_ERROR_REPORTS = "docs/deployment/error-reporting.md"
 
 # A prefix ending in "/" is a directory and matches by startswith; any other prefix is a file
 # and matches exactly. The longest matching prefix wins.
@@ -66,6 +67,7 @@ FEATURE_PAGES: dict[str, str] = {
     "src/bast/modules/ai.py": _AI,
     "src/bast/observability/": _OBSERVABILITY,
     "src/bast/modules/observability.py": _OBSERVABILITY,
+    "src/bast/error_reports/": _ERROR_REPORTS,
 }
 
 

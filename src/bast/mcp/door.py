@@ -51,7 +51,7 @@ from bast import _json
 from bast.actions import ActionSpec, runs_with
 from bast.cors import url_origin
 from bast.doors import audit_refused_caller, error_details, resolve_caller, retry_after, run_served
-from bast.errors import AiUnavailable, BastError, Busy, RateLimitUnavailable, TooLarge, public_code
+from bast.errors import AiUnavailable, BastError, Busy, RateLimitUnavailable, TooLarge, logged, public_code
 from bast.hooks import get_hooks
 from bast.json_depth import too_deep
 from bast.mcp.tools import declares_output_schema, tool_definitions
@@ -292,8 +292,8 @@ async def call_tool(
             return await _call(spec, arguments, headers, settings, client)
     except BastError as exc:
         return _bast_error(exc, spec.name)
-    except Exception:
-        logger.exception("Unhandled error in tool %s", spec.name)
+    except Exception as exc:
+        logger.exception("Unhandled error in tool %s", spec.name, extra=logged(exc, via="tool", action=spec.name))
         return _internal_error()
 
 
@@ -315,8 +315,8 @@ async def _call(
         return CallToolResult(content=[TextContent(type="text", text=body.decode())], structured_content=structured)
     except BastError as exc:
         return _bast_error(exc, spec.name)
-    except Exception:
-        logger.exception("Unhandled error in tool %s", spec.name)
+    except Exception as exc:
+        logger.exception("Unhandled error in tool %s", spec.name, extra=logged(exc, via="tool", action=spec.name))
         return _internal_error()
 
 
@@ -339,7 +339,7 @@ def _bast_error(exc: BastError, tool: str) -> CallToolResult:
         wait = retry_after(exc)  # REST's Retry-After; none when a model outage did not say when
         return _error(error_body(exc.code, exc.message, {"retry_after": wait} if wait is not None else None))
     if exc.status >= 500:
-        logger.error("Server error in tool %s", tool, exc_info=exc)
+        logger.error("Server error in tool %s", tool, exc_info=exc, extra=logged(exc, via="tool", action=tool))
         return _internal_error()
     return _error(error_body(exc.code, exc.message, error_details(exc)))
 

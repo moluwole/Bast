@@ -192,6 +192,16 @@ def _auth_protections(value: list[str]) -> list[str]:
     return value
 
 
+ERROR_REPORT_ITEMS: Final = ("exception_messages", "log_arguments", "source_lines", "actor_ids", "server_name")
+"""What `ERROR_REPORTS_INCLUDE` may add to an error event (`bast.error_reports.event.Include`)."""
+
+
+def _error_report_items(value: list[str]) -> list[str]:
+    if any(name not in ERROR_REPORT_ITEMS for name in value):
+        raise _Refused(f"names something that cannot be added; the names are {', '.join(ERROR_REPORT_ITEMS)}")
+    return value
+
+
 def _lower_case(value: object) -> object:
     """A header name in any case (`TRUSTED_PROXY_HEADER=Forwarded`), checked against its choices in lower case."""
     return value.lower() if isinstance(value, str) else value
@@ -326,6 +336,24 @@ class Settings(BaseSettings):
     database_lock_timeout: Annotated[float | None, AfterValidator(_lock_timeout)] = None
     """Seconds a statement may wait on a lock before it fails (`DATABASE_LOCK_TIMEOUT`); unset: the database's own
     default (SQL Server waits forever). MySQL and MariaDB round up to whole seconds."""
+    error_reporters: CommaList = ["sentry"]
+    """Where the app's errors are sent (`ERROR_REPORTERS`, comma-separated): `sentry`, `memory` (for tests), or a name
+    given to `bast.error_reports.register_error_reporter`. `sentry` is off until `SENTRY_DSN` is set; `[]` is none."""
+    sentry_dsn: SecretStr | None = None
+    """The project the `sentry` error reporter sends to (`SENTRY_DSN`), at Sentry or a server that takes its events."""
+    sentry_environment: str | None = None
+    """The environment named in every error event, for every reporter (`SENTRY_ENVIRONMENT`); unset: `APP_ENV`."""
+    sentry_release: str | None = None
+    """The release named in every error event, for every reporter (`SENTRY_RELEASE`), such as a version or a commit."""
+    error_reports_include: Annotated[CommaList, AfterValidator(_error_report_items)] = []
+    """What error events hold besides the defaults (`ERROR_REPORTS_INCLUDE`, comma-separated), any of
+    `ERROR_REPORT_ITEMS`; each may be personal data. Nothing else can be added."""
+    error_reports_window: float = Field(default=60, ge=0, allow_inf_nan=False)
+    """Seconds in which one error, from one line of code, is sent once (`ERROR_REPORTS_WINDOW`): repeats are counted,
+    and the next event says how many. `0` sends every one."""
+    error_reports_loggers: CommaList = []
+    """The app's own loggers whose message templates may be in an event (`ERROR_REPORTS_LOGGERS`, comma-separated),
+    each with the loggers under it. Another logger's message is left out: it may be an f-string with a value in it."""
     ready_timeout: float = Field(default=2, gt=0, allow_inf_nan=False)
     """Seconds `/ready` waits for its dependency checks before it answers 503 (`READY_TIMEOUT`)."""
     access_token_ttl: int = 900

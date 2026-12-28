@@ -16,7 +16,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from bast._context import Actor, Context
-from bast.errors import ConfigurationError, InvalidInput
+from bast.errors import ConfigurationError, InvalidInput, logged
 from bast.jobs.job import Job
 from bast.jobs.runtime import running_envelope, runtime
 from bast.mail.message import Message
@@ -90,7 +90,10 @@ def _check_age(enqueued_at: float) -> None:
     age = runtime().clock() - enqueued_at
     limit = get_settings().mail_job_max_age
     if age > limit:
-        logger.error("A queued mail was not sent: it was queued %d s ago, more than MAIL_JOB_MAX_AGE (%d s)", int(age), limit)
+        logger.error(
+            "A queued mail was not sent: it was queued %d s ago, more than MAIL_JOB_MAX_AGE (%d s)", int(age), limit,
+            extra=logged("MailExpired", report=False),  # the job runner reports the failed job
+        )
         raise MailExpired(
             f"The mail was queued {int(age)} s ago, more than MAIL_JOB_MAX_AGE ({limit} s): not sent. "
             "`jobs:retry` keeps the time it was queued, so it expires again: send the mail again, or raise "

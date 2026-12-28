@@ -37,10 +37,6 @@ settings in your own code, call `bast.settings.get_settings()`.
   config file that reads `os.environ` sees only real environment variables, not `.env`.
 - Pass your own `Settings(...)` to `Bast(settings=...)` to set values in code, such as in tests.
 
-!!! note "One setting does nothing"
-    `APP_NAME` is read into `Settings` but no code in Bast uses it. Setting it changes nothing. It is
-    listed so that you do not look for an effect.
-
 ## `APP_MODULE`
 
 `APP_MODULE` is not a `Settings` field. The `panther` command reads it to find the app: `module:attr`, where
@@ -58,7 +54,7 @@ nothing is written. See [`worker`](../cli/commands.md#worker) and
 
 | Variable | Type | Default | Used by | Description |
 |---|---|---|---|---|
-| `APP_NAME` | text | `Bast` | Nothing | Not used |
+| `APP_NAME` | text | `Bast` | [error reporting](../deployment/error-reporting.md) | The app's name: the `service` of each error event |
 | `APP_KEY` | secret text | none | `auth`, `jobs`, `mail`, `storage` | The root secret. At least 32 bytes. Signs access tokens, signs queued jobs, encrypts queued mail, signs local storage links. `panther generate:key` writes a new one into `./.env`. To change it, see [Rotating `APP_KEY`](../deployment/configuration.md#rotating-app_key) |
 | `APP_KEY_NEXT` | secret text | none | `auth`, `jobs`, `mail`, `storage` | One staged key, at least 32 bytes, not the same as any other key. Only verifies and decrypts; it signs nothing until promoted to `APP_KEY`. Needs `APP_KEY`. `panther key:rotate --stage` writes it |
 | `APP_KEY_PREVIOUS` | secret text | none | `auth`, `jobs`, `mail`, `storage` | Retired keys, comma-separated, most recent first, each at least 32 bytes and listed once. Only verify and decrypt. Needs `APP_KEY`. `panther key:rotate` fills it. Remove a key yourself once nothing it signed is still needed |
@@ -288,6 +284,18 @@ Keys for providers are not settings: read them in `config/ai.py` with `bast.sett
 |---|---|---|---|---|
 | `LOG_EXCEPTION_MESSAGES` | true or false | `false` | `bast.logging` (no feature) | Whether `JsonFormatter` and `TextFormatter` write an exception's message. Off, a logged traceback has each exception's class and frames (file, line, function) and never its message, notes or source lines. A formatter's own `exception_messages=` wins. See [Exception messages](../deployment/observability.md#exception-messages) |
 | `READY_TIMEOUT` | number above 0 | `2` | `observability` | Seconds `GET /ready` waits for each dependency check (database, Redis) before it answers `503`. `0`, a negative number, `nan` and `inf` are refused at start-up, for every app, with or without the feature |
+
+## Error reporting
+
+| Variable | Type | Default | Used by | Description |
+|---|---|---|---|---|
+| `ERROR_REPORTERS` | comma-separated | `sentry` | [error reporting](../deployment/error-reporting.md) (no feature) | Where errors are sent: `sentry`, `memory` (for tests) or a name given to `register_error_reporter`. `[]`: nowhere. An unknown name stops the app at start-up |
+| `ERROR_REPORTS_INCLUDE` | comma-separated | none | error reporting | What error events hold besides the defaults: `exception_messages`, `log_arguments`, `source_lines`, `actor_ids`, `server_name`. Each may be personal data. Any other name stops the app at start-up. See [What an event holds](../deployment/error-reporting.md#what-an-event-holds) |
+| `ERROR_REPORTS_LOGGERS` | comma-separated | none | error reporting | Your own loggers, each with those under it, whose message templates may be sent. See [Your own log messages](../deployment/error-reporting.md#your-own-log-messages) |
+| `ERROR_REPORTS_WINDOW` | number, at least 0 | `60` | error reporting | Seconds in which errors from one line of code are sent once; the next event says how many were held back. `0` sends every one |
+| `SENTRY_DSN` | secret text | none | the `sentry` reporter | The project to send errors to. Unset or blank, nothing is sent. Needs the `sentry` extra |
+| `SENTRY_ENVIRONMENT` | text | `APP_ENV` | error reporting, every reporter | The environment named in each event |
+| `SENTRY_RELEASE` | text | none | error reporting, every reporter | The release named in each event |
 
 ## Which settings each feature needs
 

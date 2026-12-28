@@ -96,6 +96,27 @@ Import these from `bast`. They are always available; models and queries need the
 
 `Job`, `Schedule` and the schedule helpers (`daily`, `weekly`, `hourly`, `monthly`, `every_minutes`) are on the [Jobs](jobs.md) page.
 
+## Error reporting
+
+`bast.report_error` is always there; import the rest from `bast.error_reports`. Described, with examples, in
+[Error reporting](../deployment/error-reporting.md).
+
+::: bast.error_reports.handler.report_error
+
+::: bast.error_reports.event.ErrorEvent
+
+::: bast.error_reports.event.ErrorException
+
+::: bast.error_reports.event.ErrorFrame
+
+::: bast.error_reports.reporter.ErrorReporter
+
+::: bast.error_reports.reporter.register_error_reporter
+
+::: bast.error_reports.reporters.memory.MemoryReporter
+
+::: bast.error_reports.handler.flush
+
 ## API types (`bast.types`)
 
 `bast.types` names how a number or an identifier is shown on the API. Its column never changes. [Numbers](../orm/reference-fields.md#bigint)

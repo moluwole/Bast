@@ -1443,3 +1443,36 @@ async def test_fake_ai_keeps_the_real_backoff_by_default(app: Bast, monkeypatch:
         async with in_context():
             assert await ai.generate("hi") == "again"
     assert waits == [1.0]  # 2**0 × (0.5 + 0.5)
+
+
+@pytest.mark.parametrize("failing", ["rejected", "driver_bug", "wrong_vectors"])
+async def test_a_call_that_fails_is_one_error_event(failing: str, fake: FakeDriver) -> None:
+    """The call logs what the driver did, and the door logs the `BastError` the caller got: one failure."""
+    from bast import ai
+    from bast.error_reports import MemoryReporter
+    from bast.error_reports.event import EventRules
+    from bast.error_reports.handler import attach
+    from bast.error_reports.runtime import ErrorReports
+    from bast.errors import BastError
+
+    memory = MemoryReporter()
+    reports = ErrorReports({"memory": memory}, EventRules(service="shop", environment="test"), window=0)
+    get_hooks().error_reports = reports
+    attach()
+    if failing == "rejected":
+        fake.script(RequestRejected("bad"))
+    else:
+        swap_driver(Buggy("buggy") if failing == "driver_bug" else WrongVectors([[0.0]]))
+    try:
+        with pytest.raises(BastError) as raised:
+            async with in_context():
+                await (ai.embed(["a"], model="embed") if failing == "wrong_vectors" else ai.generate("hi"))
+        logging.getLogger("bast.rest").error("Server error in action %s", "x", exc_info=raised.value)
+        assert reports.flush(5)
+    finally:
+        reports.close(1)
+        get_hooks().error_reports = None
+    causes = {"rejected": ["RequestRejected"], "driver_bug": ["KeyError"], "wrong_vectors": []}
+    [event] = memory.events
+    assert event.logger == "bast.rest"
+    assert [each.type for each in event.exceptions] == ["BastError", *causes[failing]]

@@ -72,6 +72,7 @@ from bast.errors import (
     PolicyDenied,
     RateLimited,
     Unauthenticated,
+    logged,
 )
 from bast.hooks import Caller, get_hooks
 from bast.serialization import template_renderer_of, to_python
@@ -445,7 +446,7 @@ class PageDoor:
         except ClientDisconnect:
             return Response(status_code=400)
         except Exception as exc:
-            logger.exception("Unhandled error in page %s", spec.name)
+            logger.exception("Unhandled error in page %s", spec.name, extra=logged(exc, via="page"))
             return self._finish(await self._error_page(500, _SERVER_ERROR, page, debug_error=exc), resolved, page)
         finally:
             if resolved is not None and (resolved.ended is not None or resolved.session is not None):
@@ -580,7 +581,7 @@ class PageDoor:
         if isinstance(exc, _TooLarge | _UnsupportedForm):
             return await self._error_page(exc.status, exc.message, page)
         if exc.status >= 500 and not isinstance(exc, Busy):
-            logger.error("Server error in page %s", spec.name, exc_info=exc)
+            logger.error("Server error in page %s", spec.name, exc_info=exc, extra=logged(exc, via="page"))
             return await self._error_page(500, _SERVER_ERROR, page, debug_error=exc)
         response = await self._error_page(exc.status, exc.message, page)
         if isinstance(exc, RateLimited | Busy):

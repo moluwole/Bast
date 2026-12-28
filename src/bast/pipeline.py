@@ -49,7 +49,7 @@ from bast._json import JsonNumber
 from bast._lazy import is_model_instance
 from bast.actions import ActionSpec, ExtraInput, give_extra, runs_with
 from bast._context import ANONYMOUS, NOTHING, Actor, Context, Via, current_context_or_none, open_context, owned_by_job
-from bast.errors import BastError, ConfigurationError, FieldError, FollowUp, InvalidInput, NotFound, PolicyDenied, Unauthenticated, field_path, input_names, validation_details
+from bast.errors import BastError, ConfigurationError, FieldError, FollowUp, InvalidInput, NotFound, PolicyDenied, Unauthenticated, field_path, input_names, logged, validation_details
 from bast.events import dispatch
 from bast.serialization import CHECKING_RENDERERS, DECIMAL_TEXT_MOST, declared_check
 from bast.hooks import OrganizationNotFound, audit_record, get_hooks
@@ -593,7 +593,8 @@ async def _run_follow_ups(
         except BaseException as stopped:
             for skipped in follow_ups[index + 1 :]:
                 logger.error(
-                    "Follow-up %r skipped: an earlier follow-up raised %s", skipped.label, type(stopped).__name__
+                    "Follow-up %r skipped: an earlier follow-up raised %s", skipped.label, type(stopped).__name__,
+                    extra=logged(stopped),
                 )
             raise
 

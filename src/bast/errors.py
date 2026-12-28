@@ -6,7 +6,7 @@ import re
 import typing
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, Self, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Final, Self, TypedDict, cast
 
 if TYPE_CHECKING:
     from pydantic_core import ErrorDetails
@@ -676,3 +676,48 @@ def public_code(code: str) -> str:
     from bast.settings import get_settings  # not at import: the settings module imports this one
 
     return get_settings().error_codes.get(code, code)
+
+
+class LoggedError:
+    """An error handed to error reporting by a log call that writes only its class (see `logged`). Whatever formats the
+    record sees the class name: the call left the message out because it can hold a password, a token or a URL."""
+
+    __slots__ = ("error", "facts", "report", "type")
+
+    def __init__(self, error: BaseException | str, report: bool, facts: Mapping[str, object]) -> None:
+        self.error = None if isinstance(error, str) else error
+        self.type = error if isinstance(error, str) else type(error).__name__
+        self.report = report
+        """False: the log line stands, and no event is made of it."""
+        self.facts = facts
+        """What the log call knows of where it failed, by the names of `bast.logging.CONTEXT_FIELDS`."""
+
+    def __repr__(self) -> str:
+        return self.type
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        """A record sent to another process takes the class's name with it: the exception may not pickle, and its
+        message must not travel."""
+        return str, (self.type,)
+
+
+CAUSE: Final = "__bast_cause__"
+
+
+def caused_by[E: BaseException](error: E, cause: BaseException) -> E:
+    """`error`, raised in the place of `cause`, whose text may quote a prompt or a password and must go no further.
+    While the app reports its errors, `error` keeps the class and frames of `cause` for them, as plain values: never
+    its text, nor the exception itself. The log call beside it says `logged(cause, report=False)`: whoever logs
+    `error` in the end reports the failure, once, and knows whether a job is to be retried."""
+    from bast.hooks import get_hooks  # bast.hooks imports this module
+
+    reports = get_hooks().error_reports
+    if reports is not None:
+        BaseException.__setattr__(error, CAUSE, reports.outline(cause))  # past a class's own `__setattr__`
+    return error
+
+
+def logged(error: BaseException | str, *, report: bool = True, **facts: object) -> dict[str, LoggedError]:
+    """The `extra=` of a log call that names an error by its class alone: error reporting gets the exception's frames
+    from it, and never sends its message. `error` is a name where there is no exception."""
+    return {"bast_error": LoggedError(error, report, facts)}

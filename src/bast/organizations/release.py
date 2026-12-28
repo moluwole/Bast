@@ -10,6 +10,7 @@ from typing import Any
 
 from bast.actions import spec_for
 from bast.actors import ref_of
+from bast.errors import logged
 from bast.events import register_builtin
 from bast.hooks import get_hooks
 from bast.organizations.actions import (
@@ -53,7 +54,7 @@ async def release(payload: dict[str, Any]) -> None:
                     via="internal",
                 )  # fmt: skip
         except Exception as exc:  # by type only; the invitation stays held, and the next release tries again
-            logger.error("Invitation %d was not released: %s", invitation_id, type(exc).__name__)
+            logger.error("Invitation %d was not released: %s", invitation_id, type(exc).__name__, extra=logged(exc))
 
 
 register_builtin(RELEASE_EVENT, release)

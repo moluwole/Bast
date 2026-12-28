@@ -38,7 +38,7 @@ from bast.ai.driver import (
     Usage,
 )
 from bast.ai.usage_store import OUTAGE_RETRY_AFTER, Outcome, UsageRow, UsageStore
-from bast.errors import AiInvalidAnswer, AiRefused, AiUnavailable, BastError, ConfigurationError
+from bast.errors import AiInvalidAnswer, AiRefused, AiUnavailable, BastError, ConfigurationError, caused_by, logged
 
 if TYPE_CHECKING:
     from bast.ai.state import AiRuntime
@@ -191,17 +191,13 @@ class _Final[R]:
     refusal_category: str | None = None
 
 
-class _DriverBug(Exception):
-    """Marks the end of a call by a driver's bug; the caller gets a generic `BastError` instead."""
-
-
 def _log_driver_bug(named: NamedModel, exc: BaseException) -> None:
     """A driver's bug at error level: its type and its traceback's frames, never its message (which can quote
     the prompt)."""
     frames = "".join(traceback.format_tb(exc.__traceback__))
     logger.error(
         "AI model %s: the driver failed (%s); its message is not logged. Traceback (most recent call last):\n%s",
-        named.name, type(exc).__name__, frames,
+        named.name, type(exc).__name__, frames, extra=logged(exc, report=False),
     )
 
 
@@ -316,14 +312,16 @@ async def _attempts[R](
                         usage, estimated = known(exc)
                         logger.error(
                             "AI model %s: the driver rejected the request (%s, request id %s)",
-                            named.name, type(exc).__name__, exc.request_id,
+                            named.name, type(exc).__name__, exc.request_id, extra=logged(exc, report=False),
                         )
-                        final = _Final("failed", usage, started, error=BastError(), estimated=estimated)
+                        final = _Final(
+                            "failed", usage, started, error=caused_by(BastError(), exc), estimated=estimated
+                        )
                     elif isinstance(exc, BastError):  # Bast's own (the fake's "nothing scripted"): as it is
                         final = _Final("failed", Usage(), started, error=exc)
                     else:  # a driver's bug (its own TimeoutError too): not retried, and its message never shown
                         _log_driver_bug(named, exc)
-                        final = _Final("failed", Usage(), started, error=_DriverBug())
+                        final = _Final("failed", Usage(), started, error=caused_by(BastError(), exc))
                     break
                 else:
                     usage = usage_of(result)
@@ -352,10 +350,8 @@ async def _attempts[R](
             final.outcome, final.usage, final.started, estimated=final.estimated,
             provider_model=final.provider_model, refusal_category=final.refusal_category,
         )
-        if isinstance(final.error, _DriverBug):
-            raise BastError() from None  # the bug's message can quote the prompt: neither chained nor shown
         if final.error is not None:
-            raise final.error from None  # a driver error's text and cause never travel with Bast's own error
+            raise final.error from None  # a driver error's text, which can quote the prompt, never travels with it
         return cast("R", final.result)
     if not checked:  # R38: a starved or slow store, as when its own wait ends the check
         logger.warning("AI model %s: the usage limit check ran past the deadline; the call is refused", named.name)
@@ -501,6 +497,7 @@ async def embed(
         logger.error(
             "AI model %s: the driver (%s) answered %d vectors for %d texts, %d of them not %s long",
             named.name, type(driver).__name__, len(vectors), len(batch), wrong, named.dimensions,
+            extra=logged("WrongEmbeddings", report=False),  # the error raised here is the event
         )
         raise BastError()
     return vectors

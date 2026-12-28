@@ -30,7 +30,7 @@ from decimal import ROUND_CEILING, Decimal
 from typing import Any, Final, Literal, Protocol
 
 from bast._context import OWN_SAVEPOINT_KEY, Actor, Context, current_context, open_context, system
-from bast.errors import AiLimitReached, AiUnavailable, BastError, ConfigurationError, InvalidInput, MissingContextError
+from bast.errors import AiLimitReached, AiUnavailable, BastError, ConfigurationError, InvalidInput, MissingContextError, caused_by, logged
 
 logger = logging.getLogger(__name__)
 
@@ -814,7 +814,11 @@ class DatabaseUsage:
         if _outage(exc):
             self._outages.queued("a record", exc, queued=1, dropped=dropped)
         else:
-            logger.error("AI usage record failed (%s), not an outage: it is queued for retry", type(exc).__name__)
+            logger.error(
+                "AI usage record failed (%s), not an outage: it is queued for retry",
+                type(exc).__name__,
+                extra=logged(exc),
+            )
         if self._draining:
             return  # `close` is writing the queue, this record too
         loop = asyncio.get_running_loop()
@@ -851,7 +855,11 @@ class DatabaseUsage:
                 if _outage(exc):
                     self._outages.queued("a retry", exc)
                 else:
-                    logger.error("AI usage retry failed (%s), not an outage: it is tried again", type(exc).__name__)
+                    logger.error(
+                        "AI usage retry failed (%s), not an outage: it is tried again",
+                        type(exc).__name__,
+                        extra=logged(exc),
+                    )
                 wait = min(max(wait, RETRY_FIRST_WAIT / 2) * 2, RETRY_MAX_WAIT)
                 continue
             finally:
@@ -1019,8 +1027,12 @@ class DatabaseUsage:
             raise
         except Exception as exc:
             if not _outage(exc):  # a fault (R48): an internal error, named by its type only
-                logger.error("AI usage limit check failed (%s), not an outage: the call is refused", type(exc).__name__)
-                raise BastError() from None
+                logger.error(
+                    "AI usage limit check failed (%s), not an outage: the call is refused",
+                    type(exc).__name__,
+                    extra=logged(exc, report=False),
+                )
+                raise caused_by(BastError(), exc) from None
             self._outages.refused(exc)
             raise AiUnavailable(retry_after=OUTAGE_RETRY_AFTER) from None
         if limit_reached(total, limit):

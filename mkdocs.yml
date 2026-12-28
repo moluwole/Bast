@@ -115,6 +115,7 @@ nav:
       - Configuration and secrets: deployment/configuration.md
       - Reverse proxy and HTTPS: deployment/reverse-proxy.md
       - Observability: deployment/observability.md
+      - Error reporting: deployment/error-reporting.md
       - Production checklist: deployment/checklist.md
   - Architecture:
       - architecture/index.md

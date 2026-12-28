@@ -31,6 +31,14 @@ for where the notes are.
 
 These changes are on `main` after 2.0.0a1.
 
+### `SENTRY_DSN` turns on Bast's own error reporting
+
+**Likelihood of impact: low.** Only for an app whose environment already has `SENTRY_DSN`, for a `sentry_sdk.init` of its own.
+
+Bast now reads `SENTRY_DSN` and reports the app's errors itself, with no personal data. Without `sentry-sdk` 3.1 or later the
+app refuses to start: install `Bast[sentry]`. Then remove your own `sentry_sdk.init`, or each error arrives twice. To keep your own
+and leave Bast's off, set `ERROR_REPORTERS=[]`. See [Error reporting](../deployment/error-reporting.md).
+
 ### `roles.grant` and `members.act_on` are policies Bast asks
 
 **Likelihood of impact: low.** Only for an app that already registers a policy named `roles.grant` or

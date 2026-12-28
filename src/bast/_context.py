@@ -10,6 +10,7 @@ from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Genera
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from itertools import count
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from bast.errors import ConfigurationError, MissingContextError, Unauthenticated
@@ -145,6 +146,8 @@ class Context:
     """The tags the running action declares in `invalidates`, as `invalidates`: invalidated at every commit of
     the context (a job's `chunks` loop commits more than once), never cleared."""
     _session: "AsyncSession | None" = field(default=None, repr=False)
+    _serial: int = field(default_factory=count(1).__next__, init=False, repr=False, compare=False)
+    """Tells this context from every other of the process, later ones too (an `id` is used again)."""
     statement_timeout: float | None = field(default=None, repr=False)
     """Seconds the database may take over any one statement of the context, where the dialect can stop one
     (`open_context(statement_timeout=...)`); None: no bound."""
@@ -251,6 +254,57 @@ class Context:
 
 
 _current: ContextVar[Context | None] = ContextVar("bast_context", default=None)
+
+
+def context_facts(ctx: Context) -> dict[str, str | int]:
+    """What a log line or an error event says of `ctx`: its label as `action`, `via`, and the actor's type and id and
+    the organization's id where there is one. Plain values, never `ctx` or anything it holds."""
+    facts: dict[str, str | int] = {}
+    if ctx.label != "context":
+        facts["action"] = ctx.label
+    facts["via"] = ctx.via
+    facts["actor_type"] = ctx.actor.type
+    if ctx.actor.id is not None:
+        facts["actor_id"] = ctx.actor.id
+    if ctx.organization_id is not None:
+        facts["organization_id"] = ctx.organization_id
+    return facts
+
+
+_ORIGIN: Final = "__bast_origin__"
+_ORIGIN_LINKS: Final = 10
+"""How far along an exception's causes `origin_of` looks."""
+
+
+def _remember_origin(exc: BaseException, ctx: Context, outer: object) -> None:
+    """Keep on `exc`, as it leaves `ctx`, which action, door and actor it failed in: whoever logs it does so after the
+    context has closed. Only while the app reports its errors, and only the innermost context's facts.
+
+    `outer` is what `ctx` was opened in. An exception that leaves the context it was last on its way through is the same
+    failure and keeps its facts; in any other it was raised anew (an app may keep one and raise it again and again)."""
+    from bast.hooks import get_hooks  # bast.hooks imports this module
+
+    if get_hooks().error_reports is None:
+        return
+    known: tuple[int, Mapping[str, str | int]] | None = vars(exc).get(_ORIGIN)
+    here = ctx._serial  # pyright: ignore[reportPrivateUsage]
+    facts = context_facts(ctx) if known is None or known[0] != here else known[1]
+    towards = outer._serial if isinstance(outer, Context) else 0  # pyright: ignore[reportPrivateUsage]
+    BaseException.__setattr__(exc, _ORIGIN, (towards, facts))  # past a class's own `__setattr__` (a frozen dataclass)
+
+
+def origin_of(exc: BaseException) -> Mapping[str, str | int]:
+    """The `context_facts` of the context `exc`, or an error it was raised from or while handling, failed in; empty
+    when none is known."""
+    current: BaseException | None = exc
+    for _ in range(_ORIGIN_LINKS):
+        if current is None:
+            break
+        found: tuple[int, Mapping[str, str | int]] | None = vars(current).get(_ORIGIN)
+        if found is not None:
+            return found[1]
+        current = current.__cause__ or current.__context__
+    return {}
 
 
 _job_context: ContextVar[Context | None] = ContextVar("bast_job_context", default=None)
@@ -380,6 +434,9 @@ async def open_context(
                 ctx, read_only=read_only, audit_writes=audit_writes, join_request=join_request
             ):
                 yield ctx
+    except BaseException as exc:
+        _remember_origin(exc, ctx, token.old_value)
+        raise
     finally:
         _current.reset(token)
     if hooks.search is not None and ctx.search_changes:  # else nothing to apply
@@ -477,6 +534,9 @@ async def child_context(parent: Context, *, actor: Actor, organization_id: int) 
         yield ctx
         if session is not None:
             await session.flush()  # under the child's checks: what it wrote is its organization's
+    except BaseException as exc:
+        _remember_origin(exc, ctx, token.old_value)
+        raise
     finally:
         _current.reset(token)
         if session is not None and owner_key is not None:

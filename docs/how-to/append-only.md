@@ -74,6 +74,8 @@ must, and what append-only does not stop.
 
 **In the database**, by the triggers: an `UPDATE` or `DELETE` from raw SQL, a script or a database console, and an
 upsert that would change a saved row. A trigger's refusal is the database's own error, such as SQLAlchemy's `IntegrityError`.
+SQLite also refuses an insert that repeats a saved row's id when it would change nothing, such as
+`INSERT ... ON CONFLICT (id) DO NOTHING` and `INSERT OR IGNORE`: a trigger there cannot tell them from one that replaces the row.
 
 **When the class is defined**, with a `ConfigurationError` that names the fix, because it could only fail later:
 
@@ -104,35 +106,57 @@ class StockMovement(CreatedBy, AppendOnly):
 
 On other models, hard-deleting a user clears the stamp. Clearing it would change a saved row, so here the stamp's
 foreign key is `restrict`: **a user who has created a row in an append-only model cannot be hard-deleted.** Deactivate or
-[soft-delete](soft-delete-and-stamps.md#the-built-in-models) the user. To erase a person who asks for it, clear their
-details on the user row (the name, the email address) and keep the row: the entries still point at it, and it no longer
-says who it was. Keep personal details out of the append-only rows themselves, because you cannot clear them there without
-a migration.
+[soft-delete](soft-delete-and-stamps.md#the-built-in-models) the user.
+
+To erase a person who asks for it, keep the user row, which the entries still point at, and clear their details on it.
+`name` and `email` are required, so replace them with placeholders, and make the email address one nobody else has. That
+hides who the person was, but their id still ties their entries together, and other tables can hold their details too:
+the [change log](change-log.md#retention-and-erasure), the [audit log](../features/audit.md) and invitations. Clean those as
+well. Keep personal details out of the append-only rows themselves, because you cannot clear them there without a
+migration.
 
 ## Record it in the change log
 
 `class LedgerEntry(ChangeLogged, AppendOnly)` writes one `created` entry for each row to the
-[change log](change-log.md). There is never an `updated` or `deleted` one.
+[change log](change-log.md). There is never an `updated` or `deleted` one. The entry holds the row's values: when a
+migration corrects a row, the entry keeps the old ones.
 
 ## Correct saved rows in a migration
 
-Sometimes the rows themselves must change: a new column needs a value, or a code was stored wrongly for years. Do it in a
-migration, inside `append_only_lifted`:
+Sometimes the rows themselves must change: a text was stored wrongly for years, or a new column needs a value. Do it in a
+migration, inside `append_only_lifted`.
 
-```python title="migrations/versions/..._currency_codes.py"
+`panther migration:create` writes nothing when no model has changed, so add the file yourself in `migrations/versions/`.
+Give it a new `revision`, and set `down_revision` to the revision of your latest migration, which is in that file's name:
+
+```python title="migrations/versions/20260301_fix_memos.py"
 from alembic import op
 
 from bast import append_only_lifted
 
+revision = "fix_memos"
+down_revision = "0c9352cc6c1f"
+branch_labels = None
+depends_on = None
+
 
 def upgrade() -> None:
     with append_only_lifted(op.get_bind(), "ledger_entries"):
-        op.execute("UPDATE ledger_entries SET currency = 'NGN' WHERE currency = 'NIG'")
+        op.execute("UPDATE ledger_entries SET memo = 'Invoice 7' WHERE memo = 'Invocie 7'")
+
+
+def downgrade() -> None:
+    pass
 ```
 
-It drops the table's triggers, runs the block, and puts them back. Give it the table's name, and use SQL in the block: a
+Then run `panther migration:run`.
+
+`append_only_lifted` drops the table's triggers, runs the block, and puts them back. Give it the table's name, and use SQL in the block: a
 model's `save()` and `delete()` still refuse there.
 
+- **Do not commit inside the block.** It would keep the drop of the triggers, so `append_only_lifted` puts them back and
+  raises `ConfigurationError`; what you committed stays. To correct many rows in several transactions, open one block in
+  each.
 - **It needs the role that owns the tables**, the one your migrations run as. An app role with only `INSERT` and `SELECT`
   is refused by the database. See [Database roles](../deployment/configuration.md#database-roles-for-the-change-log).
 - **On PostgreSQL, SQLite and SQL Server** an error in the block undoes what the block did and leaves the triggers as they
@@ -148,16 +172,47 @@ model's `save()` and `delete()` still refuse there.
       other servers, which never lost them.
 - **On a table without the triggers** it changes nothing, logs a warning and runs the block.
 
+### Add a required column
+
+A new field that existing rows need a value for takes the three steps of
+[When one value will not do](../orm/migrations.md#when-one-value-will-not-do): add the column empty, fill it, require it. On
+an append-only table, do the last two inside the block. For a `currency: str = field(max_length=3)`:
+
+```python title="In upgrade(), after the line that adds the column with nullable=True"
+    with append_only_lifted(op.get_bind(), "ledger_entries"):
+        op.execute("UPDATE ledger_entries SET currency = 'NGN'")
+        with op.batch_alter_table("ledger_entries") as entries:
+            entries.alter_column("currency", existing_type=sa.String(3), nullable=False)
+```
+
+Copy `existing_type` from the line that adds the column. On SQLite, keep these lines above the comment
+`# Bast: on SQLite, restore the indexes and triggers of ledger_entries`.
+
+**On SQLite, a `batch_alter_table` you write yourself outside the block loses the triggers**, with no error, because it
+builds the table again. Put it inside the block. If one was lost, `panther migration:create` finds it missing and writes the
+revision that puts it back.
+
+### Rename the table
+
+The triggers are named after the table. After a rename in a migration of your own, the table keeps those with the old name,
+and `migration:create` adds a pair with the new one. `append_only_lifted` would then lift only the new pair. So drop the old
+ones in the migration that renames the table, before the rename: `ledger_entries_bast_no_update`,
+`ledger_entries_bast_no_delete`, on SQLite also `ledger_entries_bast_no_replace`, and on PostgreSQL the function
+`ledger_entries_bast_append_only`. Then run `migration:create` for the new pair.
+
 ## When a model stops being append-only
 
 Inherit `Model` again and run `panther migration:create`. The revision drops the two triggers, and a warning says so, because
 once it has run anyone can change and delete the rows. Rolling it back puts them back. Only the triggers Bast made are
-dropped, never one from your own `Meta.triggers`. To keep them, name them in `Meta.external`.
+dropped, never one from your own `Meta.triggers`. To keep one or both, name them in `Meta.external`: with
+`external = ["ledger_entries_bast_no_delete"]`, rows can be changed but still not deleted.
 
 ## Turning organizations on
 
 `panther organizations:backfill` gives every existing row its organization, append-only rows too. The migration it writes
-drops the triggers for that and creates them again.
+drops the triggers for that and creates them again. On MySQL and MariaDB each of those steps commits by itself: stop the
+app's writes first. If the migration stops with an error there, the table can be left without its triggers: restore the
+[backup](add-organizations.md) you took before it.
 
 ## What append-only does not stop
 

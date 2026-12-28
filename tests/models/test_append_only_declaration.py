@@ -44,6 +44,16 @@ def test_the_triggers_are_added_before_the_models_own() -> None:
     ]
 
 
+def test_a_trigger_of_ones_own_cannot_take_basts_name() -> None:
+    with pytest.raises(ConfigurationError, match="AodTaken.Meta.triggers.*aod_takens_bast_no_update.*another name"):
+
+        class AodTaken(AppendOnly):  # pyright: ignore[reportUnusedClass]
+            memo: str
+
+            class Meta:
+                triggers = [Trigger("aod_takens_bast_no_update", create="SELECT 1", drop="SELECT 1")]
+
+
 def test_a_model_that_is_not_append_only_gets_none() -> None:
     class AoPlain(Model):
         n: int

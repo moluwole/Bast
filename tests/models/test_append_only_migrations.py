@@ -315,6 +315,37 @@ def test_a_migration_corrects_saved_rows(project: Path) -> None:
     assert _protected()
 
 
+FILL = """
+    with append_only_lifted(op.get_bind(), "order"):
+        op.execute(sa.text(f"UPDATE {op.get_bind().dialect.identifier_preparer.quote('order')} SET currency = 'NGN'"))
+        with op.batch_alter_table("order") as table:
+            table.alter_column("currency", existing_type=sa.String(3), nullable=False)
+
+"""
+
+
+def test_a_required_column_is_added_to_a_table_with_rows(project: Path) -> None:
+    """The recipe of docs/how-to/append-only.md: on SQLite requiring the column rebuilds the table, in the block."""
+    _migrate("initial")
+    _insert()
+    models = project / "aomodels.py"
+    models.write_text(models.read_text().replace("\n    class Meta:", "    currency: str = field(max_length=3)\n\n    class Meta:", 1))
+    output = ok("migration:create", "-m", "currency")
+    assert "order.currency" in output and "inside append_only_lifted" in output
+
+    path = max((project / "migrations" / "versions").glob("*.py"), key=lambda path: path.stat().st_mtime_ns)
+    source = path.read_text().replace("nullable=False", "nullable=True", 1)
+    source = source.replace("\nfrom alembic import op\n", "\nfrom alembic import op\nfrom bast import append_only_lifted\n", 1)
+    end = source.find("    # Bast: on SQLite, restore")
+    if end < 0:
+        end = source.index("    # ### end Alembic commands")
+    path.write_text(source[:end] + FILL + source[end:])
+    ok("migration:run")
+    assert _on_database(lambda conn: conn.execute(text(f"SELECT currency FROM {_quoted(conn)}")).scalar_one()) == "NGN"
+    assert _protected()
+    assert _nothing_left()
+
+
 def test_a_migration_that_fails_in_the_block_can_be_run_again(project: Path) -> None:
     _migrate("initial")
     _insert("wrong")

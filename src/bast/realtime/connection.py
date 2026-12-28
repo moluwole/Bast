@@ -53,6 +53,7 @@ from bast.errors import (
     RateLimitUnavailable,
     Unauthenticated,
     bare_copy,
+    logged,
 )
 from bast.hooks import Caller, OrganizationNotFound, get_hooks
 from bast.realtime import CloseCode
@@ -749,8 +750,10 @@ class Connection(BaseConnection):
             if isinstance(exc, Unauthenticated | PolicyDenied | OrganizationNotFound):
                 self._runtime.recheck_soon(self)
             return
-        except Exception:
-            logger.exception("Unhandled error in action %s", spec.name)
+        except Exception as exc:
+            logger.exception(
+                "Unhandled error in action %s", spec.name, extra=logged(exc, via="websocket", action=spec.name)
+            )
             self.send(error(call.id, "internal_error", _INTERNAL_MESSAGE, None))
             return
         self.send(result(call.id, body))
@@ -765,7 +768,9 @@ class Connection(BaseConnection):
             self.send(error(id, exc.code, exc.message, {"retry_after": wait} if wait is not None else None))
             return
         if exc.status >= 500:
-            logger.error("Server error in action %s", action, exc_info=exc)
+            logger.error(
+                "Server error in action %s", action, exc_info=exc, extra=logged(exc, via="websocket", action=action)
+            )
             self.send(error(id, "internal_error", _INTERNAL_MESSAGE, None))
             return
         details = error_details(exc)

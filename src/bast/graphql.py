@@ -1581,11 +1581,11 @@ def _internal_error() -> GraphQLError:
     return GraphQLError(_INTERNAL_MESSAGE, extensions={"code": public_code("internal_error")})
 
 
-def _as_graphql_error(exc: Exception, where: str) -> GraphQLError:
-    """A resolver's exception as the error the client may see (logging what it may not)."""
+def _as_graphql_error(exc: Exception, where: str, *, via: str = "graphql") -> GraphQLError:
+    """A resolver's exception as the error the client may see (logging what it may not, as failed `via` that door)."""
     if isinstance(exc, BastError) and (exc.status < 500 or isinstance(exc, Busy)):
         return _client_error(exc)  # Busy: retryable, code "busy", no traceback
-    logger.error("Unhandled error in %s", where, exc_info=exc)
+    logger.error("Unhandled error in %s", where, exc_info=exc, extra=logged(exc, via=via))
     return _internal_error()
 
 

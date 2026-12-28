@@ -72,6 +72,7 @@ from bast.errors import (
     TooLarge,
     ROOT_FIELD,
     UnsupportedMediaType,
+    logged,
     public_code,
     shown_name,
 )
@@ -218,8 +219,10 @@ async def handle(route: RestRoute, request: Request, settings: Settings) -> Resp
             # The client left while sending its body: nobody reads the answer, and it is no error.
             logger.debug("Action %s: the client disconnected before its body was complete", route.spec.name)
             return json_response(error_body("bad_request", INCOMPLETE_BODY), 400)
-        except Exception:
-            logger.exception("Unhandled error in action %s", route.spec.name)
+        except Exception as exc:
+            logger.exception(
+                "Unhandled error in action %s", route.spec.name, extra=logged(exc, via="rest", action=route.spec.name)
+            )
             return internal_error_response()
     finally:
         if body.spools:
@@ -378,8 +381,10 @@ async def _handle(route: RestRoute, request: Request, settings: Settings, receiv
         return Response(body, status_code=route.status, media_type="application/json")
     except BastError as exc:
         return error_response(exc, action=route.spec.name)
-    except Exception:
-        logger.exception("Unhandled error in action %s", route.spec.name)
+    except Exception as exc:
+        logger.exception(
+            "Unhandled error in action %s", route.spec.name, extra=logged(exc, via="rest", action=route.spec.name)
+        )
         return internal_error_response()
 
 
@@ -476,7 +481,8 @@ def error_response(exc: BastError, *, action: str | None = None) -> Response:
             logger.warning("Action %s: the database was busy (a lock wait or a statement timed out); answered 503", action)
         return json_response(error_body(exc.code, exc.message), exc.status, headers)
     if exc.status >= 500:
-        logger.error("Server error in action %s", action, exc_info=exc)
+        extra = logged(exc) if action is None else logged(exc, via="rest", action=action)
+        logger.error("Server error in action %s", action, exc_info=exc, extra=extra)
         return internal_error_response()
     return json_response(error_body(exc.code, exc.message, error_details(exc)), exc.status, headers)
 

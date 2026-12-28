@@ -194,7 +194,7 @@ async def check_subscribe(field: SubscriptionField, arguments: dict[str, Any], c
             if unreachable:
                 refuse(ctx)
     except Exception as exc:
-        raise _as_graphql_error(exc, f"subscription {field.name}") from None
+        raise _as_graphql_error(exc, f"subscription {field.name}", via="websocket") from None
 
 
 class _Pending:
@@ -478,7 +478,7 @@ async def _deliver(context: SubscriptionContext) -> AsyncGenerator[Any]:
             field = stream.field
             if isinstance(value, Refused):
                 assert field is not None and field.model is not None  # only a record's subscribers are refused
-                stream.ending = _as_graphql_error(NotFound(f"{field.model.__name__} not found"), "subscription")
+                stream.ending = _as_graphql_error(NotFound(f"{field.model.__name__} not found"), "subscription", via="websocket")
                 return
             if isinstance(value, Checked):
                 context.shared = (value.caller, value.executions)
@@ -498,7 +498,7 @@ async def _deliver(context: SubscriptionContext) -> AsyncGenerator[Any]:
     except Exception as exc:
         field = stream.field  # set by the root resolver before it returns this generator
         name = field.name if field is not None else "(no field)"  # not an assert: that would replace `exc`
-        raise _as_graphql_error(exc, f"subscription {name}") from None
+        raise _as_graphql_error(exc, f"subscription {name}", via="websocket") from None
 
 
 async def _check_in_turn(
@@ -518,7 +518,7 @@ async def _check_in_turn(
             await check_subscribe(field, arguments, caller)
     except TurnTimedOut:
         logger.warning("Checking a GraphQL subscription ran past %ss", seconds)
-        raise _as_graphql_error(CheckTimedOut(), f"subscription {field.name}") from None
+        raise _as_graphql_error(CheckTimedOut(), f"subscription {field.name}", via="websocket") from None
 
 
 def _has_public_id(model: "type[Model]") -> bool:
@@ -553,7 +553,7 @@ async def _primary_key(field: SubscriptionField, named: str, caller: _Caller) ->
                 raise NotFound() from None
             return record.id
     except Exception as exc:
-        raise _as_graphql_error(exc, f"subscription {field.name}") from None
+        raise _as_graphql_error(exc, f"subscription {field.name}", via="websocket") from None
 
 
 def _root_field(builder: _Builder, field: SubscriptionField) -> StrawberryField:

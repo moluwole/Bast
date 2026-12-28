@@ -267,7 +267,10 @@ class ErrorReports:
 
 def _facts(error: BaseException | None, given: LoggedError | None) -> dict[str, Any]:
     """Where the error happened: what the log call says, then the context the exception failed in, then the one it is
-    logged in. The last two are never mixed: one action's name with another's actor would be wrong."""
+    logged in. The last two are never mixed: one action's name with another's actor would be wrong.
+
+    The log call knows how the work arrived, so its `via` wins over that of an action run by another (`internal`). The
+    context knows best which action failed, so the log call's `action` counts only when no context was open."""
     facts: dict[str, Any] = current_facts()
     origin: Mapping[str, str | int] = {} if error is None else origin_of(error)
     if origin:
@@ -275,7 +278,7 @@ def _facts(error: BaseException | None, given: LoggedError | None) -> dict[str, 
             facts.pop(name, None)
         facts.update(origin)
     if given is not None:
-        facts.update(given.facts)
+        facts = {**given.facts, **facts, **{name: value for name, value in given.facts.items() if name != "action"}}
     return facts
 
 

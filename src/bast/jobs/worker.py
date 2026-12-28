@@ -13,13 +13,12 @@ its deadline passes.
 
 import asyncio
 import logging
-import re
 from collections.abc import Callable, Sequence
 from typing import Final
 
 from bast.errors import logged
 from bast.jobs.drivers import QueueDriver
-from bast.jobs.envelope import Envelope
+from bast.jobs.envelope import Envelope, clean
 from bast.jobs.runner import run_one
 from bast.jobs.runtime import JobsRuntime, current_instruments
 
@@ -33,20 +32,10 @@ MAX_ERROR_BACKOFF: Final = 10.0
 MAX_CONSECUTIVE_FAILURES: Final = 3
 """How many consecutive failed reserves make `run_pending` (which has nothing to wait for) give up."""
 
-_UNSAFE: Final = re.compile(r"[^\w.:/@+=-]")
-_MAX_FIELD: Final = 200
-
 
 class QueueUnavailable(RuntimeError):
     """The queue could not be reached (`run_pending` gave up after repeated failures). Carries no
     message from the failure: it can hold the Redis URL."""
-
-
-def clean(text: str, *, whole: bool = False) -> str:
-    """`text` fit for one output line: whitespace and control characters (an envelope's name and id
-    are not checked before a worker prints them) become "?", and it is cut short (unless `whole`)."""
-    cleaned = _UNSAFE.sub("?", text)
-    return cleaned if whole else cleaned[:_MAX_FIELD]
 
 
 def error_delay(failures: int) -> float:

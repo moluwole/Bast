@@ -41,8 +41,11 @@ trade: a worker that dies, or whose audit write fails, between the park and the 
 parked job without an entry (the failed write is logged by the worker loop), where auditing first
 would have risked a duplicate. `error` is always a class name, never a message.
 
-An error that is retried or parked as "failed" for being unexpected is logged with its traceback
-(never the job's inputs); the traceback itself can hold values, as in the REST door's log.
+Every job parked "failed" is one line at error level, and one error event (`bast.error_reports`); a
+"denied" one is neither, as at the other doors. An unexpected error is logged at each attempt with its
+traceback (never the job's inputs; the traceback itself can hold values, as in the REST door's log),
+and is an event only at the last attempt. Any other failure is logged by its class alone, once the
+fenced park has succeeded, so a stale delivery adds no line.
 """
 
 import logging
@@ -56,10 +59,19 @@ from pydantic import ValidationError
 from bast._context import Actor, system
 from bast.actions import ActionSpec, registry, runs_with
 from bast.actors import resolve_actor
-from bast.errors import ConfigurationError, InvalidInput, NotFound, NotRetryable, PolicyDenied, Unauthenticated
+from bast.errors import (
+    ConfigurationError,
+    InvalidInput,
+    LoggedError,
+    NotFound,
+    NotRetryable,
+    PolicyDenied,
+    Unauthenticated,
+    logged,
+)
 from bast.hooks import OrganizationNotFound, get_hooks
 from bast.jobs.drivers import QueueDriver
-from bast.jobs.envelope import REJECTED, Envelope, JobStatus, check_signature, sign
+from bast.jobs.envelope import REJECTED, Envelope, JobStatus, check_signature, clean, sign
 from bast.jobs.job import Job
 from bast.jobs.runtime import running_job, status_of
 from bast.jobs.sealed import unseal
@@ -116,7 +128,7 @@ async def run_one(
         await _park_audited(driver, spec, envelope, "denied", type(exc).__name__)
         return None
     except ConfigurationError as exc:
-        await _park_audited(driver, spec, envelope, "failed", type(exc).__name__)
+        await _park_audited(driver, spec, envelope, "failed", exc)
         return None
     except Exception as exc:
         if await _failed(driver, spec, envelope, exc):
@@ -149,14 +161,11 @@ async def run_one(
         await _park(driver, envelope, "denied", type(exc).__name__)
         return None
     except (NotFound, InvalidInput, ConfigurationError) as exc:  # trying again would fail the same way
-        await _park(driver, envelope, "failed", type(exc).__name__)
+        await _park(driver, envelope, "failed", exc)
         return None
     except Exception as exc:
         if isinstance(exc, NotRetryable):  # the job's own error says retrying cannot help
-            logger.error(
-                "Job %s (id %s) failed and will not be retried: %s", spec.name, envelope.job_id, type(exc).__name__
-            )
-            await _park(driver, envelope, "failed", type(exc).__name__)
+            await _park(driver, envelope, "failed", exc)
             return None
         await _failed(driver, spec, envelope, exc)
         return None
@@ -174,10 +183,13 @@ async def _failed(driver: QueueDriver, spec: ActionSpec, envelope: Envelope, exc
     """Retry the job with backoff while it has retries left, else park it; False if this worker no
     longer holds its delivery (nothing changed)."""
     error = type(exc).__name__
+    retries_left = envelope.attempt < envelope.max_retries
     logger.error(
-        "Job %s (id %s) attempt %d failed: %s", spec.name, envelope.job_id, envelope.attempt + 1, error, exc_info=exc
-    )
-    if envelope.attempt < envelope.max_retries:
+        "Job %s (id %s) attempt %d failed: %s",
+        spec.name, envelope.job_id, envelope.attempt + 1, error, exc_info=exc,
+        extra=_logged(exc, spec.name, envelope, report=not retries_left),
+    )  # fmt: skip
+    if retries_left:
         status = await status_of(driver, envelope)
         retried = await driver.retry(
             envelope, delay=backoff(spec, envelope.attempt + 1), status=replace(status, state="retrying", error=error)
@@ -185,20 +197,50 @@ async def _failed(driver: QueueDriver, spec: ActionSpec, envelope: Envelope, exc
         if not retried:
             _stale(envelope)
         return retried
-    return await _park(driver, envelope, "failed", error)
+    return await _park(driver, envelope, "failed", error, log=False)
 
 
 async def _park(
-    driver: QueueDriver, envelope: Envelope, state: Literal["failed", "denied"], error: str, *, trusted: bool = True
+    driver: QueueDriver,
+    envelope: Envelope,
+    state: Literal["failed", "denied"],
+    error: Exception | str,
+    *,
+    trusted: bool = True,
+    log: bool = True,
 ) -> bool:
-    """Park the job; False (logged as stale) if this worker no longer holds its delivery. A trusted envelope's job is
-    then told its fate is final (`Job.settled`)."""
-    if not await driver.park(envelope, state=state, error=error, trusted=trusted):
+    """Park the job; False (logged as stale) if this worker no longer holds its delivery. A job parked "failed" is
+    then logged, unless its caller did (`log`), and a trusted envelope's job is told its fate is final
+    (`Job.settled`). `error` is what stopped it, or its name where there is no exception."""
+    name = error if isinstance(error, str) else type(error).__name__
+    if not await driver.park(envelope, state=state, error=name, trusted=trusted):
         _stale(envelope)
         return False
+    if state == "failed" and log:
+        _log_parked(envelope, error, name, trusted=trusted)
     if trusted and (spec := _job_spec(envelope.name)) is not None:
         await _settled(spec, envelope, False)
     return True
+
+
+def _log_parked(envelope: Envelope, error: Exception | str, error_name: str, *, trusted: bool) -> None:
+    """The one line of a job that failed for good, by the error's class: its message can quote the inputs."""
+    if not trusted:  # nothing in the envelope can be believed, its name and id included
+        logger.error("A job with a missing or wrong signature was refused: %s", error_name, extra=logged(error, via="job"))
+        return
+    job = envelope.name if _job_spec(envelope.name) is not None else "unknown"
+    logger.error(
+        "Job %s (id %s) failed and will not be retried: %s",
+        job, clean(envelope.job_id), error_name, extra=_logged(error, job, envelope),
+    )  # fmt: skip
+
+
+def _logged(error: Exception | str, job: str, envelope: Envelope, *, report: bool = True) -> dict[str, LoggedError]:
+    """`logged`, with what an error event says of the job: it is no longer the running one when its error is logged.
+    With no APP_KEY nothing vouches for the id: it is made fit for one line."""
+    return logged(
+        error, report=report, via="job", job=job, job_id=clean(envelope.job_id), attempt=envelope.attempt + 1
+    )
 
 
 async def _settled(spec: ActionSpec, envelope: Envelope, succeeded: bool) -> None:
@@ -206,7 +248,10 @@ async def _settled(spec: ActionSpec, envelope: Envelope, succeeded: bool) -> Non
     try:
         await getattr(spec.action_cls, "settled")(envelope.inputs, succeeded)
     except Exception as exc:
-        logger.error("Job %s (id %s): settling its outcome failed: %s", spec.name, envelope.job_id, type(exc).__name__)
+        logger.error(
+            "Job %s (id %s): settling its outcome failed: %s", spec.name, envelope.job_id, type(exc).__name__,
+            extra=_logged(exc, spec.name, envelope),
+        )  # fmt: skip
 
 
 async def _park_audited(
@@ -214,14 +259,15 @@ async def _park_audited(
     spec: ActionSpec,
     envelope: Envelope,
     state: Literal["failed", "denied"],
-    error: str,
+    error: Exception | str,
     *,
     actor: Actor | None = None,
 ) -> None:
     """Park a job stopped before its run, then audit the attempt: only if the park went through,
     so a stale delivery (settled, and audited, by its current holder) adds no second entry."""
     if await _park(driver, envelope, state, error):
-        await _audit(spec, envelope, state, error, actor=actor)
+        name = error if isinstance(error, str) else type(error).__name__
+        await _audit(spec, envelope, state, name, actor=actor)
 
 
 def _inputs_of(envelope: Envelope) -> dict[str, Any]:

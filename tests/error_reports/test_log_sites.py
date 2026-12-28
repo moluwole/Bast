@@ -19,9 +19,6 @@ pytestmark = pytest.mark.usefixtures("fresh_process")  # only Bast's own models,
 SOURCE = Path(__file__).resolve().parents[2] / "src" / "bast"
 MARK = "s3cret-mark"
 
-# Done with the jobs' own error reporting.
-LATER = {"jobs/runner.py", "jobs/scheduler.py", "jobs/runtime.py", "jobs/events.py"}
-
 
 def _error_calls() -> Iterator[tuple[str, ast.Call, set[str]]]:
     """Each `logger.error(...)`-like call in Bast, with where it is and the names its file binds to exceptions."""
@@ -69,10 +66,10 @@ def test_every_error_that_names_a_class_hands_over_its_exception() -> None:
             handed = given.get("extra")
             handed_over = (
                 isinstance(handed, ast.Call)
-                and ast.unparse(handed.func) == "logged"
+                and ast.unparse(handed.func) in {"logged", "_logged"}
                 and ast.unparse(handed.args[0]) == name
             )
-            if not handed_over and "exc_info" not in given and call.func.attr != "exception" and where.split(":")[0] not in LATER:
+            if not handed_over and "exc_info" not in given and call.func.attr != "exception":
                 missing.append(where)
     assert missing == []
     assert seen > 20  # the search still finds the calls

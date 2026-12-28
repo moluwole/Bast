@@ -11,6 +11,7 @@ from typing import Any
 
 from bast._context import Actor, Context
 from bast.actors import check_organizations_enabled
+from bast.errors import logged
 from bast.events import Delivery, decode_payload
 from bast.jobs.job import Job, _envelope, _prepare, new_job_id  # pyright: ignore[reportPrivateUsage]
 from bast.jobs.runtime import runtime
@@ -78,5 +79,5 @@ async def enqueue_delivery(delivery: Delivery) -> None:
     except Exception as exc:
         logger.error(
             "Could not queue event handler job %s (id %s) on queue %r: %s",
-            name, job_id, job.queue, type(exc).__name__,
+            name, job_id, job.queue, type(exc).__name__, extra=logged(exc, job=name, job_id=job_id),
         )  # fmt: skip

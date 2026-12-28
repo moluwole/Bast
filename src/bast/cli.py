@@ -2043,7 +2043,7 @@ async def _schedule(stop: asyncio.Event) -> None:
 
 
 def _clean_field(text: str | None) -> str:
-    from bast.jobs.worker import clean
+    from bast.jobs.envelope import clean
 
     return "-" if not text else clean(text)
 
@@ -2204,7 +2204,7 @@ def _stdin_is_terminal() -> bool:
 def _shown_value(value: str) -> str:
     """An input's value for one line, whole: control characters and whitespace but plain spaces as "?".
     Never cut short: the operator re-signs exactly what is shown, so nothing may hide past a cut."""
-    from bast.jobs.worker import clean
+    from bast.jobs.envelope import clean
 
     return " ".join(clean(word, whole=True) for word in value.split(" "))
 
@@ -2363,7 +2363,7 @@ def _clean_words(text: str | None) -> str:
     control characters still become "?"."""
     if not text:
         return "-"
-    from bast.jobs.worker import clean
+    from bast.jobs.envelope import clean
 
     return " ".join(clean(word) for word in text.split(" "))[:200]
 

@@ -137,7 +137,10 @@ class ErrorReports:
             repeats = self._due(key, now)
         if repeats is None:
             return
-        event = build_event(record, facts, self._rules, error=error, error_type=error_type, withhold=given is not None)
+        # Handed over by a call that wrote the class alone: its message may hold a password or a URL. A call that logged
+        # the exception itself has the message in its traceback, so there the app's own setting decides.
+        withhold = given is not None and not record.exc_info
+        event = build_event(record, facts, self._rules, error=error, error_type=error_type, withhold=withhold)
         event = self._hooked(replace(event, repeats=repeats), error)
         if event is None:
             return

@@ -58,8 +58,9 @@ ORGANIZATION_ACTIONS: Final[tuple[str, ...]] = (
     "list_invitations",
     "resend_invitation",
     "cancel_invitation",
+    "edit_invitation",
 )
-"""The names `organization_actions` takes: Bast's nine organization built-ins (`bast.organizations.actions`)."""
+"""The names `organization_actions` takes: Bast's ten organization built-ins (`bast.organizations.actions`)."""
 
 SWITCHES: Final[Mapping[str, tuple[str, ...]]] = {
     "auth_actions": AUTH_ACTIONS,
@@ -115,12 +116,13 @@ def checked_auth_actions(value: object, where: str) -> frozenset[str]:
 
 def checked_organization_actions(value: object, where: str) -> frozenset[str]:
     """The names `value` (an `organization_actions` switch, given at `where`) turns off (see `checked_switch`).
-    `resend_invitation` follows `invite_member` unless `value` names it: it delivers through `InviteMember`'s
-    delivery, and an app that drops Bast's invitations with `{"invite_member": False, "accept_invitation": False}`
-    must not be refused for a resend it never asked for."""
+    `resend_invitation` and `edit_invitation` follow `invite_member` unless `value` names them. A resend delivers through
+    `InviteMember`'s delivery, and an app that drops Bast's invitations with `{"invite_member": False,
+    "accept_invitation": False}` must not be refused for a resend it never asked for. An edit goes by the rules of Bast's
+    `InviteMember`, so an app with rules of its own must not serve it without asking for it."""
     off = checked_switch(value, where, "organization_actions")
-    if "invite_member" in off and isinstance(value, dict) and "resend_invitation" not in value:
-        return off | {"resend_invitation"}
+    if "invite_member" in off and isinstance(value, dict):
+        return off | {name for name in ("resend_invitation", "edit_invitation") if name not in value}
     return off
 
 

@@ -12,6 +12,7 @@ and `RemoveMember` actions. Only an active membership (`MembershipStatus`) lets 
 from bast.organizations.actions import (
     AcceptInvitation,
     CancelInvitation,
+    EditInvitation,
     ListInvitations,
     ResendInvitation,
     InvitationDraft,
@@ -37,6 +38,7 @@ __all__ = [
     "Credentials",
     "DeliveryRefused",
     "DeliveryStatus",
+    "EditInvitation",
     "Invitation",
     "InvitationDraft",
     "InvitationMail",

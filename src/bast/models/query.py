@@ -392,7 +392,10 @@ class Query[M: "Model"]:
         return int(result.scalar_one())
 
     async def paginate(self, first: int | None = None, after: str | None = None) -> Page[M]:
-        """A page of at most `first` items (default `default_page_size`, capped at `max_page_size`)."""
+        """A page of at most `first` items (default `default_page_size`, capped at `max_page_size`).
+
+        The cursor carries the sort values of the page's last record, so ordering by a hidden field is refused."""
+        self._refuse_order_no_cursor_may_carry()
         settings = get_settings()
         size = settings.default_page_size if first is None else first
         if isinstance(size, bool) or not isinstance(size, int) or size < 1:  # pyright: ignore[reportUnnecessaryIsInstance]
@@ -650,6 +653,18 @@ class Query[M: "Model"]:
             alternatives.append(and_(*equal_so_far, beyond))
             equal_so_far.append(column == value)
         return or_(*alternatives) if alternatives else false()
+
+    def _refuse_order_no_cursor_may_carry(self) -> None:
+        """`ConfigurationError` for an ordering by a hidden field: its value would be in the cursor (17tnw2bwhac)."""
+        from bast._redaction import _hidden_names_of  # pyright: ignore[reportPrivateUsage]
+
+        hidden = _hidden_names_of(self._model)
+        for order in self._ordering:
+            if order.column in hidden:
+                raise ConfigurationError(
+                    f"{self._model.__name__}.{order.column} is hidden: paginate() cannot order by it, because the cursor "
+                    "would show its value; use page()"
+                )
 
     def _encode_cursor(self, item: M) -> str:
         payload: dict[str, Any] = {"id": item.id}

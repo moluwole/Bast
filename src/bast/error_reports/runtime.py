@@ -67,7 +67,7 @@ type _Item = ErrorEvent | threading.Event | _Close
 
 
 class ErrorReports:
-    """The app's error reporting (`Hooks.error_reports`)."""
+    """The running app's error reporting (`Hooks.error_reports`): its reporters, throttle, hook and queue."""
 
     def __init__(
         self,

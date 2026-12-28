@@ -1840,6 +1840,13 @@ async def _closing(app: Bast, work: Awaitable[Any]) -> Any:
     from bast.hooks import get_hooks
 
     try:
+        if get_hooks().error_reports is not None:
+            from bast.error_reports.handler import serving
+
+            try:
+                serving()  # as the server does: the app may have set its logging up since it was built
+            except ConfigurationError as exc:
+                raise click.ClickException(exc.message) from None
         await _check_database_server(app)  # SQL Server without RCSI (or TLS refused): stop before serving
         return await work
     finally:

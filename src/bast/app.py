@@ -105,6 +105,7 @@ from bast.config import (
     find_auth_actions,
     find_after_actions,
     find_doors,
+    find_error_report_hook,
     find_features,
     find_middleware,
     find_organization_actions,
@@ -129,6 +130,7 @@ if TYPE_CHECKING:
     from bast.auth.email_policy import EmailRule
     from bast.auth.password_policy import PasswordValidator
     from bast.database.engine import Database
+    from bast.error_reports.reporter import ErrorReportHook
     from bast.models.base import Model
 
 
@@ -368,6 +370,7 @@ class Bast:
         password_policy: "Iterable[PasswordValidator] | None" = None,
         email_policy: "Iterable[EmailRule] | None" = None,
         audit_redaction: "Mapping[str, RedactionMode] | None" = None,
+        error_report_hook: "ErrorReportHook | None" = None,
     ) -> None:
         self.settings = settings if settings is not None else get_settings()
         self.modules = tuple(modules)
@@ -431,6 +434,13 @@ class Bast:
         if configured_after is None and self.config_package is not None:
             configured_after = find_after_actions(self.config_package)
         self.after_actions = _after_actions(configured_after or (), self.features)
+        from bast.error_reports.handler import attach, build_error_reports, checked_hook, close_on_shutdown
+
+        # Read like `middleware` too, and checked even with no reporter on (a developer's machine has no DSN).
+        report_hook: object = error_report_hook
+        if report_hook is None and self.config_package is not None:
+            report_hook = find_error_report_hook(self.config_package)
+        checked_report_hook = checked_hook(report_hook)
         configure_settings(self.settings)
         cors = cors_config(self.settings)  # a bad CORS_ALLOWED_ORIGINS entry fails here, before any import
         csrf = csrf_config(self.settings, cors)  # and a bad CSRF_TRUSTED_ORIGINS entry
@@ -523,6 +533,7 @@ class Bast:
             warn_int="graphql" in self.doors,
         )
         routes = self._routes()
+        error_reports = build_error_reports(self.settings, checked_report_hook)
 
         self._hooks = install_modules(self.features, self)
         self._hooks.membership_check = self.membership_check
@@ -576,6 +587,11 @@ class Bast:
         # The body cap is outermost, below no middleware at all, so nothing reads a body uncapped: a door
         # (or a door added later) that does nothing gets REQUEST_MAX_BYTES; upload routes allow more.
         self._capped: ASGIApp = RequestBodyLimit(asgi, default=body_default, ceiling=body_ceiling)
+        if error_reports is not None:
+            self._hooks.error_reports = error_reports
+            # Shutdown callbacks run last registered first: this one last, to report what the others log.
+            self._hooks.shutdown = (close_on_shutdown, *self._hooks.shutdown)
+            attach(root=False)
 
     @property
     def database(self) -> "Database":
@@ -615,6 +631,10 @@ class Bast:
 
     @asynccontextmanager
     async def _lifespan(self, app: Starlette) -> AsyncGenerator[None]:
+        if self._hooks.error_reports is not None:
+            from bast.error_reports.handler import serving
+
+            serving()  # the app may have set its logging up since it was built
         if self._database is not None:
             try:
                 # SQL Server without RCSI, or its TLS refused: stop here, not per request (`panther run` has

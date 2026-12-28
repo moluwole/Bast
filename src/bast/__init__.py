@@ -29,6 +29,7 @@ if TYPE_CHECKING:
         TransactionRolledBack,
         Unauthenticated,
     )
+    from bast.error_reports import report_error
     from bast.events import on
     from bast.jobs import Job, Schedule, daily, every_minutes, hourly, monthly, weekly
     from bast._action_chain import ActionMiddleware, CallNext
@@ -116,6 +117,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "notify": "bast.notifications",
     "on": "bast.events",
     "policy": "bast.policies",
+    "report_error": "bast.error_reports",
     "run_action": "bast.pipeline",
     "scope": "bast.policies",
     "system": "bast._context",
@@ -221,6 +223,7 @@ __all__ = [
     "on",
     "policy",
     "record_event",
+    "report_error",
     "run_action",
     "scope",
     "system",

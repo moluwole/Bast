@@ -279,6 +279,77 @@ without `organizations`, leave that header out.
 [Uploads in actions](../features/storage.md#uploads-in-actions) covers the rules in full: references,
 form fields, audit entries and jobs.
 
+## Check a file, then keep it
+
+An upload link works until it expires, and each upload to it replaces the file. So a file you have checked can still be
+swapped for another. To keep the one you checked, copy it to a path no link was made for, and name the version you
+checked:
+
+```python
+# actions/invoices.py
+from pydantic import BaseModel
+
+from bast import Action, Context
+from bast.errors import InvalidInput, NotFound
+from bast.storage import FileChanged, disk
+
+from models.notes import Note
+
+
+class Kept(BaseModel):
+    path: str
+    size: int
+
+
+class KeepAttachment(Action):
+    """Check a note's uploaded PDF, then keep it."""
+
+    policy = "notes.update"
+
+    async def handle(self, ctx: Context, note: Note) -> Kept:
+        incoming = f"attachments/note-{note.id}.pdf"  # the path the upload link was made for
+        try:
+            info = await disk().info(incoming)
+            data = await disk().read(incoming, version=info.version)
+            if not data.startswith(b"%PDF-"):
+                raise InvalidInput("This is not a PDF")
+            kept = await disk().copy(incoming, f"kept/note-{note.id}.pdf", version=info.version)
+        except FileNotFoundError:
+            raise NotFound("This note has no attachment") from None
+        except FileChanged:
+            raise InvalidInput("The file was replaced while it was being checked. Try again") from None
+        await disk().delete(incoming)
+        return Kept(path=kept.path, size=kept.size)
+```
+
+- **Pass `info.version` to the read and to the copy.** Then all three calls are about one file, or raise `FileChanged`.
+- On S3 the provider does the copying: only the check reads the bytes. A check that needs no bytes (the size, the content
+  type) can use `info` alone.
+- A job can do the check. Give it the path and `info.version`: both are strings.
+- After `delete`, the link can still put a new file at the incoming path. Nothing reads it, and the kept file is safe.
+
+### What a version can miss on S3
+
+On a local disk, every replacement is a new version. On S3 a version is the object's ETag and its last-modified time.
+An ETag is usually an MD5 of the content, and MD5 is not safe against someone who sets out to make two different files
+match. The time closes most of that gap, but S3 gives it in whole seconds. So a replacement built to match is missed if it lands
+in the same second as the upload you checked, or in the moment while the copy starts.
+
+If your uploaders may go to that length, copy first and check the copy. No link writes to the new path, so what you check
+is what you keep:
+
+<!-- skip: next "the body of an action's handle: needs a built app" -->
+```python
+kept = f"kept/{secrets.token_hex(16)}.pdf"      # a new path each time, so an unchecked file replaces nothing
+await disk().copy(incoming, kept)
+if not (await disk().read(kept)).startswith(b"%PDF-"):
+    await disk().delete(kept)
+    raise InvalidInput("This is not a PDF")
+```
+
+Save the new path in your records only once the check has passed. If the process dies during the check, an unchecked
+file stays at that path, with nothing pointing to it.
+
 ## Reading and writing files from your own code
 
 Inside an action or a job, `disk()` is the default disk:
@@ -289,6 +360,7 @@ from bast.storage import disk
 stored = await disk().put("reports/q1.csv", data, content_type="text/csv")  # bytes, or an async iterator
 body = await disk().read("reports/q1.csv")           # FileNotFoundError when there is none
 await disk().exists("reports/q1.csv")                # True or False
+await disk().copy("reports/q1.csv", "kept/q1.csv")   # on the same disk; replaces any file there
 await disk().delete("reports/q1.csv")                # a missing file is not an error
 ```
 
@@ -333,7 +405,8 @@ changed after it was checked`.
 
 - **Links are secrets.** The signature is in the URL, so access logs, proxies and chat tools can record
   it. Keep lifetimes short, never log a link, and do not paste one into a ticket. Bast never logs one.
-- **A local upload link can be used again** until it expires, and each upload replaces the file.
+- **An upload link can be used again** until it expires, and each upload replaces the file. Before you rely on a file
+  you checked, [keep a copy of it](#check-a-file-then-keep-it).
 - **Name files by id**, as above, never by a user's input.
 - **Uploads that are never used stay on the disk.** Bast does not clean up `incoming/`. Give the
   bucket a lifecycle rule that expires it, or delete the original once the action has saved its copy.

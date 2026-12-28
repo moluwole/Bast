@@ -27,6 +27,18 @@ Bast now reads `SENTRY_DSN` and reports the app's errors itself, with no persona
 app refuses to start: install `Bast[sentry]`. Then remove your own `sentry_sdk.init`, or each error arrives twice. To keep your own
 and leave Bast's off, set `ERROR_REPORTERS=[]`. See [Error reporting](docs/deployment/error-reporting.md).
 
+### A disk of your own needs `copy`, versions and `FileInfo`
+
+**Likelihood of impact: low.** Only for an app with its own class that implements the `Disk` protocol, or that compares the
+result of `info()` with a `StoredFile`.
+
+- **Add `copy(source, target, *, version=None, content_type=None)`** to your disk.
+- **Take `version: str | None = None`** in `read` and `stream`, and raise `FileChanged` when the file is not that version.
+- **Return a `FileInfo` from `info()`**: a `StoredFile` with a `version` that changes when the file is replaced.
+- **Compare fields, not objects.** A `FileInfo` is not equal to a `StoredFile` with the same values.
+
+`bast.storage.testing.DiskContract` tests all of it. See [Copying a file](docs/features/storage.md#copying-a-file).
+
 ### `lookup_invitation` is a built-in action
 
 **Likelihood of impact: low.** Only for an app with `organizations` and `mail` that serves Bast's `accept_invitation`

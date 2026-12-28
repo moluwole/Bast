@@ -215,7 +215,7 @@ async def test_an_unreachable_redis_keeps_no_url(monkeypatch: pytest.MonkeyPatch
 
 
 def test_a_failed_queue_command_keeps_no_url(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def refuse(app: Any, work: Any) -> None:
+    async def refuse(app: Any, work: Any, *, lasting: bool) -> None:
         raise ConnectionError("redis://:hunter2@cache")
 
     monkeypatch.setattr(cli, "_closing", refuse)

@@ -1825,8 +1825,9 @@ async def _check_database_server(app: Bast) -> None:
         raise click.ClickException(exc.message) from None
 
 
-async def _closing(app: Bast, work: Awaitable[Any]) -> Any:
-    """Await `work`, then run the app's shutdown callbacks (the queue's connection among them)."""
+async def _closing(app: Bast, work: Awaitable[Any], *, lasting: bool = False) -> Any:
+    """Await `work`, then run the app's shutdown callbacks (the queue's connection among them). `lasting`: the command
+    runs until it is stopped, as a server does (the worker, the scheduler)."""
     from bast.hooks import get_hooks
 
     try:
@@ -1834,7 +1835,7 @@ async def _closing(app: Bast, work: Awaitable[Any]) -> Any:
             from bast.error_reports.handler import serving
 
             try:
-                serving()  # as the server does: the app may have set its logging up since it was built
+                serving(lasting=lasting)  # as the server does: the app may have set its logging up since it was built
             except ConfigurationError as exc:
                 raise click.ClickException(exc.message) from None
         await _check_database_server(app)  # SQL Server without RCSI (or TLS refused): stop before serving
@@ -1851,9 +1852,9 @@ async def _closing(app: Bast, work: Awaitable[Any]) -> Any:
             await app.database.engine.dispose()
 
 
-def _run_queue_command(app: Bast, spec: str, work: Awaitable[Any], what: str) -> Any:
+def _run_queue_command(app: Bast, spec: str, work: Awaitable[Any], what: str, *, lasting: bool = False) -> Any:
     try:
-        return asyncio.run(_closing(app, work))
+        return asyncio.run(_closing(app, work, lasting=lasting))
     except click.ClickException:
         raise
     except Exception as exc:
@@ -1919,7 +1920,7 @@ def worker(ctx: click.Context, queues: tuple[str, ...], concurrency: int, heartb
     names = tuple(dict.fromkeys(name.strip() for name in queues)) or DEFAULT_QUEUES
     if not all(names):
         raise click.UsageError("--queue needs a name.")
-    _run_queue_command(app, spec, _serve(names, concurrency, heartbeat), "The worker stopped")
+    _run_queue_command(app, spec, _serve(names, concurrency, heartbeat), "The worker stopped", lasting=True)
 
 
 def _stop_on_signals(stop: asyncio.Event, message: str) -> None:
@@ -1999,7 +2000,7 @@ def scheduler(ctx: click.Context, heartbeat: Path | None) -> None:
                 "config_package (pass config_package to Bast to read a schedule)"
             )
         raise click.ClickException("config/schedule.py has no entries: nothing to schedule")
-    _run_queue_command(app, spec, _run_scheduler(heartbeat), "The scheduler stopped")
+    _run_queue_command(app, spec, _run_scheduler(heartbeat), "The scheduler stopped", lasting=True)
 
 
 async def _run_scheduler(heartbeat: Path | None) -> None:

@@ -50,7 +50,7 @@ def test_sentry_without_a_dsn_is_off() -> None:
 def test_an_unknown_reporter_is_refused_by_name() -> None:
     with pytest.raises(ConfigurationError) as caught:
         reporter_factory("sentri")
-    assert str(caught.value) == "Unknown error reporter 'sentri' in ERROR_REPORTERS (available: memory, sentry)"
+    assert str(caught.value) == "Unknown error reporter 'sentri' in ERROR_REPORTERS (available: memory, otel, sentry)"
 
 
 def test_a_registered_name_wins_over_a_built_in() -> None:

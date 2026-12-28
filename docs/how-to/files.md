@@ -216,7 +216,8 @@ without `organizations`, leave that header out.
     ```
 
     `Accept` sets the content types and the size the parameter takes. `file.save(path)` copies the file
-    to a path your code names; the client's filename never becomes a path.
+    to a path your code names; the client's filename never becomes a path. `AttachmentLink` above serves
+    `uploads/`, not these files: to give them out, make a download link for `attachments/` the same way.
 
 2. **Upload by link, then call the action with the reference.** Ask for a ticket:
 
@@ -370,7 +371,7 @@ is what you keep:
 
 <!-- skip: next "the body of an action's handle: needs a built app" -->
 ```python
-kept = f"checked/{secrets.token_hex(16)}.pdf"   # a new path each time, so an unchecked file replaces nothing
+kept = f"copies/{secrets.token_hex(16)}.pdf"    # a new path each time, so an unchecked file replaces nothing
 try:
     await disk().copy(incoming, kept)
 except FileNotFoundError:
@@ -382,8 +383,8 @@ if not (await disk().read(kept)).startswith(b"%PDF-"):
     raise InvalidInput("This is not a PDF")
 ```
 
-Save the new path in your records only once the check has passed. If the process dies during the check, an unchecked
-file stays at that path, with nothing pointing to it.
+Save the new path in your records only once the check has passed, and make download links only for saved paths. If the
+process dies during the check, an unchecked file stays at that path, with nothing pointing to it.
 
 ## Reading and writing files from your own code
 
@@ -444,7 +445,8 @@ changed after it was checked`.
   you checked, [keep a copy of it](#check-a-file-then-keep-it).
 - **Name files by id**, as above, never by a user's input.
 - **Uploads that are never used stay on the disk.** Bast does not clean up `incoming/`. Give the
-  bucket a lifecycle rule that expires it, or delete the original once the action has saved its copy.
+  bucket a lifecycle rule that expires it, or delete the original once the action has saved its copy. Do the same for
+  `uploads/` only if you keep the files you need elsewhere, as `KeepAttachment` does: `AttachmentLink` serves from it.
 - **Downloads are safe by default.** Only PNG, JPEG, GIF, WebP and AVIF images, PDF, `text/plain` and
   audio or video open inline. Everything else, HTML and SVG included, is an attachment, so a stored file
   cannot run script on your site.

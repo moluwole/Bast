@@ -281,6 +281,7 @@ There is no `config/app.py` setting for this, because that file is read before y
 - A belongs-to can point at a global model, but not at one whose rows belong to an organization. Bast looks only at the
   target itself: a global model that reaches one organization through another model is not noticed.
 - `on_delete="cascade"` is refused. Use `set_null` or `restrict`.
+- An extension cannot inherit [`AppendOnly`](how-to/append-only.md): Bast changes and deletes the rows of its own models.
 - A plain `<name>_id: int` is a number with no foreign key, so nothing keeps it pointing at a row.
 
 ### Defaults and migrations

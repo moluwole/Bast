@@ -30,6 +30,7 @@ from typing import Any, Final
 from bast._naming import snake_case
 from bast.errors import ConfigurationError
 from bast.models import registry
+from bast.models.append_only import is_append_only
 from bast.models.base import Model, Relation, _inherited_options, _Meta, _parse, is_abstract  # pyright: ignore[reportPrivateUsage]
 from bast.models.fields import FieldSpec
 from bast.models.inheritance import Entry
@@ -74,8 +75,8 @@ def parse_extension(
 ) -> ParsedExtension:
     """The fields, relations, schema and database defaults `extensions` add to `target`, checked.
 
-    Raises `ConfigurationError` naming `Target.attr (from Owner)` for a name the target or an earlier
-    extension already has, for a field that is NOT NULL with no default, for a belongs-to with
+    Raises `ConfigurationError` for an extension that is `AppendOnly`; naming `Target.attr (from Owner)` for a
+    name the target or an earlier extension already has, for a field that is NOT NULL with no default, for a belongs-to with
     `on_delete="cascade"`, and for a reserved name; and `Owner.Meta.<option>` for any `Meta` option but
     `indexes` and `checks`, and `Owner.Meta.checks` for a check naming one of the target's own columns."""
     info = target.__bast__
@@ -91,6 +92,11 @@ def parse_extension(
     builtin_columns = {column.lower(): column for column in own}
     owner_names: dict[str, str] = {}
     for extension in extensions:
+        if is_append_only(extension):
+            raise ConfigurationError(
+                f"{extension.__name__}: an extension cannot be AppendOnly: it adds fields to {target.__name__}, whose "
+                "rows Bast changes and deletes; inherit Model instead"
+            )
         found = entries(extension)
         options = _extension_options(target, extension)
         own_fields, own_relations, _, _ = _parse(target, found, meta, extension=True)

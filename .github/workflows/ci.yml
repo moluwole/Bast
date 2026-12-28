@@ -319,19 +319,20 @@ jobs:
 
   # MySQL, MariaDB and SQL Server are not required checks, so they keep a matrix: its Python list comes from `plan`
   # (one version on a pull request, both otherwise), and falls back to both when `plan` has no output.
-  # Two shards, each on its own runner (tests/conftest.py's --shard). The data is on a memory disk: many tests
-  # create and drop every table, so on a real disk the suite waited mostly for that. A runner has 16 GB.
+  # Three shards, each on its own runner (tests/conftest.py's --shard): in two, a slow run passed the parallel step's
+  # 22 minutes with every test green. The data is on a memory disk: many tests create and drop every table, so on a
+  # real disk the suite waited mostly for that. A runner has 16 GB.
   test-mysql:
     needs: plan
     if: ${{ !cancelled() && needs.plan.outputs.suites != 'false' }}
-    name: test-mysql (${{ matrix.python-version }}, shard ${{ matrix.shard }}/2)
+    name: test-mysql (${{ matrix.python-version }}, shard ${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
     timeout-minutes: 30  # a hang fails the job, not six hours later
     strategy:
       fail-fast: false  # one failing shard must not cancel the others: each shows its own result
       matrix:
         python-version: ${{ fromJSON(needs.plan.outputs.mysql || '["3.12", "3.13"]') }}
-        shard: [1, 2]  # each runs about half the suite (a hash of the test id)
+        shard: [1, 2, 3]  # each runs about a third of the suite (a hash of the test id)
     services:
       mysql:
         image: mysql@sha256:dda33f32f0a2dce4cdbf3ffc3ea4db2a99d8f3fa4f22ad41986995f5b9fa46e5  # mysql:8.4 (8.4.13)
@@ -371,12 +372,12 @@ jobs:
       # This shard's tests across every CPU (tests/conftest.py gives each worker its own database, `<name>_gw<n>`,
       # and Redis db), then its `serial` tests one at a time: they measure time or wait on deadlines.
       - name: This shard's tests, in parallel
-        run: uv run pytest -n auto -m "not serial" --shard ${{ matrix.shard }}/2
+        run: uv run pytest -n auto -m "not serial" --shard ${{ matrix.shard }}/3
         timeout-minutes: 22
       - name: This shard's timing-sensitive tests, one at a time
         if: ${{ !cancelled() }}  # after a failure in the parallel step too: its result is still worth seeing
         timeout-minutes: 6
-        run: uv run pytest -m serial --shard ${{ matrix.shard }}/2 --ignore=tests/test_json_cost.py
+        run: uv run pytest -m serial --shard ${{ matrix.shard }}/3 --ignore=tests/test_json_cost.py
       # A dead server fails here too (MariaDB stops when its disk is full).
       - name: The memory disk had room
         if: ${{ always() }}  # after a hang above too: MySQL waits, without an error, when it is full
@@ -390,7 +391,7 @@ jobs:
             exit 1
           fi
 
-  # Two shards, as test-mysql: whole, this suite came within two minutes of the limit below, and once passed it.
+  # Two shards, each on its own runner: whole, this suite came within two minutes of the limit below, and once passed it.
   test-mariadb:
     needs: plan
     if: ${{ !cancelled() && needs.plan.outputs.suites != 'false' }}

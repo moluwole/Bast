@@ -19,8 +19,9 @@ from tests.support.selection import SERIAL, is_serial, parse_shard, shard_of
 
 ROOT = Path(__file__).resolve().parents[1]
 CI = ROOT / ".github" / "workflows" / "ci.yml"
-MATRIX_JOBS = ("test-mysql", "test-mariadb", "test-mssql")
-"""Sharded by a matrix. The parts are the same everywhere: a hash of the test id (tests/conftest.py's `--shard`)."""
+MATRIX_JOBS = {"test-mysql": 3, "test-mariadb": 2, "test-mssql": 3}
+"""Sharded by a matrix, each into this many parts. MySQL has three: in two, a slow run passed its step's 22-minute limit
+with every test green. The parts are the same everywhere: a hash of the test id (tests/conftest.py's `--shard`)."""
 UNSHARDED_JOBS = ("test-sqlite-312", "test-sqlite-313")
 """One job per Python with the whole suite: it is quick enough on one runner."""
 SPLIT_JOBS = ("test-postgres-312", "test-postgres-313")
@@ -144,9 +145,8 @@ def _pytest_runs(job: dict[str, Any]) -> list[str]:
 @pytest.mark.parametrize("name", MATRIX_JOBS)
 def test_each_matrix_job_runs_its_shard_in_parallel_then_its_serial_tests(name: str) -> None:
     job = _ci_jobs()[name]
-    shards = job["strategy"]["matrix"]["shard"]
-    count = len(shards)
-    assert shards == list(range(1, count + 1)), "shards are numbered 1..N"
+    count = MATRIX_JOBS[name]
+    assert job["strategy"]["matrix"]["shard"] == list(range(1, count + 1)), "shards are numbered 1..N"
     assert f"shard ${{{{ matrix.shard }}}}/{count}" in job["name"]
     assert job["strategy"]["fail-fast"] is False, "a failing shard must not cancel the others"
     runs = [" ".join(run.split()) for run in _pytest_runs(job)]

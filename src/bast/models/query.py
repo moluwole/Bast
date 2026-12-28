@@ -679,10 +679,12 @@ class Query[M: "Model"]:
                 )
 
     def _seals_cursors(self) -> bool:
-        """Whether a primary key could be in a cursor and must not be read there: the model has a public id, or a model
-        it is sorted by has one."""
-        related = (order.related for order in self._ordering)
-        return self._model.__bast__.public_id is not None or any(sort is not None and sort.sealed for sort in related)
+        """Whether a cursor could hold the primary key of a model with a public id, which is never shown: the model
+        itself, one a sort key links to (`order_by("vault_id")`), or one it is sorted through."""
+        info = self._model.__bast__
+        return info.public_id is not None or any(
+            order.column in info.public_references if order.related is None else order.related.sealed for order in self._ordering
+        )
 
     def _encode_cursor(self, item: M, related: Sequence[Any]) -> str:
         """The cursor after `item`; `related` holds the values of its `Related` keys, in order."""

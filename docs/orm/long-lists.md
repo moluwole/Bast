@@ -90,8 +90,8 @@ titles = sorted(titles)
   `DEFAULT_PAGE_SIZE` and `MAX_PAGE_SIZE` change both.
 - `limit()` and `offset()` on the query are ignored.
 - Do not read or build a cursor yourself. What is inside may change.
-- A cursor holds the values you sort by, and anyone can read them unless the model has a
-  [public id](../models.md#public-ids). So `paginate()` refuses to sort by a
+- A cursor holds the values you sort by, and anyone can read them unless the model, or one a sort leads
+  to, has a [public id](../models.md#public-ids). So `paginate()` refuses to sort by a
   [`hidden`](reference-fields.md#hidden) field, with `ConfigurationError`. `page()` has no cursor, and accepts one.
 - Bast cannot know that your action leaves a field out of its own result. If the field is not `hidden` and you sort by it,
   its value is still in the cursor.
@@ -99,7 +99,8 @@ titles = sorted(titles)
   reads can add floats up to slightly different results. Use a `Decimal` field, or `page()`.
 - A total changes when the records it adds up change. If that happens between two pages, a record can be skipped or come
   back twice, as it can when you sort by any field that changes.
-- Sort by short text. A cursor for a model with a public id, or sorted through one, is refused above 4,096 characters.
+- Sort by short text. A cursor for a model with a public id, or one sorted by a link to such a model, is refused above
+  4,096 characters.
 
 ## Page 3 of 12: `page()`
 

@@ -353,11 +353,28 @@ async def test_a_cursor_is_sealed_when_it_holds_a_link_to_a_model_with_a_public_
         await add(m.Copy, org, title=title, key_id=key)
     assert await names(m.Copy.query().order_by(Related("key", "vault_id")), org) == "c1 c2"
     async with context(actor=SYSTEM, org=org):
-        for by, sealed in (("vault_id", True), ("title", False)):
-            cursor = (await m.Copy.query().order_by(Related("key", by)).paginate(first=1)).next_cursor
+        for by, sealed in ((Related("key", "vault_id"), True), (Related("key", "title"), False), ("key_id", False)):
+            cursor = (await m.Copy.query().order_by(by).paginate(first=1)).next_cursor
             assert cursor
             raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
-            assert raw.startswith(b'{"id"') is not sealed, by
+            assert raw.startswith(b'{"id"') is not sealed, repr(by)
+
+
+@pytest.mark.parametrize("order", [("vault_id",), ("-vault_id",), ("title", "vault_id"), ("sort_0", "-vault_id")])
+async def test_a_cursor_is_sealed_when_the_models_own_link_is_to_one_with_a_public_id(
+    m: _Models, database: Database, order: tuple[str, ...]
+) -> None:
+    org = await make_org("one")
+    vaults = [await add(m.Vault, org, name=name) for name in ("v1", "v2")]
+    for title, vault in (("k1", vaults[0]), ("k2", vaults[1]), ("k3", None)):
+        await add(m.Key, org, title=title, vault_id=vault)
+    query = m.Key.query().order_by(*order)
+    assert await names(query, org) == ("k2 k1 k3" if "-vault_id" in order else "k1 k2 k3")
+    async with context(actor=SYSTEM, org=org):
+        cursor = (await query.paginate(first=1)).next_cursor
+        assert cursor and not base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).startswith(b'{"id"')
+        with pytest.raises(InvalidInput, match="Invalid cursor"):  # one in the clear, as given out before
+            await query.paginate(after=_forged(*[1 for _ in order]))
 
 
 # --- a cursor a client wrote ----------------------------------------------------------------------

@@ -115,11 +115,9 @@ class RelatedSort:
     def sealed(self) -> bool:
         """Whether a cursor must be sealed: a model on the path, or one the field links to, has a public id, so its own id
         is never shown."""
-        models = [target_of(step.relation) for step in self.steps]
-        if self.column is not None:
-            links = models[-1].__bast__.relations.values()
-            models += [target_of(link) for link in links if link.column == self.column.name]
-        return any(model.__bast__.public_id is not None for model in models)
+        infos = [target_of(step.relation).__bast__ for step in self.steps]
+        links = self.column is not None and self.column.name in infos[-1].public_references
+        return links or any(info.public_id is not None for info in infos)
 
     @property
     def inexact(self) -> str | None:

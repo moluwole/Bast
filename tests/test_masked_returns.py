@@ -178,7 +178,7 @@ def test_a_serializer_that_runs_only_in_json_mode_is_refused() -> None:
             renderer_for(tp)
 
 
-def test_a_json_only_serializer_around_a_record_is_refused_too() -> None:
+def test_a_json_only_serializer_around_a_record_is_refused_too(fresh_process: None) -> None:
     from tests.apps.masked_returns import Memo
 
     for tp in (Annotated[Memo, PlainSerializer(str, when_used="json")], list[Annotated[Memo, PlainSerializer(str, when_used="json")]]):
@@ -215,7 +215,7 @@ async def test_a_value_that_does_not_match_its_masked_type_saves_nothing(
         assert await Memo.query().count() == 0
 
 
-def test_a_class_is_looked_into_only_when_its_instances_do_not_write_themselves() -> None:
+def test_a_class_is_looked_into_only_when_its_instances_do_not_write_themselves(fresh_process: None) -> None:
     from tests.apps.masked_returns import Box, Card, SerializedRow
 
     @dataclass
@@ -1821,7 +1821,40 @@ def test_a_class_in_many_kinds_of_places_in_itself_is_not_one_that_grows() -> No
     renderer_for(tuple[Masked, ManyPlaces])
 
 
-def test_an_object_that_says_it_is_a_record_is_refused() -> None:
+def test_a_validator_is_refused_on_one_member_of_a_union_only() -> None:
+    checked = Annotated[list[Masked], pydantic.AfterValidator(_same)]
+    for declared in (checked, checked | None, tuple[checked, int]):
+        assert b"LEAK" not in renderer_for(declared)((["LEAK"], 1) if declared == tuple[checked, int] else ["LEAK"])
+
+
+def test_a_mark_that_says_it_equals_basts_own_is_refused() -> None:
+    class Same:
+        def __eq__(self, other: object) -> bool:
+            return True
+
+        __hash__ = object.__hash__
+
+    with pytest.raises(ConfigurationError, match="holds"):
+        renderer_for(tuple[Masked, Annotated[int, Same()]])
+
+
+def test_a_schema_is_not_built_for_each_union(monkeypatch: pytest.MonkeyPatch) -> None:
+    def built(tp: Any) -> bool:
+        pytest.fail(f"It builds a schema for {tp}")
+
+    monkeypatch.setattr(masked_results, "_is_unknown", built)
+    assert not app_serializer(dict[str, int | None])
+    assert app_serializer(dict[str, Masked | None])
+
+
+def test_a_type_that_names_nothing_has_no_schema() -> None:
+    class Never(BaseModel):
+        item: "Nowhere"  # type: ignore[name-defined]  # noqa: F821
+
+    assert masked_results._schema_of(Never) is None  # pyright: ignore[reportPrivateUsage]
+
+
+def test_an_object_that_says_it_is_a_record_is_refused(fresh_process: None) -> None:
     from tests.apps.masked_returns import Memo
 
     class Pretends:
@@ -1876,7 +1909,7 @@ def test_a_type_that_loses_nothing_starts(declared: Any, value: Any, sent: bytes
     assert renderer_for(declared)(value) == sent
 
 
-def test_a_result_of_ordinary_classes_is_not_looked_at() -> None:
+def test_a_result_of_ordinary_classes_is_not_looked_at(fresh_process: None) -> None:
     """A class masks its own fields, whatever stands beside it."""
     from tests.apps.masked_returns import Memo
 

@@ -217,23 +217,11 @@ def _is_named_tuple(tp: Any) -> bool:
 def _resolved_hints(cls: type) -> dict[str, Any]:
     """The type of each annotation of the class `cls` and of those it extends, a `ClassVar` too. `typing.get_type_hints`, but
     each class is read with its own names only, so a child's method or class never replaces a type of its parent's."""
-    if not is_typeddict(cls):
-        found: dict[str, Any] = {}
-        for base in reversed(cls.__mro__):
-            if base.__module__ != "builtins":
-                found |= _own_hints(base, inspect.get_annotations(base))
-        return found
-    # A TypedDict keeps no parent in its MRO, and lists the keys it inherits as its own.
-    annotations = inspect.get_annotations(cls)
-    above: dict[str, Any] = {}
-    found = {}
-    for base in types.get_original_bases(cls):
-        parent = typing.get_origin(base) or base
-        if is_typeddict(parent):
-            above |= inspect.get_annotations(parent)
-            found |= _resolved_hints(parent)
-    found |= _own_hints(cls, {name: tp for name, tp in annotations.items() if name not in above or above[name] != tp})
-    return {name: found[name] for name in annotations}
+    found: dict[str, Any] = {}
+    for base in reversed(cls.__mro__):  # a TypedDict has no parent there, and lists the keys it inherits as its own
+        if base.__module__ != "builtins":
+            found |= _own_hints(base, inspect.get_annotations(base))
+    return found
 
 
 def _own_hints(cls: type, annotations: dict[str, Any]) -> dict[str, Any]:

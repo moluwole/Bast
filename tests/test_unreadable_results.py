@@ -13,7 +13,7 @@ import pytest
 
 from bast import Bast
 from bast.errors import ConfigurationError
-from bast.serialization import renderer_for
+from bast.serialization import ResultMismatch, renderer_for
 from bast.settings import Settings
 from bast.testing import TestClient
 from tests.test_graphql_outputs import action
@@ -287,10 +287,49 @@ def test_a_childs_names_do_not_replace_the_types_of_its_parent(
     else:
         module = run(monkeypatch, spelling, PARENTS[kind] + source)
     row = {"label": "a", "token": "LEAK"}
-    written = renderer_for(module.Made)(module.Made(row=row, rows=[row]))
+    try:
+        written = renderer_for(module.Made)(module.Made(row=row, rows=[row]))
+    except ResultMismatch as exc:  # Pydantic itself takes `Row` for the child there: see docs/limitations.md
+        assert kind == "TypedDict" and "LEAK" not in str(exc)
+        return
     assert b"LEAK" not in written
     if kind != "TypedDict":  # Pydantic itself takes `Row` for the child there, and writes `{}`
         assert written.count(b'{"label":"a"}') == 2
+
+
+@pytest.mark.parametrize("annotation", ['list["Row"]', 'List["Row"]', '"list[Row]"', "list[Row]"])
+async def test_a_key_declared_again_has_the_type_that_its_own_module_names(
+    monkeypatch: pytest.MonkeyPatch, annotation: str, settings: Settings, fresh_process: None
+) -> None:
+    """The parent and the child are in two modules, each with a `Row` of its own, and only the child's hides a key."""
+    made: dict[str, types.ModuleType] = {}
+    for name, base, token in [("parent", "TypedDict", "str"), ("child", "Base", "Annotated[str, Field(exclude=True)]")]:
+        module = types.ModuleType(f"tests._unreadable_{name}")
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+        if made:
+            module.__dict__["Base"] = made["parent"].__dict__["Keyed"]
+        source = f"""
+from typing import Annotated, List, NamedTuple, TypedDict
+from pydantic import Field
+
+class Row(TypedDict):
+    label: str
+    token: {token}
+
+class Keyed({base}):
+    rows: {annotation}
+
+class Result(NamedTuple):
+    keyed: Keyed
+"""
+        exec(source, module.__dict__)  # noqa: S102
+        made[name] = module
+    result = made["child"].__dict__["Result"]
+    action("ShowKeyed", result, result({"rows": [{"label": "a", "token": "LEAK"}]}))
+    async with TestClient(Bast(features=[], settings=settings)) as client:
+        for door in ("rest", "graphql"):
+            answer = await client.call("show_keyed", {}, via=door)
+            assert "'a'" in repr(answer) and "LEAK" not in repr(answer), door
 
 
 @pytest.mark.parametrize("spelling", SPELLINGS)

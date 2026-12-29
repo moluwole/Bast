@@ -120,6 +120,9 @@ a generic dataclass.
 - **On GraphQL only, a serializer set in `__get_pydantic_core_schema__` is ignored, and a value it masks is sent raw.** This
   is a class, or an item in `Annotated`, with that method of its own. Write a `@field_serializer`, a `@model_serializer` or a
   `PlainSerializer` instead.
+- **A `TypedDict` nested in another class may not be written when it is named like a type that its parent uses.** For
+  `class Views: class Row(Base)`, where `Base` is in another module and has `row: "Row"`, a call can end in `internal_error`
+  or send `row` as `{}`. The hidden value is not sent. Give the nested class another name.
 - **Your own serializer writes what it likes.** With a `model_serializer`, or a serializer on a field that holds the
   class, leave the value out yourself.
 

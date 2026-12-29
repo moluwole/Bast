@@ -1,7 +1,7 @@
 # Audit
 
 The `audit` feature gives you **one audit entry for every mutating action** (create, update, any
-custom action), whether it succeeded, was denied or failed, with the door (`rest`, `graphql`, `tool`, `job`
+custom action), whether it succeeded, was denied, failed or is unknown, with the door (`rest`, `graphql`, `tool`, `job`
 or `internal`), the actor and the record, in the `bast_audit_entries` table. Reads are not audited unless
 an action asks for it. Turn it on when you need to answer "who did what, and when?".
 
@@ -78,8 +78,8 @@ An entry has these columns:
 | `via` | the door: `rest`, `graphql`, `tool` ([MCP](mcp.md)), `websocket` ([Realtime](realtime.md)), `job` or `internal` (a `bast.context()` block) |
 | `record_id` | the id of the first record parameter, or of the record the action returned |
 | `inputs` | the action's inputs as JSON, with secrets redacted and [personal data](#personal-data) masked as the app says (emails, by default) |
-| `outcome` | `succeeded`, `denied` or `failed` |
-| `error` | the exception's class name on `failed` and `denied` (never its message; cut at 200 characters) |
+| `outcome` | `succeeded`, `denied`, `failed` or `unknown` |
+| `error` | the exception's class name on `failed`, `denied` and `unknown` (never its message; cut at 200 characters) |
 | `credential` | the name of the [personal MCP token](mcp-tokens.md) a call came through; empty (`NULL`) for every other call |
 | `chunks` | for a job attempt that ran a [chunked loop](jobs.md#chunked-commits) (`ctx.chunks`), the number of chunks it committed (`0` if it committed none); empty (`NULL`) for a job that never started one and for every other action |
 | `client_address` | the caller's address after `TRUSTED_PROXIES` (`ctx.client_address`): the client behind a trusted proxy, otherwise the peer, kept as `AUDIT_CLIENT_ADDRESS` says: by default only its network (`203.0.113.0` for `203.0.113.7`; see [personal data](#personal-data)). Up to 45 characters. Empty (`NULL`) for a job and for any call with no network caller. Recorded on succeeded, denied, failed and refused-caller entries, and on the entries of a failed action's follow-ups. |
@@ -89,6 +89,11 @@ What gets an entry:
 
 - **A completed action** is `succeeded`. A policy refusal (at any point) is `denied`. Any other
   exception, a cancellation included, is `failed` with its class name.
+- **A call cancelled while it was being committed** is `succeeded` or `failed`, as the database answers. If it does not
+  answer within 5 seconds, the entry is `unknown`: the change may or may not be saved. Check the data of these entries
+  (`AuditEntry.where(outcome="unknown")`). A database that does not answer may refuse the entry too: Bast then logs an
+  error naming the action, the organization and the record. See
+  [cancelled during the commit](database.md#cancelled-during-the-commit).
 - **A request refused while the caller was being resolved** (a bad token, naming an organization the
   caller is not in) to a mutating action is `denied`, with the organization from the header in `inputs`.
 - **Not audited:** invalid input and a record that is not found while loading (nothing was attempted

@@ -101,6 +101,7 @@ from granian import Granian
 from granian.constants import Interfaces
 from pydantic import TypeAdapter, ValidationError
 
+from bast._context import finish_left_behind
 from bast._naming import pluralize, slugify, snake_case
 from bast.app import Bast
 from bast.config import load_features
@@ -1847,6 +1848,7 @@ async def _closing(app: Bast, work: Awaitable[Any], *, lasting: bool = False) ->
     finally:
         if inspect.iscoroutine(work) and inspect.getcoroutinestate(work) == inspect.CORO_CREATED:
             work.close()  # an early exit: it never started (and never warns that it was not awaited)
+        await finish_left_behind()  # an audit entry a stopped job left, before what it needs is closed
         for callback in reversed(get_hooks().shutdown):
             try:
                 await callback()

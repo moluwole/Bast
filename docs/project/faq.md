@@ -149,7 +149,7 @@ which records a caller can see. See [Policies](../policies.md) and
 ### How do I know what happened to my data?
 
 With the `audit` feature, each mutating action writes an entry to `bast_audit_entries`: the actor, the
-door (`rest` or `graphql`), the action, the record and whether it succeeded, was denied or failed.
+door (`rest` or `graphql`), the action, the record and whether it succeeded, was denied, failed or is unknown.
 Reads are not audited. Inputs named like secrets, and hidden model fields, are stored as
 `[redacted]`. See [Audit](../features/audit.md) and [Security](security.md).
 

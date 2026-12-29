@@ -237,10 +237,12 @@ re-check. Beyond those:
   spaces and sort order follow each database's own rules in a few places, DDL is not transactional on
   MySQL, MariaDB and Oracle, and an existing database needs a few hand steps to move to this release:
   see [Database](features/database.md).
-- A cancellation that arrives while the database is committing can find the change already stored. The caller
-  still gets the cancellation, the action is audited as `failed`, and its events are not dispatched. This is so on
-  every database, and is tracked as 17tnw2bwgrd. See
-  [cancelled statements](features/database.md#cancelled-statements).
+- When a call is cancelled while the database commits, and the database does not answer within 5 seconds, Bast cannot
+  tell whether the change was saved. The call is audited as `unknown`, its events are not dispatched, and a job is
+  retried. See [cancelled during the commit](features/database.md#cancelled-during-the-commit).
+- An event handler can be cut off when the process stops. The handlers of a cancelled call may still be running after the
+  call has ended, and nothing limits how many or how long. An app that stops waits up to 10 seconds for them. Give a
+  handler a time limit of its own, and send work that must not be lost as a [job](features/jobs.md).
 - An in-memory SQLite database is lost when a statement on it is cancelled
   ([configuring in code](configuration.md#configuring-in-code)).
 - Turning `organizations` on in a project that already has rows needs

@@ -472,6 +472,7 @@ wheels = [
 name = "bast"
 source = { editable = "." }
 dependencies = [
+    { name = "anyio" },
     { name = "click" },
     { name = "cross-web" },
     { name = "granian" },
@@ -655,6 +656,7 @@ requires-dist = [
     { name = "alembic", marker = "extra == 'oracle'", specifier = ">=1.20" },
     { name = "alembic", marker = "extra == 'postgres'", specifier = ">=1.20" },
     { name = "alembic", marker = "extra == 'sqlite'", specifier = ">=1.20" },
+    { name = "anyio", specifier = ">=4.16" },
     { name = "archunitpython", marker = "extra == 'dev'", specifier = ">=1.8.1,<2" },
     { name = "argon2-cffi", marker = "extra == 'all'", specifier = ">=25.1" },
     { name = "argon2-cffi", marker = "extra == 'auth'", specifier = ">=25.1" },

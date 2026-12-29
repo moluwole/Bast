@@ -576,7 +576,8 @@ When it runs:
   `/realtime` WebSocket or a page. Never after a call from your own code (`run_action`, an action run from
   another's `handle`) or a job.
 - Only after the action **succeeded**. A refused or failed call does not run it, and neither does a
-  read-only action that tried to write and caught the refusal (it is audited `failed`).
+  read-only action that tried to write and caught the refusal (it is audited `failed`). Nor does a call that was
+  cancelled, even when its change was saved.
 - After mutating actions only, unless `reads=True`.
 - For a caller who is someone (a user, an API key, an agent), unless `anonymous=True`. Check
   `ctx.actor.type` before you treat `ctx.actor.id` as a user's id, as the example does.
@@ -599,7 +600,8 @@ How it runs:
 - All the hooks of one call share 5 seconds. A hook still running then is cancelled, rolled back and
   audited `failed` (`TimeoutError`), and the hooks after it are skipped and logged.
 - If the request is cancelled while a hook runs (the client went away), the hook is audited `failed`
-  (`CancelledError`), and the events of the action and of the hooks that committed are still dispatched.
+  (`CancelledError`), or as the database answers if the hook
+  [was being committed](features/database.md#cancelled-during-the-commit), and the events of the action and of the hooks that committed are still dispatched.
 
 `every=` runs a hook at most once per actor and organization within the window, so a read does not
 become a write every time. A run that raises uses its turn too, so a hook that fails every time is not

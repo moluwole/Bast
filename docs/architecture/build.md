@@ -177,7 +177,8 @@ Granian runs the ASGI lifespan, and Bast uses it for two things
   database the check does nothing. An unreachable database does not stop the app: it logs a warning
   and carries on, and the check runs on the first connection. `panther run` makes the same check
   before it starts Granian, so a refusal is one error line, not a lifespan traceback.
-- **At shutdown**, the features' shutdown callbacks run, last registered first: with the features
+- **At shutdown**, the app first waits up to 10 seconds for the audit entries and event handlers that cancelled calls left
+  to finish on their own. Then the features' shutdown callbacks run, last registered first: with the features
   in fixed order that is `storage`, then `mail`, then `jobs`. A callback that raises is logged and
   does not stop the others. Then the database engine's connections are closed.
 

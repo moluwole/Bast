@@ -320,7 +320,7 @@ They are fields like any other, in queries and in what your actions return. `hid
 Bast's own actions, such as `login` and `list_members`, never show them. Your type checker does not know them, so write
 `cast(AccountFields, user).is_test`.
 
-`User`, `Organization`, `Membership` and `Invitation` are global models: filter by `ctx.organization_id` yourself.
+`User`, `Organization`, `Membership` and `Invitation` are global models: filter your queries by `ctx.organization_id` yourself.
 
 ### Linking to an organization's records
 

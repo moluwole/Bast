@@ -1013,6 +1013,14 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   hidden. On every door, the value of a hidden field is no longer checked against its type, and the value of a field
   shown again is. Treat a value that was sent as seen. See the [upgrade
   guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
+- **Breaking: the generated `list` and the search of a global model whose rows belong to an organization hold the caller's
+  organization only** (17tnw2bwgk3), as for a tenant model, with their totals, next pages and facets. Rows of no organization
+  are left out, and a call that names no organization answers `organization_required`; a `public` action, which runs in no
+  organization, finds nothing. A search backend other than `database` needs a `panther search:reindex` of these models, and
+  its driver must filter by any column of `Entry.values`. `Model.search` and `search()` take
+  `across_organizations=True` for every organization's rows; a shared list is an
+  [action of your own](https://bast.readthedocs.io/en/latest/actions/#a-list-that-every-organization-shares). See the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **Breaking: a record parameter of a global model whose rows belong to an organization is held to the caller's**
   (17tnw2bvq8r), as a tenant model's is and as the documentation said: `Membership`, `Invitation`, `ApiKey`, an app's
   global model with an `organization_id` or a belongs-to `Organization`. Another organization's row, a row of no

@@ -170,7 +170,7 @@ def test_is_filterable() -> None:
     assert not is_filterable(FieldSpec(name="a", python_type=dict[str, Any], nullable=False))
 
 
-@pytest.mark.parametrize("name", ["q", "first", "after", "facets"])
+@pytest.mark.parametrize("name", ["q", "first", "after", "facets", "across_organizations"])
 @pytest.mark.parametrize("key", ["filters", "facets"])
 def test_filter_or_facet_shadowing_a_search_parameter_refused(key: str, name: str) -> None:
     class Meta:

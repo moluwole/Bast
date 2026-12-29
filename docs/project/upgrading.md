@@ -55,7 +55,11 @@ REST, MCP and the WebSocket send the same keys and values as before.
 - **A tool of yours that subclasses a built-in action** (`tool = True`) now declares an `outputSchema` and sends
     `structuredContent`, if it answers one object. Its text is unchanged.
 - **A subclass that writes its own `handle` with `-> dict[str, Any]`** still works, and its result stays `JSON`. A type
-    checker may now report that the return type differs from the built-in's.
+    checker may now report that the return type differs from the built-in's. If you change it to `LookupInvitationResult`, pass what
+    you put in `details` through `model_dump(mode="json")` first: a serializer with `when_used="json"`, such as one that masks a
+    value, does not run there.
+- **Code that calls `lookup_invitation` with `run_action`** gets the `details` of your hook as JSON values (dicts, strings), no
+    longer the objects the hook returned.
 
 ### The list and search of a global model hold one organization's rows
 

@@ -383,6 +383,9 @@ What a chunk does not change:
   is written, so a worker that dies between a chunk's commit and its checkpoint does that chunk again
   on the retry, and queues that chunk's jobs again. Write the loop body so a repeated chunk is safe, as
   for any job.
+- **A cancelled chunk waits 5 seconds for its events.** When the job is cancelled or reaches its time limit, handlers that
+  take longer finish on their own, and the retry goes on after that chunk. If the process stops before they finish, those
+  events are lost: see [cancelled during the commit](database.md#cancelled-during-the-commit).
 - **The time limit covers the whole attempt.** Set `timeout` long enough for every chunk: resuming is
   for failures, not a way to split a job across time limits.
 - **One loop per attempt, in the job itself.** `ctx.chunks` works only in the running job's own

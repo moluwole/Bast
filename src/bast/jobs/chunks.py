@@ -21,7 +21,9 @@ loop asks for the next batch (or ends) after the job handled one, that chunk is 
    than race it.
 
 Events go before the checkpoint: a worker that dies between them runs the chunk again on the retry
-(its queued jobs twice) rather than losing them. A job left with `break` leaves that batch to the
+(its queued jobs twice) rather than losing them. The one exception: a job cancelled, or past its time limit, waits for
+a chunk's events `AFTER_COMMIT_GRACE` seconds at most, then writes the checkpoint while they finish on their own; a
+process that stops before they do loses them, as it would after the job's own commit. A job left with `break` leaves that batch to the
 job's own final commit, and does not count it as a chunk; an error in the body rolls back only the
 chunk not yet committed.
 

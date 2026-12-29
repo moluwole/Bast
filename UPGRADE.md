@@ -38,7 +38,8 @@ depot = Depot(**Depot.input_model().model_validate(values).model_dump())  # befo
 depot = Depot(organization_id=ctx.organization_id, **Depot.input_model().model_validate(values).model_dump())  # after
 ```
 
-  An input class built while your modules load leaves the column out in an app without `organizations` too.
+  An input class built while your modules load leaves the column out in an app without `organizations` too: build it after
+  `Bast(...)`, or rename the field, to keep it.
 
 An app that must create a row for another organization, or one that belongs to none, writes an action of its own and
 checks there who may do it. Check that the rows you already have are in the organization you expect.

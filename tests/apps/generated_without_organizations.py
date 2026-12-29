@@ -1,5 +1,6 @@
 """A global model with a plain `organization_id` in an app without `organizations`, for
-tests/organizations/test_generated_organization.py (17tnw2bwxpk): the column is only a number there, as any other.
+tests/organizations/test_generated_organization.py (17tnw2bwxpk): the column is only a number there, as any other. Its
+early input classes are built while this module is imported, before Bast knows that the app has no organizations.
 
 It declares its models itself, so it is built with the `fresh_process` fixture."""
 
@@ -17,6 +18,10 @@ class Parcel(Model):
         global_model = True
         expose = ["create", "update"]
         tools = ["create", "update"]
+
+
+EarlyInput = Parcel.input_model()
+EarlyPatch = Parcel.input_model(partial=True)
 
 
 @policy("parcels.create")

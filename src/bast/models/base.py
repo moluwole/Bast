@@ -443,7 +443,10 @@ class Model:
     def input_model(cls, partial: bool = False) -> type[BaseModel]:
         """Pydantic model for create (`partial=False`) or update (`partial=True`) input.
 
-        Excludes id, timestamps and the row's organization; belongs-to is `<name>_id: int`.
+        Excludes id, timestamps and the row's organization; belongs-to is `<name>_id: int`. A class built before
+        `Bast(...)` knows the app's features, as while its modules load, leaves out a global model's `organization_id` (or
+        its belongs-to `Organization`) even in an app without organizations. There, build the class after `Bast(...)`, or
+        rename the field, to keep it.
         """
         from bast.models.schema import build_input_model
 

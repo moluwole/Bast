@@ -299,3 +299,15 @@ async def test_without_organizations_the_column_is_a_field_like_any_other(
         assert made["organization_id"] == 7
         moved = await client.call("update_parcel", {"parcel_id": made["id"], "organization_id": 8}, via=via)
         assert moved.ok()["organization_id"] == 8
+
+
+async def test_without_organizations_only_an_input_model_built_early_leaves_the_column_out(
+    tmp_path: Path, settings: Settings, fresh_process: None
+) -> None:
+    """Before `Bast(...)` knows the features the column is always left out, whatever the import order."""
+    name = "tests.apps.generated_without_organizations"
+    async with built_app(name, ("database",), tmp_path, settings):
+        module = sys.modules[name]
+        early, later = (module.EarlyInput, module.EarlyPatch), [module.Parcel.input_model(partial=partial) for partial in (False, True)]
+        assert [list(each.model_fields) for each in early] == [["title"], ["title"]]
+        assert [list(each.model_fields) for each in later] == [["title", "organization_id"], ["title", "organization_id"]]

@@ -34,7 +34,7 @@ import typing
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, cast
 
 from pydantic import BaseModel, TypeAdapter
-from pydantic_core import PydanticSerializationError, to_jsonable_python
+from pydantic_core import PydanticSerializationError, SchemaSerializer, to_jsonable_python
 
 from bast import _json
 from bast._lazy import is_model_class, is_model_instance, offset_page_class, page_class
@@ -360,7 +360,7 @@ def _json_key(key: Any) -> str:
     return cast(str, next(iter(to_jsonable_python({key: None}))))
 
 
-_SERIALIZERS: Final = ("function-plain", "function-wrap")
+_SERIALIZERS: Final = ("function-plain", "function-wrap", "format")
 _JSON_ONLY: Final = ("json", "json-unless-none")
 _SER_JSON_DEFAULTS: Final = {"ser_json_timedelta": "iso8601", "ser_json_temporal": "iso8601", "ser_json_bytes": "utf8", "ser_json_inf_nan": "null"}
 
@@ -414,12 +414,12 @@ def json_only_serializer(core_schema: Any) -> str | None:
             serializer = cast(dict[str, Any], serialization)
             if (
                 serializer.get("type") in _SERIALIZERS
-                and serializer.get("when_used") in _JSON_ONLY
+                and serializer.get("when_used", "json-unless-none" if serializer["type"] == "format" else "always") in _JSON_ONLY
                 and not _is_bigint_serializer(serializer)
             ):
                 where = owner or type_label_of(core_schema)
                 return (
-                    f"{where} has a serializer with when_used={serializer['when_used']!r}, which Pydantic applies in "
+                    f"{where} has a serializer with when_used={serializer.get('when_used', 'json-unless-none')!r}, which Pydantic applies in "
                     "JSON mode only"
                 )
         for item in schema.values():
@@ -996,17 +996,17 @@ class JsonRenderer:
     UTC and written `Z` as in a plain result, a record through its output model. A refused value raises a
     `ResultMismatch` naming types only. An instance of a subclass dumps the declared fields only; where the result is
     written by its type only for a serializer in it, one that hides a field its parent shows is refused
-    (`output_types.ChildCheck`).
+    (`output_types.guarded_schema`).
 
     A serializer Pydantic applies only in JSON mode (`when_used="json"`, a `ser_json_*` setting) would not apply
     to that dump: a declared type holding one is a `ConfigurationError` (`json_only_serializer`). Build one per
     action (see `renderer_of`), not per call."""
 
-    __slots__ = ("adapter", "check", "children", "convert", "fast", "output_type", "page", "scan", "serializer", "verified")
+    __slots__ = ("adapter", "check", "convert", "fast", "guarded", "output_type", "page", "scan", "serializer", "verified")
 
     def __init__(self, output_type: Any) -> None:
         from bast.errors import ConfigurationError
-        from bast.output_types import child_check, shape_check, typed_page  # on use: the kernel takes no feature module at import
+        from bast.output_types import shape_check, typed_page  # on use: the kernel takes no feature module at import
 
         self.output_type: Any = output_type
         self.adapter: TypeAdapter[Any] = TypeAdapter(output_type)
@@ -1022,13 +1022,16 @@ class JsonRenderer:
                 "(or 'unless-none'), or the default setting"
             )
         self.check = shape_check(output_type)
-        self.children = child_check(output_type)
+        self.guarded = not always_typed(output_type)
+        """Whether the result is typed only for a serializer in it, and so written by `writer`."""
+        if self.guarded:
+            self.serializer = self.writer(to_jsonable)
         converter = _Converter(verify=False)
         self.convert = converter.converter(output_type)
         self.verified = _Converter(verify=True).converter(output_type)
-        self.fast = not converter.open_ended and self.children is None
+        self.fast = not converter.open_ended and not self.guarded
         """Whether a result may be written by Pydantic's JSON dump: every position the type foretells, so the shape
-        scan sees every datetime (see `__call__`), and no child of a declared class must be looked for (`ChildCheck`)."""
+        scan sees every datetime (see `__call__`), and nothing in it is written by its instance (`writer`)."""
         self.scan = None if self.check is None or not self.fast else self.check.scan
 
     def __call__(self, value: object) -> bytes:
@@ -1050,6 +1053,14 @@ class JsonRenderer:
                 pass  # a mismatch the scan does not see, or a value no writer can encode: the slow path says which
         return self.slow(value)
 
+    def writer(self, write: Callable[[Any], Any]) -> SchemaSerializer:
+        """What writes a result that is typed only for a serializer in it: Pydantic's serializer, with a check of each child
+        class, and the instances in a loose place (`Any`) written by `write` (`output_types.guarded_schema`)."""
+        from bast.output_types import guarded_schema  # on use: the kernel takes no feature module at import
+
+        # `_use_prebuilt`: a class's own prebuilt serializer knows nothing of the changed schema.
+        return SchemaSerializer(guarded_schema(self.adapter.core_schema, write), None, _use_prebuilt=False)
+
     def takes_fast_path(self, value: object) -> bool:
         """Whether `__call__` writes `value` by Pydantic's JSON dump (for tests and benchmarks)."""
         if not self.fast:
@@ -1065,22 +1076,28 @@ class JsonRenderer:
         """The Python-mode path: `values`, encoded."""
         return encode(self.values(value))
 
-    def dump(self, value: object, fallback: Callable[[Any], Any] | None = None) -> Any:
+    def dump(
+        self, value: object, fallback: Callable[[Any], Any] | None = None, serializer: SchemaSerializer | None = None
+    ) -> Any:
         """`value` dumped in Python mode by the declared type, checked (`ResultMismatch`); `fallback` is called with
-        each value Pydantic does not know (see `TemplateRenderer`)."""
+        each value Pydantic does not know, and `serializer` writes in place of the renderer's own (see
+        `TemplateRenderer`)."""
         try:
-            dumped = self.adapter.dump_python(value, mode="python", warnings="error", fallback=fallback)
-        except PydanticSerializationError:
-            raise result_mismatch(self.output_type, value) from None
+            dumped = (serializer or self.serializer).to_python(value, mode="python", warnings="error", fallback=fallback)
+        except PydanticSerializationError as exc:
+            raise self.refused(exc, value) from None
         except AttributeError:
             if self.page is None or isinstance(value, self.page):
                 raise  # the app's own (a computed field)
             raise result_mismatch(self.output_type, value) from None  # the other kind of page: a field it lacks
         if self.check is not None:
             self.check(value)
-        if self.children is not None:
-            self.children(value)
         return dumped
+
+    def refused(self, error: PydanticSerializationError, value: object) -> ResultMismatch:
+        """Why Pydantic refused `value`: a child class (`output_types.guarded_schema`), or a value of another type."""
+        cause = error.__cause__
+        return cause if isinstance(cause, ResultMismatch) else result_mismatch(self.output_type, value)
 
     def values(self, value: object) -> Any:
         """`value` as the JSON values of the declared type, checked."""
@@ -1089,8 +1106,8 @@ class JsonRenderer:
             return dumped
         try:
             return self.convert(dumped)
-        except PydanticSerializationError:
-            raise result_mismatch(self.output_type, value) from None
+        except PydanticSerializationError as exc:
+            raise self.refused(exc, value) from None
         except UnicodeDecodeError:  # (its message names the byte, and it holds the value)
             raise not_utf8(self.output_type) from None
 
@@ -1101,8 +1118,8 @@ class JsonRenderer:
         if self.verified is not None and dumped is not None:
             try:
                 self.verified(dumped)
-            except PydanticSerializationError:
-                raise result_mismatch(self.output_type, value) from None
+            except PydanticSerializationError as exc:
+                raise self.refused(exc, value) from None
             except UnicodeDecodeError:
                 raise not_utf8(self.output_type) from None
 
@@ -1129,18 +1146,19 @@ class TemplateRenderer:
     holds as its output model's fields (`to_python`), never the live record. Built once per action
     (`template_renderer_of`)."""
 
-    __slots__ = ("json", "walk")
+    __slots__ = ("json", "serializer", "walk")
 
     def __init__(self, json: JsonRenderer) -> None:
         from bast import output_types
 
         self.json = json
+        self.serializer = json.writer(to_python) if json.guarded else None
         self.walk = output_types.annotation_may_hold_records(json.output_type)  # else the dump holds no record: not walked
 
     def __call__(self, value: object) -> Any:
         if self.walk:
-            return _held_records(self.json.dump(value))
-        return self.json.dump(value, fallback=_no_record)
+            return _held_records(self.json.dump(value, serializer=self.serializer))
+        return self.json.dump(value, fallback=_no_record, serializer=self.serializer)
 
     def __repr__(self) -> str:
         return f"TemplateRenderer({self.json.output_type!r})"

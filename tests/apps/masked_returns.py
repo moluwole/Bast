@@ -73,6 +73,14 @@ class Card:
     token: str
 
 
+@dataclass
+class Whole:
+    """What it hides is hidden where the type says nothing of it, too."""
+
+    value: int
+    token: Annotated[str, Field(exclude=True)] = "LEAK"
+
+
 MaskedCard = Annotated[Card, PlainSerializer(only_value)]
 NewCard = NewType("NewCard", MaskedCard)  # pyright: ignore
 type CardAlias = Annotated[Card, PlainSerializer(only_value)]
@@ -161,6 +169,7 @@ RETURNS: dict[str, tuple[Any, Any, Any]] = {
     "in_a_deque": (collections.deque[Masked], collections.deque([LEAK]), [STARS]),
     "in_a_sequence": (Sequence[Masked], [LEAK], [STARS]),
     "in_a_mapping": (Mapping[str, Masked], {"a": LEAK}, {"a": STARS}),
+    "beside_any": (tuple[Masked, Any], (LEAK, Whole(1)), [STARS, {"value": 1}]),
     "in_a_union": (Masked | int, LEAK, STARS),
     "named_tuple": (Pair, Pair(1, LEAK), [1, STARS]),
     "named_tuples": (list[Pair], [Pair(1, LEAK)], [[1, STARS]]),

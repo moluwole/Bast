@@ -3,6 +3,7 @@ The app is tests/apps/masked_returns.py: every value there that must not be sent
 
 import collections
 import dataclasses
+import json
 import re
 import typing
 from collections.abc import AsyncIterator, Iterable
@@ -12,7 +13,7 @@ from decimal import Decimal
 from fractions import Fraction
 from ipaddress import IPv4Address, IPv4Interface, IPv4Network, IPv6Address, IPv6Interface, IPv6Network
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Any, Generic, Literal, TypeVar, cast
+from typing import Annotated, Any, Generic, Literal, NamedTuple, TypeVar, cast
 from uuid import UUID
 
 import pytest
@@ -21,21 +22,32 @@ from pydantic import (
     Base64Bytes,
     Base64Str,
     BaseModel,
+    ByteSize,
+    EncodedStr,
+    EncoderProtocol,
+    Field,
     FiniteFloat,
     HttpUrl,
     ImportString,
+    InstanceOf,
     Json,
     JsonValue,
     PastDate,
     PlainSerializer,
     PostgresDsn,
+    RootModel,
     Secret,
     SecretBytes,
     SecretStr,
+    SerializeAsAny,
+    SkipValidation,
     StrictStr,
     TypeAdapter,
+    WrapSerializer,
+    field_serializer,
     model_serializer,
 )
+from pydantic_core import core_schema
 
 from bast import Page, Settings, output_types
 from bast._context import context, system
@@ -43,7 +55,7 @@ from bast.actions import registry
 from bast.errors import ConfigurationError
 from bast.hooks import get_hooks
 from bast.mcp.tools import tool_definitions
-from bast.serialization import JsonRenderer, ResultMismatch, dumps, renderer_for, template_renderer_of
+from bast.serialization import JsonRenderer, ResultMismatch, TemplateRenderer, dumps, renderer_for, template_renderer_of
 from bast.testing import TestClient, Via
 from tests.testing.conftest import built_app
 
@@ -210,7 +222,7 @@ def test_a_child_is_compared_with_how_its_parent_is_written() -> None:
 
     render = JsonRenderer(Written[Masked])
     assert render(Same("LEAK", "LEAK")) == b'{"item":"***","token":"seen"}'
-    with pytest.raises(ResultMismatch, match="Other has a model_serializer of its own"):
+    with pytest.raises(ResultMismatch, match="Other has a serializer of its own"):
         render(Other("LEAK", "LEAK"))
     with pytest.raises(ResultMismatch, match="Unwritten hides or masks token"):
         JsonRenderer(Plain[Masked])(Unwritten("LEAK"))
@@ -253,22 +265,26 @@ def _function_serializers(tp: Any) -> set[str]:
     while pending:
         node = pending.pop()
         if isinstance(node, dict):
-            function = (node.get("serialization") or {}).get("function") if isinstance(node.get("serialization"), dict) else None  # pyright: ignore
+            schema = cast(dict[str, Any], node)
+            writer: Any = schema.get("serialization")
+            function: Any = cast(dict[str, Any], writer).get("function") if isinstance(writer, dict) else None
             if function is not None:
                 found.add(f"{getattr(function, '__module__', '?')}.{getattr(function, '__qualname__', repr(function))}")
-            pending.extend(node.values())  # pyright: ignore
+            pending.extend(schema.values())
         elif isinstance(node, list | tuple):
-            pending.extend(node)  # pyright: ignore
+            pending.extend(cast(list[Any], node))
     return found
 
 
+ATTRGETTER = "operator.operator.attrgetter('pattern')"
+"""What Pydantic writes a `re.Pattern` with."""
 PYDANTIC_TYPES: tuple[Any, ...] = (
     SecretStr, SecretBytes, Secret[int], AnyUrl, HttpUrl, PostgresDsn, IPv4Address, IPv6Address, IPv4Interface, IPv6Interface,
     IPv4Network, IPv6Network, Path, PurePosixPath, ImportString, Json, Json[int], JsonValue, Decimal, UUID, date, datetime, time,
     timedelta, bytes, complex, Fraction, collections.deque[int], collections.Counter[str], collections.OrderedDict[str, int],
     collections.defaultdict[str, int], typing.Sequence[int], typing.Iterable[int], typing.Mapping[str, int], frozenset[int],
     tuple[int, str], type[int], typing.Callable[[], int], Literal["a"], typing.Any, StrictStr, FiniteFloat, PastDate,
-    Base64Str, Base64Bytes,
+    Base64Str, Base64Bytes, ByteSize, InstanceOf[int], SkipValidation[str], re.Pattern, re.Pattern[str],
 )  # fmt: skip
 
 
@@ -276,7 +292,7 @@ def test_the_functions_pydantic_writes_its_own_types_with_are_the_ones_listed() 
     """A release of Pydantic that adds or renames one fails here. Until it is listed, Bast takes it for the app's own and
     writes the result by its declared type."""
     found = {name for tp in PYDANTIC_TYPES for name in _function_serializers(tp)}
-    assert found == {name for name in output_types.LIBRARY_WRITERS if name.startswith("pydantic.")}
+    assert found == {name for name in output_types.LIBRARY_WRITERS if name.startswith("pydantic.")} | {"builtins.int", ATTRGETTER}
     assert not [tp for tp in PYDANTIC_TYPES if output_types.app_serializer(tp)]
 
 
@@ -296,6 +312,316 @@ def test_a_class_is_looked_into_only_when_its_instances_do_not_write_themselves(
     for tp in (Box[Masked], Page[Box[Masked] | None], SerializedRow[int], SerializedRow):
         assert output_types.app_serializer(tp), tp
         assert not output_types.app_serializer(tp, in_classes=False), tp
+
+
+# --- what an instance hides is not lost where the result is written by its type -----------------------
+# Each case: the declared type, the value, and what is sent; None for a refusal.
+
+
+def last_four(value: str) -> str:
+    return value[-4:]
+
+
+type SharedMask = Annotated[str, PlainSerializer(lambda value: "***")]
+Hidden = Annotated[str, Field(exclude=True)]
+
+
+def _is_empty(value: str) -> bool:
+    return value == ""
+
+
+class SerializerMark:
+    """An `Annotated` item that sets the serializer it is given."""
+
+    def __init__(self, writer: Any) -> None:
+        self.writer = writer
+
+    def __get_pydantic_core_schema__(self, source: Any, handler: Any) -> Any:
+        return {**handler(source), "serialization": self.writer}
+
+
+class SelfMasked:
+    """A mix-in whose own Pydantic hook masks the class."""
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: Any, handler: Any) -> Any:
+        schema = handler(source)
+        schema["serialization"] = core_schema.plain_serializer_function_ser_schema(lambda value: "***")
+        return schema
+
+
+@dataclass
+class Card(Generic[T]):
+    item: T
+    token: str
+
+
+@dataclass
+class HidingCard(Card[T], Generic[T]):
+    token: Hidden
+
+
+@dataclass
+class SharedCard(Card[T], Generic[T]):
+    token: SharedMask
+    other: SharedMask = "LEAK"
+
+
+@dataclass
+class HookedCard(SelfMasked, Card[T], Generic[T]):
+    pass
+
+
+class StarsEncoder(EncoderProtocol):
+    @classmethod
+    def decode(cls, data: bytes) -> bytes:
+        return data
+
+    @classmethod
+    def encode(cls, value: bytes) -> bytes:
+        return b"***"
+
+    @classmethod
+    def get_json_format(cls) -> Any:
+        return "stars"
+
+
+@dataclass
+class EncodedCard(Card[T], Generic[T]):
+    token: Annotated[str, EncodedStr(encoder=StarsEncoder)]
+
+
+@dataclass
+class SometimesCard(Generic[T]):
+    item: T
+    token: Annotated[str, Field(exclude_if=_is_empty)]
+
+
+@dataclass
+class NeverCard(SometimesCard[T], Generic[T]):
+    token: Hidden
+
+
+@dataclass
+class SameSometimes(SometimesCard[T], Generic[T]):
+    more: int = 1
+
+
+@dataclass
+class ShortCard(Generic[T]):
+    item: T
+    token: Annotated[str, PlainSerializer(last_four)]
+
+
+@dataclass
+class StrongerCard(ShortCard[T], Generic[T]):
+    token: Masked
+
+
+@dataclass
+class SharedParent(Generic[T]):
+    item: T
+    token: SharedMask
+
+
+@dataclass
+class SharedAdds(SharedParent[T], Generic[T]):
+    more: int = 1
+
+
+class PydanticCard(BaseModel, Generic[T]):
+    item: T
+    token: str
+
+
+class PydanticHides(PydanticCard[T], Generic[T]):
+    token: str = Field(exclude=True)
+
+
+class PydanticAdds(PydanticCard[T], Generic[T]):
+    more: int = 1
+
+
+@dataclass
+class StrippedCard(Generic[T]):
+    item: T
+    token: Annotated[str, PlainSerializer(str.strip)]
+
+
+@dataclass
+class MaskedStripped(StrippedCard[T], Generic[T]):
+    @field_serializer("token")
+    def write(self, value: str) -> str:
+        return "***"
+
+
+@dataclass(frozen=True)
+class Frozen:
+    value: int
+
+
+@dataclass(frozen=True)
+class HidingFrozen(Frozen):
+    value: Annotated[int, Field(exclude=True)]
+
+
+@dataclass
+class Holding(Generic[T]):
+    item: T
+    held: set[Frozen]
+
+
+class RootCard(RootModel[T], Generic[T]):
+    pass
+
+
+class RootMasks(RootCard[T], Generic[T]):
+    @field_serializer("root")
+    def write(self, value: Any) -> str:
+        return "hidden"
+
+
+@dataclass
+class Holder(Generic[T]):
+    item: T
+    cache: Annotated[Any, Field(exclude=True)] = None
+
+
+@dataclass
+class Whole:
+    value: int
+    token: Hidden = "LEAK"
+    code: Masked = "LEAK"
+
+
+class WholeModel(BaseModel):
+    value: int
+    token: str = Field(default="LEAK", exclude=True)
+    code: Masked = "LEAK"
+
+
+class JsonMasked(BaseModel):
+    code: Annotated[str, PlainSerializer(lambda value: "***", when_used="json")] = "LEAK"
+
+
+class PairWithAny(NamedTuple):
+    item: Masked
+    rest: Any
+
+
+WHOLE = {"value": 1, "code": "***"}
+
+
+def _loops() -> Any:
+    loop: Any = Holder("LEAK")
+    loop.cache = loop
+    return loop
+
+
+GUARDED: dict[str, tuple[Any, Any, Any]] = {
+    # a child of a declared class
+    "a shared alias": (Card[Masked], SharedCard("LEAK", "LEAK"), None),
+    "a hook of its own": (Card[Masked], HookedCard("LEAK", "LEAK"), None),
+    "an encoder of the app's": (Card[Masked], EncodedCard("LEAK", "LEAK"), None),
+    "never for sometimes": (SometimesCard[Masked], NeverCard("LEAK", "LEAK"), None),
+    "the same sometimes": (SometimesCard[Masked], SameSometimes("LEAK", ""), {"item": "***"}),
+    "a stronger mask": (ShortCard[Masked], StrongerCard("LEAK", "LEAK"), None),
+    "an alias that also fills": (SharedParent[SharedMask], SharedAdds("LEAK", "LEAK"), {"item": "***", "token": "***"}),
+    "a Pydantic child": (Page[PydanticCard[Masked] | None], Page([PydanticHides[Masked](item="LEAK", token="LEAK")], None), None),
+    "an unfilled Pydantic child": (
+        Page[PydanticCard[Masked] | None], Page([PydanticHides(item="LEAK", token="LEAK")], None), None,
+    ),
+    "a Pydantic child that adds": (
+        Page[PydanticCard[Masked] | None], Page([PydanticAdds[Masked](item="LEAK", token="seen")], None),
+        {"items": [{"item": "***", "token": "seen"}], "next_cursor": None},
+    ),
+    "a root model": (Page[RootCard[Masked] | None], Page([RootMasks[str]("LEAK")], None), None),
+    "in a generator": (Iterable[Card[Masked]], (card for card in [HidingCard("LEAK", "LEAK")]), None),
+    "declared elsewhere": (
+        tuple[Card[Masked], HidingCard[Masked]], (HidingCard("LEAK", "LEAK"), HidingCard("LEAK", "LEAK")), None,
+    ),
+    "where it is declared": (
+        tuple[Card[Masked], HidingCard[Masked]], (Card("LEAK", "seen"), HidingCard("LEAK", "LEAK")),
+        [{"item": "***", "token": "seen"}, {"item": "***"}],
+    ),
+    "in a union": (Card[Masked] | int, HidingCard("LEAK", "LEAK"), None),
+    "in a union that has it": (Card[Masked] | HidingCard[Masked], HidingCard("LEAK", "LEAK"), {"item": "***"}),
+    "beside a mask": (StrippedCard[Masked], MaskedStripped("LEAK", " LEAK "), None),
+    "in a set": (Holding[Masked], Holding("LEAK", {Frozen(1)}), {"item": "***", "held": [{"value": 1}]}),
+    "a child in a set": (Holding[Masked], Holding("LEAK", {HidingFrozen(1)}), None),
+    "a list for a set": (Holding[Masked], Holding("LEAK", cast(Any, [Frozen(1)])), None),
+    # a value that is not sent is not looked at
+    "in an excluded field": (Holder[Masked], Holder("LEAK", HidingCard("LEAK", "LEAK")), {"item": "***"}),
+    "a loop in an excluded field": (Holder[Masked], _loops(), {"item": "***"}),
+    # an instance where the type is loose
+    "any": (tuple[Masked, Any], ("LEAK", Whole(1)), ["***", WHOLE]),
+    "any model": (tuple[Masked, Any], ("LEAK", WholeModel(value=1)), ["***", WHOLE]),
+    "any list": (tuple[Masked, Any], ("LEAK", [Whole(1), {"a": Whole(1)}]), ["***", [WHOLE, {"a": WHOLE}]]),
+    "object": (tuple[Masked, object], ("LEAK", Whole(1)), ["***", WHOLE]),
+    "bare list": (tuple[Masked, list], ("LEAK", [Whole(1)]), ["***", [WHOLE]]),  # type: ignore[type-arg]
+    "dict of any": (dict[Masked, Any], {"LEAK": Whole(1)}, {"***": WHOLE}),
+    "named tuple": (PairWithAny, PairWithAny("LEAK", Whole(1)), ["***", WHOLE]),
+    "wrapped dict": (Annotated[dict[str, Any], WrapSerializer(lambda value, write: write(value))], {"a": Whole(1)}, {"a": WHOLE}),
+    "bare sequence": (tuple[Masked, typing.Sequence], ("LEAK", [Whole(1)]), ["***", [WHOLE]]),  # type: ignore[type-arg]
+    "serialize as any": (Page[SerializeAsAny[Whole] | Masked], Page([Whole(1)], None), {"items": [WHOLE], "next_cursor": None}),
+    "what a serializer returns": (Annotated[str, PlainSerializer(lambda value: Whole(1))], "LEAK", WHOLE),
+    # serializers that are not functions, and Pydantic's own around the app's
+    "format": (Annotated[str, SerializerMark(core_schema.format_ser_schema(".1s", when_used="always"))], "LEAK", "L"),
+    "app encoder": (Annotated[str, EncodedStr(encoder=StarsEncoder)], "LEAK", "***"),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("case", GUARDED)
+def test_what_an_instance_hides_is_hidden_or_the_result_is_refused(case: str) -> None:
+    declared, value, sent = GUARDED[case]
+    render = renderer_for(declared)
+    template = TemplateRenderer(cast(JsonRenderer, render))
+    if sent is None:
+        with pytest.raises(ResultMismatch) as refused:
+            render(value)
+        assert "LEAK" not in str(refused.value)
+        if case != "in a generator":  # it is read once
+            with pytest.raises(ResultMismatch):
+                template(value)
+    else:
+        assert json.loads(render(value)) == sent
+        assert "LEAK" not in repr(template(value))
+
+
+def test_a_json_only_mask_applies_where_the_type_is_loose() -> None:
+    """On the doors that send JSON, as in any result with no declared type."""
+    assert renderer_for(tuple[Masked, Any])(("LEAK", JsonMasked())) == b'["***",{"code":"***"}]'
+
+
+type Money = Annotated[int, PlainSerializer(lambda value: f"${value}")]
+
+
+@dataclass
+class Price:
+    amount: Money
+    tax: Money
+
+
+@dataclass
+class Order:
+    name: str
+    price: Price
+
+
+def test_a_mask_shared_inside_a_class_is_not_around_it() -> None:
+    """Pydantic keeps the schema of an alias that is used twice beside the class, not in it."""
+    for tp in (Order, list[Order], Page[Order], Page[Order | None]):
+        assert not output_types.app_serializer(tp, in_classes=False), tp
+    assert not output_types.app_serializer(Page[Order | None])
+    assert output_types.app_serializer(tuple[Money, Money, Order], in_classes=False)
+
+
+def test_a_mark_that_cannot_be_applied_is_refused() -> None:
+    mark = SerializerMark(core_schema.plain_serializer_function_ser_schema(last_four))
+    with pytest.raises(ConfigurationError, match="holds a serializer"):
+        renderer_for(Annotated[str, mark] | list["Nowhere"])  # type: ignore[name-defined]  # noqa: F821
+    with pytest.raises(ConfigurationError, match="JSON mode only"):
+        renderer_for(Annotated[str, SerializerMark(core_schema.format_ser_schema(".1s"))])
 
 
 # --- the cache, page templates that show a record, and the MCP description ----------------------------

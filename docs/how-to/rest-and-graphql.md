@@ -515,7 +515,8 @@ JSON as the text item. This holds when the return type is one object class. A to
 A serializer of yours anywhere in the return type applies on every door, in a page template and in a cached answer: around a
 value, a Bast model or a page, inside a `list` or another container, or in a generic class that you fill in
 (`Box[Annotated[str, PlainSerializer(mask)]]`). Such a result is written by its declared type, so it must match it: a value of
-the wrong type is `internal_error`, and a mutation saves nothing.
+the wrong type is `internal_error`, and a mutation saves nothing. The value a `PlainSerializer` writes is not checked: your
+function gets it as it is.
 
 **A child class that hides or masks more than its parent is refused there.** In this example `Box[...]` is written by the
 fields of `Box`, which would show the `token` that `PrivateBox` hides:
@@ -538,10 +539,11 @@ async def handle(self, ctx: Context) -> Box[Masked]:
 
 The log names both classes and the field. Declare the class you return: `-> PrivateBox[Masked]`. The same holds for a child
 with `exclude_if` or a serializer of its own, also in a list, in a page or inside another class. A child that only adds fields
-or narrows a type is sent with its parent's fields.
+or narrows a type is sent with its parent's fields. Where the type says nothing of the value (`Any`, a bare `list` or `dict`),
+an instance of a class is sent by its own class, as in a result with no declared type.
 
-If the return type is a result class, or holds one outside a page (`-> Card`, `list[Card]`, `Card | None`), a child is not
-refused: it is sent with its parent's fields. See [the limitations](../limitations.md#hidden-fields).
+If the return type names a result class that is not generic, or is a page of one (`-> Card`, `list[Card]`, `Card | None`,
+`Page[Card]`), a child is not refused: it is sent with its parent's fields. See [the limitations](../limitations.md#hidden-fields).
 
 ### When GraphQL cannot send a mutation's result
 

@@ -1253,7 +1253,7 @@ GraphQL had `token` in the schema and sent it. REST, MCP and the WebSocket did n
 
 - **If a masked value was sent, treat it as seen.** Rotate a token or a password that such a result held.
 - **On GraphQL the whole result becomes `JSON`** when the serializer is outside a class, also around a Bast model. A query with a sub-selection on it is refused (`bad_request`): remove the sub-selection. A generic class that is filled in keeps the type it had.
-- **A value that does not match its declared type is `internal_error`, and a mutation saves nothing.** Before, it was sent. Keys that a `TypedDict` does not declare are no longer sent.
+- **A value that does not match its declared type is `internal_error`, and a mutation saves nothing.** Before, it was sent. The value a `PlainSerializer` writes is not checked: your function gets it as it is. Keys that a `TypedDict` does not declare are no longer sent.
 - **A child class that hides or masks a field its declared parent shows is refused,** also with `internal_error`, in a generic class that is filled in (`Box[Masked]`, returning a child of `Box`). Declare the child in the return type. See [a serializer in the return type](../how-to/rest-and-graphql.md#a-serializer-in-the-return-type).
 - **An MCP tool whose result is a class inside a serializer declares no `outputSchema`,** and its result has no `structuredContent`: the serializer may write anything.
 - **The app does not start if the serializer cannot apply:** one with `when_used="json"` or `"json-unless-none"`, or one in a type that Pydantic cannot build. The error names the action.

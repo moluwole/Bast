@@ -942,7 +942,7 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   dataclass or `TypedDict` that is filled in. Such a result is now written by its declared type on REST, GraphQL, MCP and the
   WebSocket and in page templates. A value that does not match the type is `internal_error` with nothing saved, and so is a
   child class that hides or masks a field its declared parent shows. On GraphQL, a result with a serializer outside a class
-  is `JSON`. Answers cached before are not read, so each cached action runs once more after the deploy. Treat a value that was
+  is `JSON`. Answers that REST, MCP and the WebSocket cached before are not read, so each cached action runs once more after the deploy. Treat a value that was
   sent as seen. See the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **A `TypedDict`'s key marked `exclude=True` or `exclude_if` is hidden in more forms of return type** (17tnw2bwghf). It
   was sent on every door, and cached, when the class was generic (`Row[int]`), or sat behind a `NewType`, in a

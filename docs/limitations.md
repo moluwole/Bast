@@ -119,10 +119,14 @@ a generic dataclass.
 | `dict`, `Any`, and the payload of an event | A result class; leave the value out of an event |
 
 - **A child of a filled generic `TypedDict` loses its parent's serializer.** With `class CardRow(Row[int])`, where `Row` has a
-  `@field_serializer` or a masked key, Pydantic does not pass it on, so the value is sent as it is. Return `Row[int]` itself, or
-  write the serializer again in the child.
-- **On GraphQL only, a serializer that a class, or the mark on a field, sets in `__get_pydantic_core_schema__` is ignored, and
-  a value it masks is sent raw.** In the return type itself such a mark applies on every door. Write a `@field_serializer`, a `@model_serializer` or a
+  `@field_serializer`, Pydantic does not pass it on, so the value is sent as it is. Return `Row[int]` itself, or
+  write the serializer again in the child. A class of your own based on a container (`class Names(list[Masked])`) loses it too:
+  return `list[Masked]`.
+- **`to_string_ser_schema()` runs only in JSON mode unless you say `when_used="always"`,** so by default it does not apply, and
+  Bast does not warn you. Pydantic writes some of its own types that way, and the two look the same.
+- **On GraphQL only, inside a result class, a serializer set in `__get_pydantic_core_schema__` is ignored, and a value it masks
+  is sent raw.** This is the mark on a field, or the class of a field, with that method of its own. In the return type itself
+  it applies on every door. Write a `@field_serializer`, a `@model_serializer` or a
   `PlainSerializer` instead.
 - **Your own serializer writes what it likes.** With a `model_serializer`, or a serializer on a field that holds the
   class, leave the value out yourself.

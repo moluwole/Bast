@@ -268,7 +268,8 @@ from bast.errors import BastError, Busy, ConfigurationError, InvalidInput, TooLa
 from bast.hooks import Caller, get_hooks
 from bast.json_depth import too_deep, too_deep_message
 from bast.types import BIGINT_MAX, BIGINT_MIN, INT32_MAX, INT32_MIN, ApiMarker, Id, api_marker, bigint_text, parse_bigint
-from bast.output_types import app_serializer, bare, contains_object_output, has_serializer, is_object_output, object_fields, reshapes, serializes_itself
+from bast.masked_results import app_serializer
+from bast.output_types import bare, contains_object_output, has_serializer, is_object_output, object_fields, reshapes, serializes_itself
 from bast.output_types import TypedPage, may_be_null, resolve_references, strip_qualifiers, typed_page, typeddict_required_keys
 from bast.output_types import valid_graphql_name, writes_children_whole
 from bast.output_types import is_typeddict as _is_typeddict

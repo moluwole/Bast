@@ -1264,21 +1264,20 @@ GraphQL had `token` in the schema and sent it. REST, MCP and the WebSocket did n
 
 | Form | Example, where `Masked` is `Annotated[str, PlainSerializer(mask)]` |
 |---|---|
-| Around a plain value, alone or in a container, a union or a `NamedTuple` | `Masked`, `list[Masked]`, `dict[str, Masked]`, `Masked \| None` |
+| Around a plain value, alone or in a container or a union | `Masked`, `list[Masked]`, `dict[str, Masked]`, `Masked \| None` |
 | Around a Bast model, or a list or page of one | `Annotated[Note, PlainSerializer(public)]` |
 | In a page, or around one | `Page[Annotated[Card, PlainSerializer(public)]]` |
 | Behind a `type` alias or a `NewType` | `NewType("PublicCard", Annotated[Card, PlainSerializer(public)])` |
 | In a generic dataclass or `TypedDict` that is filled in | `Box[Masked]`, or `Row[int]` where `Row` has a `@field_serializer` |
-| In a mark's or a plain class's own `__get_pydantic_core_schema__` | `Annotated[str, MyMark()]` |
 
 - **If a masked value was sent, treat it as seen.** Rotate a token or a password that such a result held.
 - **On GraphQL the whole result becomes `JSON`** when the serializer is outside a class, also around a Bast model. A query with a sub-selection on it is refused (`bad_request`): remove the sub-selection. A generic class that is filled in keeps the type it had.
-- **A value that does not match its declared type is `internal_error`, and a mutation saves nothing.** Before, it was sent. The value that a `PlainSerializer` is given is not checked: your function gets it as it is. Keys that a `TypedDict` does not declare are no longer sent.
-- **A child of the declared class is refused,** also with `internal_error`: for example a child of `Box` where `Box[Masked]` is declared, even if it hides nothing. So is an object of any other class, and one where a record, a `Literal` or a `JsonValue` is declared. Declare the class you return. The one exception is a child of a class with `polymorphic_serialization=True`. See [a serializer in the return type](../how-to/rest-and-graphql.md#a-serializer-in-the-return-type).
-- **A generator or another iterator in such a result is `internal_error` on every door,** also where `Iterable[...]` is declared. Return a list.
+- **A value that does not match its declared type is `internal_error`, and a mutation saves nothing.** Before, it was sent. The value that a `PlainSerializer` is given is not checked, except in a union, where it gets a value of its own member only. Keys that a `TypedDict` does not declare are no longer sent.
+- **A child of the declared class is refused,** also with `internal_error`: for example a child of `Box` where `Box[Masked]` is declared, even if it hides nothing. So is an object of any other class, and one where a record or a `Literal` is declared. Declare the class you return. The one exception is a child of a class with `polymorphic_serialization=True`. See [a serializer in the return type](../how-to/rest-and-graphql.md#a-serializer-in-the-return-type).
+- **A generator or another iterator in such a result is `internal_error` on every door.** Return a list.
 - **A `model_dump()` that you override is no longer called** for these results, so a field it leaves out is sent. Use `Field(exclude=True)` or a `@model_serializer`.
 - **An MCP tool whose result is a class inside a serializer declares no `outputSchema`,** and its result has no `structuredContent`: the serializer may write anything.
-- **The app does not start if the serializer cannot apply:** one with `when_used="json"` or `"json-unless-none"`, one in or beside a type that Pydantic does not know, such as `Collection[...]`, one in an unpacked tuple or in the bound of a type variable, or one inside `SerializeAsAny`. The error names the type and what to write instead.
+- **The app may no longer start: every type beside the serializer must be on a short list.** On it are plain values, a `Literal`, an `Enum`, `list`, `dict`, `Mapping`, `tuple`, `set` and `frozenset` with their types given, pages, Bast models, unions whose value says which member it is, and classes whose every sent field is of such a type. Not on it, among others: `Any`, `JsonValue`, a bare `list` or `dict`, `Sequence`, `Iterable`, a `NamedTuple`, `BigInt`, a `SecretStr`, a URL, `SerializeAsAny`, a class with `extra="allow"`, a class or a mark with a `__get_pydantic_core_schema__` of its own, two serializers for one value, and a serializer with `when_used="json"`. This also holds inside a generic class that is filled in: `Box[Masked]` is refused if a field of `Box` is `Any`. The error names the type, where it is and what to write instead: see [the list](../how-to/rest-and-graphql.md#a-serializer-in-the-return-type).
 
 **Every cached action runs once more after you deploy,** on REST, MCP and the WebSocket. An answer cached by an older Bast may hold a masked value, so none is read.
 

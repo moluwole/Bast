@@ -945,12 +945,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   that field's type. Treat a value that was sent as seen. See the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **A serializer in a return type applies on every door** (17tnw2bwghq, 17tnw2bwk1a). A `PlainSerializer`, a
   `WrapSerializer` or a serializer in a generic class was ignored in many forms of return type, and the value it masks was
-  sent and cached: around a plain value or a Bast model, in a page, behind a `NewType`, in a `NamedTuple`, and in a generic
+  sent and cached: around a plain value or a Bast model, in a page, behind a `NewType`, and in a generic
   dataclass or `TypedDict` that is filled in. Such a result is now written by its declared type on REST, GraphQL, MCP and the
   WebSocket and in page templates. A value that does not match the type is `internal_error` with nothing saved (a
   `PlainSerializer` is given its value unchecked), and so is a child of the declared class, unless the class has
-  `polymorphic_serialization=True`: declare the class you return. The app does not start if a serializer in a return type
-  cannot apply, as in `Collection[...]`. On GraphQL, a result with a serializer outside a class is `JSON`. Answers that REST, MCP and the WebSocket cached
+  `polymorphic_serialization=True`: declare the class you return. The app starts only if every type beside such a serializer
+  is on a short list of types that Bast can be sure of: `Any`, `Sequence`, a `NamedTuple` and a `BigInt` are not on it, and
+  the error says what to write instead. On GraphQL, a result with a serializer outside a class is `JSON`. Answers that REST, MCP and the WebSocket cached
   before are not read, so each cached action runs once more after the deploy. Treat a value that was sent as seen. See the
   [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **A `TypedDict`'s key marked `exclude=True` or `exclude_if` is hidden in more forms of return type** (17tnw2bwghf). It

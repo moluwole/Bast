@@ -4,17 +4,17 @@ Pydantic follows (tests/test_masked_returns.py, 17tnw2bwghq, 17tnw2bwk1a). Every
 It is built with the `fresh_process` fixture."""
 # pyright: reportIncompatibleVariableOverride=false, reportGeneralTypeIssues=false, reportUntypedFunctionDecorator=false, reportOperatorIssue=false
 
-import collections
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
-from typing import Annotated, Any, Generic, Literal, NamedTuple, NewType, TypedDict, TypeVar
+from enum import Enum
+from typing import Annotated, Any, Generic, Literal, NewType, TypedDict, TypeVar
+from uuid import UUID
 
 import pydantic
 import typing_extensions
-from pydantic import Field, PlainSerializer, WrapSerializer, field_serializer
-from pydantic_core import core_schema
+from pydantic import AfterValidator, BeforeValidator, Field, PlainSerializer, Strict, StringConstraints, WrapSerializer, field_serializer
 
 from bast import Action, Context, Model, OffsetPage, Page, field
 from bast.cache import Cached
@@ -33,6 +33,15 @@ def wrapped_stars(value: Any, handler: Any) -> str:
     return STARS
 
 
+def written(value: Any, handler: Any) -> Any:
+    """Changes nothing: what Pydantic writes of the value is what is sent."""
+    return handler(value)
+
+
+def written_alone(value: Any) -> Any:
+    return value
+
+
 def only_value(card: Any) -> dict[str, Any]:
     return {"value": card.value}
 
@@ -41,19 +50,13 @@ def only_id(note: Any) -> dict[str, Any]:
     return {"id": note.id}
 
 
-class HookMark:
-    """An `Annotated` item that sets its serializer itself."""
-
-    def __get_pydantic_core_schema__(self, source: Any, handler: Any) -> Any:
-        schema = handler(source)
-        schema["serialization"] = core_schema.plain_serializer_function_ser_schema(stars)
-        return schema
-
-
 Masked = Annotated[str, PlainSerializer(stars)]
 WrapMasked = Annotated[str, WrapSerializer(wrapped_stars)]
 type MaskedAlias = Annotated[str, PlainSerializer(stars)]
 type MarkedAs[X] = Annotated[X, PlainSerializer(stars)]
+type Quoted = "Masked"
+type QuotedIn[X] = dict[str, list["Masked"] | X]
+type QuotedAs[X] = list["MarkedAs[X]"]
 OtherAlias = typing_extensions.TypeAliasType("OtherAlias", Masked)
 NewMasked = NewType("NewMasked", Masked)  # pyright: ignore
 NewerMasked = NewType("NewerMasked", NewMasked)
@@ -87,11 +90,6 @@ type CardAlias = Annotated[Card, PlainSerializer(only_value)]
 MaskedMemo = Annotated[Memo, PlainSerializer(only_id)]
 
 
-class Pair(NamedTuple):
-    value: int
-    token: Masked
-
-
 @dataclass
 class Box(Generic[T]):
     item: T
@@ -120,12 +118,10 @@ class MarkedRow(TypedDict, Generic[T]):
     token: Masked
 
 
-class PairWithMemo(NamedTuple):
+@dataclass
+class TextWithMemo:
     memo: Memo
-    token: Masked
-
-
-NewWithMemo = NewType("NewWithMemo", PairWithMemo)
+    text: str
 
 
 @dataclass
@@ -166,22 +162,20 @@ RETURNS: dict[str, tuple[Any, Any, Any]] = {
     "fixed_tuple": (tuple[Masked, int], (LEAK, 1), [STARS, 1]),
     "any_tuple": (tuple[Masked, ...], (LEAK,), [STARS]),
     "in_a_set": (set[Masked], {LEAK}, [STARS]),
-    "in_a_deque": (collections.deque[Masked], collections.deque([LEAK]), [STARS]),
-    "in_a_sequence": (Sequence[Masked], [LEAK], [STARS]),
     "in_a_mapping": (Mapping[str, Masked], {"a": LEAK}, {"a": STARS}),
-    "beside_any": (tuple[Masked, Any], (LEAK, Whole(1)), [STARS, {"value": 1}]),
     "in_a_union": (Masked | int, LEAK, STARS),
-    "named_tuple": (Pair, Pair(1, LEAK), [1, STARS]),
-    "named_tuples": (list[Pair], [Pair(1, LEAK)], [[1, STARS]]),
     "alias": (MaskedAlias, LEAK, STARS),
     "alias_listed": (list[MaskedAlias], [LEAK], [STARS]),
     "generic_alias": (MarkedAs[str], LEAK, STARS),
     "other_alias": (OtherAlias, LEAK, STARS),
-    "hook": (Annotated[str, HookMark()], LEAK, STARS),
+    "quoted": (Quoted, LEAK, STARS),
+    "quoted_listed": (list[Quoted], [LEAK], [STARS]),
+    "quoted_beside": (QuotedIn[int], {"a": [LEAK], "b": 1}, {"a": [STARS], "b": 1}),
+    "quoted_filled": (QuotedAs[str], [LEAK], [STARS]),
     # a serializer that writes another type
     "decimal": (Annotated[Decimal, PlainSerializer(lambda value: str(round(value)))], Decimal("1.55"), "2"),
     "number": (Annotated[datetime, PlainSerializer(lambda value: 5)], NOW, 5),
-    "from_a_class": (Annotated[str, PlainSerializer(pydantic.SecretStr)], LEAK, "**********"),
+    "from_a_class": (Annotated[int, PlainSerializer(str)], 5, "5"),
     # around a Bast model
     "memo": (MaskedMemo, _memo(), {"id": 1}),
     "memo_optional": (MaskedMemo | None, _memo(), {"id": 1}),
@@ -277,19 +271,109 @@ for _kind in ("std", "pyd"):
         CHILDREN[f"{_key}_paged"] = (Page[_parent[Masked]], _page(_child))
         CHILDREN[f"{_key}_held"] = (Box[_parent[Masked]], Box(_child))
 
+class Colour(Enum):
+    RED = "red"
+
+
+class Row(TypedDict):
+    value: int
+
+
+@dataclass
+class Everything(Generic[T]):
+    """A filled generic class with a field of each type that may stand beside a mask."""
+
+    item: T
+    text: str
+    listed: list[T]
+    keyed: dict[str, T]
+    pair: tuple[T, int]
+    note: str | None = None
+    unlisted: Annotated[Any, Field(exclude=True)] = None
+
+
+ALLOWED: dict[str, tuple[Any, Any, Any]] = {
+    "str": (str, "a", "a"),
+    "int": (int, 1, 1),
+    "float": (float, 1.5, 1.5),
+    "bool": (bool, True, True),
+    "bytes": (bytes, b"a", "a"),
+    "decimal": (Decimal, Decimal("1.5"), "1.5"),
+    "uuid": (UUID, UUID(int=1), str(UUID(int=1))),
+    "date": (date, date(2026, 1, 2), "2026-01-02"),
+    "datetime": (datetime, NOW, "2026-01-02T00:00:00Z"),
+    "time": (time, time(1, 2), "01:02:00"),
+    "timedelta": (timedelta, timedelta(seconds=1), "PT1S"),
+    "enum": (Colour, Colour.RED, "red"),
+    "literal": (Literal["a", 1], "a", "a"),
+    "enum_literal": (Literal[Colour.RED], Colour.RED, "red"),
+    "limited": (Annotated[int, Field(gt=0)], 1, 1),
+    "checked_after": (Annotated[int, AfterValidator(written_alone)], 1, 1),
+    "checked_before": (Annotated[int, BeforeValidator(written_alone)], 1, 1),
+    "checked_text": (Annotated[str, StringConstraints(strip_whitespace=True, pattern="a")], "a", "a"),
+    "strict": (Annotated[str, Strict()], "a", "a"),
+    "optional": (int | None, None, None),
+    "union": (int | str, "a", "a"),
+    "list": (list[int], [1], [1]),
+    "dict": (dict[str, int], {"a": 1}, {"a": 1}),
+    "mapping": (Mapping[str, int], {"a": 1}, {"a": 1}),
+    "tuple": (tuple[int, str], (1, "a"), [1, "a"]),
+    "long_tuple": (tuple[int, ...], (1, 2), [1, 2]),
+    "set": (set[int], {1}, [1]),
+    "frozenset": (frozenset[int], frozenset({1}), [1]),
+    "dataclass": (Card, Card(1, "seen"), {"value": 1, "token": "seen"}),
+    "pydantic_dataclass": (PydanticBox[int], PydanticBox(1), {"item": 1}),
+    "row": (Row, {"value": 1}, {"value": 1}),
+    "page": (Page[int], _page(1), _sent(1)),
+    "offset_page": (OffsetPage[int], OffsetPage(items=[1], **NUMBERED), {"items": [1], **NUMBERED}),
+}
+"""Each type that may stand beside a mask, with a value of it and what every door sends."""
+for _name, (_type, _value, _written) in ALLOWED.items():
+    RETURNS[f"beside_{_name}"] = (tuple[Masked, _type], (LEAK, _value), [STARS, _written])
+    RETURNS[f"wrapped_{_name}"] = (
+        tuple[Masked, Annotated[_type, WrapSerializer(written)]], (LEAK, _value), [STARS, _written],
+    )
+FILLED["everything"] = (
+    Everything[Masked], Everything(LEAK, "a", [LEAK], {"a": LEAK}, (LEAK, 1), None, Whole(1)),
+    {"item": STARS, "text": "a", "listed": [STARS], "keyed": {"a": STARS}, "pair": [STARS, 1], "note": None},
+)
+
 MISPLACED: dict[str, tuple[Any, Any]] = {
+    **{f"for_{name}": (tuple[Masked, tp], (LEAK, Whole(1))) for name, (tp, _, _) in ALLOWED.items()},
+    **{
+        f"for_wrapped_{name}": (tuple[Masked, Annotated[tp, WrapSerializer(written)]], (LEAK, Whole(1)))
+        for name, (tp, _, _) in ALLOWED.items()
+    },
+    "for_a_wrapped_memo": (tuple[Masked, Annotated[Memo, WrapSerializer(written)]], (LEAK, Whole(1))),
     "for_a_memo": (tuple[Masked, Memo], (LEAK, Whole(1))),
     "for_memos": (tuple[Masked, list[Memo]], (LEAK, [Whole(1)])),
     "for_a_literal": (tuple[Masked, Literal["a"]], (LEAK, Whole(1))),
     "for_a_box": (Box[Masked], Whole(1)),
-    "for_text": (tuple[Masked, str], (LEAK, Whole(1))),
 }
 """An object where another type is declared, beside a masked value: always refused."""
 
+# In a union, a serializer is given a value of its own member only: as text, `Whole` shows what it hides.
+Texted = Annotated[int, PlainSerializer(str)]
+WrapTexted = Annotated[int, WrapSerializer(lambda value, handler: str(value))]
+UNIONS: dict[str, tuple[Any, Any, Any]] = {
+    "union_of_the_other": (Texted | Whole, Whole(1), {"value": 1}),
+    "union_of_the_first": (Whole | Texted, Whole(1), {"value": 1}),
+    "union_of_its_own": (Texted | Whole, 5, "5"),
+    "union_with_a_wrap": (WrapTexted | Whole, Whole(1), {"value": 1}),
+    "union_with_none": (Texted | Whole | None, Whole(1), {"value": 1}),
+    "union_with_a_list": (Texted | list[Whole], [Whole(1)], [{"value": 1}]),
+    "union_with_a_mask": (Masked | int, 5, 5),
+}
+MISPLACED.update({
+    "for_a_union": (Texted | Memo, Whole(1)),
+    "for_a_wrap_union": (WrapTexted | Memo, Whole(1)),
+})  # fmt: skip
+RETURNS.update(UNIONS)
+
 
 BESIDE = {"beside_a_memo": (BoxWithMemo[Masked], BoxWithMemo(LEAK, _memo("seen")), None),
-          "pair_with_a_memo": (PairWithMemo, PairWithMemo(_memo("seen"), LEAK), None),
-          "new_type_with_a_memo": (NewWithMemo, NewWithMemo(PairWithMemo(_memo("seen"), LEAK)), None)}  # fmt: skip
+          "tuple_with_a_memo": (tuple[Memo, Masked], (_memo("seen"), LEAK), None),
+          "class_with_a_memo": (tuple[Masked, TextWithMemo], (LEAK, TextWithMemo(_memo("seen"), "seen")), None)}  # fmt: skip
 """A record beside a masked value: a page template gets the record's visible fields."""
 
 REFUSED = {form: (declared, value, None) for form, (declared, value) in {**CHILDREN, **MISPLACED}.items()}
@@ -306,7 +390,7 @@ def _show(name: str, declared: Any, value: Any, prefix: str = "Show", **options:
     return type(class_name, (Action,), {**body, **options})
 
 
-for _name, (_declared, _value, _) in ANSWERS.items():
+for _name, (_declared, _value, _written) in ANSWERS.items():
     _action = _show(_name, _declared, _value)
     globals()[_action.__name__] = _action
 CachedText = _show("text", Masked, LEAK, "Cached", cached=Cached(ttl=60, tags=()))

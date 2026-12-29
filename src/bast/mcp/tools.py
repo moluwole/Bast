@@ -11,7 +11,8 @@ from pydantic_core import core_schema
 
 from bast.actions import ActionSpec, runs_with
 from bast.errors import ConfigurationError
-from bast.output_types import app_serializer, is_object_output
+from bast.masked_results import app_serializer
+from bast.output_types import is_object_output
 
 TOOL_NAME_RE: Final = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 """What MCP allows in a tool name."""

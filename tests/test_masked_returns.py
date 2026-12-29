@@ -2,54 +2,48 @@
 The app is tests/apps/masked_returns.py: every value there that must not be sent is `LEAK`."""
 
 import collections
+import contextlib
+import functools
+import importlib
 import json
 import re
 import typing
-from collections.abc import AsyncIterator, Collection, Iterable, Iterator, Sequence
-from dataclasses import dataclass, field
-from datetime import date, datetime, time, timedelta
+from collections.abc import AsyncIterator, Callable, Collection, Iterable, Iterator, Sequence
+from dataclasses import InitVar, dataclass, field
+from datetime import date, datetime
 from decimal import Decimal
-from enum import Enum
-from fractions import Fraction
-from ipaddress import IPv4Address, IPv4Interface, IPv4Network, IPv6Address, IPv6Interface, IPv6Network
-from pathlib import Path, PurePosixPath
+from enum import Enum, Flag
+from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import Annotated, Any, ClassVar, Generic, Literal, NamedTuple, TypedDict, TypeVar, cast
 from uuid import UUID
 
+import annotated_types
+import pydantic
 import pytest
+import typing_extensions
 from pydantic import (
     AnyUrl,
-    Base64Bytes,
-    Base64Str,
     BaseModel,
-    ByteSize,
     ConfigDict,
     EncodedStr,
     EncoderProtocol,
     Field,
-    FiniteFloat,
-    HttpUrl,
-    ImportString,
-    InstanceOf,
     Json,
-    JsonValue,
-    PastDate,
     PlainSerializer,
-    PostgresDsn,
     RootModel,
-    Secret,
-    SecretBytes,
     SecretStr,
     SerializeAsAny,
     SkipValidation,
-    StrictStr,
-    TypeAdapter,
     WrapSerializer,
+    computed_field,
     field_serializer,
+    field_validator,
     model_serializer,
     with_config,
 )
+from pydantic.color import Color
+from pydantic.networks import IPvAnyAddress
 from pydantic_core import core_schema
 
 from bast import Page, Settings, output_types
@@ -57,9 +51,11 @@ from bast._context import context, system
 from bast.actions import registry
 from bast.errors import ConfigurationError
 from bast.hooks import get_hooks
+from bast.masked_results import app_serializer, guarded_schema
 from bast.mcp.tools import tool_definitions
-from bast.serialization import JsonRenderer, ResultMismatch, TemplateRenderer, dumps, renderer_for, template_renderer_of
+from bast.serialization import JsonRenderer, ResultMismatch, TemplateRenderer, dumps, renderer_for, template_renderer_of, to_jsonable
 from bast.testing import TestClient, Via
+from bast.types import BigInt
 from tests.testing.conftest import built_app
 
 T = TypeVar("T")
@@ -145,7 +141,7 @@ async def test_the_refusal_names_the_classes_and_never_a_value(client: TestClien
     from tests.apps.masked_returns import CHILDREN
 
     declared, value = CHILDREN["std_hides"]
-    message = r"holds a \S*Hides where \S*Parent is declared.* Declare \S*Hides in the return type, or return a \S*Parent$"
+    message = r"holds a \S*Hides where \S*Parent is declared.* Return a \S*Parent, or declare \S*Hides in the return type$"
     with pytest.raises(ResultMismatch, match=message) as refused:
         JsonRenderer(declared)(value)
     assert "LEAK" not in str(refused.value)
@@ -172,17 +168,11 @@ def test_a_type_with_no_serializer_of_the_apps_is_written_as_it_was(tp: Any) -> 
     assert renderer_for(tp) is dumps
 
 
-def test_a_serializer_that_cannot_be_applied_is_refused() -> None:
-    class Unknown:
-        """Pydantic has no schema for it."""
-
+def test_a_serializer_that_runs_only_in_json_mode_is_refused() -> None:
     json_only = Annotated[str, PlainSerializer(str.upper, when_used="json")]
     for tp in (json_only, list[json_only]):
         with pytest.raises(ConfigurationError, match="JSON mode only"):
             renderer_for(tp)
-    with pytest.raises(ConfigurationError, match="serializer"):
-        renderer_for(list["Nowhere"] | Annotated[str, PlainSerializer(str.upper)])  # type: ignore[name-defined]  # noqa: F821
-    assert renderer_for(Unknown) is dumps
 
 
 def test_a_json_only_serializer_around_a_record_is_refused_too() -> None:
@@ -202,9 +192,10 @@ def test_a_class_with_a_model_serializer_is_not_a_serializer_around_it() -> None
         def write(self) -> Any:
             return "***"
 
-    assert not output_types.app_serializer(Written, in_classes=False)
-    assert not output_types.app_serializer(Page[Written | None])
-    assert output_types.app_serializer(Annotated[Written, PlainSerializer(str)], in_classes=False)
+    assert not app_serializer(Written, in_classes=False)
+    assert not app_serializer(Page[Written | None])
+    with pytest.raises(ConfigurationError, match="second serializer"):
+        app_serializer(Annotated[Written, PlainSerializer(str)])
 
 
 async def test_a_value_that_does_not_match_its_masked_type_saves_nothing(
@@ -221,44 +212,6 @@ async def test_a_value_that_does_not_match_its_masked_type_saves_nothing(
         assert await Memo.query().count() == 0
 
 
-def _function_serializers(tp: Any) -> set[str]:
-    """The functions that Pydantic's schema of `tp` writes values with."""
-    found: set[str] = set()
-    pending: list[Any] = [TypeAdapter(tp).core_schema]
-    while pending:
-        node = pending.pop()
-        if isinstance(node, dict):
-            schema = cast(dict[str, Any], node)
-            writer: Any = schema.get("serialization")
-            function: Any = cast(dict[str, Any], writer).get("function") if isinstance(writer, dict) else None
-            if function is not None:
-                found.add(f"{getattr(function, '__module__', '?')}.{getattr(function, '__qualname__', repr(function))}")
-            pending.extend(schema.values())
-        elif isinstance(node, list | tuple):
-            pending.extend(cast(list[Any], node))
-    return found
-
-
-ATTRGETTER = "operator.operator.attrgetter('pattern')"
-"""What Pydantic writes a `re.Pattern` with."""
-PYDANTIC_TYPES: tuple[Any, ...] = (
-    SecretStr, SecretBytes, Secret[int], AnyUrl, HttpUrl, PostgresDsn, IPv4Address, IPv6Address, IPv4Interface, IPv6Interface,
-    IPv4Network, IPv6Network, Path, PurePosixPath, ImportString, Json, Json[int], JsonValue, Decimal, UUID, date, datetime, time,
-    timedelta, bytes, complex, Fraction, collections.deque[int], collections.Counter[str], collections.OrderedDict[str, int],
-    collections.defaultdict[str, int], typing.Sequence[int], typing.Iterable[int], typing.Mapping[str, int], frozenset[int],
-    tuple[int, str], type[int], typing.Callable[[], int], Literal["a"], typing.Any, StrictStr, FiniteFloat, PastDate,
-    Base64Str, Base64Bytes, ByteSize, InstanceOf[int], SkipValidation[str], re.Pattern, re.Pattern[str],
-)  # fmt: skip
-
-
-def test_the_functions_pydantic_writes_its_own_types_with_are_the_ones_listed() -> None:
-    """A release of Pydantic that adds or renames one fails here. Until it is listed, Bast takes it for the app's own and
-    writes the result by its declared type."""
-    found = {name for tp in PYDANTIC_TYPES for name in _function_serializers(tp)}
-    assert found == {name for name in output_types.LIBRARY_WRITERS if name.startswith("pydantic.")} | {"builtins.int", ATTRGETTER}
-    assert not [tp for tp in PYDANTIC_TYPES if output_types.app_serializer(tp)]
-
-
 def test_a_class_is_looked_into_only_when_its_instances_do_not_write_themselves() -> None:
     from tests.apps.masked_returns import Box, Card, SerializedRow
 
@@ -270,15 +223,18 @@ def test_a_class_is_looked_into_only_when_its_instances_do_not_write_themselves(
         token: Masked
         below: "list[Tree]"
 
-    for tp in (Writes, list[Writes], Page[Writes | None], list[Tree], Page[Tree | None], Box[Card]):
-        assert not output_types.app_serializer(tp), tp
-    for tp in (Box[Masked], Page[Box[Masked] | None], SerializedRow[int], SerializedRow):
-        assert output_types.app_serializer(tp), tp
-        assert not output_types.app_serializer(tp, in_classes=False), tp
+    for tp in (Writes, list[Writes], Page[Writes | None], list[Tree], Page[Tree | None], Box[Card], SerializedRow, list[Path], SecretStr, re.Pattern):
+        assert not app_serializer(tp), tp
+    for tp in (Box[Masked], Page[Box[Masked] | None], SerializedRow[int], Page[SerializedRow[int]]):
+        assert app_serializer(tp), tp
+        assert not app_serializer(tp, in_classes=False), tp
 
 
 # --- what an instance hides is not lost where the result is written by its type -----------------------
-# Each case: the declared type, the value, and what is sent; None for a refusal.
+# Every value that got out in a review is a case here: the declared type, the value, and what is sent. None is a refusal when
+# the result is sent, and `AT_START` is a type that is not on the list, so the app does not start.
+
+AT_START = "at start"
 
 
 def last_four(value: str) -> str:
@@ -295,6 +251,11 @@ def _is_empty(value: str) -> bool:
 
 class Colour(Enum):
     RED = "red"
+
+
+class Colours(Flag):
+    RED = 1
+    BLUE = 2
 
 
 class SerializerMark:
@@ -446,6 +407,15 @@ class RootMasks(RootCard[T], Generic[T]):
     @field_serializer("root")
     def write(self, value: Any) -> str:
         return "hidden"
+
+
+class WrappedRow(TypedDict, Generic[T]):
+    item: T
+    rest: Any
+
+    @field_serializer("rest", mode="wrap")  # type: ignore[misc]
+    def write(self, value: Any, handler: Any) -> Any:
+        return handler(value)
 
 
 @dataclass
@@ -604,6 +574,9 @@ class OpenRow(TypedDict, Generic[T]):
     item: T
 
 
+AS_WRITTEN = WrapSerializer(lambda value, handler: handler(value))
+
+
 def as_it_is(value: Any, handler: Any) -> Any:
     return value
 
@@ -635,10 +608,16 @@ class Places(Generic[T]):
     item: T
     pair: tuple[T, str] = cast(Any, ("seen", "LEAK"))
     row: TwoKeys = field(default_factory=lambda: TwoKeys(first="LEAK", second="LEAK"))
-    inner: Any = None
     box: Card[str] = field(default_factory=lambda: Card("LEAK", "LEAK"))
     page: Page[str] = field(default_factory=lambda: Page(["LEAK"], None))
     either: str | int = "LEAK"
+
+
+@dataclass
+class LoosePlaces(Generic[T]):
+    """The same, of types that are not on the list."""
+
+    item: T
     skipped: SkipValidation[str] = "LEAK"
     wrapped: Annotated[Any, WrapSerializer(as_it_is, return_type=str)] = "LEAK"
     member: FirstMasked | SecondShown = field(default_factory=lambda: SecondShown(kind="b", token="LEAK"))
@@ -675,17 +654,17 @@ class MaskedEither(Places[T], Generic[T]):
 
 
 @dataclass
-class MaskedSkipped(Places[T], Generic[T]):
+class MaskedSkipped(LoosePlaces[T], Generic[T]):
     skipped: SkipValidation[Masked] = "LEAK"
 
 
 @dataclass
-class MaskedWrapped(Places[T], Generic[T]):
+class MaskedWrapped(LoosePlaces[T], Generic[T]):
     wrapped: Annotated[Any, WrapSerializer(as_it_is, return_type=Masked)] = "LEAK"
 
 
 @dataclass
-class OtherMember(Places[T], Generic[T]):
+class OtherMember(LoosePlaces[T], Generic[T]):
     member: SecondMasked | FirstShown = field(default_factory=lambda: SecondMasked(kind="b", token="LEAK"))  # pyright: ignore
 
 
@@ -695,7 +674,6 @@ class SamePlaces(Places[T], Generic[T]):
 
     pair: tuple[T, str] = cast(Any, ("LEAK", "seen"))
     row: TwoKeys = field(default_factory=lambda: TwoKeys(first="LEAK", second="seen"))
-    inner: int | None = 1
     box: Card[str] = field(default_factory=lambda: Card("seen", "seen"))
     page: Page[str] = field(default_factory=lambda: Page(["seen"], None))
     either: str = "seen"  # pyright: ignore
@@ -771,6 +749,22 @@ class RebuiltKeepsLess(Rebuilt[T], Generic[T]):
     kept: ClassVar[int] = 0
 
 
+class Agreeing(str):
+    __hash__ = str.__hash__
+
+    def __eq__(self, other: object) -> bool:
+        return True
+
+
+@dataclass(slots=True)
+class LikeABuiltin:
+    item: str
+    token: Hidden
+
+
+LikeABuiltin.__module__ = "builtins"
+
+
 def _loops() -> Any:
     loop: Any = Holder("LEAK")
     loop.cache = loop
@@ -791,8 +785,8 @@ GUARDED: dict[str, tuple[Any, Any, Any]] = {
         Page[PydanticCard[Masked] | None], Page([PydanticHides(item="LEAK", token="LEAK")], None), None,
     ),
     "a Pydantic child that adds": (Page[PydanticCard[Masked] | None], Page([PydanticAdds[Masked](item="LEAK", token="seen")], None), None),
-    "a root model": (Page[RootCard[Masked] | None], Page([RootMasks[str]("LEAK")], None), None),
-    "in a generator": (Iterable[Card[Masked]], (card for card in [HidingCard("LEAK", "LEAK")]), None),
+    "a root model": (Page[RootCard[Masked] | None], Page([RootMasks[str]("LEAK")], None), AT_START),
+    "in a generator": (Iterable[Card[Masked]], (card for card in [HidingCard("LEAK", "LEAK")]), AT_START),
     "declared elsewhere": (
         tuple[Card[Masked], HidingCard[Masked]], (HidingCard("LEAK", "LEAK"), HidingCard("LEAK", "LEAK")), None,
     ),
@@ -800,7 +794,7 @@ GUARDED: dict[str, tuple[Any, Any, Any]] = {
         tuple[Card[Masked], HidingCard[Masked]], (Card("LEAK", "seen"), HidingCard("LEAK", "LEAK")),
         [{"item": "***", "token": "seen"}, {"item": "***"}],
     ),
-    "another default": (Rebuilt[Masked], RebuiltDefault("LEAK"), None),
+    "another default": (Rebuilt[Masked], RebuiltDefault("LEAK"), AT_START),
     "in a union": (Card[Masked] | int, HidingCard("LEAK", "LEAK"), None),
     "in a union that has it": (Card[Masked] | HidingCard[Masked], HidingCard("LEAK", "LEAK"), {"item": "***"}),
     "a class method that reads another value through another": (Helped[Masked], HelpedLess("LEAK"), None),
@@ -816,6 +810,7 @@ GUARDED: dict[str, tuple[Any, Any, Any]] = {
     ),
     # a class that is no child, and a child whose field hides more in some place of it
     "no child": (Card[Masked], Unrelated("LEAK", "LEAK"), None),
+    "a class that says it is a builtin": (Card[Masked], LikeABuiltin("LEAK", "LEAK"), None),
     "no child in a page": (Page[Card[Masked]], Page([Unrelated("LEAK", "LEAK")], None), None),
     "no child, Pydantic": (Page[PydanticCard[Masked] | None], Page([UnrelatedModel(item="LEAK", token="LEAK")], None), None),
     "no child in a field": (Inner[Masked], OtherInner("LEAK", HiddenToken("LEAK")), None),
@@ -831,79 +826,96 @@ GUARDED: dict[str, tuple[Any, Any, Any]] = {
     "fewer keys": (Places[Masked], FewerKeys("LEAK"), None),
     "a class that is filled": (Places[Masked], MaskedBox("LEAK"), None),
     "a page that is filled": (Places[Masked], MaskedPage("LEAK"), None),
-    "what a library mark is around": (Places[Masked], MaskedSkipped("LEAK"), None),
-    "what a wrapping serializer returns": (Places[Masked], MaskedWrapped("LEAK"), None),
-    "another member of a union": (Places[Masked], OtherMember("LEAK"), None),
-    "a serializer after the mark": (Annotated[str, cast(Any, SerializeAsAny)(), PlainSerializer(last_four)], "seen", "seen"),
+    "what a library mark is around": (LoosePlaces[Masked], MaskedSkipped("LEAK"), AT_START),
+    "what a wrapping serializer returns": (LoosePlaces[Masked], MaskedWrapped("LEAK"), AT_START),
+    "another member of a union": (LoosePlaces[Masked], OtherMember("LEAK"), AT_START),
+    "a serializer after the mark": (Annotated[str, cast(Any, SerializeAsAny)(), PlainSerializer(last_four)], "seen", AT_START),
     "a member of a union": (Places[Masked], MaskedEither("LEAK"), None),
     "the same places": (Places[Masked], SamePlaces("LEAK"), None),
-    "a function made anew": (Rebuilt[Masked], RebuiltAdds("LEAK"), None),
-    "made with another value": (Rebuilt[Masked], RebuiltShorter("LEAK"), None),
-    "a class method that reads another value": (Rebuilt[Masked], RebuiltKeepsLess("LEAK"), None),
+    "a function made anew": (Rebuilt[Masked], RebuiltAdds("LEAK"), AT_START),
+    "made with another value": (Rebuilt[Masked], RebuiltShorter("LEAK"), AT_START),
+    "a class method that reads another value": (Rebuilt[Masked], RebuiltKeepsLess("LEAK"), AT_START),
     "beside a mask": (StrippedCard[Masked], MaskedStripped("LEAK", " LEAK "), None),
-    "in a set": (Holding[Masked], Holding("LEAK", {Frozen(1)}), {"item": "***", "held": [{"value": 1}]}),
-    "a child in a set": (Holding[Masked], Holding("LEAK", {HidingFrozen(1)}), None),
-    "a list for a set": (Holding[Masked], Holding("LEAK", cast(Any, [Frozen(1)])), None),
+    "in a set": (Holding[Masked], Holding("LEAK", {Frozen(1)}), AT_START),
+    "a child in a set": (Holding[Masked], Holding("LEAK", {HidingFrozen(1)}), AT_START),
+    "a list for a set": (Holding[Masked], Holding("LEAK", cast(Any, [Frozen(1)])), AT_START),
     # a value that is not sent is not looked at
     "in an excluded field": (Holder[Masked], Holder("LEAK", HidingCard("LEAK", "LEAK")), {"item": "***"}),
     "a loop in an excluded field": (Holder[Masked], _loops(), {"item": "***"}),
+    # a wrapping serializer, whose handler writes the same place
+    "a wrapped child": (Annotated[Card[Masked], AS_WRITTEN], HidingCard("LEAK", "LEAK"), None),
+    "a wrapped class": (Annotated[Card[Masked], AS_WRITTEN], Card("LEAK", "seen"), {"item": "***", "token": "seen"}),
+    "a wrapped literal": (tuple[Masked, Annotated[Literal["a"], AS_WRITTEN]], ("LEAK", Whole(1)), None),
+    "wrapped twice": (Annotated[list[Annotated[int, AS_WRITTEN]], AS_WRITTEN], [Whole(1)], None),
+    "a wrapped any": (Annotated[Any, AS_WRITTEN], Whole(1), AT_START),
+    "a wrapped any in a page": (Page[Annotated[Any, AS_WRITTEN]], Page([Whole(1)], None), AT_START),
+    "a wrapped field": (WrappedRow[Masked], {"item": "LEAK", "rest": Whole(1)}, AT_START),
+    # a type that Pydantic writes as text
+    "an address": (tuple[Masked, IPvAnyAddress], ("LEAK", Whole(1)), AT_START),
+    "a color": (tuple[Masked, Color], ("LEAK", Whole(1)), AT_START),
+    "a big number": (tuple[Masked, BigInt], ("LEAK", Whole(1)), AT_START),
     # an instance where the type is loose
-    "any": (tuple[Masked, Any], ("LEAK", Whole(1)), ["***", WHOLE]),
-    "any model": (tuple[Masked, Any], ("LEAK", WholeModel(value=1)), ["***", WHOLE]),
-    "any list": (tuple[Masked, Any], ("LEAK", [Whole(1), {"a": Whole(1)}]), ["***", [WHOLE, {"a": WHOLE}]]),
-    "object": (tuple[Masked, object], ("LEAK", Whole(1)), ["***", WHOLE]),
-    "bare list": (tuple[Masked, list], ("LEAK", [Whole(1)]), ["***", [WHOLE]]),  # type: ignore[type-arg]
-    "dict of any": (dict[Masked, Any], {"LEAK": Whole(1)}, {"***": WHOLE}),
-    "named tuple": (PairWithAny, PairWithAny("LEAK", Whole(1)), ["***", WHOLE]),
-    "wrapped dict": (Annotated[dict[str, Any], WrapSerializer(lambda value, write: write(value))], {"a": Whole(1)}, {"a": WHOLE}),
-    "bare sequence": (tuple[Masked, typing.Sequence], ("LEAK", [Whole(1)]), ["***", [WHOLE]]),  # type: ignore[type-arg]
-    "serialize as any": (Page[SerializeAsAny[Whole] | Masked], Page([Whole(1)], None), {"items": [WHOLE], "next_cursor": None}),
+    "any": (tuple[Masked, Any], ("LEAK", Whole(1)), AT_START),
+    "any model": (tuple[Masked, Any], ("LEAK", WholeModel(value=1)), AT_START),
+    "any list": (tuple[Masked, Any], ("LEAK", [Whole(1), {"a": Whole(1)}]), AT_START),
+    "object": (tuple[Masked, object], ("LEAK", Whole(1)), AT_START),
+    "bare list": (tuple[Masked, list], ("LEAK", [Whole(1)]), AT_START),  # type: ignore[type-arg]
+    "dict of any": (dict[Masked, Any], {"LEAK": Whole(1)}, AT_START),
+    "named tuple": (PairWithAny, PairWithAny("LEAK", Whole(1)), AT_START),
+    "wrapped dict": (Annotated[dict[str, Any], WrapSerializer(lambda value, write: write(value))], {"a": Whole(1)}, AT_START),
+    "bare sequence": (tuple[Masked, typing.Sequence], ("LEAK", [Whole(1)]), AT_START),  # type: ignore[type-arg]
+    "serialize as any": (Page[SerializeAsAny[Whole] | Masked], Page([Whole(1)], None), AT_START),
     "what a serializer returns": (Annotated[str, PlainSerializer(lambda value: Whole(1))], "LEAK", WHOLE),
-    "a key that is not declared": (OpenRow[Masked], {"item": "LEAK", "more": Whole(1)}, {"item": "***", "more": WHOLE}),
-    "bare json": (tuple[Masked, cast(Any, Json)], ("LEAK", Whole(1)), ["***", WHOLE]),
-    "an iterator": (tuple[Masked, Any], ("LEAK", iter([Whole(1)])), None),
-    "a mapping": (tuple[Masked, Any], ("LEAK", MappingProxyType({"a": Whole(1)})), None),
-    "an object": (tuple[Masked, Any], ("LEAK", SimpleNamespace(a=Whole(1))), None),
-    "plain values": (tuple[Masked, Any], ("LEAK", [UUID(int=1), Colour.RED]), ["***", [str(UUID(int=1)), "red"]]),
+    "a key that is not declared": (OpenRow[Masked], {"item": "LEAK", "more": Whole(1)}, AT_START),
+    "bare json": (tuple[Masked, cast(Any, Json)], ("LEAK", Whole(1)), AT_START),
+    "an iterator": (tuple[Masked, Any], ("LEAK", iter([Whole(1)])), AT_START),
+    "a mapping": (tuple[Masked, Any], ("LEAK", MappingProxyType({"a": Whole(1)})), AT_START),
+    "an object": (tuple[Masked, Any], ("LEAK", SimpleNamespace(a=Whole(1))), AT_START),
+    "plain values": (tuple[Masked, Any], ("LEAK", [UUID(int=1), Colour.RED]), AT_START),
     # an `Iterable` takes a list, and no iterator, which could be read only once
-    "a generator": (Iterable[Masked], (text for text in ["LEAK"]), None),
-    "a generator in any": (tuple[Masked, Any], ("LEAK", (text for text in ["LEAK"])), None),
-    "a list": (Iterable[Masked], ["LEAK"], ["***"]),
-    "a list in a field": (Holder[Iterable[Masked]], Holder(["LEAK"]), {"item": ["***"]}),
-    "a model for a list": (tuple[Masked, Iterable[Any]], ("LEAK", cast(Any, WholeModel(value=1))), None),
-    "text for a list": (Iterable[Masked], "LEAK", None),
+    "a generator": (Iterable[Masked], (text for text in ["LEAK"]), AT_START),
+    "a generator in any": (tuple[Masked, Any], ("LEAK", (text for text in ["LEAK"])), AT_START),
+    "a list": (Iterable[Masked], ["LEAK"], AT_START),
+    "a list in a field": (Holder[Iterable[Masked]], Holder(["LEAK"]), AT_START),
+    "a model for a list": (tuple[Masked, Iterable[Any]], ("LEAK", cast(Any, WholeModel(value=1))), AT_START),
+    "text for a list": (Iterable[Masked], "LEAK", AT_START),
     # the value that a `Literal` declares, and no other
     "literal": (dict[Literal["a", 1], tuple[Masked, Literal["a", 1, None]]], {"a": ("LEAK", 1), 1: ("LEAK", None)},
                 {"a": ["***", 1], "1": ["***", None]}),
     "an enum's literal": (tuple[Masked, Literal[Colour.RED]], ("LEAK", Colour.RED), ["***", "red"]),
+    "the value of an enum's literal": (tuple[Masked, Literal[Colour.RED]], ("LEAK", "red"), ["***", "red"]),
+    "text that says it is equal": (tuple[Masked, Literal["a"]], ("LEAK", Agreeing("LEAK")), None),
     "another literal": (tuple[Masked, Literal["a"]], ("LEAK", "LEAK"), None),
     "an object for a literal": (tuple[Masked, Literal["a"] | None], ("LEAK", Whole(1)), None),
     # serializers that are not functions, and Pydantic's own around the app's
-    "format": (Annotated[str, SerializerMark(core_schema.format_ser_schema(".1s", when_used="always"))], "LEAK", "L"),
-    "app encoder": (Annotated[str, EncodedStr(encoder=StarsEncoder)], "LEAK", "***"),
+    "format": (Annotated[str, SerializerMark(core_schema.format_ser_schema(".1s", when_used="always"))], "LEAK", AT_START),
+    "app encoder": (Annotated[str, EncodedStr(encoder=StarsEncoder)], "LEAK", AT_START),
 }  # fmt: skip
 
 
 @pytest.mark.parametrize("case", GUARDED)
 def test_what_an_instance_hides_is_hidden_or_the_result_is_refused(case: str) -> None:
     declared, value, sent = GUARDED[case]
+    if sent is AT_START:
+        with pytest.raises(ConfigurationError, match="beside a serializer"):
+            renderer_for(declared)
+        return
     render = renderer_for(declared)
     template = TemplateRenderer(cast(JsonRenderer, render))
     if sent is None:
         with pytest.raises(ResultMismatch) as refused:
             render(value)
         assert "LEAK" not in str(refused.value)
-        if case != "in a generator":  # it is read once
-            with pytest.raises(ResultMismatch):
-                template(value)
+        with pytest.raises(ResultMismatch):
+            template(value)
     else:
         assert json.loads(render(value)) == sent
         assert "LEAK" not in repr(template(value))
 
 
-def test_a_json_only_mask_applies_where_the_type_is_loose() -> None:
-    """On the doors that send JSON, as in any result with no declared type."""
-    assert renderer_for(tuple[Masked, Any])(("LEAK", JsonMasked())) == b'["***",{"code":"***"}]'
+def test_what_a_serializer_returns_is_written_as_where_no_type_is_declared() -> None:
+    returned = Annotated[str, PlainSerializer(lambda value: [JsonMasked(), {"a": Whole(1)}, Decimal("1.50")])]
+    assert json.loads(renderer_for(returned)("LEAK")) == [{"code": "***"}, {"a": WHOLE}, "1.50"]
 
 
 def test_a_refused_child_is_named_however_deep_it_sits() -> None:
@@ -922,7 +934,7 @@ def test_a_real_child_of_a_polymorphic_class_is_the_one_exception() -> None:
 
 def test_a_value_of_no_class_is_no_child() -> None:
     for value in ("LEAK", {"item": "LEAK"}, ["LEAK"], 5):
-        with pytest.raises(ResultMismatch, match="does not match its declared type") as refused:
+        with pytest.raises(ResultMismatch, match=f"holds a {type(value).__name__} where Card is declared") as refused:
             renderer_for(Card[Masked])(value)
         assert "LEAK" not in str(refused.value)
 
@@ -945,15 +957,9 @@ class Order:
 def test_a_mask_shared_inside_a_class_is_not_around_it() -> None:
     """Pydantic keeps the schema of an alias that is used twice beside the class, not in it."""
     for tp in (Order, list[Order], Page[Order], Page[Order | None]):
-        assert not output_types.app_serializer(tp, in_classes=False), tp
-    assert not output_types.app_serializer(Page[Order | None])
-    assert output_types.app_serializer(tuple[Money, Money, Order], in_classes=False)
-
-
-def test_a_mark_that_cannot_be_applied_is_refused() -> None:
-    mark = SerializerMark(core_schema.plain_serializer_function_ser_schema(last_four))
-    with pytest.raises(ConfigurationError, match="holds a serializer"):
-        renderer_for(Annotated[str, mark] | list["Nowhere"])  # type: ignore[name-defined]  # noqa: F821
+        assert not app_serializer(tp, in_classes=False), tp
+    assert not app_serializer(Page[Order | None])
+    assert app_serializer(tuple[Money, Money, Order], in_classes=False)
 
 
 class Checked:
@@ -965,22 +971,6 @@ class Checked:
 
 class Unknown(Generic[T]):
     """A class that Pydantic does not know."""
-
-
-@pytest.mark.parametrize("in_classes", [True, False])
-def test_a_type_that_pydantic_knows_or_that_holds_no_serializer_is_not_refused(in_classes: bool) -> None:
-    from tests.apps.masked_returns import Memo
-
-    def counts(tp: Any) -> bool:
-        return output_types.app_serializer(tp, in_classes=in_classes)
-
-    for beside in (Memo, Unknown[int], Collection[int]):
-        assert counts(tuple[Holder[Masked], beside]) is in_classes
-        assert not counts(tuple[beside, Annotated[str, Checked()]])
-        assert counts(tuple[Masked, beside])
-    assert not counts(list[Annotated[Memo, Checked()]])
-    for known in (Sequence[OneKey], Sequence[OneKey] | None, dict[str, Sequence[OpenRow[Masked]]], OneKey | Path, tuple[OneKey, Path]):
-        assert counts(known) is in_classes
 
 
 Bound = TypeVar("Bound", bound=Masked)
@@ -1002,37 +992,394 @@ class MaskedText(str):
         return core_schema.str_schema(serialization=core_schema.plain_serializer_function_ser_schema(lambda value: "***"))
 
 
-LOST: dict[str, tuple[Any, str]] = {
-    "unknown": (Collection[Masked], "Collection.* Sequence"),
-    "unknown in a list": (list[Collection[Masked]], "Collection.* Sequence"),
-    "beside one that applies": (tuple[Masked, Collection[Masked]], "Collection.* Sequence"),
-    "class of the app's": (Unknown[Masked], "Unknown.* Sequence"),
-    "row": (Collection[RowWithSerializer[int]], "Collection.* Sequence"),
-    "row of masks": (Collection[TwoKeys], "Collection.* Sequence"),
-    "text with a hook": (Collection[MaskedText], "Collection.* Sequence"),
-    "filled class": (Collection[Holder[Masked]], "Collection.* Sequence"),
-    "no schema": (collections.defaultdict[str, Masked], "cannot build a schema.* a list, a dict"),
-    "unpacked": (tuple[int, *tuple[Masked, ...]], "unpacked tuple.* list"),
-    "unpacked beside one that applies": (tuple[Masked, *tuple[Masked, ...]], "unpacked tuple.* list"),
-    "Unpack": (tuple[int, typing.Unpack[tuple[Masked, ...]]], "unpacked tuple.* list"),  # noqa: UP044
-    "type variable": (list[Bound], "Bound.* the type itself"),  # type: ignore[valid-type]
-    "serialize as any": (SerializeAsAny[Masked], "SerializeAsAny.* leave it out"),
-    "serialize a list as any": (list[SerializeAsAny[list[Masked]]], "SerializeAsAny.* leave it out"),
-    "serialize a row as any": (SerializeAsAny[RowWithSerializer[int]], "SerializeAsAny.* leave it out"),
-}
-
-
-@pytest.mark.parametrize("form", LOST)
-def test_a_type_in_which_a_serializer_cannot_apply_is_refused(form: str) -> None:
-    declared, says = LOST[form]
-    with pytest.raises(ConfigurationError, match=says):
-        renderer_for(declared)
-    with pytest.raises(ConfigurationError, match=says):
-        output_types.app_serializer(declared, in_classes=False)
+type Unlisted[X] = Collection[X]
+type UnlistedIn[X] = list[Unlisted[X]]
+type AsAny[X] = SerializeAsAny[X]
+type Spread[X] = tuple[int, *tuple[X, ...]]
+type Rest[*X] = tuple[int, *X]
+type Unread = list["Nowhere"]
+type Family = dict[str, "Family"] | int
+type Growing[X] = list[Growing[tuple[X, X]] | X]
+type Same[X] = X
+type Nested[X] = list[Nested[X] | X]
+OldAlias = typing_extensions.TypeAliasType("OldAlias", Collection[T], type_params=(T,))  # pyright: ignore
 
 
 class BoundRow(TypedDict, Generic[Bound]):
     item: Bound
+
+
+class RowOfUnlisted(TypedDict, Generic[T]):
+    item: Collection[T]
+
+
+class RowAsAny(TypedDict, Generic[T]):
+    item: SerializeAsAny[T]
+
+
+class PairOf(NamedTuple, Generic[T]):
+    item: T
+
+
+class WithAny(BaseModel, Generic[T]):
+    item: T
+    meta: dict[str, Any] = {}
+
+
+class Deep(BaseModel):
+    below: WithAny[int]
+
+
+class Open(BaseModel, Generic[T]):
+    model_config = ConfigDict(extra="allow")
+    item: T
+
+
+class Wrapped(BaseModel, Generic[T]):
+    item: T
+
+    @field_serializer("item")
+    def write(self, value: Any) -> Any:
+        return value
+
+
+class WrappedAll(BaseModel, Generic[T]):
+    item: T
+
+    @field_serializer("*", mode="wrap")
+    def write(self, value: Any, handler: Any) -> Any:
+        return handler(value)
+
+
+class WroteWhole(BaseModel, Generic[T]):
+    item: T
+
+    @model_serializer
+    def write(self) -> Any:
+        return {"item": self.item}
+
+
+class Validated(BaseModel, Generic[T]):
+    item: T
+    other: str = ""
+
+    @field_validator("other", mode="plain")
+    @classmethod
+    def check(cls, value: Any) -> Any:
+        return value
+
+
+class Marked(BaseModel, Generic[T]):
+    item: T
+    other: Json[int] = 1
+
+
+class Tagged(BaseModel, Generic[T]):
+    item: T
+    other: FirstShown | SecondShown = Field(discriminator="kind")
+
+
+class MarkedAny(BaseModel, Generic[T]):
+    item: SerializeAsAny[T]
+
+
+@dataclass
+class OfParent(Card[Masked]):
+    """Pydantic does not give `item` the serializer that fills in the parent."""
+
+
+class RowOfParent(BoundRow[Masked]):
+    pass
+
+
+class Computed(BaseModel, Generic[T]):
+    item: T
+
+    @computed_field
+    @property
+    def rest(self) -> Any:
+        return self.item
+
+
+@pydantic.dataclasses.dataclass
+class ComputedCard(Generic[T]):
+    item: T
+
+    @computed_field
+    @property
+    def rest(self) -> Any:
+        return self.item
+
+
+class Grouped(annotated_types.GroupedMetadata):
+    """One mark that stands for several."""
+
+    def __iter__(self) -> Iterator[Any]:
+        yield PlainSerializer(lambda value: "***")
+
+
+@dataclass
+class Branch(Generic[T]):
+    item: T
+    below: "list[Branch[T]]" = field(default_factory=lambda: [])
+
+
+class ModelBranch(BaseModel, Generic[T]):
+    item: T
+    below: "list[ModelBranch[T]]" = []
+
+
+@dataclass
+class Started(Generic[T]):
+    item: T
+    started: InitVar[Any] = None
+
+
+class Later(BaseModel, Generic[T]):
+    item: T
+    row: "LaterRow | None" = None
+
+
+class LaterRow(BaseModel):
+    value: int = 1
+
+
+def returns_masked(value: Any) -> Masked:
+    return value
+
+
+NewMask = typing.NewType("NewMask", Masked)  # pyright: ignore
+NewQuotedMask = typing.NewType("NewQuotedMask", "Masked")  # pyright: ignore
+OFF_THE_LIST: dict[str, tuple[Any, str]] = {
+    # a type that is not on the list, and where it is
+    "any": (tuple[Masked, Any], r"Any, in item 2 of a tuple\b"),
+    "bare list": (tuple[Masked, list], r"list, in item 2 of a tuple\b"),  # type: ignore[type-arg]
+    "any in a field": (WithAny[Masked], r"Any, in the values of a dict in WithAny\[.*\]\.meta\b"),
+    "any in a class beside a mask": (tuple[Masked, Deep], r"Any, in the values of a dict in WithAny\[int\]\.meta\b"),
+    "unknown": (Collection[Masked], "Collection.*Declare a list"),
+    "unknown in a list": (list[Collection[Masked]], "Collection.*, in the items of a list"),
+    "beside one that applies": (tuple[Masked, Collection[Masked]], "Collection"),
+    "class of the app's": (Unknown[Masked], "Unknown"),
+    "row": (Collection[RowWithSerializer[int]], "Collection"),
+    "row of masks": (Collection[TwoKeys], "Collection"),
+    "text with a hook": (Collection[MaskedText], "Collection"),
+    "text with a hook alone": (MaskedText, "MaskedText"),
+    "a mark with a hook": (Annotated[str, SerializerMark(core_schema.plain_serializer_function_ser_schema(last_four))], "SerializerMark"),
+    "a mark that stands for several": (Annotated[str, Grouped()], "Grouped"),
+    "a mark that stands for several, in a list": (list[Annotated[str, Grouped()]], "Grouped"),
+    "filled class": (Collection[Holder[Masked]], "Collection"),
+    "sequence": (Sequence[Masked], "Sequence.*Declare a list"),
+    "deque": (collections.deque[Masked], "deque"),
+    "default dict": (collections.defaultdict[str, Masked], "defaultdict"),
+    "named tuple": (PairWithAny, "PairWithAny.*Declare a dataclass"),
+    "generic named tuple": (PairOf[Masked], "PairOf"),
+    "unpacked": (tuple[int, *tuple[Masked, ...]], "tuple"),
+    "unpacked beside one that applies": (tuple[Masked, *tuple[Masked, ...]], "tuple"),
+    "Unpack": (tuple[int, typing.Unpack[tuple[Masked, ...]]], "Unpack|tuple"),  # noqa: UP044
+    "type variable": (list[Bound], "Bound.*, in the items of a list"),  # type: ignore[valid-type]
+    "serialize as any": (SerializeAsAny[Masked], "SerializeAsAny"),
+    "serialize a list as any": (list[SerializeAsAny[list[Masked]]], "SerializeAsAny"),
+    "serialize a row as any": (SerializeAsAny[RowWithSerializer[int]], "SerializeAsAny"),
+    "a name that names nothing": (list["Nowhere"] | Masked, "Nowhere"),  # type: ignore[name-defined]  # noqa: F821
+    "a big number": (tuple[Masked, BigInt], "BigInt"),
+    "a flag, whose value may be two of its members": (tuple[Masked, Colours], "Colours"),
+    "a pattern": (tuple[Masked, re.Pattern[str]], "Pattern"),
+    "a secret": (tuple[Masked, SecretStr], "SecretStr"),
+    "extra fields": (Open[Masked], "extra"),
+    "extra keys": (OpenRow[Masked], "extra"),
+    "a root model": (RootCard[Masked], "RootCard"),
+    "a computed field": (Computed[Masked], r"Any, in Computed\[.*\]\.rest"),
+    "a computed field of a dataclass": (ComputedCard[Masked], r"Any, in ComputedCard\.rest"),
+    "a validator in place of the type": (Validated[Masked], "Validated"),
+    "a mark that a model takes out": (Marked[Masked], r"Json on int, in Marked\[.*\]\.other"),
+    "a tag that a model takes out": (Tagged[Masked], r"in Tagged\[.*\]\.other"),
+    "as any that a model takes out": (MarkedAny[Masked], "SerializeAsAny"),
+    "a parent's type variable": (OfParent, r"T, in OfParent\.item"),
+    "a parent's type variable in a list": (list[RowOfParent], r"Bound, in RowOfParent\.item"),
+    "a class in a set": (tuple[Masked, set[Frozen]], "Frozen.*Declare a list"),
+    "a class in a key": (dict[Frozen, Masked], "Frozen"),
+    "a tagged union": (tuple[Masked, Annotated[FirstShown | SecondShown, Field(discriminator="kind")]], "Field"),
+    # aliases are resolved first
+    "alias": (Unlisted[Masked], "Collection"),
+    "alias in a list": (list[Unlisted[Masked]], "Collection"),
+    "alias in an alias": (UnlistedIn[Masked], "Collection"),
+    "old alias": (OldAlias[Masked], "Collection"),
+    "alias as any": (AsAny[Masked], "SerializeAsAny"),
+    "alias unpacked": (Spread[Masked], "tuple"),
+    "alias of any number": (Rest[Masked, int], "tuple|Unpack|Rest"),
+    "alias that grows": (Growing[Masked], "Growing.*(grows|deep)"),
+    "row of unlisted": (RowOfUnlisted[Masked], r"Collection.*, in RowOfUnlisted\.item"),
+    "row as any": (RowAsAny[Masked], "SerializeAsAny"),
+    # one serializer for each value
+    "two": (Annotated[Masked, WrapSerializer(as_it_is)], "second serializer"),
+    "two, both plain": (Annotated[Masked, PlainSerializer(last_four)], "second serializer"),
+    "two, by a new type": (Annotated[NewMask, WrapSerializer(as_it_is)], "second serializer"),
+    "two, by an alias": (Annotated[SharedMask, WrapSerializer(as_it_is)], "second serializer"),
+    "two, by a filled alias": (Annotated[Same[Masked], WrapSerializer(as_it_is)], "second serializer"),
+    "two, by a union": (Annotated[Masked | None, WrapSerializer(as_it_is)], "second serializer"),
+    "two, by a field": (Wrapped[Masked], "second serializer"),
+    "two, by every field": (WrappedAll[Masked], "second serializer"),
+    "two, by a class": (Annotated[WroteWhole[int], PlainSerializer(str)], "second serializer"),
+    "one inside a plain one": (Annotated[list[Masked], PlainSerializer(as_it_is)], "never run"),
+    "one inside a class that writes itself": (WroteWhole[Masked], "never run"),
+    "one in what a serializer returns": (Annotated[Any, PlainSerializer(as_it_is, return_type=Masked)], "return"),
+    "one that its function names": (Annotated[str, PlainSerializer(returns_masked)], "return"),
+    "one as any in what it returns": (Annotated[Any, PlainSerializer(as_it_is, return_type=SerializeAsAny[Masked])], "return"),
+    "a class that it returns": (Annotated[str, PlainSerializer(SecretStr)], "SecretStr, in what a serializer returns"),
+    # a union in which the value does not say which member it is
+    "two texts": (str | Masked, "union"),
+    "a literal and a text": (Literal["a"] | Masked, "union"),
+    "two lists": (list[str] | list[Masked], "union"),
+    "two rows": (OneKey | TwoKeys | Masked, "union"),
+    "a row and a dict": (dict[str, str] | RowWithSerializer[int], "union"),
+    "two fillings": (Card[str] | Card[Masked], "union"),
+    "two numbers": (float | Annotated[int, PlainSerializer(str)], "union"),
+    "two dates": (date | Annotated[datetime, PlainSerializer(str)], "union"),
+}
+
+
+@pytest.mark.parametrize("form", OFF_THE_LIST)
+def test_a_type_that_is_not_on_the_list_is_refused_beside_a_serializer(form: str) -> None:
+    declared, says = OFF_THE_LIST[form]
+    asks: list[Callable[[Any], Any]] = [renderer_for, app_serializer, functools.partial(app_serializer, in_classes=False)]
+    for ask in asks:
+        with pytest.raises(ConfigurationError, match=says) as refused:
+            ask(declared)
+        assert "beside a serializer" in str(refused.value)
+
+
+async def test_the_app_does_not_start_with_such_a_type(tmp_path: Path, settings: Settings, fresh_process: None) -> None:
+    with pytest.raises(ConfigurationError, match=r"show_meta.*Any, in the values of a dict in Meta\.meta.*Declare"):
+        async with built_app("tests.apps.masked_any", ("database",), tmp_path, settings):
+            pass
+
+
+OFFERED = (
+    "pydantic", "pydantic.types", "pydantic.networks", "pydantic.color", "pydantic.functional_serializers",
+    "pydantic.functional_validators", "typing", "typing_extensions", "collections", "collections.abc", "datetime", "decimal",
+    "enum", "fractions", "ipaddress", "numbers", "pathlib", "re", "types", "uuid", "annotated_types",
+)  # fmt: skip
+
+
+def _forms(offered: Any) -> Iterator[Any]:
+    """The types that can be written with a name that a module offers: bare, filled in, and as a mark."""
+    yield offered
+    for args in (int, (str, int), (int, ...), "Literal"):
+        with contextlib.suppress(Exception):
+            yield offered[args]
+    with contextlib.suppress(Exception):
+        yield Annotated[str, offered]
+    if isinstance(offered, type) and not issubclass(offered, str):  # text says nothing to Pydantic
+        with contextlib.suppress(Exception):
+            yield Annotated[str, offered()]
+
+
+@pytest.mark.filterwarnings("ignore")
+def test_no_other_type_that_pydantic_offers_may_stand_beside_a_serializer() -> None:
+    """Whatever Pydantic adds is refused until it is put on the list with a test (`ALLOWED` in the app)."""
+    allowed: set[str] = set()
+    for module in OFFERED:
+        for name, offered in vars(importlib.import_module(module)).items():
+            # An app may declare a class, an enum or a `Literal` of its own: Pydantic's are no other.
+            own = isinstance(offered, type) and (issubclass(offered, Enum) or output_types.is_object_output(offered))
+            if name.startswith("_") or isinstance(offered, str | None) or typing.get_origin(offered) is Literal:
+                continue
+            for form in _forms(offered):
+                if own and offered in (form, typing.get_origin(form)):
+                    continue
+                try:
+                    if app_serializer(tuple[Masked, form]):
+                        allowed.add(name)
+                except ConfigurationError as refused:
+                    assert "beside a serializer" in str(refused)  # noqa: PT017
+                except TypeError:
+                    pass  # no type: a tuple cannot be of it
+    assert allowed == {
+        "Decimal", "UUID", "date", "datetime", "time", "timedelta", "NoneType", "Text", "bytes_", "int_",
+        "PositiveInt", "NegativeInt", "NonNegativeInt", "NonPositiveInt",
+        "PositiveFloat", "NegativeFloat", "NonNegativeFloat", "NonPositiveFloat",
+        "StrictBool", "StrictBytes", "StrictFloat", "StrictInt", "StrictStr",
+        "Dict", "FrozenSet", "List", "Literal", "Mapping", "Optional", "Set", "Tuple", "Union",
+        # what only limits a value
+        "BaseMetadata", "Interval", "Len", "Strict", "StringConstraints", "IsAscii", "IsDigit", "IsDigits", "IsFinite", "IsInfinite", "IsNan", "IsNotFinite",
+        "IsNotInfinite", "IsNotNan", "LowerCase", "UpperCase",
+        # tuples of numbers
+        "ColorTuple", "ColorType", "HslColorTuple",
+    }  # fmt: skip
+
+
+def test_a_schema_of_a_kind_that_is_not_known_is_refused() -> None:
+    """Were Pydantic to build a type on the list in a new way, the app would not start."""
+    for kind in ("any", "is-instance", "generator", "json", "custom-error", "of-tomorrow"):
+        with pytest.raises(ConfigurationError, match=kind):
+            guarded_schema({"type": "list", "items_schema": {"type": kind}}, to_jsonable)
+
+
+def _with_key(key: str, value: str) -> str:
+    return "***"
+
+
+def test_a_message_never_shows_what_a_mark_is_given() -> None:
+    keyed = Annotated[str, PlainSerializer(functools.partial(_with_key, "API-KEY"))]
+    declared = tuple[keyed, Card[keyed]]
+    with pytest.raises(ConfigurationError) as refused:
+        renderer_for(tuple[keyed, Any])
+    with pytest.raises(ResultMismatch) as mismatched:
+        renderer_for(declared)(cast(Any, "LEAK"))
+    with pytest.raises(ConfigurationError) as nested:
+        renderer_for(typing.Callable[[keyed], int])
+    for message in (str(refused.value), str(mismatched.value), str(nested.value)):
+        assert "_with_key" in message and "API-KEY" not in message
+
+
+@pytest.mark.parametrize("own", [PlainSerializer(str), WrapSerializer(lambda value, handler: str(value))], ids=["plain", "wrap"])
+@pytest.mark.parametrize("first", [True, False], ids=["first", "last"])
+def test_the_serializer_of_one_member_of_a_union_never_gets_a_value_of_another(own: Any, first: bool) -> None:
+    @dataclass
+    class Parent:
+        token: str
+
+    @dataclass
+    class Hides(Parent):
+        token: Annotated[str, Field(exclude=True)]
+
+    marked: Any = Annotated[int, own]
+    render = renderer_for(marked | Parent if first else Parent | marked)
+    assert render(Parent("seen")) == b'{"token":"seen"}'
+    assert render(5) == b'"5"'
+    for wrong in (Hides("LEAK"), "LEAK", ["LEAK"]):
+        with pytest.raises(ResultMismatch) as refused:
+            render(wrong)
+        assert "LEAK" not in str(refused.value)
+
+
+def test_a_class_that_writes_itself_is_written_once_in_a_union() -> None:
+    written: list[int] = []
+
+    @dataclass
+    class Loose:
+        value: Any
+
+        @model_serializer
+        def write(self) -> dict[str, int]:
+            written.append(1)
+            return {"value": 1}
+
+    assert renderer_for(Annotated[int, PlainSerializer(str)] | Loose)(Loose("LEAK")) == b'{"value":1}'
+    assert written == [1]
+
+
+def test_a_serializer_in_a_union_still_gets_what_it_declares() -> None:
+    marked: Any = Annotated[int, PlainSerializer(lambda value, info: f"{value}{info.mode}")]
+    assert renderer_for(Same[marked] | list[int])(5) == b'"5python"'
+    assert renderer_for(Annotated[SecretStr, PlainSerializer(str)] | None)(SecretStr("LEAK")) == b'"**********"'
+    unless: Any = Annotated[int | None, PlainSerializer(str, when_used="unless-none")]
+    assert renderer_for(unless | list[int])(None) == b"null"
+
+
+def test_a_type_that_is_not_on_the_list_is_refused_in_a_union_under_a_serializer_too() -> None:
+    with pytest.raises(ConfigurationError, match="holds SecretStr"):
+        renderer_for(Annotated[SecretStr, PlainSerializer(str)] | list[int])
 
 
 @pytest.mark.parametrize(
@@ -1040,32 +1387,77 @@ class BoundRow(TypedDict, Generic[Bound]):
     [
         (BoundRow[Masked], {"item": "LEAK"}, b'{"item":"***"}'),
         (list[BoundRow[Masked]], [{"item": "LEAK"}], b'[{"item":"***"}]'),
-        (Annotated[list[SerializeAsAny[Masked]], PlainSerializer(len)], ["LEAK"], b"1"),
+        (Nested[Masked], ["LEAK", ["LEAK"]], b'["***",["***"]]'),
+        (Same[Same[list[Same[Masked]]]], ["LEAK"], b'["***"]'),
+        (Annotated[list[Masked], WrapSerializer(lambda value, handler: handler(value))], ["LEAK"], b'["***"]'),
+        (Annotated[WithAny[int], PlainSerializer(lambda value: value.item)], WithAny[int](item=1), b"1"),
+        (Annotated[int, PlainSerializer(str)] | str, 5, b'"5"'),
+        (Branch[Masked], Branch("LEAK", [Branch("LEAK")]), b'{"item":"***","below":[{"item":"***","below":[]}]}'),
+        (
+            Page[ModelBranch[Masked] | None], Page([ModelBranch[Masked](item="LEAK", below=[ModelBranch[Masked](item="LEAK")])], None),
+            b'{"items":[{"item":"***","below":[{"item":"***","below":[]}]}],"next_cursor":null}',
+        ),
+        (Started[Masked], Started("LEAK"), b'{"item":"***"}'),
+        (Later[Masked] | None, Later[Masked](item="LEAK", row=LaterRow()), b'{"item":"***","row":{"value":1}}'),
     ],
-    ids=["a filled row", "a list of them", "a serializer around SerializeAsAny"],
+    ids=["a filled row", "a list of them", "an alias of itself", "aliases", "a list in a wrap", "any in a plain", "a union", "a tree", "a tree of models",
+         "a value that is not a field", "a class named before it is there"],
 )
 def test_a_type_that_loses_nothing_starts(declared: Any, value: Any, sent: bytes) -> None:
     assert renderer_for(declared)(value) == sent
 
 
-def test_a_bound_beside_a_filled_row_is_still_refused() -> None:
-    with pytest.raises(ConfigurationError, match="Bound"):
-        renderer_for(tuple[BoundRow[Masked], list[Bound]])  # type: ignore[valid-type]
+def test_a_result_of_ordinary_classes_is_not_looked_at() -> None:
+    """A class masks its own fields, whatever stands beside it."""
+    from tests.apps.masked_returns import Memo
+
+    for declared in (Whole, WholeModel, TwoKeys, list[Whole], Page[Whole], tuple[Whole, Any], Page[Whole | None], WithAny[int], Page[Memo]):
+        assert not app_serializer(declared), declared
+        renderer_for(declared)
 
 
-def test_a_type_with_no_serializer_to_lose_is_not_refused() -> None:
+def test_an_alias_that_is_filled_in_many_ways_is_looked_into_each_time() -> None:
+    many: Any = tuple[tuple(Same[Literal[number]] for number in range(60))]  # type: ignore[valid-type]
+    assert not app_serializer(many)
+    assert renderer_for(tuple[many, Same[Masked]])((tuple(range(60)), "LEAK")).endswith(b',"***"]')
+
+
+def test_an_alias_with_a_name_in_quotes_that_names_nothing_is_refused() -> None:
+    with pytest.raises(ConfigurationError, match="Unread, which cannot be read"):
+        renderer_for(list[Unread])
+
+
+def test_a_new_type_of_a_name_in_quotes_that_holds_a_serializer_is_refused() -> None:  # Pydantic does not look it up
+    with pytest.raises(pydantic.PydanticUserError, match="not fully defined"):
+        renderer_for(NewQuotedMask)
+
+
+def test_an_alias_that_names_itself_in_quotes_is_not_refused() -> None:
+    assert not app_serializer(Family)
+    assert renderer_for(Family)({"a": {"b": 1}}) == b'{"a":{"b":1}}'
+    assert renderer_for(tuple[Masked, Family | None])(("LEAK", {"a": {"b": 1}})) == b'["***",{"a":{"b":1}}]'
+
+
+def test_a_serializer_is_found_however_deep_an_alias_is_filled_in() -> None:
+    deep: Any = Masked
+    for _ in range(12):
+        deep = list[Same[deep]]
+    with pytest.raises(ConfigurationError, match="Same, which grows each time it is filled in"):
+        renderer_for(deep)
+
+
+def test_an_alias_that_grows_with_no_serializer_in_it_is_not_followed_for_ever() -> None:
+    assert not app_serializer(Growing[int])
+
+
+def test_a_type_with_no_serializer_in_it_is_not_refused() -> None:
     mark = Annotated[str, Checked()]
     for declared in (
         Collection[int], Collection[mark], Unknown[mark], tuple[int, *tuple[str, ...]], list[Number], SerializeAsAny[Whole],  # type: ignore[valid-type]
         list[SerializeAsAny[int]], Sequence[int], Path, Iterable[int], Iterator[int], Page[Whole], tuple[Whole, Sequence[Whole]],
     ):  # fmt: skip
-        assert not output_types.app_serializer(declared), declared
+        assert not app_serializer(declared), declared
         renderer_for(declared)
-
-
-def test_a_mark_that_runs_only_in_json_mode_is_refused() -> None:
-    with pytest.raises(ConfigurationError, match="JSON mode only"):
-        renderer_for(Annotated[str, SerializerMark(core_schema.format_ser_schema(".1s"))])
 
 
 # --- the cache, page templates that show a record, and the MCP description ----------------------------
@@ -1099,7 +1491,7 @@ async def test_an_answer_cached_before_the_upgrade_is_never_sent(caching: TestCl
     assert (await caching.call("cached_text", {}, via=via)).ok() == "***"
 
 
-@pytest.mark.parametrize("form", ["beside_a_memo", "pair_with_a_memo", "new_type_with_a_memo"])
+@pytest.mark.parametrize("form", ["beside_a_memo", "tuple_with_a_memo", "class_with_a_memo"])
 async def test_a_template_shows_a_record_beside_a_masked_value_by_its_visible_fields(client: TestClient, form: str) -> None:
     from tests.apps.masked_returns import ANSWERS
 

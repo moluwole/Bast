@@ -51,6 +51,7 @@ SHOWN: dict[str, Any] = {
     "alias_argument": [1, {"value": 1}],
     "rows": [{"value": 1}, {"value": 1}],
     "described_row": {"value": 1, "note": "a"},
+    "masked_row": {"value": 1, "name": "***"},
 }
 SENT = {"value": 1, "token": "LEAK"}
 LIMITS: dict[str, Any] = {
@@ -70,7 +71,6 @@ LIMITS: dict[str, Any] = {
     "limit_iterable": [SENT],
     "limit_collection": [SENT],
     "limit_default_dict": {"a": SENT},
-    "limit_masked_row": {**SENT, "name": "seen"},
     "limit_plain_class": SENT,
 }
 

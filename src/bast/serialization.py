@@ -372,12 +372,11 @@ def _is_bigint_serializer(serializer: dict[str, Any]) -> bool:
     return serializer.get("function") is bigint_text
 
 
-def _is_record(schema: dict[str, Any]) -> bool:
+def is_record(schema: dict[str, Any]) -> bool:
     """Whether a core schema node is a record written by its own hook, with no serializer of the app's around it."""
-    from bast.output_types import LIBRARY_WRITERS, writer_name  # on use: the kernel takes no feature module at import
-
     writer = cast(dict[str, Any], schema.get("serialization") or {})
-    return schema.get("type") == "is-instance" and is_model_class(schema.get("cls")) and writer_name(writer.get("function")) in LIBRARY_WRITERS
+    function = writer.get("function")
+    return is_model_class(schema.get("cls")) and (not writer or getattr(function, "__module__", None) == "bast.models.base")
 
 
 def json_only_serializer(core_schema: Any) -> str | None:
@@ -401,7 +400,7 @@ def json_only_serializer(core_schema: Any) -> str | None:
             continue
         seen.add(id(schema))
         kind = schema.get("type")
-        if _is_record(schema):
+        if is_record(schema):
             continue  # its output model, in either mode
         if kind in ("model", "dataclass", "typed-dict") and isinstance(schema.get("cls"), type):
             owner = cast(type, schema["cls"]).__qualname__
@@ -994,8 +993,8 @@ class JsonRenderer:
     non-list at `list[...]` and a non-instance at a record. The dump is turned into JSON values by `to_jsonable`'s
     rules (`json_values`, compiled per type by `_Converter`): a `datetime` through `_datetime`, so a naive one is
     UTC and written `Z` as in a plain result, a record through its output model. A refused value raises a
-    `ResultMismatch` naming types only. An instance of a subclass dumps the declared fields only; where the result is
-    written by its type only for a serializer in it, such an instance is refused (`output_types.guarded_schema`).
+    `ResultMismatch` naming types only. An instance of a subclass dumps the declared fields only; where the result
+    holds a serializer that only its type knows, such an instance is refused (`masked_results.guarded_schema`).
 
     A serializer Pydantic applies only in JSON mode (`when_used="json"`, a `ser_json_*` setting) would not apply
     to that dump: a declared type holding one is a `ConfigurationError` (`json_only_serializer`). Build one per
@@ -1005,6 +1004,7 @@ class JsonRenderer:
 
     def __init__(self, output_type: Any) -> None:
         from bast.errors import ConfigurationError
+        from bast.masked_results import app_serializer  # on use: the kernel takes no feature module at import
         from bast.output_types import shape_check, typed_page  # on use: the kernel takes no feature module at import
 
         self.output_type: Any = output_type
@@ -1021,8 +1021,8 @@ class JsonRenderer:
                 "(or 'unless-none'), or the default setting"
             )
         self.check = shape_check(output_type)
-        self.guarded = not always_typed(output_type)
-        """Whether the result is typed only for a serializer in it, and so written by `writer`."""
+        self.guarded = app_serializer(output_type)
+        """Whether the result holds a serializer that only its type knows, and so is written by `writer`."""
         if self.guarded:
             self.serializer = self.writer(to_jsonable)
         converter = _Converter(verify=False)
@@ -1053,9 +1053,9 @@ class JsonRenderer:
         return self.slow(value)
 
     def writer(self, write: Callable[[Any], Any]) -> SchemaSerializer:
-        """What writes a result that is typed only for a serializer in it: Pydantic's serializer, with a check of each child
-        class, and the instances in a loose place (`Any`) written by `write` (`output_types.guarded_schema`)."""
-        from bast.output_types import guarded_schema  # on use: the kernel takes no feature module at import
+        """What writes a result that holds a serializer only its type knows: Pydantic's serializer, with a check of each
+        class, and what a serializer returns written by `write` (`masked_results.guarded_schema`)."""
+        from bast.masked_results import guarded_schema  # on use: the kernel takes no feature module at import
 
         # `_use_prebuilt`: a class's own prebuilt serializer knows nothing of the changed schema.
         return SchemaSerializer(guarded_schema(self.adapter.core_schema, write), None, _use_prebuilt=False)
@@ -1082,7 +1082,10 @@ class JsonRenderer:
         each value Pydantic does not know, and `serializer` writes in place of the renderer's own (see
         `TemplateRenderer`)."""
         try:
-            dumped = (serializer or self.serializer).to_python(value, mode="python", warnings="error", fallback=fallback)
+            if self.guarded:
+                dumped = (serializer or self.serializer).to_python(value, mode="python", warnings="error", fallback=fallback)
+            else:
+                dumped = self.adapter.dump_python(value, mode="python", warnings="error", fallback=fallback)
         except PydanticSerializationError as exc:
             raise self.refused(exc, value) from None
         except AttributeError:
@@ -1094,7 +1097,7 @@ class JsonRenderer:
         return dumped
 
     def refused(self, error: PydanticSerializationError, value: object) -> ResultMismatch:
-        """Why Pydantic refused `value`: an object of another class (`output_types.guarded_schema`), or a value of another type."""
+        """Why Pydantic refused `value`: an object of another class (`masked_results.guarded_schema`), or a value of another type."""
         cause = error.__cause__
         return cause if isinstance(cause, ResultMismatch) else result_mismatch(self.output_type, value)
 
@@ -1169,7 +1172,7 @@ def renderer_for(output_type: Any) -> Callable[[object], bytes]:
     `bast.output_types`), is a page of one (`typed_page`), holds a `BigInt` (`holds_bigint`: its base-10 string comes from its
     declared type) or holds a serializer of the app's own (`app_serializer`), else `dumps` itself, so every other result is
     sent as it always was. A new `JsonRenderer` is built on each call: call it once per action."""
-    from bast.output_types import app_serializer  # on use: the kernel takes no feature module at import
+    from bast.masked_results import app_serializer  # on use: the kernel takes no feature module at import
 
     # `app_serializer` first: it refuses a type in which a serializer would not apply.
     return JsonRenderer(output_type) if app_serializer(output_type) or always_typed(output_type) else dumps

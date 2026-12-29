@@ -50,6 +50,9 @@ _configured: "tuple[frozenset[str], str | None, dict[type[Model], tuple[type[Mod
 """The features, public ids and extensions of the last successful `configure()`; None: start over at the next one."""
 _extensions: "dict[type[Model], tuple[type[Model], ...]]" = {}
 """The extensions of the last successful `configure()` (`configured_extensions`); emptied when it starts over."""
+_own_bases: "dict[type[Model], tuple[type, ...]]" = {}
+"""The bases each model with an extension attached had before (`bast.models.extensions.attach`): put back when it starts
+over."""
 _built: list[type["Model"]] = []
 """Every model given a table and mapped since the last start-over (registered or not)."""
 _generation = 0
@@ -186,9 +189,9 @@ def configure(
     `bast.models.ids`. Another value than the last call's starts over, as other features do.
 
     `extensions` attaches an app's abstract models to models it does not declare (`bast.models.extensions`):
-    their fields, relations, indexes and checks join each target's own table, after its own. A target that is
-    not enabled is skipped. Other extensions than the last call's start over too, so a later call without them
-    builds plain tables again.
+    their fields, relations, indexes and checks join each target's own table, after its own, and they become base classes of
+    the target, so their methods and properties work on it. A target that is not enabled is skipped. Other extensions
+    than the last call's start over too, so a later call without them builds plain tables again.
 
     `organization_owners` is the app's `ORGANIZATION_OWNERS`: with "one", the memberships table gets the unique
     index that allows one live owner per organization (`bast.organizations.models.ONE_OWNER_INDEX`); "many" (the
@@ -196,17 +199,52 @@ def configure(
 
     See the module docstring. A ConfigurationError (an unknown relation target, one that needs a
     feature that is off, a has-many with no single back reference, a public id model whose belongs-to
-    target has none, a refused extension) leaves nothing half-built.
+    target has none, a refused extension) leaves nothing half-built: the built-in models have their own bases and fields
+    again, and the configuration of the call before is built again. When that one cannot be either, every model stays
+    unmapped and the error says so after its own message.
+
+    Configure one app at a time: this changes the built-in classes themselves.
     """
-    global _configured, _extensions, _change_logged
     features = frozenset(features)
     if public_ids is not None and (not isinstance(public_ids, str) or not public_ids.isidentifier()):  # pyright: ignore[reportUnnecessaryIsInstance]
         raise ConfigurationError(f"public_ids must be the name of a field, got {public_ids!r}")
     if organization_owners not in ("one", "many"):
         raise ConfigurationError(f"organization_owners must be 'one' or 'many', got {organization_owners!r}")
     attached = {target: tuple(added) for target, added in (extensions or {}).items() if added}
-    if (features, public_ids, attached, organization_owners) != _configured:
+    wanted = (features, public_ids, attached, organization_owners)
+    earlier = _configured
+    if wanted != earlier:
         _start_over()
+    try:
+        _build(*wanted)
+    except Exception as refused:
+        if wanted == earlier:  # what was mapped stays: only the models declared since are refused
+            for model in models.values():
+                if not model.__bast__.mapped:
+                    _take_out_extensions(model)
+            raise
+        _start_over()
+        if earlier is None:
+            raise
+        try:
+            _build(*earlier)
+        except Exception as second:  # noqa: BLE001  # the first error is the one to fix
+            _start_over()
+            note = f"The app configured before could not be put back either ({type(second).__name__}: {second})"
+            if type(refused) is ConfigurationError:
+                raise ConfigurationError(f"{refused}. {note}") from refused
+            refused.add_note(note)
+        raise
+
+
+def _build(
+    features: frozenset[str],
+    public_ids: str | None,
+    attached: "dict[type[Model], tuple[type[Model], ...]]",
+    organization_owners: str,
+) -> None:
+    """The work of `configure`, on every enabled model that is not mapped yet. One that raises may leave it half done."""
+    global _configured, _extensions, _change_logged
     pending = [model for model in models.values() if not model.__bast__.mapped and model.__bast__.enabled(features)]
     if "organizations" in features and any(not model.__bast__.global_model for model in pending):
         organization = models.get("Organization")
@@ -218,9 +256,11 @@ def configure(
         for model in pending:
             if getattr(model, "_bast_change_logged", False):
                 raise ConfigurationError(f"{model.__name__} is ChangeLogged, which needs the audit feature")
-    from bast.models.extensions import check_extension_targets, parse_extension
+    from bast.models.extensions import attach, check_extension_targets, parse_extension
 
     parsed = {model: parse_extension(model, attached[model], public_ids) for model in pending if model in attached}
+    for model in parsed:
+        _own_bases[model] = attach(model, attached[model])
     for model in pending:
         _set_extensions(model, parsed.get(model))
         model.__bast__.apply_features(features, public_ids)
@@ -315,12 +355,8 @@ def _start_over() -> None:
     global _configured, _generation, _extensions, _change_logged
     _change_logged = False
     _orm.dispose()
-    for model in {*models.values(), *_built}:
-        info = model.__bast__
-        if info.extension_fields or info.extension_relations:  # take them out of what the model has now, too
-            info.fields = {name: spec for name, spec in info.fields.items() if name not in info.extension_fields}
-            info.relations = {name: rel for name, rel in info.relations.items() if name not in info.extension_relations}
-            _set_extensions(model, None)
+    for model in {*models.values(), *_built, *_own_bases}:
+        _take_out_extensions(model)
     for model in _built:
         model.__bast__.mapped = False
         model.__bast__.schemas.clear()
@@ -335,6 +371,18 @@ def _start_over() -> None:
     _extensions = {}
     _generation += 1
     forget_all()  # an action's hidden names follow its models' fields, which the next configure() may extend
+
+
+def _take_out_extensions(model: type["Model"]) -> None:
+    """Give `model` its own bases again, and take the extensions' fields and relations out of what it has now."""
+    bases = _own_bases.pop(model, None)
+    if bases is not None:
+        model.__bases__ = bases
+    info = model.__bast__
+    if info.extension_fields or info.extension_relations:
+        info.fields = {name: spec for name, spec in info.fields.items() if name not in info.extension_fields}
+        info.relations = {name: rel for name, rel in info.relations.items() if name not in info.extension_relations}
+        _set_extensions(model, None)
 
 
 def _resolve_relations(

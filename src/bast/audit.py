@@ -85,7 +85,7 @@ def _clean(value: Any, seen: frozenset[int] = frozenset(), *, names: bool = True
     if value is None or isinstance(value, bool | int | float | str):
         return value
     if isinstance(value, Model):
-        return getattr(value, "id", None) or str(value)
+        return getattr(value, "id", None) or f"unsaved {type(value).__name__}"  # never its text: that may be the app's own
     if isinstance(value, Decimal | UUID | enum.Enum):
         return str(value.value if isinstance(value, enum.Enum) else value)
     if isinstance(value, datetime | date):

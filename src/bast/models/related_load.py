@@ -42,11 +42,9 @@ if TYPE_CHECKING:
     from bast.models.base import Model
 
 _LOADED: Final = "bast_loaded"
-"""The key of `InstanceState.info` under which a record keeps, by relation, what `load_tree` put there, or `_FORGOTTEN`."""
-
-
-class _FORGOTTEN:  # a class, so that a pickled record still has the same one
-    """In place of a value that `forget` took away."""
+"""The key of `InstanceState.info` for what `load_tree` put on a record of this context: a dict, by relation."""
+_FORGOTTEN: Final = "bast_forgotten"
+"""The key of `InstanceState.info` for the names of the relations that `forget` took away: only the error text reads it."""
 
 
 type Tree = Mapping[str, Tree]
@@ -106,6 +104,7 @@ async def load_tree(records: "Iterable[Model]", tree: Tree) -> None:
             set_committed_value(record, name, value)
             state: InstanceState[Any] = sa_inspect(record)
             state.info.setdefault(_LOADED, {})[name] = state.dict[name]
+            state.info.get(_FORGOTTEN, set()).discard(name)
         if deeper:
             many = type(distinct[0]).__bast__.relations[name].kind == "has_many"
             await load_tree([each for value in found for each in value] if many else [each for each in found if each is not None], deeper)
@@ -150,12 +149,13 @@ def forget(state: "InstanceState[Any]", name: str) -> None:
         return
     del state.dict[name]
     state.committed_state.pop(name, None)
-    state.info.setdefault(_LOADED, {})[name] = _FORGOTTEN
+    state.info.get(_LOADED, {}).pop(name, None)
+    state.info.setdefault(_FORGOTTEN, set()).add(name)
 
 
 def is_forgotten(state: "InstanceState[Any]", name: str) -> bool:
     """Whether relation `name` was loaded, or assigned and saved, and then forgotten: the error for reading it says so."""
-    return state.info.get(_LOADED, {}).get(name) is _FORGOTTEN
+    return name in state.info.get(_FORGOTTEN, ())
 
 
 def changing_links(session: Session, model: "type[Model]", columns: Iterable[str]) -> Callable[[], None]:
@@ -185,13 +185,15 @@ def _joining(_session: Session, record: Any) -> None:
     the new session may have its own of each, which SQLAlchemy refuses beside another; changes made to them were never saved;
     and the context may be another organization's. What the app assigned goes along, as it does without `with_related`."""
     state: InstanceState[Any] = sa_inspect(record)
-    if state.key is None:
-        return
-    for name, loaded in state.info.get(_LOADED, {}).items():
-        if state.committed_state.get(name, _FORGOTTEN) is loaded and state.dict.get(name) is not loaded:
-            state.committed_state[name] = PASSIVE_NO_RESULT  # as when it was not loaded: SQLAlchemy adds the old one too
-        elif state.dict.get(name, _FORGOTTEN) is loaded:
+    for name, loaded in state.info.pop(_LOADED, {}).items():
+        if name not in state.dict:
+            continue
+        if state.dict[name] is loaded:
             forget(state, name)
+        elif name in state.committed_state and state.committed_state[name] is loaded:
+            # Another record is assigned over it and not saved yet. SQLAlchemy adds the replaced one too, so leave what an
+            # assignment over a relation that was not loaded leaves.
+            state.committed_state[name] = PASSIVE_NO_RESULT
 
 
 event.listen(BastSession, "before_attach", _joining)

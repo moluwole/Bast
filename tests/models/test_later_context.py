@@ -206,6 +206,20 @@ async def test_a_link_assigned_over_a_loaded_record_is_written_without_it(
         assert await library.Shelf.where(name="never saved").count() == await library.Room.where(name="never saved").count() == 0
 
 
+async def test_this_contexts_own_copy_can_be_assigned_over_the_loaded_one(library: _Library) -> None:
+    async with library.reading():
+        book = await library.one(library.Book, "shelf")
+    book.shelf.name = "never saved"
+    async with library.reading():
+        own = await library.one(library.Shelf)
+        book.shelf, book.name = own, "edited"
+        await book.save()
+        assert book.shelf is own
+    async with library.reading():
+        stored = await library.one(library.Book, "shelf")
+        assert (stored.name, stored.shelf.name) == ("edited", "shelf")
+
+
 async def test_a_record_assigned_in_place_of_a_loaded_one_stays_once_saved(library: _Library) -> None:
     async with library.reading():
         book = await library.one(library.Book, "shelf")
@@ -236,6 +250,61 @@ async def test_what_was_forgotten_can_be_loaded_again(library: _Library) -> None
         again = await library.one(library.Shelf, "room", "books")
         assert again is shelf
         assert (shelf.room.name, [book.name for book in shelf.books]) == ("room", ["book"])
+
+
+# --- the link itself is never lost ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("relations", [(), ("shelf",)])
+@pytest.mark.parametrize("change", ["nothing", "id between", "id at once", "update", "id later", "None later", "record later"])
+async def test_a_link_survives_saves_in_later_contexts(library: _Library, change: str, relations: tuple[str, ...]) -> None:
+    """The same links are stored whether the shelf was loaded or not, in each of three later contexts."""
+    async with library.reading():
+        shelf = library.Shelf(name="second")
+        await shelf.save()
+        second, first = shelf.id, (await library.one(library.Shelf)).id
+        book = await library.Book.query().with_related(*relations).first_or_fail() if relations else await library.one(library.Book)
+        if change == "id at once":
+            book.shelf_id = second
+            await book.save()
+        elif change == "update":
+            await library.Book.where(id=book.id).update(shelf_id=second)
+    if change == "id between":
+        book.shelf_id = second
+    expected = first if change in ("nothing", "id later", "None later", "record later") else second
+    for number in range(3):
+        async with library.reading():
+            book.name = f"save {number}"
+            if number == 1 and change == "id later":
+                book.shelf_id = expected = second
+            elif number == 1 and change == "None later":
+                book.shelf = expected = None
+            elif number == 1 and change == "record later":
+                book.shelf, expected = await library.Shelf.find_or_fail(second), second
+            await book.save()
+        async with library.reading():
+            stored = await library.one(library.Book)
+            assert (stored.name, stored.shelf_id, book.shelf_id) == (f"save {number}", expected, expected)
+
+
+async def test_a_new_record_whose_context_failed_can_be_saved_in_the_next(library: _Library) -> None:
+    async with library.reading():
+        link = (await library.one(library.Shelf)).id
+    book = library.Book(name="retried", shelf_id=link)
+    with pytest.raises(ZeroDivisionError):
+        async with library.reading():
+            await book.save()
+            loaded = await library.Book.where(name="retried").with_related("shelf").first_or_fail()
+            assert loaded is book
+            book.shelf.name = "never saved"
+            raise ZeroDivisionError
+    async with library.reading():
+        own = await library.one(library.Shelf)
+        await book.save()
+        assert own.name == "shelf"
+    async with library.reading():
+        stored = await library.Book.where(name="retried").with_related("shelf").first_or_fail()
+        assert (stored.shelf_id, stored.shelf.name) == (link, "shelf")
 
 
 async def test_a_record_kept_after_its_context_still_reads_what_it_loaded(library: _Library) -> None:

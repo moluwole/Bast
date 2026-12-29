@@ -275,6 +275,17 @@ async def test_a_generated_update_writes_a_link_a_policy_had_loaded(shop: _Shop)
     assert await shop.stored(shop.lost) == (None, None)
 
 
+async def test_a_link_cleared_and_then_set_by_its_id_is_the_id(shop: _Shop) -> None:
+    async with shop.reading():
+        note = await shop.note(shop.lost)  # its notebook is deleted: None was loaded
+        note.notebook = None
+        note.notebook_id = shop.work
+        await note.save()
+        with pytest.raises(RelationNotLoaded):
+            note.notebook  # noqa: B018
+    assert await shop.stored(shop.lost) == (shop.work, "Work")
+
+
 async def test_a_loaded_record_assigned_again_is_forgotten_when_the_id_changes(shop: _Shop) -> None:
     async with shop.reading():
         note = await shop.note(shop.at_home)

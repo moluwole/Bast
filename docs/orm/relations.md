@@ -112,6 +112,9 @@ as the notes of each notebook, it loads at most `MAX_PAGE_SIZE` (100) records fo
 It works with `get()`, `first()`, `first_or_fail()`, `paginate()` and `page()`. Name several relations in one call or in
 several; they add up.
 
+It gives what `related()` gives, with one exception, about records such as a `Membership` that name another organization:
+the [reference](reference-queries.md#querywith_related) describes it.
+
 GraphQL needs none of this: it loads related records the same way when a client asks for `notes { notebook { name } }` and
 `Notebook` exposes `get` or `list`.
 

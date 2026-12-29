@@ -1,7 +1,7 @@
 """`Query.with_related("shelf", "pages.words_of")` (17tnw2bvq8w): related records for a whole list, in a fixed number of
 statements, read as a query of the related model reads them. Changing a loaded link is in `test_changed_link.py`."""
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
 from decimal import Decimal
 from typing import Any
 
@@ -20,6 +20,7 @@ from bast.policies import scope
 from bast.settings import Settings
 from tests.conftest import ALL_FEATURES
 from tests.support.caller_counts import count_request_queries
+from tests.support.related_reads import items_of, last_sku_and_count, skus_of
 from tests.support.shop_models import Customer, Order, OrderItem
 
 pytestmark = pytest.mark.filterwarnings("ignore:This declarative base already contains a class")
@@ -311,7 +312,7 @@ async def test_what_the_api_sends_does_not_change(m: _Models, database: Database
 
 
 async def test_a_loaded_list_reads_as_a_sequence_of_its_model(database: Database) -> None:
-    """Pyright checks this file: `order.items` was no sequence to it, though it is a list when the app runs."""
+    """What a type checker makes of it is checked by Pyright, in tests/support/related_reads.py."""
     org = await make_org("one")
     customer = await add(Customer, org, name="Ada", email="ada@example.com")
     order_id = await add(Order, org, customer_id=customer, total=Decimal("2"))
@@ -319,9 +320,19 @@ async def test_a_loaded_list_reads_as_a_sequence_of_its_model(database: Database
         await add(OrderItem, org, order_id=order_id, sku=sku, quantity=1, unit_price=Decimal("1"))
     async with context(actor=SYSTEM, org=org):
         [order] = await Order.query().with_related("items", "customer").get()
-    items: Sequence[OrderItem] = order.items
-    skus: list[str] = [item.sku for item in order.items]
-    assert (skus, len(order.items), items[0].sku, order.customer.name) == (["x", "y"], 2, "x", "Ada")
+    assert (skus_of(order), last_sku_and_count(order), order.customer.name) == (["x", "y"], ("y", 2), "Ada")
+    assert [type(item) for item in items_of(order)] == [OrderItem, OrderItem]
+
+
+@pytest.mark.parametrize("then", ["with_deleted", "alive", "only_deleted", "for_update"])
+async def test_what_follows_on_the_query_keeps_the_relations(m: _Models, database: Database, then: str) -> None:
+    one = await make_org("one")
+    home, _ = await shelves(m, one)
+    async with context(actor=SYSTEM, org=one):
+        if then == "only_deleted":
+            await (await m.Shelf.find_or_fail(home)).soft_delete()
+        [shelf] = await getattr(m.Shelf.where(id=home).with_related("books"), then)().get()
+        assert titles(shelf) == "abc"
 
 
 # --- what it never shows ------------------------------------------------------------------------

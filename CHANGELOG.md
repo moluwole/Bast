@@ -288,7 +288,7 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   organization and a global row's none. `record_event()` records a business event in the caller's transaction, in
   the context's organization only; `ChangeEntry.for_record()` shows an organization only its own entries and those
   of none. Bast refuses to change or delete an entry, or to save one built by hand, and triggers refuse a raw
-  `UPDATE` or `DELETE` on every database. A value longer than 10,000 characters of JSON is kept as its length. Raw
+  `UPDATE` or `DELETE` on every database. A value longer than 10,000 characters is cut, and says so. Raw
   SQL, bulk statements and `on_delete` actions are not captured. See
   [Record changes in the change log](https://bast.readthedocs.io/en/latest/how-to/change-log/).
 - **`ctx.user_agent`** (17tnw2bu95x): the caller's `User-Agent` header on every door (REST, GraphQL, MCP, the
@@ -807,6 +807,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   seconds, and runs the calls of one connection one after the other. A connection whose statement does not stop is closed
   in the background and not used again. See
   [Database notes](https://bast.readthedocs.io/en/latest/features/database/#database-notes).
+- **An audit entry keeps a limited part of a large input** (17tnw2bwkqn). `inputs` was stored at any length and any depth. An
+  input of up to 10,000 characters is still whole; a larger one keeps 10,000, its texts and keys cut to their first 1,000,
+  and the entry says what was cut. Nesting stops at 20 levels, so MySQL and MariaDB no longer refuse a deeply nested
+  input. The change log follows the same rule: a large value keeps its start instead of only its length, and
+  `record_event()` counts `metadata`, `before` and `after` each as a whole
+  ([upgrade note](https://github.com/moluwole/Bast/blob/main/UPGRADE.md)). See
+  [Large values](https://bast.readthedocs.io/en/latest/features/audit/#large-values).
 - **A call cancelled while it was being committed is recorded as it ended** (17tnw2bwgrd). Its change could be saved, yet
   the call was audited `failed` and its events were dropped, and a job was run again. Bast now waits up to 5 seconds for
   the database's answer: saved is audited `succeeded` and the events go out, and a job that was ending is not run again. A cancellation

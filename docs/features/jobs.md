@@ -127,7 +127,8 @@ dispatching outside a context`).
 
 ### The size cap on inputs
 
-A job's inputs are stored whole: in the queue while it waits, and in the audit log on every attempt.
+A job's inputs are stored whole in the queue while it waits, and every attempt reads them again to audit them (the audit
+log keeps only [a limited part](audit.md#large-values) of a large one).
 So `dispatch` and `queue_as` refuse inputs larger than `JOB_PAYLOAD_MAX_BYTES`, **1 MiB (1,048,576
 bytes) by default**. Inputs are measured once, after validation, as compact JSON in UTF-8 bytes (so
 `"é"` counts as two). Past the cap, `dispatch` raises
@@ -600,8 +601,8 @@ read), raise an error that is `NotRetryable`: `class Unreadable(Exception, NotRe
 ## Security considerations
 
 - **Inputs are capped** at `JOB_PAYLOAD_MAX_BYTES` (1 MiB by default), and so are queued event
-  payloads (when they are emitted), so one call cannot make the queue and the audit log store an
-  unbounded value on every attempt ([the size cap](#the-size-cap-on-inputs)). Queued mail has its own
+  payloads (when they are emitted), so one call cannot make the queue store an
+  unbounded value ([the size cap](#the-size-cap-on-inputs)). Queued mail has its own
   32 MiB cap.
 - **Keep Redis private**, and set `APP_KEY` so jobs are signed (see above). Anyone who can write to
   an unsigned queue can run any job as a system actor.

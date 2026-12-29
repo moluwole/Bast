@@ -287,6 +287,8 @@ Bast's built-in `User`, with `on_delete="set_null"`.
 ## The built-in models
 
 Bast's own `User`, `Organization` and `Membership` are `SoftDelete` models. Each has an `is_deleted` column.
+`Invitation` is not one. You cannot add `SoftDelete`, `CreatedBy` or `UserStamps` to a built-in model through an
+[extension](../models.md#adding-fields-to-basts-own-models): the app refuses to start.
 
 22. **They hard-delete unless you choose soft.** `DELETE_MODE` is `hard` by default
     (`bast.settings.DEFAULT_DELETE_MODE`). A plain `delete()` of one of these rows, and the built-in

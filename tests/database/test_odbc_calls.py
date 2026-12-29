@@ -3,6 +3,7 @@
 executor and stops waiting when it is cancelled."""
 
 import asyncio
+import contextlib
 import gc
 import subprocess
 import sys
@@ -459,6 +460,36 @@ async def test_all_the_waits_after_a_cancel_share_one_limit(
     server.release.set()
     await until(lambda: server.connections[0].closed)
     assert "commit" not in server.calls and server.overlaps == []
+
+
+async def test_a_clean_up_that_hangs_after_the_statement_stopped_has_the_same_limit(
+    server: Odbc, threads: OdbcThreads, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(odbc, "STOP_GRACE", 0.2)
+    server.hanging = {"rollback"}
+    connection = await threads.connect(dsn="x")
+    cursor = await connection.execute(connection._conn.cursor)
+    await cancelled_in(connection, server, cursor.execute, "wait")
+    async with asyncio.timeout(5):
+        await connection.execute(connection._conn.rollback)
+    assert connection._executor.overdue
+
+
+async def test_cancelling_again_does_not_make_the_limit_longer(
+    server: Odbc, threads: OdbcThreads, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(odbc, "STOP_GRACE", 0.2)
+    server.answers = False
+    connection = await threads.connect(dsn="x")
+    cursor = await connection.execute(connection._conn.cursor)
+    await cancelled_in(connection, server, cursor.execute, "wait")
+    for _ in range(40):  # 2 seconds, each step far shorter than the limit
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(0.05):
+                await connection.execute(connection._conn.rollback)
+        if connection._executor.overdue:
+            return
+    pytest.fail("each cancel started a new limit")
 
 
 async def test_a_commit_on_a_connection_that_was_given_up_is_refused(

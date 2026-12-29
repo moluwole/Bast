@@ -382,10 +382,14 @@ class _Calls(Executor):
         if call.cleans_up:
             call.answer(None)
             return
-        import pyodbc  # pyright: ignore[reportMissingImports]
+        call.answer(None, _gone())
 
-        # 08S01 (communication link failure): SQLAlchemy then takes the connection for lost.
-        call.answer(None, pyodbc.OperationalError("08S01", "The connection was given up: a cancelled statement did not stop"))  # pyright: ignore
+
+def _gone() -> Exception:
+    """08S01 (communication link failure): SQLAlchemy then takes the connection for lost."""
+    import pyodbc  # pyright: ignore[reportMissingImports]
+
+    return pyodbc.OperationalError("08S01", "The connection was given up: a cancelled statement did not stop")  # pyright: ignore
 
 
 class OdbcConnection:
@@ -404,15 +408,29 @@ class OdbcConnection:
         its user closes it: SQLAlchemy skips the commit of a closed connection without a word."""
         return not self._calls.closing or self._calls.given_up
 
+    @property
+    def lost(self) -> bool:
+        """Given up: whatever is asked of it fails, but for a rollback, as its transaction ends with it."""
+        return self._calls.lost
+
     def close(self) -> None:
         if self._calls.on_its_thread():
             self._calls.close()
         else:
             self._calls.close_later()
 
+    def rollback(self) -> None:
+        """A method of its own, so that a connection that was given up has it too: there it is answered without a run."""
+        self._calls.driver.rollback()
+
     def __getattr__(self, name: str) -> Any:
-        return getattr(self._calls.driver, name)
+        driver = self._calls.driver
+        if driver is None and self.lost:
+            raise _gone()
+        return getattr(driver, name)
 
     def __setattr__(self, name: str, value: Any) -> None:
+        if self.lost:
+            return  # nobody uses it again, and the pool must be able to take it back
         self._calls.refuse_while_running()
         setattr(self._calls.driver, name, value)

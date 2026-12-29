@@ -178,6 +178,8 @@ def test_create_engine_runs_sql_server_calls_on_threads_of_their_own(monkeypatch
     assert (threads.limit, threads.wait) == (2 + 1 + engine_module.ODBC_THREADS_MARGIN, 7)
     engine_module.create_engine(url, connect_args={"async_creator_fn": own})
     assert made[1] == {"async_creator_fn": own}
+    engine_module.create_engine(url, connect_args={"async_creator_fn": own, "executor": None})  # its own to choose
+    assert made[2] == {"async_creator_fn": own, "executor": None}
 
 
 def test_create_engine_refuses_a_thread_pool_for_sql_server(monkeypatch: pytest.MonkeyPatch) -> None:

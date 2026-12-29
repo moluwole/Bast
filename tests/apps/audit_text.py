@@ -79,3 +79,16 @@ class NoteEvent(Action):
     async def handle(self, ctx: Context, data: dict[str, Any]) -> dict[str, Any]:
         await record_event("memo.noted", before={}, after=data, metadata=data)
         return {"ok": True}
+
+
+class ChangeMemo(Action):
+    """Give the only memo another JSON object."""
+
+    policy = "public"
+    tool = True
+
+    async def handle(self, ctx: Context, data: dict[str, Any]) -> dict[str, Any]:
+        memo = await Memo.query().first_or_fail()
+        memo.data = data
+        await memo.save()
+        return {"ok": True}

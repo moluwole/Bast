@@ -5,16 +5,23 @@ takes, so the caller always gets the action's own answer and the entry is always
 
 import json
 from collections.abc import AsyncIterator
-from pathlib import Path
+from dataclasses import dataclass
+from datetime import date
+from enum import Enum
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
+from pydantic import BaseModel, ConfigDict, SecretStr, field_serializer
 
 from bast import Settings, record_event
 from bast._context import context, system
+from bast._redaction import dump_inputs
 from bast.audit import AuditEntry, redact
-from bast.change_log import ChangeEntry
+from bast.change_log import ChangeEntry, diff
+from bast.mcp import PATH as MCP_PATH
 from bast.testing import ALL_DOORS, TestClient, Via
+from bast.testing.doors import MCP_HEADERS
 from tests.testing.conftest import built_app
 
 APP = "tests.apps.audit_text"
@@ -124,6 +131,30 @@ async def test_rest_refuses_a_raw_lone_surrogate_before_the_action(client: TestC
     assert await _entries() == []
 
 
+async def test_the_mcp_door_refuses_a_raw_lone_surrogate_before_the_action(client: TestClient) -> None:
+    params = f'{{"name": "refuse_text", "arguments": {{"text": {SURROGATE_JSON}}}}}'
+    body = f'{{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {params}}}'
+    response = await client.rest.post(MCP_PATH, content=body.encode(), headers=MCP_HEADERS)
+    assert response.json()["error"]["code"] == -32700, response.text  # JSON-RPC's parse error
+    assert await _entries() == []
+
+
+@pytest.mark.parametrize(
+    ("sent", "stored"),
+    [
+        ('{"a\\ud800": 1, "a\\ud801": 2}', {"a\\ud800": 1, "a\\ud801": 2}),
+        ('{"v": [{"a\\ud800": {"a\\ud801": "\\ud802"}}]}', {"v": [{"a\\ud800": {"a\\ud801": "\\ud802"}}]}),
+        ('{"password\\ud800": "p", "v": {"x\\ud800_mac": "m"}}', {"password\\ud800": "[redacted]", "v": {"x\\ud800_mac": "[redacted]"}}),
+        ('{"v": NaN, "w": [1e999, {"x": -1e999}]}', {"v": "nan", "w": ["inf", {"x": "-inf"}]}),
+    ],
+    ids=["keys", "nested-keys", "secret-keys", "not-finite"],
+)
+async def test_graphql_json_holding_what_json_cannot_is_stored(client: TestClient, sent: str, stored: dict[str, Any]) -> None:
+    answer = await _graphql(client, "refuseData", "data", "JSON", sent)
+    assert [error["message"] for error in answer["errors"]] == ["not this data"]
+    assert await _entries() == [("refuse_data", "failed", {"data": stored})]
+
+
 # --- a whole number past the float range -------------------------------------------------------------------------
 
 
@@ -171,6 +202,36 @@ async def test_a_row_the_database_refuses_answers_so_and_leaves_an_entry(client:
     assert [entry.changes["after"]["data"] for entry in await _changes()] == ([] if refused else [{"v": "a\\u0000b"}])
 
 
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [(NUL, "a\\u0000b"), (SURROGATE, "a\\ud800b"), (HUGE, str(HUGE)), (float("nan"), "nan")],
+    ids=["nul", "surrogate", "huge", "nan"],
+)
+def test_a_change_between_values_stored_alike_is_still_a_change(old: Any, new: Any) -> None:
+    changes = diff(None, {"data": {"v": old}, "same": 1}, {"data": {"v": new}, "same": 1})
+    assert changes == {"before": {"data": {"v": new}}, "after": {"data": {"v": new}}}
+
+
+def test_a_nan_that_stays_a_nan_is_no_change() -> None:
+    assert diff(None, {"v": float("nan"), "w": [float("nan")]}, {"v": float("nan"), "w": [float("nan")]}) == {"before": {}, "after": {}}
+
+
+@EVERY_DOOR
+async def test_an_update_between_values_stored_alike_leaves_a_change_entry(client: TestClient, via: Via) -> None:
+    if client.app.database.engine.dialect.name == "postgresql":
+        pytest.skip("the row's own JSON column takes no NUL")
+    (await client.call("save_memo", {"data": {"v": NUL}}, via=via)).ok()
+    (await client.call("change_memo", {"data": {"v": "a\\u0000b"}}, via=via)).ok()
+    assert [entry.action for entry in await _changes()] == ["created", "updated"]
+
+
+def test_a_numbered_secret_key_is_still_redacted_in_both_logs() -> None:
+    data = {"x\\u0000_mac": "one", "x\x00_mac": "two"}
+    masked = {"x\\u0000_mac": "[redacted]", "x\\u0000_mac (2)": "[redacted]"}
+    assert redact(data) == masked
+    assert diff(None, None, data) == {"after": masked}
+
+
 # --- the stored form ---------------------------------------------------------------------------------------------
 
 
@@ -201,3 +262,78 @@ def test_a_secret_key_holding_a_nul_is_still_redacted() -> None:
 def test_a_whole_number_too_long_to_print_is_stored_in_hexadecimal() -> None:
     """Python refuses to write a number of over 4,300 digits in decimal; only the app's own code can hold one."""
     assert redact({"v": 16**5000, "w": -(16**5000)}) == {"v": "0x1" + "0" * 5000, "w": "-0x1" + "0" * 5000}
+
+
+def test_text_of_any_object_is_made_storable() -> None:
+    class Shade(Enum):
+        DARK = "a\x00"
+
+    class Named:
+        def __str__(self) -> str:
+            return "a\ud800"
+
+    assert redact({"enum": Shade.DARK, "object": Named(), "path": PurePosixPath("a\x00")}) == {
+        "enum": "a\\u0000",
+        "object": "a\\ud800",
+        "path": "a\\u0000",
+    }
+
+
+def test_a_key_too_long_to_print_is_stored_in_hexadecimal() -> None:
+    assert redact({16**5000: 1}) == {"0x1" + "0" * 5000: 1}  # pyright: ignore[reportArgumentType]
+
+
+# --- the dump of an action's inputs -------------------------------------------------------------------------------
+
+
+class Part(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    data: Any = None
+
+
+@dataclass
+class Piece:
+    data: Any
+
+
+class Holder(BaseModel):
+    part: Part
+    piece: Piece
+    pair: tuple[Any, ...]
+    when: date
+    secret: SecretStr
+
+
+def test_the_dump_keeps_keys_and_numbers_at_any_depth() -> None:
+    data = {SURROGATE: [HUGE, float("inf")]}
+    held = Holder(part=Part.model_validate({"data": data, "more": data}), piece=Piece(data), pair=(data,), when=date(2026, 1, 2), secret=SecretStr("s"))
+    assert dump_inputs(held) == {
+        "part": {"data": data, "more": data}, "piece": {"data": data}, "pair": [data], "when": "2026-01-02", "secret": "**********",
+    }  # fmt: skip
+    assert held.part.data is data and data == {SURROGATE: [HUGE, float("inf")]}  # the action's own values are untouched
+
+
+def test_the_dump_of_ordinary_inputs_is_pydantics() -> None:
+    held = Holder(part=Part(data={"a": [1, 1.5, None, "é"]}), piece=Piece(2), pair=(), when=date(2026, 1, 2), secret=SecretStr("s"))
+    assert dump_inputs(held) == held.model_dump(mode="json")
+
+
+def test_a_serializer_that_needs_the_number_still_gets_it() -> None:
+    class Rounded(BaseModel):
+        data: dict[str, float]
+
+        @field_serializer("data")
+        def _round(self, data: dict[str, float]) -> dict[str, float]:
+            return {key: value * 1.0 for key, value in data.items()}
+
+    rounded = Rounded(data={"v": float("inf")})
+    assert dump_inputs(rounded) == rounded.model_dump(mode="json")
+
+
+def test_a_field_with_no_json_form_is_named_and_the_others_are_kept() -> None:
+    class Sent(BaseModel):
+        raw: Any
+        note: dict[str, Any]
+
+    assert dump_inputs(Sent(raw=b"\xff", note={SURROGATE: 1})) == {"raw": "[not JSON]", "note": {SURROGATE: 1}}

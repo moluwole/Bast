@@ -19,14 +19,19 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import re
+import secrets
 import weakref
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from copy import copy
+from dataclasses import dataclass, field, fields, is_dataclass
+from operator import is_
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, cast, get_args
 
-from pydantic import Secret, SecretBytes, SecretStr
+from pydantic import BaseModel, Secret, SecretBytes, SecretStr
+from pydantic_core import PydanticSerializationError
 
 from bast._lazy import is_model_class
 
@@ -408,18 +413,6 @@ class AuditPrivacy:
         object.__setattr__(self, "keys", MappingProxyType(folded))
 
 
-_UNSTORABLE: Final = re.compile("[\x00\ud800-\udfff]")
-
-
-def storable_text(text: str) -> str:
-    """`text` as every database's JSON takes it: a NUL character written out as `\\u0000`, and a lone surrogate as its
-    own escape (`\\ud800`), six characters each. PostgreSQL refuses the first in JSON; it, MySQL and MariaDB refuse the
-    second. A client that sends those six characters is stored the same."""
-    if text.isascii() and "\0" not in text:
-        return text
-    return _UNSTORABLE.sub(lambda found: f"\\u{ord(found[0]):04x}", text)
-
-
 def _masked_value(value: Any) -> Any:
     if not isinstance(value, str):
         return REDACTED
@@ -434,8 +427,8 @@ def _hashed_value(value: Any, key: bytes | None) -> str:
         from bast.errors import ConfigurationError
 
         raise ConfigurationError("audit_redaction hashes a key, and there is no APP_KEY to hash it with")
-    # The stored form, so the change log (which hashes a value already made storable) gives the same digest.
-    text = storable_text(value) if isinstance(value, str) else json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+    kept = storable(value)  # what both logs store, whichever form of it they hold when it is hashed
+    text = kept if isinstance(kept, str) else json.dumps(kept, sort_keys=True, separators=(",", ":"), default=str)
     return "hmac:" + hmac.new(key, text.encode(), hashlib.sha256).hexdigest()[:32]
 
 
@@ -500,6 +493,168 @@ def stored_address(address: str | None, mode: AddressMode) -> str | None:
 def stored_user_agent(agent: str | None, mode: UserAgentMode) -> str | None:
     """What a change log entry keeps of the caller's `User-Agent`."""
     return None if mode == "drop" else agent
+
+
+# --- values a database's JSON refuses --------------------------------------------------------------
+
+
+_SURROGATE: Final = re.compile("[\ud800-\udfff]")
+_UNSTORABLE: Final = re.compile("[\x00\ud800-\udfff]")
+UNREADABLE: Final = "[not JSON]"
+"""The audited form of an input that cannot be written as JSON at all (bytes that are not UTF-8 text)."""
+
+
+def number_text(value: int | float) -> str:
+    """`value` as text: a whole number too long for Python to write in decimal (`sys.get_int_max_str_digits`) in
+    hexadecimal."""
+    try:
+        return str(value)
+    except ValueError:
+        return f"{value:#x}"
+
+
+def storable(value: Any) -> Any:
+    """`value`, plain JSON, as every database's JSON takes it. PostgreSQL refuses a NUL character; it, MySQL and
+    MariaDB refuse a lone surrogate, a NaN and an infinity; MySQL a whole number past the float range. The characters
+    are written out as their escapes (`\\u0000`, `\\ud800`), in keys too, and the numbers as text (`"nan"`, `"inf"`, the
+    digits). Two values can so become one text: compare and redact first, and call this last."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return _storable_text(value)
+    if isinstance(value, int | float):
+        try:
+            return value if math.isfinite(value) else str(value)
+        except OverflowError:  # a whole number no float can hold
+            return number_text(value)
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        copies: dict[str, int] = {}
+        for key, item in cast("dict[str, Any]", value).items():
+            out[_unused(_storable_text(key), out, copies)] = storable(item)
+        return out
+    if isinstance(value, list):
+        return [storable(item) for item in cast("list[Any]", value)]
+    return value
+
+
+def _storable_text(text: str) -> str:
+    if text.isascii() and "\0" not in text:
+        return text
+    return _UNSTORABLE.sub(lambda found: f"\\u{ord(found[0]):04x}", text)
+
+
+def _unused(name: str, taken: Mapping[str, Any], copies: dict[str, int]) -> str:
+    """`name`, or `name (2)`, `name (3)`... when another key of the same mapping is stored under it, so that none is
+    lost. `copies` is how many each name has so far: a caller can send thousands that become the same text."""
+    unused = name
+    while unused in taken:
+        copies[name] = copies.get(name, 1) + 1
+        unused = f"{name} ({copies[name]})"
+    return unused
+
+
+def dump_inputs(validated: BaseModel) -> dict[str, Any]:
+    """An action's validated inputs as JSON for the audit log: `model_dump(mode="json")`, which never fails and keeps
+    what that call does not. It raises for a lone surrogate in a key (or replaces it, so that two keys become one), and
+    writes a NaN or an infinity of an untyped value as null. Those go through it as placeholders, and are put back in
+    the dump. A field that cannot be dumped at all is `UNREADABLE`, and the others are kept."""
+    held = _Held()
+    swapped = held.swap(validated)
+    try:
+        if swapped is validated:
+            return validated.model_dump(mode="json")
+        return held.put_back(swapped.model_dump(mode="json", warnings=False))
+    except (PydanticSerializationError, UnicodeError):
+        return {name: _dump_field(validated, name) for name in type(validated).model_fields}
+
+
+def _dump_field(validated: BaseModel, name: str) -> Any:
+    """One field's dump, its keys kept; `UNREADABLE` when it has none. A serializer of the developer's own may refuse a
+    placeholder, so the field is then dumped as it is."""
+    held = _Held()
+    for model in (held.swap(validated), validated):
+        try:
+            return held.put_back(model.model_dump(mode="json", warnings=False, include={name}).get(name))
+        except (PydanticSerializationError, UnicodeError):
+            continue
+    return UNREADABLE
+
+
+_CARRIED: Final = frozenset({str, int, bool, type(None)})
+"""The types whose values pydantic's JSON dump carries as they are: skipped inline, since a caller can send many."""
+
+
+class _Held:
+    """The keys and numbers one dump cannot carry, each held under a placeholder no caller can guess."""
+
+    def __init__(self) -> None:
+        self._prefix = ""
+        self._held: dict[str, Any] = {}
+
+    def _hold(self, value: Any) -> str:
+        if not self._prefix:
+            self._prefix = secrets.token_hex(16)
+        placeholder = f"{self._prefix}-{len(self._held)}"
+        self._held[placeholder] = value
+        return placeholder
+
+    def swap(self, value: Any) -> Any:
+        """`value` with placeholders, looking into mappings, lists, tuples, models and dataclasses: a copy down to
+        each, or `value` itself when there is nothing to hold. The action's own values are never changed."""
+        if value is None or isinstance(value, str | int):
+            return value
+        if isinstance(value, float):
+            return value if math.isfinite(value) else self._hold(value)
+        if isinstance(value, dict):
+            mapping = cast("dict[Any, Any]", value)
+            items = [(self._key(key), item if type(item) in _CARRIED else self.swap(item)) for key, item in mapping.items()]
+            same = all(a is c and b is d for (a, b), (c, d) in zip(items, mapping.items(), strict=True))
+            return mapping if same else dict(items)
+        if isinstance(value, list | tuple):
+            sequence = cast("list[Any]", value)
+            if _CARRIED.issuperset(map(type, sequence)):
+                return sequence
+            swapped = [item if type(item) in _CARRIED else self.swap(item) for item in sequence]
+            if all(map(is_, swapped, sequence)):
+                return sequence
+            return swapped if isinstance(value, list) else tuple(swapped)
+        if isinstance(value, BaseModel):
+            return self._model(value)
+        if is_dataclass(value) and not isinstance(value, type):
+            names = [each.name for each in fields(value) if hasattr(value, each.name)]
+            changed = {name: new for name in names if (new := self.swap(old := getattr(value, name))) is not old}
+            if not changed:
+                return value
+            twin = copy(value)
+            for name, new in changed.items():
+                object.__setattr__(twin, name, new)  # a frozen one too
+            return twin
+        return value
+
+    def _key(self, key: Any) -> Any:
+        return self._hold(key) if isinstance(key, str) and not key.isascii() and _SURROGATE.search(key) else key
+
+    def _model(self, model: BaseModel) -> BaseModel:
+        changed = {name: new for name, old in model.__dict__.items() if (new := self.swap(old)) is not old}
+        extra = self.swap(model.__pydantic_extra__)
+        if not changed and extra is model.__pydantic_extra__:
+            return model
+        twin = model.model_copy(update=changed)
+        object.__setattr__(twin, "__pydantic_extra__", extra)
+        return twin
+
+    def put_back(self, value: Any) -> Any:
+        if not self._held:
+            return value
+        if isinstance(value, str):
+            return self._held.get(value, value)
+        if isinstance(value, dict):
+            mapping = cast("dict[str, Any]", value)
+            return {self._held.get(key, key): self.put_back(item) for key, item in mapping.items()}
+        if isinstance(value, list):
+            return [self.put_back(item) for item in cast("list[Any]", value)]
+        return value
 
 
 # --- what `split_inputs` needs to know about a job's input schema -----------------------------------

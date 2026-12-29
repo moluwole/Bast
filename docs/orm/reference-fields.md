@@ -17,7 +17,7 @@ Add `| None` to any type to allow no value. A field without it is `NOT NULL` in 
 | [`BigInt`](#bigint) | 64-bit integer | string of digits | `BigInt` |
 | [`Annotated[int, Int32]`](#annotatedint-int32) | 64-bit integer | number | `Int` |
 | [`bool`](#bool) | boolean | `true` or `false` | `Boolean` |
-| [`float`](#float) | floating point | number | `Float` |
+| [`float`](#float) | 64-bit floating point | number | `Float` |
 | [`Decimal`](#decimal) | `NUMERIC(18, 2)`, or the digits you give | string | `Decimal` |
 | [`Annotated[Decimal, AsString]`](#annotateddecimal-asstring) | as for `Decimal` | string | `String` |
 | [`datetime`](#datetime) | timestamp, in UTC | string | `DateTime` |
@@ -232,7 +232,10 @@ Item(id=1, pinned=True)
 
 ### `float`
 
-A number with a fraction, stored with tiny rounding. Use [`Decimal`](#decimal) for money.
+A number with a fraction. Every database stores it in 64 bits, as Python does, so you read back the value you saved, and a
+filter finds it. SQLite and MariaDB give back `-0.0` as `0.0`, which is equal to it.
+
+A `float` cannot hold every decimal number exactly: `0.1 + 0.2` is `0.30000000000000004`. Use [`Decimal`](#decimal) for money.
 
 ```python title="Model"
 from bast import Model

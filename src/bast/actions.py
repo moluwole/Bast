@@ -325,19 +325,21 @@ def _check_sealed(cls: type[Action], builtin: type[Action], label: str) -> None:
     for name in sorted(names):
         if inspect.getattr_static(cls, name, _ABSENT) is not inspect.getattr_static(builtin, name, _ABSENT):
             raise ConfigurationError(f"Action {label}: `{name}` is Bast's and sealed: an override cannot replace it")
+    from bast._annotations import signature  # on use: the kernel takes no feature module at import
+
     hooks: tuple[str, ...] = builtin.__dict__["__bast_hooks__"]
     for hook in hooks:
         original = builtin.__dict__[hook]
         found = inspect.getattr_static(cls, hook)
         if found is original:
             continue
-        expected = list(inspect.signature(original).parameters)[1:]
+        expected = list(signature(original).parameters)[1:]
         if not (inspect.isfunction(found) and inspect.iscoroutinefunction(found)):
             raise ConfigurationError(
                 f"Action {label}: the hook `{hook}` must be a plain `async def` method (not a property, static or "
                 f"class method), taking ({', '.join(expected)})"
             )
-        given = list(inspect.signature(found).parameters)[1:]
+        given = list(signature(found).parameters)[1:]
         if given != expected:
             raise ConfigurationError(
                 f"Action {label}: the hook `{hook}` must take the built-in's parameters ({', '.join(expected)}), "

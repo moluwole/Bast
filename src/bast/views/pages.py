@@ -61,6 +61,7 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response
 from starlette.routing import Route, compile_path
 
+from bast._annotations import signature
 from bast._context import Actor, caller_lookup
 from bast.actions import ActionSpec
 from bast.doors import API_KEY_HEADER, is_public, run_served
@@ -130,11 +131,11 @@ def _register(path: str, method: Literal["GET", "POST"], handler: Callable[..., 
     if not inspect.iscoroutinefunction(handler):
         raise ConfigurationError(f"Page {handler.__qualname__}: the handler must be an `async def` function")
     _, _, params = compile_path(path)
-    signature = inspect.signature(handler)
-    names = list(signature.parameters)
+    parameters = signature(handler).parameters
+    names = list(parameters)
     if not names:
         raise ConfigurationError(f"Page {handler.__qualname__}: the handler takes the Page as its first parameter")
-    accepts_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in signature.parameters.values())
+    accepts_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values())
     missing = [name for name in params if name not in names[1:] and not accepts_any]
     if missing:
         raise ConfigurationError(

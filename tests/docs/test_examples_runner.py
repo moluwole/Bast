@@ -141,6 +141,25 @@ def test_no_false_positives(source: str) -> None:
     assert classify(source, set()) == []
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        "limit: int = 3",
+        "class Note:\n    title: str\n    if True:\n        body: str",
+        "class Note:\n    Text = str\n    title: Text",
+        "import asyncio\nlimit: int = 3\nawait asyncio.sleep(0)",
+    ],
+    ids=["a variable", "a condition in a class", "a name of the class", "top-level await"],
+)
+def test_annotations_do_not_make_a_block_partial(source: str) -> None:
+    """Python 3.14 compiles annotations in a scope of their own, with names it adds itself."""
+    assert classify(source, set()) == []
+
+
+def test_an_undefined_name_in_an_annotation_makes_a_block_partial() -> None:
+    assert classify("class Note:\n    author: Writer", set()) == ["uses Writer"]
+
+
 def test_unparsable_source_raises() -> None:
     with pytest.raises(SyntaxError):
         classify("def (", set())

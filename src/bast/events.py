@@ -386,9 +386,11 @@ def on(
         if not queued:
             _handlers.setdefault(name, []).append(fn)
             return fn
+        from bast._annotations import signature  # on use: the kernel takes no feature module at import
+
         # Only narrows the types: the queued path above always sets all four.
         assert queue is not None and retries is not None and backoff is not None and timeout is not None
-        parameters = list(inspect.signature(fn).parameters.values())
+        parameters = list(signature(fn).parameters.values())
         takes_ctx_and_payload = len(parameters) == 2 and all(
             p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) for p in parameters
         )

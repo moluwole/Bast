@@ -30,6 +30,7 @@ import pydantic
 import pydantic.types
 from pydantic import BaseModel, Secret, SecretBytes, SecretStr, TypeAdapter
 
+from bast._annotations import signature
 from bast._context import Context, current_context
 from bast._naming import snake_case
 from bast.actions import Action, ActionSpec, registry, spec_for
@@ -167,7 +168,7 @@ def _check(cls: type[Report]) -> Callable[..., Any]:
     query = getattr(cls, "query", None)
     if query is None or not inspect.iscoroutinefunction(query):
         raise ConfigurationError(f"{label} must define `async def query(self, ctx, ...)`")
-    if len(inspect.signature(query).parameters) < 2:
+    if len(signature(query).parameters) < 2:
         raise ConfigurationError(f"{label}: query must take `self` and `ctx: Context` first")
     if cls.mutates:
         raise ConfigurationError(f"{label} sets mutates: a report only reads")
@@ -244,7 +245,7 @@ def _make_handle(cls: type[Report], query: Callable[..., Any]) -> Callable[..., 
         raise ConfigurationError(f"Report {cls.__name__}.query has annotations that cannot be resolved: {exc}") from exc
     rest = [
         param.replace(annotation=hints.get(param.name, param.annotation))
-        for param in list(inspect.signature(query).parameters.values())[2:]
+        for param in list(signature(query).parameters.values())[2:]
     ]
 
     async def handle(self: Report, ctx: Context, **kwargs: Any) -> ReportData:

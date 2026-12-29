@@ -63,7 +63,8 @@ _IMPORT_HANDLERS = frozenset({"ImportError", "ModuleNotFoundError"})
 _NEVER_IMPORTED = frozenset({"antigravity", "this"})  # importing them opens a browser or prints
 _MISSING = object()
 _WRAPPER = "__block__"
-_MODULE_NAMES = frozenset({"__name__", "__doc__", "__builtins__", "__annotations__"})
+# The names a module always has, and the one Python 3.14 adds itself to a block with annotations.
+_MODULE_NAMES = frozenset({"__name__", "__doc__", "__builtins__", "__annotations__", "__conditional_annotations__"})
 _BUILTINS = frozenset(dir(builtins))
 
 
@@ -140,7 +141,7 @@ def _free_names(source: str, tree: ast.Module) -> set[str]:
     bound: set[str] = set()
     used: set[str] = set()
 
-    def visit(table: symtable.SymbolTable) -> None:
+    def visit(table: symtable.SymbolTable, of_class: frozenset[str] = frozenset()) -> None:
         for symbol in table.get_symbols():
             name = symbol.get_name()
             if table is module:
@@ -151,10 +152,12 @@ def _free_names(source: str, tree: ast.Module) -> set[str]:
             else:
                 if symbol.is_declared_global() and symbol.is_assigned():
                     bound.add(name)
-                if symbol.is_referenced() and symbol.is_global():
+                if symbol.is_referenced() and symbol.is_global() and name not in of_class:
                     used.add(name)
         for child in table.get_children():
-            visit(child)
+            # Python 3.14 compiles annotations in a scope of their own, which sees the names of the class around it.
+            annotations = str(child.get_type()) == "annotation" and str(table.get_type()) == "class"
+            visit(child, frozenset(s.get_name() for s in table.get_symbols() if s.is_assigned()) if annotations else frozenset())
 
     visit(module)
     return used - bound - _comprehension_walrus_targets(tree)

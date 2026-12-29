@@ -247,6 +247,13 @@ def test_an_unsupported_bare_annotation_is_shown_as_it_is_written(monkeypatch: p
     assert str(raised.value) == "AepBad.a: unsupported field type 'AepLater | int'"
 
 
+@pytest.mark.skipif(not LAZY, reason="a NameError before Python 3.14")
+def test_a_name_inside_an_unsupported_annotation_is_shown_as_it_is_written(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(ConfigurationError) as raised:
+        declare(monkeypatch, "bare", "class AepBad(Model):\n    a: dict[str, list[AepLater]]\n")
+    assert str(raised.value) == "AepBad.a: unsupported field type 'dict[str, list[AepLater]]'"
+
+
 def test_the_built_in_models_import_in_a_new_process() -> None:
     script = (
         "import bast.auth.models, bast.organizations.models\n"

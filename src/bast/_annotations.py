@@ -1,12 +1,13 @@
-"""Reading what a class body annotates, on every Python.
+"""Reading what a class body or a function annotates, on every Python.
 
 Until Python 3.13 a class holds its annotations in its `__dict__`. From 3.14 (PEP 649) Python builds them when they are asked
 for, and a name that does not exist yet, which was a NameError, can be asked for as a `ForwardRef`.
 """
 
+import inspect
 import sys
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Callable, Mapping
+from typing import Any, get_args
 
 
 def own_annotations(cls: type) -> dict[str, Any]:
@@ -19,6 +20,16 @@ def own_annotations(cls: type) -> dict[str, Any]:
 
         return annotationlib.get_annotations(cls, format=annotationlib.Format.FORWARDREF)
     return cls.__dict__.get("__annotations__", {})
+
+
+def signature(function: Callable[..., Any]) -> inspect.Signature:
+    """`inspect.signature(function)` for its parameters, where a type that does not exist at run time (one imported only for
+    type checking, or a class that comes later) is no error: Python 3.14 would evaluate it and raise NameError."""
+    if sys.version_info >= (3, 14):
+        import annotationlib
+
+        return inspect.signature(function, annotation_format=annotationlib.Format.FORWARDREF)
+    return inspect.signature(function)
 
 
 def evaluate_reference(reference: Any, owner: type, module: dict[str, Any], unknown: Mapping[str, Any]) -> Any:
@@ -38,10 +49,15 @@ def evaluate_reference(reference: Any, owner: type, module: dict[str, Any], unkn
 
 
 def shown(annotation: Any) -> str:
-    """`annotation` for an error message: a `ForwardRef` that Python 3.14 made as the text it was written as."""
+    """`annotation` for an error message: each `ForwardRef` that Python 3.14 made, inside it too, as the text it was written
+    as."""
+    written = text = repr(annotation)
     if sys.version_info >= (3, 14):
         import annotationlib
 
-        if isinstance(annotation, annotationlib.ForwardRef):
-            return repr(annotation.evaluate(format=annotationlib.Format.STRING))
-    return repr(annotation)
+        parts = [annotation]
+        for part in parts:  # grows as it goes: the parts of each part
+            if isinstance(part, annotationlib.ForwardRef):
+                text = text.replace(repr(part), part.evaluate(format=annotationlib.Format.STRING))
+            parts.extend(get_args(part))
+    return written if text == written else repr(text)

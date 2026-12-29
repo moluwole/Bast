@@ -143,6 +143,12 @@ feature, nothing is written.
 | `succeeded` | The action completed. |
 | `denied` | A `PolicyDenied`, at any point. |
 | `failed` | Any other exception, cancellation included. The error column holds the exception's class name. |
+| `unknown` | The call was cancelled while its transaction was being committed, and the database did not say in time whether it was saved. |
+
+A cancellation that arrives once the `COMMIT` is sent is held back until the database answers, 5 seconds at most. A commit
+that succeeds is audited `succeeded` and its events are dispatched, for 5 more seconds at most before they are left to
+finish on their own; then the cancellation propagates. An app that stops waits up to 10 seconds for what was left. See
+[cancelled during the commit](../features/database.md#cancelled-during-the-commit).
 
 An action is audited when it mutates (the default) or sets `audit_reads`. Two cases differ. A
 read-only action that tried to write is audited as `failed` anyway. A job's every attempt is audited,
@@ -220,7 +226,7 @@ work that must happen.
 | Commit rejected | Rollback; a data error becomes `InvalidInput` | `failed` |
 | Time limit (jobs only) | Cancelled, rollback, `TimeoutError` | `failed` |
 | Cancellation | Rollback, `CancelledError` propagates | `failed`, shielded |
-| Cancellation during the commit | `CancelledError` propagates; the change [may be stored](../features/database.md#cancelled-statements) | `failed`, shielded |
+| Cancellation during the commit | Waits for the database's answer, then `CancelledError` propagates ([details](../features/database.md#cancelled-during-the-commit)) | `succeeded`, `failed` or `unknown` |
 
 In every failure after validation, the request session is released after the audit step, whatever
 the audit write did. The "Audited" column applies when the action mutates or sets `audit_reads`.
@@ -247,6 +253,7 @@ points](extension-points.md#internal-may-change)). Facts that matter when you re
 - Each follow-up is audited: `succeeded` if it wrote, `failed` with the error class if it raised.
 - An ordinary exception in a follow-up is logged, and the next one runs. A cancellation is audited and
   propagates, and the remaining follow-ups are skipped and logged as skipped.
+- A follow-up or hook cancelled while it was being committed is audited as an action is: `succeeded`, `failed` or `unknown`.
 - The events that committed follow-ups emitted are dispatched, even when a later follow-up is
   cancelled.
 

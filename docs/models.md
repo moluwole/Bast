@@ -281,6 +281,8 @@ There is no `config/app.py` setting for this, because that file is read before y
 - `on_delete="cascade"` is refused. Use `set_null` or `restrict`.
 - An extension adds fields, not behaviour. So it cannot inherit `ChangeLogged`, `SoftDelete`, `CreatedBy`, `UserStamps` or
   `AppendOnly`: the app would start, and what they do would be missing. The error says what to do instead.
+- A method or a property on an extension is refused, inherited ones too, because it would never run for the built-in model.
+  Write a function that takes the record: `def full_name(user: User) -> str`. A function that is a field's default is fine.
 - A `field(...)` with no type annotation is refused, because it would not become a column. So is a name that starts with
   `_bast_`.
 - A constant or a nested class, such as an enum, stays on the extension: write `AccountFields.MAX`, not `user.MAX`.

@@ -29,6 +29,9 @@ An extension only ever added its fields, relations, indexes and checks to `User`
 - **It inherits `ChangeLogged`, `SoftDelete`, `CreatedBy` or `UserStamps`:** inherit `Model`. Nothing was recorded, soft-deleted
   or stamped before, so nothing is lost. To keep the column a stamp added, declare it yourself:
   `created_by: User | None = field(on_delete="set_null")`. An `is_deleted` column on `Invitation` goes with the next migration.
+- **It has a method or a property, its own or inherited:** move it to a function that takes the record, such as
+  `def full_name(user: User) -> str`. It never ran for the built-in model. If your own models share that base, move its
+  fields to a base with no methods, and let both the extension and the first base inherit it.
 - **It has a `field(...)` with no type annotation:** add the type, then run `panther migration:create` and
   `panther migration:run`. There was no column.
 - **It has a name that starts with `_bast_`:** remove it.

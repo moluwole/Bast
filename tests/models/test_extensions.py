@@ -7,7 +7,9 @@ autouse `configured_models` fixture configures the registry afresh before every 
 configured extensions leaves the next one plain tables.
 """
 
+import abc
 import enum
+import functools
 import types
 import uuid
 from collections.abc import Callable, Iterator
@@ -767,3 +769,80 @@ def test_a_default_function_written_in_the_extension_works() -> None:
 
     registry.configure(features=ALL, extensions={User: (Codes,)})
     assert cast(Codes, User(email="ada@example.com")).code == "c1"
+
+
+class Custom:
+    """A descriptor of an app's own."""
+
+    def __get__(self, record: object, owner: type | None = None) -> str:
+        return "x"
+
+
+def _full_name(self: Any) -> str:
+    return "Ada"
+
+
+BEHAVIOUR: list[tuple[str, Any, str]] = [
+    ("full_name", _full_name, "method"),
+    ("full_name", property(_full_name), "property"),
+    ("full_name", functools.cached_property(_full_name), "property"),
+    ("full_name", classmethod(_full_name), "method"),
+    ("full_name", staticmethod(_full_name), "method"),
+    ("full_name", functools.partialmethod(_full_name), "method"),
+    ("full_name", Custom(), "descriptor"),
+    ("_private", _full_name, "method"),
+    ("save", _full_name, "method"),
+    ("delete", _full_name, "method"),
+    ("query", classmethod(_full_name), "method"),
+    ("__init__", _full_name, "method"),
+    ("__str__", _full_name, "method"),
+]
+
+
+@pytest.mark.parametrize(("name", "value", "kind"), BEHAVIOUR, ids=[f"{n}-{type(v).__name__}" for n, v, _ in BEHAVIOUR])
+@pytest.mark.parametrize("where", ["own", "base", "plain"])
+def test_a_method_or_property_is_refused(name: str, value: Any, kind: str, where: str) -> None:
+    """It never ran for the built-in model, and an override never replaced its own (17tnw2bwvdj)."""
+    if where == "plain":
+        extension = types.new_class("Child", (type("Holder", (), {name: value}), Model), {"abstract": True})
+    else:
+        extension = _abstract("Holder", {name: value})
+        if where == "base":
+            extension = types.new_class("Child", (extension,), {"abstract": True})
+    said = f"Holder.{name}" if where == "own" else f"Child.{name} (from Holder)"
+    assert _refusal(User, extension) == (
+        f"{said}: an extension adds fields to User and nothing else, so this {kind} would never run for a User; "
+        "write a function that takes the User instead"
+    )
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_a_method_is_refused_on_every_model(target: type[Model]) -> None:
+    message = _refusal(target, _abstract("Named", {"full_name": _full_name}))
+    assert message.endswith(f"write a function that takes the {target.__name__} instead")
+
+
+def test_a_default_function_of_a_base_works() -> None:
+    class CodeBase(Model, abstract=True):
+        @staticmethod
+        def _new_code() -> str:
+            return "c1"
+
+        code: str = field(default=_new_code, max_length=8)
+
+    extension = types.new_class("Child", (CodeBase,), {"abstract": True})
+    registry.configure(features=ALL, extensions={User: (extension,)})
+    assert cast(CodeBase, User(email="ada@example.com")).code == "c1"
+
+
+def test_a_plain_or_generic_base_with_no_behaviour_is_allowed() -> None:
+    """What Python itself puts on a class is not the app's."""
+
+    class Marker:
+        """Holds nothing."""
+
+    class Generic1[T](Marker, abc.ABC, Model, abstract=True):
+        note: str | None = None
+
+    registry.configure(features=ALL, extensions={User: (Generic1,)})
+    assert "note" in User.__table__.c

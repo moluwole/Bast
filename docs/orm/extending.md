@@ -394,6 +394,7 @@ More rules for the fields you add to Bast's models:
 | Point at a model of one organization | See [the link above](#link-a-member-to-some-of-an-organizations-records) |
 | Use `on_delete="cascade"` | To delete one record would delete users or organizations |
 | Inherit `ChangeLogged`, `SoftDelete`, `CreatedBy`, `UserStamps` or `AppendOnly` | Only their fields would be added, not what they do |
+| Write a method or a property | It would never run for a `User`. Write a function that takes the user |
 | Leave out the type of a `field(...)` | It would not become a column |
 
 For example, this app would think that changes to its users are recorded:

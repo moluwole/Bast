@@ -5,7 +5,9 @@ because one is off, in tests/organizations/test_generated_organization.py (17tnw
 - `Bay`, `Dock` and `Pier` have a belongs-to `Organization` (`home`) that needs a feature the tests leave off: `Bay` has no
   other, `Dock` a second one, and `Pier` annotates `home_id`, which then stays as a plain column;
 - `Quay` and `Berth` have a second one too, after a `home` whose column is there in this app whatever is off;
-- `EARLY` holds the input classes of those with one or two, built while this module is imported;
+- `Lease` has a belongs-to `Organization` and, declared after it, the `organization_id` that is its owner; `Referral` is a
+  tenant model with a belongs-to `Organization`, which is an input like any other;
+- `EARLY` holds the input classes of these, built while this module is imported;
 - `Vault`'s policy refuses in its own words, as does that of `Chest`, a tenant model to compare with.
 
 It declares its models itself, so it is built with the `fresh_process` fixture."""
@@ -92,8 +94,27 @@ class Berth(Model):
         global_model = True
 
 
+class Lease(Model):
+    title: str = field(max_length=40)
+    broker: Organization
+    broker_id: int
+    organization_id: int
+
+    class Meta:
+        global_model = True
+        expose = ["create"]
+
+
+class Referral(Model):
+    title: str = field(max_length=40)
+    partner: Organization
+    partner_id: int
+
+
 EARLY: Any = {
-    (each.__name__, partial): each.input_model(partial=partial) for each in (Crate, Dock, Quay, Berth) for partial in (False, True)
+    (each.__name__, partial): each.input_model(partial=partial)
+    for each in (Crate, Dock, Quay, Berth, Lease, Referral)
+    for partial in (False, True)
 }
 
 
@@ -120,6 +141,7 @@ class Chest(Model):
 @policy("bays.create")
 @policy("docks.create")
 @policy("piers.create")
+@policy("leases.create")
 def _anyone(actor: Actor, record: Any | None) -> bool:
     return True
 

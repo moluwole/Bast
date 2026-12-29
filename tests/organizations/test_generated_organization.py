@@ -248,7 +248,14 @@ async def saved(name: str) -> list[Any]:
 @pytest.mark.parametrize("partial", [False, True])
 @pytest.mark.parametrize(
     ("name", "inputs"),
-    [("Crate", ["title"]), ("Dock", ["title"]), ("Quay", ["title", "operator_id"]), ("Berth", ["title", "operator_id"])],
+    [
+        ("Crate", ["title"]),
+        ("Dock", ["title"]),
+        ("Quay", ["title", "operator_id"]),
+        ("Berth", ["title", "operator_id"]),
+        ("Lease", ["title", "broker_id"]),
+        ("Referral", ["title", "partner_id"]),
+    ],
 )
 async def test_an_input_model_built_while_the_app_is_imported_leaves_the_column_out(
     early: Town, name: str, inputs: list[str], partial: bool
@@ -278,6 +285,11 @@ async def test_a_belongs_to_that_does_not_exist_holds_no_row(early: Town) -> Non
 async def test_the_first_organization_that_exists_is_the_rows(early: Town) -> None:
     assert (await early.ann.call("create_dock", {"title": "new", "operator_id": early.theirs})).error is not None
     assert (await early.ann.call("create_dock", {"title": "new"})).ok()["operator_id"] == early.mine
+
+
+async def test_organization_id_is_the_owner_before_any_relation(early: Town) -> None:
+    made = (await early.ann.call("create_lease", {"title": "new", "broker_id": early.theirs})).ok()
+    assert (made["organization_id"], made["broker_id"]) == (early.mine, early.theirs)
 
 
 async def test_a_column_kept_without_its_relation_is_still_the_rows_organization(early: Town) -> None:

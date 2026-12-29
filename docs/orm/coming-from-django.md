@@ -108,7 +108,7 @@ notebook = note.notebook
 ```
 
 ```text title="Response"
-RelationNotLoaded: Note.notebook is not loaded; relations load explicitly with `await obj.related("notebook")`
+RelationNotLoaded: Note.notebook is not loaded; relations load explicitly with `await obj.related("notebook")`, or for a whole list with `.with_related("notebook")` on the query
 ```
 
 Ask for it with `related()`:
@@ -122,8 +122,19 @@ notebook = await note.related("notebook")
 Notebook(id=1, name="Home")
 ```
 
-There is no `select_related()` or `prefetch_related()`. For a list, collect the ids and ask once, as in [Load them for
-a whole list](relations.md#load-them-for-a-whole-list).
+For a list, `with_related()` does the work of both `select_related()` and `prefetch_related()`:
+
+<!-- statements: 2 -->
+```python title="Query"
+notes = await Note.query().order_by("id").with_related("notebook").get()
+names = [note.notebook.name for note in notes]
+```
+
+```python title="Response"
+["Home", "Home"]
+```
+
+See [Load them for a whole list](relations.md#load-them-for-a-whole-list).
 
 ### 4. `save()` checks the values
 
@@ -195,6 +206,7 @@ Put `await` in front of each Bast call here that ends in `get()`, `first()`, `co
 | `order_by("-due", "id")` | the same |
 | `order_by("notebook__name")` | [`order_by(Related("notebook", "name"))`](queries.md#sort-by-something-related), with `from bast import Related` |
 | `annotate(n=Count("notes")).order_by("-n")` | [`order_by(-Related("notes", Count()))`](queries.md#sort-by-a-count-or-a-sum): it sorts, and does not add `n` to the records |
+| `select_related("notebook")`, `prefetch_related("notes")` | [`with_related("notebook")`](relations.md#load-them-for-a-whole-list), `with_related("notes")`: dots, not two underscores, lead further, and a list holds at most 100 records for each parent |
 | `[20:30]` | `.offset(20).limit(10)` |
 | `Paginator` | [`page()`](long-lists.md#page-3-of-12-page), or [`paginate()`](long-lists.md#next-page-after-this-one-paginate) for long lists |
 | `.count()` | the same |

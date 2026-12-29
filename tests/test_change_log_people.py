@@ -261,7 +261,7 @@ async def test_every_door_sends_the_person_to_their_organization(shop: Shop, act
 ANSWERED: Final = {"model", "where", "order_by", "limit", "offset", "get", "first", "first_or_fail", "count", "paginate", "page"}
 REFUSED: Final[dict[str, tuple[Any, ...]]] = {
     "with_deleted": (), "only_deleted": (), "alive": (), "for_update": (), "aggregate": (), "update": (),
-    "scoped_select": (None,), "filter_value": ("actor_id", "1"),
+    "scoped_select": (None,), "filter_value": ("actor_id", "1"), "with_related": ("organization",),
 }  # fmt: skip
 
 

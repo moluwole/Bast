@@ -31,7 +31,8 @@ unless the query itself filters that column, with `=` or `in` outside any OR, in
 too. Its value is never set either: a row does not move to another organization.
 
 Pending changes in the session are flushed first, through the flush's checks. Records of the model already loaded in
-the session read the new values afterwards (`synchronize_session="fetch"`). A value the database refuses (a unique
+the session read the new values afterwards (`synchronize_session="fetch"`), and a link it changed forgets the record it
+had loaded (`related_load.changing_links`). A value the database refuses (a unique
 clash) is InvalidInput, as for a save. The count is the rows the WHERE matched: each of them is written, since
 `updated_at` changes, so it is the rows changed on every database.
 """
@@ -48,6 +49,7 @@ from bast._missing_organization import refuse
 from bast.database.dialect import dialect_name
 from bast.database.refusal import is_constraint_refusal, refused_input, refusal_of
 from bast.errors import ConfigurationError, FieldError, InvalidInput, PolicyDenied
+from bast.models.related_load import changing_links
 from bast.models.relations import Condition, ConditionGroup
 from bast.models.values import value_rules
 
@@ -93,6 +95,7 @@ async def update_rows(query: "Query[Any]", values: dict[str, Any]) -> int:
         .values(**written)
         .execution_options(synchronize_session="fetch", **{SEARCH_SAFE: True})
     )
+    forget_changed = changing_links(ctx.session.sync_session, model, written)
     try:
         result = cast("CursorResult[Any]", await _execute(ctx.session, statement))  # a refused value: InvalidInput
     except DBAPIError as exc:
@@ -100,6 +103,7 @@ async def update_rows(query: "Query[Any]", values: dict[str, Any]) -> int:
             raise
         refused = refusal_of(exc)
     else:
+        forget_changed()
         return result.rowcount
     # Raised outside the `except`: no __cause__ or __context__ (the error holds the values written).
     raise refused_input(f"This update of {model.__name__} conflicts with existing data or is missing a required value", refused)
@@ -134,6 +138,8 @@ def _refuse_model(query: "Query[Any]", values: dict[str, Any]) -> None:
         raise ConfigurationError("update() takes no limit: it writes every matching row")
     if query._offset:  # pyright: ignore[reportPrivateUsage]
         raise ConfigurationError("update() takes no offset: it writes every matching row")
+    if query._loads:  # pyright: ignore[reportPrivateUsage]
+        raise ConfigurationError("update() takes no with_related: it returns no records")
 
 
 def refuse_unheld_organization(query: "Query[Any]", operation: str) -> None:

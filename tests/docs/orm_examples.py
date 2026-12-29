@@ -311,6 +311,7 @@ def _written(node: ast.AST) -> Any:
 async def _run(job: dict[str, Any]) -> list[str]:
     import bast
     from bast import Action, Actor, Bast, ConfigurationError, Model, OffsetPage, Page, Settings
+    from bast._annotations import own_annotations
     from bast.actions import spec_for
     from bast.models import registry
     from bast.models.registry import _registry_snapshot  # pyright: ignore[reportPrivateUsage]
@@ -334,7 +335,7 @@ async def _run(job: dict[str, Any]) -> list[str]:
             return ["id", *(["name"] if "name" in model.__bast__.fields else []), *added.get(model.__name__, [])]
         relations = model.__bast__.relations
         kept = {name: str(relation.column) for name, relation in relations.items() if relation.column is not None}
-        names: list[str] = [n for base in reversed(model.__mro__) for n in vars(base).get("__annotations__", {}) if issubclass(base, Model)]
+        names: list[str] = [n for base in reversed(model.__mro__) for n in own_annotations(base) if issubclass(base, Model)]
         own: list[str] = [kept.get(n, n) for n in names if n in kept or (n not in relations and not n.startswith("_"))]
         generated = ("created_at", "updated_at", "is_deleted")
         return ["id", *dict.fromkeys(n for n in own if n != "id" and n not in generated)]

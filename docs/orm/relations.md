@@ -210,7 +210,7 @@ Rows in `Note`:
 | 1 | 1 | Groceries |
 | 2 | 1 | Call the bank |
 
-`"Note"` is in quotes because the class is declared further down.
+`"Note"` is in quotes because the class is declared further down. From Python 3.14 the quotes are optional.
 
 <!-- statements: 2 -->
 ```python title="Query"

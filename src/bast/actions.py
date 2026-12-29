@@ -830,16 +830,10 @@ def _annotations_name(cls: type, name: str) -> bool:
 
 
 def _own_annotations(cls: type) -> dict[str, Any]:
-    """`cls`'s own annotations, unevaluated: strings and `ForwardRef`s left as written (Python 3.14
-    no longer stores them in the class `__dict__`, PEP 649).
+    """`bast._annotations.own_annotations`, imported on use: only the start-up error path (the hint) needs it."""
+    from bast._annotations import own_annotations
 
-    On 3.14 this calls the class's `__annotate__`, running its annotation expressions again: keep it
-    on the startup-error path (the hint) only, never on a path every app or request takes."""
-    if sys.version_info >= (3, 14):
-        import annotationlib
-
-        return annotationlib.get_annotations(cls, format=annotationlib.Format.FORWARDREF)
-    return cls.__dict__.get("__annotations__", {})
+    return own_annotations(cls)
 
 
 def _names(annotation: Any, name: str, module: str) -> bool:

@@ -441,6 +441,11 @@ class Note(Model):
 ConfigurationError: Note.notebook: a belongs-to relation takes no default or max_length
 ```
 
+**A field or a method named after a type, on Python 3.14.** From 3.14, Python reads the types of a class after it has
+read the whole class. So with `date: int | None = None` in a model, a field above it such as `due: date` no longer means the
+type `date`, and the app does not start. A method named `list` or `int` does the same. Give the field or the method
+another name, or import the type under one: `from datetime import date as Day`.
+
 ## Next
 
 - [Table settings](table-settings.md): names, indexes and rules for the whole table.

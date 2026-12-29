@@ -35,7 +35,7 @@ from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self, cast, get_args, get_origin
+from typing import TYPE_CHECKING, Any, ClassVar, Final, ForwardRef, Literal, Self, cast, get_args, get_origin
 
 from pydantic import BaseModel, TypeAdapter
 from sqlalchemy import Column, ForeignKey, Index, MetaData, Table, UniqueConstraint
@@ -43,6 +43,7 @@ from sqlalchemy import ColumnElement, text
 from sqlalchemy.dialects import mssql, postgresql
 from sqlalchemy.ext.compiler import compiles
 
+from bast._annotations import evaluate_reference, shown
 from bast._naming import pluralize, snake_case
 from bast.errors import ConfigurationError, NotFound
 from bast.models import registry
@@ -537,11 +538,15 @@ class _AnnotationNamespace(dict[str, Any]):
 
 
 def _evaluate(cls: type, annotation: Any) -> Any:
-    if not isinstance(annotation, str):
-        return annotation
     module = sys.modules.get(cls.__module__)
     module_globals: dict[str, Any] = dict(vars(module)) if module is not None else {}
-    return eval(annotation, module_globals, _AnnotationNamespace(module_globals))  # noqa: S307
+    unknown = _AnnotationNamespace(module_globals)
+    if isinstance(annotation, str):
+        return eval(annotation, module_globals, unknown)  # noqa: S307
+    if sys.version_info >= (3, 14):
+        if isinstance(annotation, ForwardRef):  # written with no quotes, with a name that did not exist yet
+            return evaluate_reference(annotation, cls, module_globals, unknown)
+    return annotation
 
 
 def _model_name(where: str, target: Any) -> str | None:
@@ -910,7 +915,7 @@ def _parse(
         try:
             annotation = _evaluate(entry.owner, raw)
         except Exception as exc:
-            raise ConfigurationError(f"{where}: cannot evaluate annotation {raw!r} ({exc})") from exc
+            raise ConfigurationError(f"{where}: cannot evaluate annotation {shown(raw)} ({exc})") from exc
         if is_classvar(annotation):
             continue
         options = _options(entry.value)
@@ -945,7 +950,7 @@ def _parse(
             inner, nullable, marker = unwrap_field(annotation)
         except UnsupportedType as exc:
             why = f": {exc}" if str(exc) else ""
-            raise ConfigurationError(f"{where}: unsupported field type {raw!r}{why}") from None
+            raise ConfigurationError(f"{where}: unsupported field type {shown(raw)}{why}") from None
 
         target_name = _model_name(where, inner)
         digits = _decimal_digits(where, inner, options)
@@ -1001,7 +1006,7 @@ def _parse(
                     tenant_unique=options.unique and not global_model,
                 )
         except UnsupportedType:
-            raise ConfigurationError(f"{where}: unsupported field type {raw!r}") from None
+            raise ConfigurationError(f"{where}: unsupported field type {shown(raw)}") from None
         existing = fields.get(attr)
         if existing is not None and existing.relation is not None:
             # `<relation>_id: int` annotated after its belongs-to: typing-only (checked below).

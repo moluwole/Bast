@@ -792,6 +792,10 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **Models work on Python 3.14** (17tnw2bwxrd). A model had no fields there, with no error, and `import bast.auth` failed. A
+  model may also name a class declared further down with no quotes, as Python 3.14 allows: `notebook: Notebook | None`. A
+  field or a method named after a type can hide that type on 3.14: see
+  [Common mistakes](https://bast.readthedocs.io/en/latest/orm/fields/#common-mistakes).
 - **A link to a soft-deleted record can be replaced by assigning the relation** (17tnw2bvq8w). `note.notebook = other`, or
   `= None`, was refused with "no Notebook with id", about the old notebook. The old id is no longer checked, only the new one.
 - **An extension of a built-in model never loses something without a word** (17tnw2bwvdj). An app that attached an abstract

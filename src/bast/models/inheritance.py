@@ -21,6 +21,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, ClassVar, get_origin
 
+from bast._annotations import own_annotations, shown
 from bast.errors import ConfigurationError
 from bast.models.fields import MISSING
 
@@ -50,9 +51,13 @@ class AbstractDeclaration:
 def own_entries(cls: type) -> list[Entry]:
     """The annotated attributes written on `cls` itself, in declaration order.
 
-    Names that start with an underscore and `Meta` are not fields and are skipped.
+    Names that start with an underscore and `Meta` are not fields and are skipped. Python 3.14 runs the annotations only
+    here, so one that raises is reported with the class it is on.
     """
-    annotations: dict[str, Any] = cls.__dict__.get("__annotations__", {})
+    try:
+        annotations = own_annotations(cls)
+    except Exception as exc:
+        raise ConfigurationError(f"{cls.__name__}: cannot read its annotations ({exc})") from exc
     return [
         Entry(attr, raw, cls.__dict__.get(attr, MISSING), cls)
         for attr, raw in annotations.items()
@@ -89,7 +94,7 @@ def _evaluated(
         return evaluate(entry.owner, entry.raw)
     except Exception as exc:
         raise ConfigurationError(
-            f"{cls.__name__}.{entry.attr}: cannot evaluate annotation {entry.raw!r} ({exc})"
+            f"{cls.__name__}.{entry.attr}: cannot evaluate annotation {shown(entry.raw)} ({exc})"
         ) from exc
 
 

@@ -19,7 +19,8 @@ from bast import Model, Settings
 from bast._context import context, system
 from bast.audit import AuditEntry
 from bast.auth.models import User
-from bast.errors import RelationNotLoaded
+from bast.errors import ConfigurationError, RelationNotLoaded
+from bast.models import registry
 from bast.organizations.models import Invitation, Membership, Organization
 from bast.testing import TestClient
 from tests import test_model_extensions_doors as doors
@@ -157,6 +158,20 @@ async def test_a_loaded_link_follows_its_id_on_an_extended_model(client: TestCli
         membership.region = None
         await membership.save()
         assert cast(Any, await Membership.find_or_fail(membership.id)).region_id is None
+
+
+async def test_an_app_still_answers_after_another_one_is_refused(client: TestClient) -> None:
+    created = await client.users.create(email="ada@example.test", password=doors.PASSWORD, org="Acme")
+    refused = types.new_class("Bad", (Model,), {"abstract": True}, lambda body: body.update(save=_label))
+    with pytest.raises(ConfigurationError, match="Bad.save: User already has save"):
+        registry.configure(features=frozenset(FEATURES), extensions={User: (refused,)})
+    (await client.anonymous().call("login", {"email": created.email, "password": doors.PASSWORD})).ok()
+    for via in doors._doors(client, "me_user"):  # pyright: ignore[reportPrivateUsage]
+        (await client.as_user(created).call("me_user", {}, via=via)).ok()
+    async with context(actor=SYSTEM, org=None):
+        user: Any = await User.find_or_fail(created.id)
+        assert await user.rename("still here") == 1
+        assert user.label() == f"record {created.id}"
 
 
 async def test_what_bast_guards_still_runs(client: TestClient) -> None:

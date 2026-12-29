@@ -79,6 +79,8 @@ An extension only ever added its fields, relations, indexes and checks to `User`
   a special method other than `__str__` and `__repr__`.
 - **It inherits `abc.ABC`, a `Protocol` or a generic class, or has a metaclass or `__slots__`:** leave that out. The methods work
   without it.
+- **It uses SQLAlchemy's `@validates` or `@reconstructor`:** remove it. Neither ran for the built-in model before. Use `Meta.checks`
+  for a rule on your own fields, or call a plain method.
 - **It has something named `organization_id` or `is_deleted`:** rename it. Bast reads these names on its own models.
 - **Two extensions of one model have a method, a property or a constant of the same name:** rename one, or move it to a base that
   both inherit.

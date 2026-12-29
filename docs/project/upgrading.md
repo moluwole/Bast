@@ -31,6 +31,39 @@ for where the notes are.
 
 These changes are on `main` after 2.0.0a1.
 
+### The list and search of a global model hold one organization's rows
+
+**Likelihood of impact: medium** for an app with `organizations` that lists or searches a model with
+`Meta.global_model = True` and an `organization_id` or a belongs-to `Organization`. None for any other app.
+
+The generated `list` of such a model, `Model.search` and `search()` now find the rows of the caller's organization only, as
+for a tenant model. The totals, the next pages and the facets follow. Before, they covered every organization's rows.
+
+- **A row whose organization is `NULL` is left out.**
+- **A call that names no organization** answers `organization_required`, or `401` when nobody is signed in. A script or a job in no
+  organization finds nothing: run it in one.
+- **A `public` action finds nothing, with no error,** whoever calls it: it runs in no organization. A public search passes
+  `across_organizations=True`. So does an action with `needs_organization = False`.
+- **A list that every organization shares** becomes an action of yours: take `list` out of `expose` and copy
+  [the example](../actions.md#a-list-that-every-organization-shares).
+- **A search of every organization** passes `across_organizations=True`:
+
+```python
+page = await Listing.search("bicycle")  # before
+page = await Listing.search("bicycle", across_organizations=True)  # after
+```
+
+- **A cached list** (`Meta.cached`) in a store that outlives the deploy, such as Redis, may still hold the old answer until its
+  `ttl` ends. Change `CACHE_PREFIX` as you deploy to start empty.
+- **On a search backend other than `database`,** run `panther search:reindex` for such a model once every web process and
+  worker runs the new release: until then a search in one organization finds nothing. Asking for the model's facets raises
+  `ConfigurationError`, unless you pass `across_organizations=True`. A backend of your own must filter by any column of
+  `Entry.values`, one that `Meta.search` does not name included.
+- **A search filter or facet named `across_organizations`** stops the app at start: rename the field.
+- **Any field named `organization_id` counts,** whatever it holds. If yours holds something else, rename it.
+
+Your own queries (`Listing.where(...)`) have not changed: filter them by `ctx.organization_id`.
+
 ### The change log cuts a large value instead of keeping only its length
 
 **Likelihood of impact: low.** Only for code that does one of these: reads the mark of a value over 10,000 characters in the
@@ -529,8 +562,9 @@ affected, search your actions, jobs and reports for a `handle` or `query` parame
 - **Realtime:** subscribing to such a record needs the same as `get`, and a change to another organization's row is no
   longer delivered. Before, it was only when code acting in the subscriber's own organization made the change.
 
-Your own queries (`Membership.find(...)`, `Membership.where(...)`) and the generated `list` have not changed: they get
-no organization filter on a global model. A parameter typed `User` or `Organization` still loads any row. See
+Your own queries (`Membership.find(...)`, `Membership.where(...)`) have not changed: they get no organization filter on a
+global model. The generated `list` has, see
+[above](#the-list-and-search-of-a-global-model-hold-one-organizations-rows). A parameter typed `User` or `Organization` still loads any row. See
 [Records that belong to an organization](../actions.md#records-that-belong-to-an-organization).
 
 ### Error messages never repeat the caller's value

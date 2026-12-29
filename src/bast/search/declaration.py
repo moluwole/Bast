@@ -18,7 +18,7 @@ KEYS: Final = ("text", "filters", "facets")
 LATER_KEYS: Final = ("meaning", "files")
 MAX_WEIGHTS: Final = 4
 FACET_KINDS: Final = "Literal, bool, int or a belongs-to relation"
-SEARCH_PARAMETERS: Final = frozenset({"q", "first", "after", "facets"})
+SEARCH_PARAMETERS: Final = frozenset({"q", "first", "after", "facets", "across_organizations"})
 """`Model.search`'s own parameters: a filter or facet by one of these names could never be asked for."""
 
 

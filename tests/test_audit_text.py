@@ -4,15 +4,17 @@ takes, so the caller always gets the action's own answer and the entry is always
 (tests/apps/audit_text.py). Which database refuses which differs, so these run on all of them."""
 
 import json
+import sys
+from collections import deque
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import date
 from enum import Enum
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Annotated, Any, TypedDict
 
 import pytest
-from pydantic import BaseModel, ConfigDict, SecretStr, field_serializer
+from pydantic import BaseModel, ConfigDict, PlainSerializer, RootModel, SecretStr, computed_field, field_serializer
 
 from bast import Settings, record_event
 from bast._context import context, system
@@ -337,3 +339,101 @@ def test_a_field_with_no_json_form_is_named_and_the_others_are_kept() -> None:
         note: dict[str, Any]
 
     assert dump_inputs(Sent(raw=b"\xff", note={SURROGATE: 1})) == {"raw": "[not JSON]", "note": {SURROGATE: 1}}
+
+
+Masked = Annotated[str, PlainSerializer(lambda value: "***")]
+
+
+class CardDict(TypedDict):
+    card: Masked
+    amount: float
+    more: dict[str, Any]
+
+
+class NoteDict(TypedDict):
+    note: str
+
+
+@dataclass
+class CardPiece:
+    card: Masked
+    amount: float
+    more: dict[str, Any]
+
+
+class Charge(BaseModel):
+    typed: CardDict | NoteDict
+    pieces: list[CardPiece | Piece]
+    pair: tuple[Masked, float, dict[str, Any]] | str
+
+
+@pytest.mark.parametrize("amount", ["1", "NaN", "inf"])
+@pytest.mark.parametrize("key", ["k", SURROGATE], ids=ascii)
+def test_an_odd_value_never_turns_off_the_apps_own_masking(amount: str, key: str) -> None:
+    card = {"card": "LEAK", "amount": amount, "more": {key: 1}}
+    charge = Charge.model_validate({"typed": card, "pieces": [card], "pair": ("LEAK", amount, {key: 1})})
+    dumped = dump_inputs(charge)
+    assert "LEAK" not in repr(dumped)
+    assert dumped["typed"]["card"] == dumped["pieces"][0]["card"] == dumped["pair"][0] == "***"
+    assert repr(dumped["typed"]["amount"]) == repr(float(amount))
+    assert dumped["typed"]["more"] == dumped["pieces"][0]["more"] == dumped["pair"][2] == {key: 1}
+
+
+def _by_name(data: dict[str, Any]) -> dict[str, Any]:
+    return {key: "***" if "card" in key else value for key, value in data.items()}
+
+
+def _joined(data: dict[str, Any]) -> str:
+    return ",".join(f"{key.upper()}={value}" for key, value in data.items())
+
+
+def test_the_apps_serializers_see_the_values_as_sent_and_nothing_of_ours_is_stored() -> None:
+    class Shown(BaseModel):
+        weight: Annotated[float, PlainSerializer(lambda value: f"{value} kg")]
+        none: Annotated[float, PlainSerializer(lambda value: None)]
+        named: Annotated[dict[str, Any], PlainSerializer(_by_name)]
+        joined: Annotated[dict[str, Any], PlainSerializer(_joined)]
+
+        @computed_field
+        @property
+        def double(self) -> str:
+            return f"{self.weight}{self.weight}"
+
+    shown = Shown(weight=float("nan"), none=float("nan"), named={"card\ud800": "LEAK"}, joined={"a\ud800b": float("inf")})
+    assert dump_inputs(shown) == {
+        "weight": "nan kg", "none": None, "named": {"card\ud800": "***"}, "joined": "A\ud800B=inf", "double": "nannan",
+    }  # fmt: skip
+
+
+def test_the_dump_looks_into_a_deque_and_a_root_model() -> None:
+    class Rooted(RootModel[dict[str, Any]]):
+        pass
+
+    class Sent(BaseModel):
+        line: deque[Any]
+        rooted: Rooted
+        keyed: dict[int, Any]
+
+    data = {SURROGATE: [float("inf"), None]}
+    sent = Sent(line=deque([data]), rooted=Rooted(data), keyed={1: float("inf")})
+    assert dump_inputs(sent) == {"line": [data], "rooted": data, "keyed": {"1": float("inf")}}
+
+
+def test_a_key_too_long_to_print_does_not_fail_the_dump() -> None:
+    class Sent(BaseModel):
+        data: dict[int, Any]
+        name: str
+
+    assert dump_inputs(Sent(data={10**5000: 1}, name="a")) == {"data": "[not JSON]", "name": "a"}
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+async def test_numbers_at_the_top_of_the_float_range_are_stored(client: TestClient, sign: int) -> None:
+    """The largest whole number and float still stored as numbers, and the first stored as text."""
+    top, past = 2**1024 - 2**970 - 1, 2**1024 - 2**970
+    for value in (int(sys.float_info.max), top, sys.float_info.max, past):
+        async with context(actor=SYSTEM, org=None):
+            await record_event("memo.noted", metadata={"n": sign * value})
+    *numbers, text = [entry.metadata["n"] for entry in await _changes()]
+    assert [float(number) for number in numbers] == [sign * sys.float_info.max] * 3
+    assert text == str(sign * past)

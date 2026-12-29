@@ -129,9 +129,9 @@ database:
 |---|---|
 | a NUL character | the six characters `\u0000` |
 | half of a surrogate pair on its own (it is not valid Unicode) | its escape, such as `\ud800` |
-| a float that is not a number, or is infinite | `"nan"`, `"inf"` or `"-inf"` |
+| a float that is not a number, or is infinite | `"nan"`, `"inf"` or `"-inf"` (`null` inside an untyped set) |
 | a whole number past the range of a float (over 308 digits) | its digits, as text (in hexadecimal over 4,300 digits) |
-| an input with no JSON form at all, such as bytes that are not UTF-8 (only your own code can send one) | `"[not JSON]"`, in place of that input |
+| an input with no JSON form, such as bytes that are not UTF-8, or whose own serializer fails | `"[not JSON]"`, in place of that input |
 
 Dictionary keys are stored the same way. If two keys become the same text, the later one gets a number
 (`a\u0000 (2)`), so neither is lost. A caller who types the six characters `\u0000` leaves the same entry as one who

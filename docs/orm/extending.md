@@ -411,10 +411,11 @@ class AccountFields(ChangeLogged, abstract=True):
 ```
 
 ```text title="Error"
-ConfigurationError: AccountFields: an extension cannot be ChangeLogged: it adds fields to User and nothing else, so changes to User would not be recorded; inherit Model instead, and call record_event() where your code changes one
+ConfigurationError: AccountFields: an extension cannot be ChangeLogged: it adds fields to User and nothing else, so changes to User would not be recorded; inherit Model instead, and call record_event() (the audit feature) where your code changes one; what Bast's own actions change is still not recorded
 ```
 
-A constant or a nested class in the abstract model is fine, but it stays there: `AccountFields.MAX`, not `user.MAX`.
+A constant or a nested class in the abstract model is fine, but it stays there: `AccountFields.MAX`, not `user.MAX`. It
+cannot have the name of something `User` has: `is_active = False` does not change that field.
 
 ## Add a field to a table that has rows
 

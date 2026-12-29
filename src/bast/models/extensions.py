@@ -27,9 +27,9 @@ import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
-from functools import cached_property, partialmethod
-from types import FunctionType
-from typing import Any, Final
+from functools import cached_property, partial, partialmethod
+from types import FunctionType, MethodDescriptorType, MethodType, WrapperDescriptorType
+from typing import Any, Final, cast
 
 from bast._naming import snake_case
 from bast.errors import ConfigurationError
@@ -49,7 +49,7 @@ _ADDS_ONLY: Final = "it adds fields to {target} and nothing else, so "
 MIXIN_REFUSALS: Final[Mapping[str, str]] = {
     "AppendOnly": "it adds fields to {target}, whose rows Bast changes and deletes; inherit Model instead",
     "ChangeLogged": _ADDS_ONLY + "changes to {target} would not be recorded; inherit Model instead, and call "
-    "record_event() where your code changes one",
+    "record_event() (the audit feature) where your code changes one; what Bast's own actions change is still not recorded",
     "CreatedBy": _ADDS_ONLY + "nothing would fill created_by; inherit Model instead, declare "
     '`created_by: User | None = field(on_delete="set_null")` and set it in your code',
     "SoftDelete": _ADDS_ONLY + "it would not change how {target} is deleted; inherit Model instead",
@@ -115,8 +115,9 @@ def parse_extension(
         found = entries(extension)
         options = _extension_options(target, extension)
         own_fields, own_relations, _, _ = _parse(target, found, meta, extension=True)
-        _refuse_dropped(target, extension, found)
         owners = {entry.attr: entry.owner for entry in found}
+        in_table = [entry for entry in found if entry.attr in own_fields or entry.attr in own_relations]
+        _refuse_dropped(target, extension, in_table, taken)
 
         def where(name: str, spec: FieldSpec | None = None) -> str:
             # A belongs-to's `<name>_id` column comes from whoever declares the belongs-to.
@@ -188,21 +189,32 @@ _NOT_WRITTEN: Final = frozenset(
 
 def _written(extension: type[Model]) -> Iterator[tuple[str, str, object]]:
     """`(where, name, value)` for everything the app wrote on `extension` and the classes it inherits, where naming the
-    class it comes from. The defaults of its fields are not there: they left the class when it was declared."""
+    class it comes from. The defaults of its fields are not there: they left the class when it was declared. Nor is what
+    `typing` writes on a class that inherits a `Protocol`."""
     for klass in extension.__mro__:
         if klass in (Model, object) or klass.__module__ == "typing":  # Generic, Protocol
             continue
         came = "" if klass is extension else f" (from {klass.__name__})"
         for name, value in vars(klass).items():
-            if name not in _NOT_WRITTEN:
+            if name not in _NOT_WRITTEN and getattr(value, "__module__", None) != "typing":
                 yield f"{extension.__name__}.{name}{came}", name, value
 
 
-def _refuse_dropped(target: type[Model], extension: type[Model], found: list[Entry]) -> None:
-    """Refuse what an extension holds that would never reach `target`: a name of Bast's own (a hook, a private
-    setting), a `field(...)` that is no column, and a method, a property or any other descriptor, unless it is the
-    default of one of `found`, the extension's fields. A constant and a nested class are read where they are written."""
-    defaults = [entry.value.default if isinstance(entry.value, FieldOptions) else entry.value for entry in found]
+def _refuse_dropped(target: type[Model], extension: type[Model], found: list[Entry], taken: set[str]) -> None:
+    """Refuse what an extension holds that would never reach `target`:
+
+    - a name of Bast's own (a hook, a private setting);
+    - a `field(...)` that is no column;
+    - a method, a property or any other descriptor, unless it is the default of one of `found`, the extension's fields and
+      relations;
+    - a value that reads as an override: under a name `target` has (`taken`, or an attribute of the class), or a new
+      default for one of `found`.
+
+    Any other constant, and a nested class, is read where it is written."""
+    defaults = [
+        _function(entry.value.default if isinstance(entry.value, FieldOptions) else entry.value) for entry in found
+    ]
+    declared = {entry.attr: entry.owner for entry in found}
     for where, name, value in _written(extension):
         if name.startswith(("_bast_", "__bast_")):
             raise ConfigurationError(
@@ -214,11 +226,36 @@ def _refuse_dropped(target: type[Model], extension: type[Model], found: list[Ent
                 f"{where}: this field(...) would not become a column of {target.__name__}: give it a type annotation, "
                 "such as `nickname: str | None = field(...)`, and a name with no leading underscore"
             )
-        if hasattr(type(value), "__get__") and not any(value is default for default in defaults):
+        if _is_behaviour(name, value) and not any(_function(value) is default for default in defaults):
             raise ConfigurationError(
                 f"{where}: an extension adds fields to {target.__name__} and nothing else, so this {_kind(value)} would "
                 f"never run for a {target.__name__}; write a function that takes the {target.__name__} instead"
             )
+        if name in declared:
+            raise ConfigurationError(
+                f"{where}: this would not change the default of {name}; set the default where "
+                f"{declared[name].__name__} declares the field"
+            )
+        if name != "Meta" and not name.startswith("__") and (name in taken or hasattr(target, name)):
+            raise ConfigurationError(
+                f"{where}: {target.__name__} already has {name}, and an extension cannot change it; use another name"
+            )
+
+
+def _is_behaviour(name: str, value: object) -> bool:
+    """Whether `value` is a method, a property or another descriptor. A function of Python's own, such as `str.lower`, is
+    a constant under any name but a special one."""
+    if isinstance(value, MethodDescriptorType | WrapperDescriptorType) and not name.startswith("__"):
+        return False
+    return any(hasattr(type(value), special) for special in ("__get__", "__set__", "__delete__"))
+
+
+def _function(value: Any) -> object:
+    """The function behind a default or what a class holds: `Base.make` and the static or class method `make` in the
+    body of `Base` are one function, and so is a `partial` of it."""
+    while isinstance(value, partial | classmethod | staticmethod | MethodType):
+        value = cast(Any, value).func if isinstance(value, partial) else cast(Any, value).__func__
+    return value
 
 
 def _kind(value: object) -> str:

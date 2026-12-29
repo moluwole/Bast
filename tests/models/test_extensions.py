@@ -10,12 +10,13 @@ configured extensions leaves the next one plain tables.
 import abc
 import enum
 import functools
+import sys
 import types
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, cast
 
 import pytest
 import sqlalchemy as sa
@@ -646,7 +647,8 @@ def _bast_mixins() -> list[type[Model]]:
     while waiting:
         model = waiting.pop()
         waiting.extend(model.__subclasses__())
-        if is_abstract(model) and model.__module__.partition(".")[0] == "bast":
+        # A module that is loaded: the made-up one of a test below may outlive it.
+        if is_abstract(model) and model.__module__.partition(".")[0] == "bast" and model.__module__ in sys.modules:
             found[model.__name__] = model
     return [found[name] for name in sorted(found)]
 
@@ -778,6 +780,13 @@ class Custom:
         return "x"
 
 
+class CustomSet:
+    """A descriptor that only checks what is set."""
+
+    def __set__(self, record: object, value: object) -> None:
+        raise ValueError(value)
+
+
 def _full_name(self: Any) -> str:
     return "Ada"
 
@@ -790,6 +799,7 @@ BEHAVIOUR: list[tuple[str, Any, str]] = [
     ("full_name", staticmethod(_full_name), "method"),
     ("full_name", functools.partialmethod(_full_name), "method"),
     ("full_name", Custom(), "descriptor"),
+    ("full_name", CustomSet(), "descriptor"),
     ("_private", _full_name, "method"),
     ("save", _full_name, "method"),
     ("delete", _full_name, "method"),
@@ -845,4 +855,94 @@ def test_a_plain_or_generic_base_with_no_behaviour_is_allowed() -> None:
         note: str | None = None
 
     registry.configure(features=ALL, extensions={User: (Generic1,)})
+    assert "note" in User.__table__.c
+
+
+@pytest.mark.parametrize("name", ["save", "full_name"])
+@pytest.mark.parametrize(("value", "kind"), [(_full_name, "method"), (property(_full_name), "property")])
+@pytest.mark.parametrize("inherited", [False, True])
+def test_a_method_annotated_classvar_is_refused(name: str, value: Any, kind: str, inherited: bool) -> None:
+    extension = _abstract("Holder", {name: value, "__annotations__": {name: ClassVar[Any]}})
+    if inherited:
+        extension = types.new_class("Child", (extension,), {"abstract": True})
+    assert f"so this {kind} would never run for a User" in _refusal(User, extension)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"), [("is_active", False), ("name", "anon"), ("save", None), ("soft_delete", 1), ("created_at", None)]
+)
+@pytest.mark.parametrize("annotated", [False, True])
+def test_a_value_named_like_something_of_the_model_is_refused(name: str, value: Any, annotated: bool) -> None:
+    """It reads as an override, and `User` would keep its own."""
+    annotations = {name: ClassVar[Any]} if annotated else {}
+    assert _refusal(User, _abstract("Holder", {name: value, "__annotations__": annotations})) == (
+        f"Holder.{name}: User already has {name}, and an extension cannot change it; use another name"
+    )
+
+
+def test_a_default_function_under_a_name_of_the_model_is_refused() -> None:
+    def new_code() -> str:
+        return "c1"
+
+    namespace: dict[str, Any] = {"__annotations__": {"code": str}, "code": field(default=new_code), "save": new_code}
+    assert "Holder.save: User already has save" in _refusal(User, _abstract("Holder", namespace))
+
+
+def test_a_new_default_with_no_annotation_is_refused() -> None:
+    class NoteBase(Model, abstract=True):
+        note: str | None = None
+
+    assert _refusal(User, types.new_class("Child", (NoteBase,), {"abstract": True}, lambda body: body.update(note="x"))) == (
+        "Child.note: this would not change the default of note; set the default where NoteBase declares the field"
+    )
+
+
+class Codes(Model, abstract=True):
+    @staticmethod
+    def new_static() -> str:
+        return "c1"
+
+    @classmethod
+    def new_class(cls) -> str:
+        return "c1"
+
+
+def _new_code(code: str = "c1") -> str:
+    return code
+
+
+@pytest.mark.parametrize("default", [Codes.new_static, Codes.new_class], ids=["static", "class"])
+def test_a_default_named_through_its_class_works(default: Callable[[], str]) -> None:
+    name = "new_static" if default is Codes.new_static else "new_class"
+    base = _abstract("OneCode", {name: vars(Codes)[name]})
+    extension = types.new_class(
+        "Child",
+        (base,),
+        {"abstract": True},
+        lambda body: body.update(__annotations__={"code": str}, code=field(default=getattr(base, name), max_length=8)),
+    )
+    registry.configure(features=ALL, extensions={User: (extension,)})
+    assert cast(Any, User(email="ada@example.com")).code == "c1"
+
+
+def test_a_partial_of_a_function_of_the_extension_works_as_a_default() -> None:
+    default = functools.partial(functools.partial(_new_code), "c2")
+    namespace: dict[str, Any] = {
+        "__annotations__": {"code": str}, "code": field(default=default, max_length=8), "_new_code": _new_code
+    }
+    registry.configure(features=ALL, extensions={User: (_abstract("Holder", namespace),)})
+    assert cast(Any, User(email="ada@example.com")).code == "c2"
+
+
+def test_a_protocol_base_and_a_built_in_function_are_allowed() -> None:
+    """Python writes methods on a Protocol by itself, and `str.lower` is a constant."""
+
+    class Marker(Protocol):
+        """Holds nothing."""
+
+    class Marked(Marker, Model, abstract=True):
+        NORMALIZE = str.lower
+        note: str | None = None
+
+    registry.configure(features=ALL, extensions={User: (Marked,)})
     assert "note" in User.__table__.c

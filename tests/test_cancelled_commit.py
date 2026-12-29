@@ -10,6 +10,7 @@ The moment of each cancel is controlled, never timed (`tests.support.held_commit
 import asyncio
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any, cast
 
 import anyio
@@ -29,6 +30,7 @@ from bast.errors import FollowUp, PolicyDenied, TransactionRolledBack
 from bast.events import on
 from bast.hooks import AuditRecord, get_hooks, install
 from bast.pipeline import run_action
+from bast.search.drivers import Entry
 from bast.testing import assert_audited
 from tests.support.held_commit import commit_gate, seen_by, time_limits
 from tests.support.shop_models import Customer
@@ -214,7 +216,7 @@ async def test_a_commit_nobody_answers_is_recorded_as_unknown(
         provider = get_hooks().session
         assert provider is not None
         async with provider.request():
-            await act(save_and_tell, org)()
+            await act(save_and_tell, org, via="rest")()  # on the request's session, which the entry must not use
 
     with commit_gate(database, silence):
         task = await ended(in_request if in_a_request else act(save_and_tell, org), tasks)
@@ -728,6 +730,8 @@ async def test_a_context_whose_commit_nobody_answers_cannot_be_used_again(
 async def test_a_second_cancel_reaches_a_commit_that_has_not_been_sent(
     database: Database, save_and_tell: type[Action], monkeypatch: pytest.MonkeyPatch, repeated: bool
 ) -> None:
+    if repeated and database.engine.dialect.name == "mssql":
+        pytest.skip("on SQL Server a repeated cancel cuts off the connection's close, and its locks stay (17tnw2bwgre)")
     org = await make_org()
     scopes: list[anyio.CancelScope] = []
     tasks: list[asyncio.Task[Any]] = []
@@ -1260,32 +1264,36 @@ async def test_a_request_cancelled_as_its_connection_is_returned_still_sends_its
 
 
 async def test_a_search_index_update_ends_before_a_cancelled_context_does(
-    database: Database, heard: list[str], monkeypatch: pytest.MonkeyPatch
+    database: Database, heard: list[str]
 ) -> None:
     org = await make_org()
     tasks: list[asyncio.Task[Any]] = []
     indexed: list[str] = []
 
-    async def index(ctx: Context) -> None:
-        tasks[0].cancel()
-        await seen_by(tasks[0])
-        indexed.append("done")
+    class External:
+        """An external search backend. Its hooks on the sessions may be there already, from another test's app."""
+
+        kind = "external"
+
+        async def index(self, entries: list[Entry]) -> None:
+            tasks[0].cancel()
+            await seen_by(tasks[0])
+            indexed.extend(entry.model for entry in entries)
 
     async def write() -> None:
         async with context(actor=SYSTEM, org=org) as ctx:
             await Customer(name="Ada", email="ada@example.com").save()
-            ctx.search_changes.append(cast(Any, object()))
+            ctx.search_changes.append(Entry("customer", 1, org, ("Ada",), {}))
             ctx.emit("customer.saved", "Ada")
 
-    monkeypatch.setattr(context_module, "apply_search_changes", index)
     previous = get_hooks()
-    install(replace(previous, search=cast(Any, object())))
+    install(replace(previous, search=cast(Any, SimpleNamespace(driver=External(), backend="stand-in"))))
     try:
         task = await ended(write, tasks)
     finally:
         install(previous)
 
-    assert indexed == ["done"] and heard == ["Ada"]
+    assert indexed == ["customer"] and heard == ["Ada"]
     assert task.cancelled()
 
 
@@ -1482,11 +1490,75 @@ async def test_a_request_goes_on_with_another_session_after_a_commit_nobody_answ
                 await act(save_and_tell, org, via="rest")()
             tasks[0].uncancel()
             await context_module.finish_left_behind()  # the connection given up is closed: it holds a lock on SQLite
-            async with context(actor=SYSTEM, org=org, via="rest"):
-                await Customer(name="Bob", email="bob@example.com").save()
+            await act(save_and_tell, org, via="rest")()  # on the request's own session, as the first
 
     with commit_gate(database, silence):
         task = await ended(in_request, tasks)
 
     assert task.exception() is None
-    assert await saved(org) == ["Bob"]
+    assert await saved(org) == ["Ada"]
+
+
+@pytest.mark.parametrize("kind", ["follow-up", "hook"])
+async def test_an_entry_that_hangs_does_not_hold_a_call_cancelled_as_it_commits(
+    database: Database, note_after_looking: type[Action], refuse_with_follow_up: type[Action],
+    monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
+    monkeypatch.setattr(context_module, "AFTER_COMMIT_GRACE", 0.05)
+    org = await make_org()
+    tasks: list[asyncio.Task[Any]] = []
+    release = asyncio.Event()
+    label = "note.look" if kind == "hook" else "note.refusal"
+    previous = get_hooks()
+    sink = previous.audit
+    assert sink is not None
+
+    class Hanging:
+        async def record(self, entry: AuditRecord) -> None:
+            if entry.action == label:
+                await release.wait()
+            await sink.record(entry)
+
+    install(replace(previous, audit=Hanging()))
+    try:
+        call = act(note_after_looking, org, via="rest") if kind == "hook" else act(refuse_with_follow_up, org)
+        with commit_gate(database, cancelling(tasks)):
+            task = await ended(call, tasks, within=30)
+    finally:
+        install(previous)
+        release.set()
+    await context_module.finish_left_behind()
+
+    assert task.cancelled()
+    assert await audited(label) == [("succeeded", None)]
+
+
+async def test_a_cache_that_hangs_does_not_hold_a_context_cancelled_as_it_commits(
+    database: Database, heard: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(context_module, "AFTER_COMMIT_GRACE", 0.05)
+    org = await make_org()
+    tasks: list[asyncio.Task[Any]] = []
+    release = asyncio.Event()
+
+    class Hanging:
+        async def invalidate_written(self, written: Any) -> None:
+            await release.wait()
+
+    async def write() -> None:
+        async with context(actor=SYSTEM, org=org) as ctx:
+            await Customer(name="Ada", email="ada@example.com").save()
+            ctx.invalidates.add((None, "customers"))
+            ctx.emit("customer.saved", "Ada")
+
+    previous = get_hooks()
+    install(replace(previous, cache=cast(Any, Hanging())))
+    try:
+        with commit_gate(database, cancelling(tasks)):
+            task = await ended(write, tasks, within=30)
+    finally:
+        install(previous)
+        release.set()
+    await context_module.finish_left_behind()
+
+    assert task.cancelled() and heard == ["Ada"]

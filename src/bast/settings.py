@@ -479,7 +479,7 @@ class Settings(BaseSettings):
     also how long Resend keeps an idempotency key. At least an hour: a mail's retries take about 15 minutes."""
     job_payload_max_bytes: int = Field(default=1_048_576, ge=1024)
     """Largest a job's inputs may be, encoded as compact UTF-8 JSON (one mebibyte). Larger is refused when
-    the job is queued (ConfigurationError): the queue and every attempt's audit entry store them whole."""
+    the job is queued (ConfigurationError): the queue stores them whole."""
     graphql_max_depth: int = 10
     """Deepest GraphQL selection nesting accepted; deeper queries are refused before execution."""
     graphql_max_root_fields: int = 20

@@ -64,6 +64,8 @@ from bast.models.changes import note_changes
 from bast.models.extensions import organization_column
 from bast.models.on_delete import emulate_delete_actions, fix_up_after_flush, refuse_referenced_deletes, run_delete_actions
 from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]
+from bast.models.related_load import attach
+from bast.models.relations import scoped_rows
 from bast.models.soft_delete import is_soft_delete
 from bast.models.values import check_values
 from bast.settings import get_settings
@@ -137,7 +139,7 @@ async def save(obj: Model) -> None:
             # Same rule as the flush check; also refuses a foreign instance with no pending
             # changes, which the flush would otherwise skip silently.
             _check_organization(ctx, obj, sa_inspect(obj))
-        session.add(obj)
+        attach(session.sync_session, obj)
         if hook is None:
             await session.flush()
         else:
@@ -421,7 +423,7 @@ async def related(obj: Model, name: str) -> Any:
     return await target.query().where(**{relation.remote_column: own_id}).order_by("id").limit(cap).get()
 
 
-async def load_related(records: Sequence[Model], name: str) -> list[Any]:
+async def load_related(records: Sequence[Model], name: str, *, held: bool = False) -> list[Any]:
     """Load relation `name` of every record in `records` (all of one model), one result per record
     in order, with the answers of `related()` row by row: a belongs-to gives the instance or None, a
     has-many a list of at most `max_page_size` records by id (the cap applies per parent).
@@ -431,7 +433,8 @@ async def load_related(records: Sequence[Model], name: str) -> list[Any]:
     then the actor's policy scopes). A has-many statement cuts each parent to at most `max_page_size`
     rows inside the statement (`ORDER BY id LIMIT max_page_size` per parent, as `related()` does); how
     many rows the database reads to find them depends on its plan and indexes. Internal: the GraphQL
-    door batches nested relation fields with it.
+    door batches nested relation fields with it, and `Query.with_related` loads with it. `held` (for `with_related`)
+    also holds the rows of a global model that belong to an organization to the context's (`relations.scoped_rows`).
     """
     if not records:
         return []
@@ -454,7 +457,7 @@ async def load_related(records: Sequence[Model], name: str) -> list[Any]:
             return [None] * len(keys)
         # Scoped once, like `Query._select` (organization filter plus the actor's policy scopes), and
         # reused to count the budget and for every chunk; never an unscoped select.
-        scoped = target.query()._scoped_conditions(ctx)  # pyright: ignore[reportPrivateUsage]
+        scoped = _scope_of(model, target, ctx, held)
         budget = bind_parameter_budget(dialect_name(ctx.session))
         size = min(RELATION_BATCH_CHUNK, max(1, budget - _parameter_count(scoped)))
         id_column = target.__table__.c.id
@@ -485,7 +488,7 @@ async def load_related(records: Sequence[Model], name: str) -> list[Any]:
     names = list(typed.values())
     order = [typed[remote], typed["id"]]
     distinct = _distinct(parents)
-    scoped = target.query()._scoped_conditions(ctx) if distinct else []  # pyright: ignore[reportPrivateUsage]
+    scoped = _scope_of(model, target, ctx, held) if distinct else []
     per_parent = _parameter_count(scoped) + 2  # the scope's parameters, the parent key and the limit
     size = min(RELATION_BATCH_HAS_MANY_CHUNK, max(1, bind_parameter_budget(dialect_name(ctx.session)) // per_parent))
     for chunk in _chunks(distinct, size):
@@ -508,6 +511,12 @@ async def load_related(records: Sequence[Model], name: str) -> list[Any]:
                     set_committed_value(row, name, value)
             grouped.setdefault(getattr(row, remote), []).append(row)
     return [[] if parent is None else list(grouped.get(parent, ())) for parent in parents]
+
+
+def _scope_of(model: type[Model], target: type[Model], ctx: Context, held: bool) -> list[ColumnElement[bool]]:
+    """What every row of `target` loaded for records of `model` must meet, as SQL (`load_related`)."""
+    query = target.query()
+    return scoped_rows(model, query, ctx) if held else query._scoped_conditions(ctx)  # pyright: ignore[reportPrivateUsage]
 
 
 def _distinct(keys: Iterable[Any]) -> list[Any]:
@@ -716,7 +725,8 @@ def _check_references(session: Session, ctx: Context | None, obj: Model, state: 
     or, from a tenant row, of a global model whose rows each belong to one organization (`organization_column`).
 
     Rather than predicting which of the FK column and a held related instance SQLAlchemy will write,
-    both are checked whenever either changed; if both changed and disagree, that is rejected.
+    each is checked when it changed; if both changed and disagree, that is rejected. A column that did not change is not
+    checked: it names what the row already points at, which a new instance (or None) replaces.
     """
     is_new = state.key is None
     from_tenant = type(obj).__bast__.tenant
@@ -735,7 +745,7 @@ def _check_references(session: Session, ctx: Context | None, obj: Model, state: 
             continue
         candidates: list[Any] = []
         column_value = state.dict.get(relation.column)
-        if column_value is not None:
+        if column_value is not None and column_changed:
             candidates.append(column_value)
         if relation_held and state.dict[relation.name] is not None:
             assigned_state: InstanceState[Any] = sa_inspect(state.dict[relation.name])

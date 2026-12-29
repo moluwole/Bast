@@ -186,6 +186,12 @@ class ModelInfo:
     tenant: bool = False
     """The model has an `organization_id` and is scoped to the context's organization: a model not
     declared global, in an app with the `organizations` feature."""
+    owned_by: str | None = None
+    """The column tying each row of a global model to an organization (`organization_column`), in an app with the
+    `organizations` feature; else None. The generated `create` sets it from the call. Set by `registry.configure()`."""
+    never_inputs: tuple[str, ...] = ()
+    """The columns left out of what a client sends because they are `owned_by`; before `registry.configure()`, each one
+    that could turn out to be: an app may build an input class while its modules load."""
     mapped: bool = False
     schemas: dict[str, type[BaseModel]] = dataclass_field(default_factory=lambda: {})
     adapters: dict[str, "TypeAdapter[Any]"] = dataclass_field(default_factory=lambda: {})
@@ -205,6 +211,31 @@ class ModelInfo:
     def __post_init__(self) -> None:
         self.fields = dict(self.declared_fields)
         self.relations = dict(self.declared_relations)
+        self.never_inputs = self._possible_owners() if self.global_model else ()
+
+    def _possible_owners(self) -> tuple[str, ...]:
+        """The organization columns up to the first one that every app with organizations has."""
+        found: list[str] = []
+        for column in self.organization_columns:
+            found.append(column)
+            spec = self.declared_fields[column]
+            kept = spec.relation is not None and self.declared_relations[spec.relation].keeps_column
+            if kept or spec.requires in (None, "organizations"):
+                break
+        return tuple(found)
+
+    @property
+    def organization_columns(self) -> tuple[str, ...]:
+        """Each column the model declares that names an organization, in any app: `organization_id` first, then those of
+        its belongs-to `Organization`, in declaration order."""
+        named = ("organization_id",) if "organization_id" in self.declared_fields else ()
+        relations = [each for each in self.declared_relations.values() if each.kind == "belongs_to"]
+        return named + tuple(each.column for each in relations if each.target_name == "Organization" and each.column)
+
+    @property
+    def organization_column(self) -> str | None:
+        """See `bast.models.extensions.organization_column`."""
+        return next((column for column in self.organization_columns if column in self.fields), None)
 
     @property
     def triggers(self) -> tuple[Trigger, ...]:
@@ -247,6 +278,8 @@ class ModelInfo:
             if relation.requires is None or relation.requires in features
         }
         self.tenant = not self.global_model and "organizations" in features
+        self.owned_by = self.organization_column if self.global_model and "organizations" in features else None
+        self.never_inputs = () if self.owned_by is None else (self.owned_by,)
         self.public_id = None
         self.public_references = {}
         name = self.declared_public_id or public_ids
@@ -425,7 +458,10 @@ class Model:
     def input_model(cls, partial: bool = False) -> type[BaseModel]:
         """Pydantic model for create (`partial=False`) or update (`partial=True`) input.
 
-        Excludes id, timestamps and organization_id; belongs-to is `<name>_id: int`.
+        Excludes id, timestamps and the row's organization; belongs-to is `<name>_id: int`. A class built before
+        `Bast(...)` knows the app's features, as while its modules load, leaves out a global model's `organization_id` (or
+        its belongs-to `Organization`) even in an app without organizations. There, build the class after `Bast(...)`, or
+        rename the field, to keep it.
         """
         from bast.models.schema import build_input_model
 

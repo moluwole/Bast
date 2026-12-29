@@ -413,6 +413,12 @@ def test_refuses_a_link_to_a_model_of_one_organization(target: type[Model], link
     assert f"{target.__name__} is shared by all of them" in message
 
 
+def test_refuses_that_link_before_the_app_has_organizations() -> None:
+    """Else turning organizations on later would stop the app from starting."""
+    with pytest.raises(ConfigurationError, match="ApiKey belongs to one organization"):
+        registry.configure(features=frozenset({"database", "auth"}), extensions=_links(User, ApiKey))
+
+
 def test_refuses_a_link_to_an_app_global_model_of_one_organization() -> None:
     class XtBranch(Model):
         name: str = field(max_length=40)

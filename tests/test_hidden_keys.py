@@ -48,6 +48,7 @@ from pydantic import (
 from bast import OffsetPage, Page, Settings
 from bast._context import context, system
 from bast.actions import registry
+from bast.errors import ConfigurationError
 from bast.hooks import get_hooks
 from bast.output_types import contains_object_output
 from bast.pipeline import run_action
@@ -432,8 +433,8 @@ UNTYPED: list[Any] = [
     collections.deque[Row[int]], collections.OrderedDict[str, Row[int]], collections.defaultdict[str, Row[int]],
     # a class that says itself how it is written, or cannot be read
     MaskedRow[int], BareRow[Annotated[str, PlainSerializer(str.upper)]], SerializedRow[int], ExtendsSerialized[int],
-    ConfiguredRow[int], ExtraRow[int], ClosedRow[int], tuple[OpenPair, Row[int]], OwnSchemaPair, UnreadableRow[int], Unknowable,
-    CloakedHeldChild, NewType("Extended", ExtendsRow),
+    ConfiguredRow[int], ExtraRow[int], ClosedRow[int], tuple[OpenPair, Row[int]], OwnSchemaPair, UnreadableRow[int],
+    NewType("Extended", ExtendsRow),
     tuple[NewType("LostOne", Lost), Row[int]], tuple[ListOf, Row[int]], VariadicRow[int, str], Row[Annotated[int, 5]],
     TaggedRow[int], RefilledRow[str], RefilledChild[str],
 ]  # fmt: skip
@@ -472,10 +473,11 @@ def test_a_form_that_holds_no_class_is_not_typed(tp: Any) -> None:
     assert renderer_for(tp) is dumps
 
 
-def test_a_name_that_names_nothing_leaves_a_named_tuple_as_it_was() -> None:
-    """Pydantic cannot build it: the app still starts, and a hidden key in it is still sent (docs/limitations.md)."""
-    assert renderer_for(Unknowable) is dumps
-    assert renderer_for(UnknowableNumbers) is dumps
+@pytest.mark.parametrize("tp", [Unknowable, UnknowableNumbers, CloakedHeldChild])
+def test_a_named_tuple_with_a_name_that_names_nothing_is_refused(tp: Any) -> None:
+    """What it holds is unknown (tests/test_unreadable_results.py)."""
+    with pytest.raises(ConfigurationError, match=rf"annotations of {tp.__name__} cannot be read"):
+        renderer_for(tp)
 
 
 class CloakedNumbers(NamedTuple):
@@ -483,7 +485,7 @@ class CloakedNumbers(NamedTuple):
 
 
 class CloakedNumbersChild(CloakedNumbers):
-    registry: ClassVar[dict[str, "NeverDefinedAnywhere"]]  # noqa: F821  # pyright: ignore
+    registry: ClassVar[dict[str, int]]
     spare: tuple[Plain, int]
 
 

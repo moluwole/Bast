@@ -122,3 +122,19 @@ class AepReport(Report):
     async def query(self, ctx, since: Unknown): ...
 """,
         )
+
+
+@pytest.mark.parametrize("spelling", SPELLINGS)
+def test_a_job_whose_types_do_not_exist_is_refused_by_name(monkeypatch: pytest.MonkeyPatch, spelling: str) -> None:
+    with pytest.raises(ConfigurationError, match=r"AepJob\.handle has annotations that cannot be resolved"):
+        run(
+            monkeypatch,
+            spelling,
+            """
+from bast import Context, Job
+class AepJob(Job):
+    \"\"\"Doc.\"\"\"
+    policy = "public"
+    async def handle(self, ctx: Context, number: Unknown) -> None: ...
+""",
+        )

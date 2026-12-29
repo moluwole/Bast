@@ -202,7 +202,7 @@ def _declared_parts(named: Any) -> list[Any] | None:
         if is_typeddict(named) and not _is_customized(named):
             return [strip_qualifiers(hint) for hint in typing.get_type_hints(named, include_extras=True).values()]
         if _is_named_tuple(named):
-            hints = typing.get_type_hints(named, include_extras=True)
+            hints = _named_tuple_hints(named)
             return [hints[name] for name in named._fields]
     except Exception:  # noqa: BLE001  (a KeyError, a NameError, or whatever evaluating an annotation raises)
         pass
@@ -211,6 +211,45 @@ def _declared_parts(named: Any) -> list[Any] | None:
 
 def _is_named_tuple(tp: Any) -> bool:
     return isinstance(tp, type) and issubclass(tp, tuple) and hasattr(cast(object, tp), "_fields")
+
+
+def _named_tuple_hints(cls: type) -> dict[str, Any]:
+    """The annotations of the `NamedTuple` `cls`, resolved. One made in a function may name itself, as for Pydantic."""
+    try:
+        return typing.get_type_hints(cls, include_extras=True)
+    except NameError as exc:
+        if exc.name != cls.__name__:
+            raise
+        module = getattr(sys.modules.get(cls.__module__), "__dict__", {})
+        return typing.get_type_hints(cls, None, {**vars(cls), **module, cls.__name__: cls}, include_extras=True)
+
+
+def refuse_unreadable_tuples(tp: Any) -> None:
+    """`ConfigurationError` when a `NamedTuple` anywhere in the return type `tp` has an annotation that cannot be read: what
+    it holds is then unknown, and so is how to write it. A Bast model is not looked into."""
+    pending: list[Any] = [tp]
+    seen: dict[int, Any] = {}  # by identity, and kept: an id is used again once its object is gone
+    while pending:
+        current = pending.pop()
+        origin = typing.get_origin(current)
+        if id(current) in seen or origin is Literal or is_model_class(current):
+            continue
+        seen[id(current)] = current
+        args = typing.get_args(current)
+        pending.extend(args[:1] if origin is Annotated else args)
+        named: Any = current if origin is None else origin
+        if _is_named_tuple(named):
+            try:
+                pending.extend(_named_tuple_hints(named).values())
+            except Exception as exc:  # whatever evaluating an annotation raises
+                raise ConfigurationError(
+                    f"the annotations of {named.__qualname__} cannot be read ({exc}). Import what they name normally, not "
+                    "under TYPE_CHECKING, or define it at module level"
+                ) from exc
+        elif is_object_output(named):
+            pending.extend(object_field_types(named) or ())  # None: Pydantic refuses it
+        else:
+            pending.extend(_declared_parts(named) or ())
 
 
 def _is_customized(cls: Any) -> bool:

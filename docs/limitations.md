@@ -62,9 +62,8 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   fields by an alias stay `JSON`. A model with `extra="allow"` sends its extra fields over REST, and they
   cannot be selected on GraphQL. A `BigInt` inside one of two union members that both dump to an object may be
   sent as a number, not a string, and so may one in a named tuple that holds itself (`next: "Chain | None"`),
-  past its first level, or in a named tuple whose annotations cannot be resolved at run time. A Pydantic model
-  or dataclass returned inside the result of an action declared `-> Any` or `-> dict` is written as Pydantic
-  writes it, so a `Decimal` in it may keep an exponent: declare the return type. A result class with a
+  past its first level. A Pydantic model or dataclass returned inside the result of an action declared `-> Any`
+  or `-> dict` is written as Pydantic writes it, so a `Decimal` in it may keep an exponent: declare the return type. A result class with a
   serializer that runs only in JSON mode (`when_used="json"`) or a `ser_json_*` setting is refused when the app
   starts: a typed result is dumped in Python mode. See [typed results](how-to/rest-and-graphql.md#typed-results-payloads-value-objects-and-read-models).
 - **A mutation is saved even if one of its relations cannot be sent.** Bast checks a mutation's own result before the
@@ -115,7 +114,6 @@ a generic dataclass.
 | `SerializeAsAny[CardRow]` | `CardRow` |
 | A class of your own based on a container: `class Cards(list[CardRow])` | `list[CardRow]` |
 | A `type` alias that names a class in quotes: `type Cards = list["CardRow"]` | The name without quotes |
-| A `NamedTuple` whose annotation names nothing when the app runs (a class imported under `TYPE_CHECKING`) | A normal import |
 | A union with a loose type: `JsonValue \| CardRow`, `Any \| Card`, `Box[Any] \| Box[CardRow]` | The class alone |
 | `dict`, `Any`, and the payload of an event | A result class; leave the value out of an event |
 

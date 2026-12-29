@@ -5,18 +5,20 @@ import json
 import re
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, TypedDict, cast
 
 import pytest
+from pydantic import BaseModel, ConfigDict, field_serializer
 
 import bast
-from bast import Action, Bast, Context
+from bast import Action, Bast, Context, ExtraInput
 from bast.auth.actions import Login
 from bast.database import engine as bast_db
 from bast.errors import ConfigurationError
 from bast.mcp import actions as _mcp_actions  # noqa: F401  # pyright: ignore[reportUnusedImport]  # registered once, outside any test's snapshot
-from bast.organizations import InviteMember
+from bast.organizations import Invitation, InviteMember, LookupInvitation, Organization
 from bast.settings import Settings
 from bast.testing import TestClient, Via
 from bast.testing.database import create_tables, drop_tables, test_database_url
@@ -217,6 +219,38 @@ async def test_the_organization_actions_answer_the_same_keys(settings: Settings,
         _same(await answer("remove_member", user_id=friend), {"ok": True, "user_id": friend})
         spare = await answer("invite_member", email="spare@example.com", role="member")
         _same(await answer("cancel_invitation", invitation_id=spare["id"]), {"ok": True})
+
+
+class _Contact(BaseModel):
+    phone: str
+    seen_at: datetime
+    waited: timedelta
+
+    model_config = ConfigDict(ser_json_timedelta="float")
+
+    @field_serializer("phone", when_used="json")
+    def _masked(self, value: str) -> str:
+        return f"***{value[-3:]}"
+
+
+@pytest.mark.parametrize("via", ["rest", "websocket", "graphql", "internal"])
+async def test_an_apps_details_are_written_as_json_with_their_own_serializers(
+    settings: Settings, tmp_path: Path, fresh_process: None, via: Via
+) -> None:
+    class ShopLookup(LookupInvitation, override=True):  # pyright: ignore[reportUnusedClass]
+        """Read what an invitation is for, with who to call."""
+
+        async def details(
+            self, ctx: Context, invitation: Invitation, organization: Organization, extra: ExtraInput
+        ) -> dict[str, Any]:
+            return {"contact": _Contact(phone="+44 7700 900123", seen_at=datetime(2026, 1, 1), waited=timedelta(seconds=90))}
+
+    async with _app(settings, tmp_path) as client:
+        org = await client.orgs.create("Acme")
+        owner = client.as_user(await client.users.create(org=org, role="owner"), org)
+        (await owner.call("invite_member", {"email": "friend@example.com", "role": "member"})).ok()
+        looked_up = (await client.anonymous().call("lookup_invitation", {"token": _last_token()}, via=via)).ok()
+        assert looked_up["details"] == {"contact": {"phone": "***123", "seen_at": "2026-01-01T00:00:00", "waited": 90.0}}
 
 
 async def test_calling_the_action_from_code_gives_the_plain_dict(settings: Settings, tmp_path: Path, fresh_process: None) -> None:

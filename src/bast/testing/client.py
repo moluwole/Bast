@@ -203,7 +203,8 @@ class TestClient:
     ) -> Result:
         """Run `action` with `inputs` (snake_case, records as `<param>_id`, as REST takes them) through the
         `via` door and answer its `Result`: the same `data` through every door (for a recursive typed result,
-        the default GraphQL selection stops at the first repeated type with `__typename`: pass `select=`).
+        the default GraphQL selection stops at the first repeated type with `__typename`: pass `select=`), except that
+        a `NotRequired` key the action left out is `None` through GraphQL and absent through the others.
         Without `via`, the REST door when the app serves it, else the GraphQL door; with neither on
         (`Bast(doors=...)`), give `via=`.
 

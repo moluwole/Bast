@@ -34,7 +34,9 @@ parametrized runs makes the call through a different door and checks the same tw
 
 ## The same data through every door
 
-`data` is the same whichever door answered: the dict REST's JSON body would be.
+`data` is the same whichever door answered: the dict REST's JSON body would be. One difference: a key
+that an action leaves out of its `TypedDict` result (`NotRequired`), such as `ok` when `register` answers tokens, is
+absent there and `None` through GraphQL.
 
 ```python title="examples/memos/tests/test_doors.py"
 --8<-- "examples/memos/tests/test_doors.py:same-data"

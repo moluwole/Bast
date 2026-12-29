@@ -11,6 +11,7 @@ from bast.errors import FieldError, InvalidInput
 from bast.organizations.actions import _invalid_invitation, _open_invitation  # pyright: ignore[reportPrivateUsage]
 from bast.organizations.models import Invitation, Organization
 from bast.organizations.results import LookupInvitationResult
+from bast.serialization import to_jsonable
 
 
 class LookupInvitation(Action):
@@ -65,7 +66,9 @@ class LookupInvitation(Action):
             details = await self.details(ctx, invitation, organization, extra_of(self))
             if not isinstance(details, dict):  # pyright: ignore[reportUnnecessaryIsInstance]
                 raise TypeError("LookupInvitation.details must return a dict")
-            found["details"] = details
+            # As JSON writes them, now: under the typed result, a serializer an app's model runs for JSON only (one that
+            # masks a value, say) would not run.
+            found["details"] = to_jsonable(details)
         return found
 
 

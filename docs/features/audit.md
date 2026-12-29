@@ -138,6 +138,31 @@ Dictionary keys are stored the same way. If two keys become the same text, the l
 sends a NUL, so the entry alone does not tell you which it was. If your own serializer
 turns a dictionary into text, or shortens its keys, a key with half of a surrogate pair may be stored altered.
 
+### Large values
+
+An entry stays small whatever a caller sends. **An input of up to 10,000 characters is kept whole.** Of a larger one the
+entry keeps at most 10,000 characters, and says what it cut:
+
+| In an input over 10,000 characters | Kept | The mark |
+|---|---|---|
+| a text or a dictionary key | its first 1,000 characters | `... [100,000 characters]` after them: the full length |
+| a list | the items that fit | its last item, such as `"[24,000 more items]"` |
+| a dictionary | the keys that fit | a key `"[more]"`, such as `"[more]": "7,000 more keys"` (`"[more] (2)"` when a kept key has that name) |
+
+So a text of 10,000 characters is whole, and one of 10,001 keeps only its first 1,000. Nesting stops at 20 levels in an
+input of any size: a list or dictionary deeper than that is `"[nested too deep]"`.
+
+- The limits are fixed: there is no setting for them.
+- Each input of an action has its own limit, so a large one takes no room from the others. Inside one input, what comes
+  first is kept.
+- The size is counted in characters as they are stored, not bytes: a NUL is the six of `\u0000`, and the brackets, commas,
+  colons and quotes of JSON count. The quotes of a text that is the whole input do not.
+- Values are redacted, masked and hashed before they are cut, so a cut never leaves part of a digest or of a masked value.
+- An audit sink [of your own](#custom-audit-sinks) gets the inputs whole. Only Bast's table is limited.
+
+The [change log](../how-to/change-log.md) follows the same rule. If you need the whole of a large value later, store it
+yourself, in a record or a [file](storage.md).
+
 ### Redacted from the stored inputs
 
 Bast redacts the inputs before the entry reaches any audit sink, not inside the database sink, so
@@ -193,7 +218,8 @@ app = Bast(audit_redaction={**bast.DEFAULT_AUDIT_REDACTION, "phone": "mask", "na
 - **`mask`** keeps a hint: an email keeps its first character and its domain (`ada@example.com` is
   `a***@example.com`), another text its last two characters (`5551234567` is `***67`, and a text under five
   characters is `***`); a number, a list or an object is `"[redacted]"`. The domain stays whole, so a personal
-  domain (`ada@lovelace.family`) still points at one person: use `remove` or `hash` for those.
+  domain (`ada@lovelace.family`) still points at one person: use `remove` or `hash` for those. A text with more than 253
+  characters after its `@` is no email address, and is masked as another text.
 - **`hash`** stores `hmac:` and 32 hex digits, an HMAC-SHA256 keyed from `APP_KEY`: the same value always gives the
   same digest, so you can still find one person's entries without the log holding the value: the digest to search for is
   `bast.hooks.audit_record(..., inputs={"tax_id": value}).inputs["tax_id"]`. A digest is still personal data (pseudonymous, not
@@ -261,7 +287,8 @@ your own, through `bast.hooks`: an `AuditSink` is an object with `async record(e
 set as `Hooks.audit`. Bast redacts the entry's `inputs` (both kinds above) before it calls the sink,
 so a custom sink never receives a hidden field or a secret-named key in clear. The database sink
 then only converts the inputs to JSON, with [the values JSON cannot hold](#values-json-cannot-hold) as text; it does
-not redact a second time. A custom sink gets those values as they were sent. The sink gets a redacted
+not redact a second time. A custom sink gets those values as they were sent, and
+[large values](#large-values) whole. The sink gets a redacted
 copy built from plain dicts and lists: a tuple arrives as a list, a mapping subclass as a dict, and
 a structure that contains itself shows as `"[circular]"`.
 

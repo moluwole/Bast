@@ -796,6 +796,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **An audit entry stays small whatever a caller sends** (17tnw2bwkqn). `inputs` was stored at any length and any depth. An
+  input of up to 10,000 characters is still whole; a larger one keeps 10,000, its texts and keys cut to their first 1,000,
+  and the entry says what was cut. Nesting stops at 20 levels, so MySQL and MariaDB no longer refuse a deeply nested
+  input. The change log follows the same rule: a large value keeps its start instead of only its length, and
+  `record_event()` counts `metadata`, `before` and `after` each as a whole
+  ([upgrade note](https://github.com/moluwole/Bast/blob/main/UPGRADE.md)). See
+  [Large values](https://bast.readthedocs.io/en/latest/features/audit/#large-values).
 - **The audit log and the change log store every value a caller can send** (17tnw2bwj4f). PostgreSQL's JSON refuses a NUL
   character; it, MySQL and MariaDB refuse a lone surrogate, a NaN and an infinity; MySQL refuses a whole number of over 308
   digits. An audited action or a `record_event` holding one answered `internal_error`. Each is now stored as text (a NUL as

@@ -31,6 +31,29 @@ for where the notes are.
 
 These changes are on `main` after 2.0.0a1.
 
+### The change log cuts a large value instead of keeping only its length
+
+**Likelihood of impact: low.** Only for code that reads the mark of a value over 10,000 characters in the change log, or that
+passes more than 10,000 characters to one argument of `record_event()`.
+
+- **A value over 10,000 characters** was stored as its length alone, `"[12,345 characters]"`. A text now keeps its first
+  1,000 characters before the mark, and a list or a dictionary keeps what fits in 10,000 characters:
+
+  ```text
+  "[12,345 characters]"                before
+  "Dear Ada, ... [12,345 characters]"  after
+  ```
+
+  Code that looked for a value that starts with `[` and ends with `characters]` should look for one that ends with
+  `characters]`.
+- **`record_event()`** had that limit for each key of `metadata`, `before` and `after`. Each of the three now has it as a
+  whole, so three texts of 9,000 characters in one `metadata` are each cut to their first 1,000. Store a large value in a
+  record or a file, and put its id in the event.
+- **Nesting** stops at 20 levels in both logs: what is deeper is `"[nested too deep]"`.
+
+The audit log had no limit, and now has the same one. Entries already stored are not rewritten. See
+[Large values](../features/audit.md#large-values).
+
 ### The organization of a global model's row is no longer an input
 
 **Likelihood of impact: low.** Only for a model with `Meta.global_model = True` and an `organization_id` or a belongs-to

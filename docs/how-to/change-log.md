@@ -74,8 +74,10 @@ questions:
     Models cannot declare `SecretStr` or Bast's password field types, so a secret is either hidden or secret-named.
     Mark a secret column `hidden=True` rather than rely on its name: names catch only what they spell.
 
-    A value whose JSON is longer than 10,000 characters is kept as its length only (`"[12,345 characters]"`), since
-    an entry can never be shrunk.
+    A column's value of up to 10,000 characters is kept whole. A larger one is cut, since an entry can never be shrunk:
+    a text keeps its first 1,000 characters and its length (`"Dear... [12,345 characters]"`), and a JSON column keeps
+    10,000 characters and says what is left out, as [in the audit log](../features/audit.md#large-values). Values are
+    compared whole, so a change past the cut is still recorded.
 
 ## Record a business event
 
@@ -95,9 +97,11 @@ questions:
       refused, and a `ChangeEntry` built by hand cannot be saved (`ConfigurationError`), so no app can forge a row
       change. Upper-case names such as `INVITE_SENT` are fine.
     - `target` is a saved record, or `None` for an event about no row.
-    - `before` and `after` are diffed and masked as for an automatic entry. `metadata` is kept whole, with its
+    - `before` and `after` are diffed and masked as for an automatic entry. `metadata` has its
       secret-named keys masked, then the app's personal-data keys ([`audit_redaction`](../features/audit.md#personal-data)):
       `metadata={"email": email}` is stored as `a***@example.com` by default.
+    - Each of the three keeps at most 10,000 characters in all, not per key: a larger one is cut as
+      [in the audit log](../features/audit.md#large-values).
     - Their values are JSON: strings, numbers, booleans, `None`, lists and dicts with string keys. Dates, times,
       decimals, UUIDs and enums are kept as text, and so is what a database's JSON refuses, such as a NaN (`"nan"`) or a
       NUL character (`\u0000`), as [in the audit log](../features/audit.md#values-json-cannot-hold). Anything else

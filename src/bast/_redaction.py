@@ -413,11 +413,15 @@ class AuditPrivacy:
         object.__setattr__(self, "keys", MappingProxyType(folded))
 
 
+_LONGEST_DOMAIN: Final = 253
+"""The longest domain DNS allows. What follows the `@` of a longer text is no domain, so it is masked as any text."""
+
+
 def _masked_value(value: Any) -> Any:
     if not isinstance(value, str):
         return REDACTED
     local, at, domain = value.partition("@")
-    if at and local and domain and "@" not in domain:
+    if at and local and domain and "@" not in domain and len(domain) <= _LONGEST_DOMAIN:
         return f"{local[0]}{_MASK}@{domain}"
     return f"{_MASK}{value[-2:]}" if len(value) >= 5 else _MASK
 
@@ -560,6 +564,136 @@ def _unused(name: str, taken: Mapping[str, Any], copies: dict[str, int]) -> str:
         copies[name] = copies.get(name, 1) + 1
         unused = f"{name} ({copies[name]})"
     return unused
+
+
+# --- what an entry keeps of a large value ----------------------------------------------------------
+
+
+KEPT_LENGTH: Final = 10_000
+"""The most characters an entry keeps of one input, a changed column or an event's mapping, its marks included."""
+KEPT_TEXT_LENGTH: Final = 1_000
+"""The characters an entry keeps of a text or a key of an input longer than `KEPT_LENGTH`."""
+KEPT_LEVELS: Final = 20
+"""The levels of lists and mappings an entry keeps."""
+TOO_DEEP: Final = "[nested too deep]"
+_MORE: Final = "[more]"
+_MARK_ROOM: Final = 60
+"""Characters held back in each open list or mapping for the mark of what is left out of it."""
+
+
+class _TooLarge(Exception):
+    """The value does not fit whole."""
+
+
+def kept(value: Any) -> Any:
+    """What an entry of either log keeps of `value`, plain JSON already compared, redacted, masked and hashed (a cut
+    must never come first): its `storable` form, bounded.
+
+    Up to `KEPT_LENGTH` characters it is whole. A larger one keeps that many: its texts and keys keep their first
+    `KEPT_TEXT_LENGTH` characters and say their length, and a list or mapping with no room left says how many items or
+    keys are left out. Nesting stops at `KEPT_LEVELS` either way. Characters are counted as stored (a NUL is the
+    six of its escape), with the quotes, separators and brackets of JSON; the quotes of a text on its own are not.
+
+    Two walks at most, each of which stops at the limit, so a huge value costs no more than one just over it."""
+    room = KEPT_LENGTH + 2 if isinstance(value, str) else KEPT_LENGTH
+    try:
+        return _Cut(room, whole=True).value(value, 0)
+    except _TooLarge:
+        return _Cut(room, whole=False).value(value, 0)
+
+
+def kept_each(values: Mapping[str, Any]) -> dict[str, Any]:
+    """`values` with each one bounded on its own (`kept`), so a large one takes no room from the others: an action's
+    inputs, a row's columns. The names are the app's, not a caller's: they are only made storable."""
+    out: dict[str, Any] = {}
+    copies: dict[str, int] = {}
+    for name, value in values.items():
+        out[_unused(_storable_text(name), out, copies)] = kept(value)
+    return out
+
+
+class _Cut:
+    """One walk of `kept`. `room` is the characters left: under 0, the value just walked does not fit, and the list or
+    mapping it is in leaves it out. A `whole` walk raises `_TooLarge` there instead."""
+
+    __slots__ = ("room", "whole")
+
+    def __init__(self, room: int, *, whole: bool) -> None:
+        self.room = room
+        self.whole = whole
+
+    def value(self, value: Any, level: int) -> Any:
+        if isinstance(value, str):
+            return self.text(value)
+        if isinstance(value, dict | list | tuple):
+            if level == KEPT_LEVELS:
+                return self.text(TOO_DEEP)
+            self.spend(2 if self.whole else 2 + _MARK_ROOM)
+            if self.room < 0:
+                return None
+            if isinstance(value, dict):
+                return self.mapping(cast("dict[Any, Any]", value), level)
+            return self.items(cast("list[Any]", value), level)
+        stored = storable(value)
+        if isinstance(stored, str):  # a number no database's JSON takes
+            return self.text(stored)
+        self.spend(len(str(stored)))
+        return stored
+
+    def spend(self, length: int) -> None:
+        self.room -= length
+        if self.whole and self.room < 0:
+            raise _TooLarge
+
+    def text(self, text: str) -> str:
+        stored = self.cut(text)
+        self.spend(len(stored) + 2)
+        return stored
+
+    def cut(self, text: str) -> str:
+        """`text` as it is stored. It is cut before its characters are written as escapes, so none is split."""
+        if self.whole:
+            if len(text) > self.room:
+                raise _TooLarge  # before its characters are read
+            return _storable_text(text)
+        if len(text) <= KEPT_TEXT_LENGTH:
+            return _storable_text(text)
+        return f"{_storable_text(text[:KEPT_TEXT_LENGTH])}... [{len(text):,} characters]"
+
+    def mapping(self, value: dict[Any, Any], level: int) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        copies: dict[str, int] = {}
+        for key, item in value.items():
+            before = self.room
+            name = _unused(self.cut(_key_text(key)), out, copies)
+            self.spend(len(name) + (6 if out else 4))
+            stored = self.value(item, level + 1) if self.room >= 0 else None
+            if self.room < 0:
+                self.room = before
+                break
+            out[name] = stored
+        if left := len(value) - len(out):
+            out[_unused(_MORE, out, copies)] = f"{left:,} more {'key' if left == 1 else 'keys'}"
+        elif not self.whole:
+            self.room += _MARK_ROOM
+        return out
+
+    def items(self, value: list[Any] | tuple[Any, ...], level: int) -> list[Any]:
+        out: list[Any] = []
+        for item in value:
+            before = self.room
+            if out:
+                self.spend(2)
+            stored = self.value(item, level + 1) if self.room >= 0 else None
+            if self.room < 0:
+                self.room = before
+                break
+            out.append(stored)
+        if left := len(value) - len(out):
+            out.append(f"[{left:,} more {'item' if left == 1 else 'items'}]")
+        elif not self.whole:
+            self.room += _MARK_ROOM
+        return out
 
 
 def dump_inputs(validated: BaseModel) -> dict[str, Any]:

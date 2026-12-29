@@ -186,8 +186,9 @@ class ModelInfo:
     """The model has an `organization_id` and is scoped to the context's organization: a model not
     declared global, in an app with the `organizations` feature."""
     owned_by: str | None = None
-    """The column tying each row of a global model to an organization (`declared_organization_column`), in an app with
-    the `organizations` feature; else None. Never an input a client sends: the generated `create` sets it from the call."""
+    """The column tying each row of a global model to an organization (`organization_column`), in an app with the
+    `organizations` feature; else None. Never an input a client sends: the generated `create` sets it from the call.
+    Before `apply_features`, as if the feature were on: an app may build an input class while its modules load."""
     mapped: bool = False
     schemas: dict[str, type[BaseModel]] = dataclass_field(default_factory=lambda: {})
     adapters: dict[str, "TypeAdapter[Any]"] = dataclass_field(default_factory=lambda: {})
@@ -207,16 +208,20 @@ class ModelInfo:
     def __post_init__(self) -> None:
         self.fields = dict(self.declared_fields)
         self.relations = dict(self.declared_relations)
+        self.owned_by = self.organization_column if self.global_model else None
 
     @property
-    def declared_organization_column(self) -> str | None:
+    def organization_columns(self) -> tuple[str, ...]:
+        """Each column the model declares that names an organization, in any app: `organization_id` first, then those of
+        its belongs-to `Organization`, in declaration order."""
+        named = ("organization_id",) if "organization_id" in self.declared_fields else ()
+        relations = [each for each in self.declared_relations.values() if each.kind == "belongs_to"]
+        return named + tuple(each.column for each in relations if each.target_name == "Organization" and each.column)
+
+    @property
+    def organization_column(self) -> str | None:
         """See `bast.models.extensions.organization_column`."""
-        if "organization_id" in self.declared_fields:
-            return "organization_id"
-        for relation in self.declared_relations.values():
-            if relation.kind == "belongs_to" and relation.target_name == "Organization":
-                return relation.column
-        return None
+        return next((column for column in self.organization_columns if column in self.fields), None)
 
     @property
     def triggers(self) -> tuple[Trigger, ...]:
@@ -259,7 +264,7 @@ class ModelInfo:
             if relation.requires is None or relation.requires in features
         }
         self.tenant = not self.global_model and "organizations" in features
-        self.owned_by = self.declared_organization_column if self.global_model and "organizations" in features else None
+        self.owned_by = self.organization_column if self.global_model and "organizations" in features else None
         self.public_id = None
         self.public_references = {}
         name = self.declared_public_id or public_ids

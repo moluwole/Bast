@@ -1348,7 +1348,8 @@ def input_model(partial: bool = False) -> type[BaseModel]
 
 The class that checks what a client sends to create a record, without read-only fields. A `hidden` field is
 read-only unless you set `read_only=False`. With [organizations](../features/organizations.md), the column that holds the
-record's organization is left out too, on a global model as well: set it from `ctx.organization_id`. With `partial=True`, the
+record's organization is left out too, on a global model as well: set it from `ctx.organization_id`.
+A class built while your modules load, before Bast knows the app's features, leaves it out in every app. With `partial=True`, the
 class for an update, where every field may be left out. Then use `model_dump(exclude_unset=True)`: without it, the fields
 the client left out come back as `None`, and saving them would clear what is stored.
 

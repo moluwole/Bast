@@ -1,9 +1,10 @@
 """The generated create and update of a global model whose rows belong to an organization (17tnw2bwxpk): the organization
 is the call's, on every door, as for a tenant model, and is not something a client sends
-(tests/apps/generated_organization.py)."""
+(tests/apps/generated_organization.py, tests/apps/generated_at_import.py)."""
 
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -21,6 +22,7 @@ from tests.support.public_ids import http_client, make_member, public_shop
 from tests.testing.conftest import built_app
 
 MODULE = "tests.apps.generated_organization"
+AT_IMPORT = "tests.apps.generated_at_import"
 FEATURES = ("database", "auth", "organizations", "mcp", "realtime", "audit", "mail")
 SYSTEM = system("test")
 EVERY_DOOR = pytest.mark.parametrize("via", ALL_DOORS)
@@ -74,14 +76,20 @@ async def refusal(client: TestClient, action: str, sent: dict[str, Any], via: Vi
     return refused.status, refused.error
 
 
-@pytest.fixture
-async def town(tmp_path: Path, settings: Settings, fresh_process: None) -> AsyncIterator[Town]:
+@asynccontextmanager
+async def running(module: str, tmp_path: Path, settings: Settings) -> AsyncGenerator[Town]:
     configured = settings.model_copy(update={"realtime_broker": "memory", "rate_limit_store": "memory"})
-    async with built_app(MODULE, FEATURES, tmp_path, configured) as built, TestClient(built) as client:
+    async with built_app(module, FEATURES, tmp_path, configured) as built, TestClient(built) as client:
         mine, theirs = await client.orgs.create("Acme"), await client.orgs.create("Beta")
         ann = client.as_user(await client.users.create(org=mine, role="owner"), org=mine)
         token = {key: value for key, value in (await ann._headers()).items() if key.lower() == "authorization"}  # pyright: ignore[reportPrivateUsage]
         yield Town(client, ann, client.with_headers(token), mine.id, theirs.id)
+
+
+@pytest.fixture
+async def town(tmp_path: Path, settings: Settings, fresh_process: None) -> AsyncIterator[Town]:
+    async with running(MODULE, tmp_path, settings) as built:
+        yield built
 
 
 # --- create ------------------------------------------------------------------------------------------
@@ -220,6 +228,62 @@ async def test_the_models_own_input_model_leaves_the_column_out(town: Town, part
     assert list(model("depot").input_model(partial=partial).model_fields) == ["title"]
     assert list(model("trade").input_model(partial=partial).model_fields) == ["title", "buyer_id"]
     assert "home_id" in model("depot").output_model().model_fields
+
+
+# --- before the features are known, and with one off -------------------------------------------------
+
+
+@pytest.fixture
+async def early(tmp_path: Path, settings: Settings, fresh_process: None) -> AsyncIterator[Town]:
+    """tests/apps/generated_at_import.py, with the callers of `town`."""
+    async with running(AT_IMPORT, tmp_path, settings) as built:
+        yield built
+
+
+async def saved(name: str) -> list[Any]:
+    async with context(actor=SYSTEM, org=None):
+        return await getattr(sys.modules[AT_IMPORT], name).query().order_by("id").get()
+
+
+async def test_an_input_model_built_while_the_app_is_imported_leaves_the_column_out(early: Town) -> None:
+    module = sys.modules[AT_IMPORT]
+    assert list(module.CrateInput.model_fields) == ["title"]
+    assert list(module.CratePatch.model_fields) == ["title"]
+
+
+@EVERY_DOOR
+async def test_an_action_that_takes_that_input_model_takes_no_organization(early: Town, via: Via) -> None:
+    named, unknown = ({"crate": {"title": "new", key: early.theirs}} for key in ("organization_id", "no_such_field"))
+    if via == "graphql":
+        assert (await early.ann.call("store_crate", named, via=via)).error is not None
+    else:
+        assert await refusal(early.ann, "store_crate", named, via) == await refusal(early.ann, "store_crate", unknown, via)
+    assert await saved("Crate") == []
+    (await early.ann.call("store_crate", {"crate": {"title": "new"}}, via=via)).ok()
+    assert [row.organization_id for row in await saved("Crate")] == [early.mine]
+
+
+async def test_a_belongs_to_that_does_not_exist_holds_no_row(early: Town) -> None:
+    made = (await early.ann.call("create_bay", {"title": "new"})).ok()
+    assert (await early.ann.call("get_bay", {"bay_id": made["id"]})).ok()["title"] == "new"
+
+
+async def test_the_first_organization_that_exists_is_the_rows(early: Town) -> None:
+    assert (await early.ann.call("create_dock", {"title": "new", "operator_id": early.theirs})).error is not None
+    assert (await early.ann.call("create_dock", {"title": "new"})).ok()["operator_id"] == early.mine
+
+
+async def test_a_column_kept_without_its_relation_is_still_the_rows_organization(early: Town) -> None:
+    assert (await early.ann.call("create_pier", {"title": "new", "home_id": early.theirs})).error is not None
+    assert (await early.ann.call("create_pier", {"title": "new"})).ok()["home_id"] == early.mine
+
+
+@DOORS_OUTSIDE
+async def test_a_missing_organization_is_said_before_the_policy_is_asked(early: Town, via: Via) -> None:
+    refused = await early.nowhere.call("create_vault", {"title": "new"}, via=via)
+    tenant = await early.nowhere.call("create_chest", {"title": "new"}, via=via)
+    assert refused.error == "organization_required"
+    assert (refused.status, refused.error, refused.message) == (tenant.status, tenant.error, tenant.message)
 
 
 # --- without organizations ---------------------------------------------------------------------------

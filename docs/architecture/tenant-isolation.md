@@ -123,7 +123,7 @@ at a foreign notebook. The check refuses it.
 
 ## Global models
 
-A model with `Meta.global_model = True` has no `organization_id` and is shared by every organization.
+A model with `Meta.global_model = True` gets no automatic `organization_id` and is shared by every organization.
 The filter and the flush check do not apply. Use it for data that is the same for everyone, such as
 the built-in `User` (an account belongs to no single organization). What a global model returns is
 limited only by its scopes and the policies of the actions that expose it.

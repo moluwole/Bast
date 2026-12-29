@@ -15,7 +15,9 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from sqlalchemy.connectors.aioodbc import AsyncAdapt_aioodbc_connection
 from sqlalchemy.exc import TimeoutError as PoolTimeout
+from sqlalchemy.util.concurrency import greenlet_spawn
 
 from bast.database import odbc
 from bast.database.odbc import OdbcThreads
@@ -37,6 +39,10 @@ class Odbc:
         """What ran each time the server was asked to stop."""
         self.answers = True
         """Whether the server stops a statement when asked."""
+        self.asked: Callable[[], None] = lambda: None
+        """Runs in each request to stop, before it reaches the server."""
+        self.freed_on: list[str] = []
+        """The thread each cursor was freed on."""
         self.deaf_for = 0
         """How many requests to stop come too early to matter."""
         self.hanging: set[str] = set()
@@ -127,8 +133,12 @@ class OdbcCursor:
 
         return self.connection.run(sql, work)
 
+    def __del__(self) -> None:
+        self.connection.server.freed_on.append(threading.current_thread().name)
+
     def cancel(self) -> None:
         server = self.connection.server
+        server.asked()
         server.stops.append(self.connection.running)
         if server.deaf_for:
             server.deaf_for -= 1
@@ -143,7 +153,8 @@ class Connection:
     """aioodbc's connection, as far as Bast meets it (0.5.0)."""
 
     def __init__(self, executor: Any, driver: Any) -> None:
-        self._executor, self._conn = executor, driver
+        self._executor = executor
+        self._conn: Any = driver
 
     def execute(self, func: Callable[..., Any], *args: Any) -> "asyncio.Future[Any]":
         return asyncio.get_running_loop().run_in_executor(self._executor, partial(func, *args))
@@ -151,6 +162,9 @@ class Connection:
     @property
     def closed(self) -> bool:
         return not self._conn
+
+    async def commit(self) -> None:
+        await self.execute(self._conn.commit)
 
     async def close(self) -> None:
         if not self._conn:
@@ -309,11 +323,105 @@ async def test_a_later_statement_is_never_stopped(server: Odbc, threads: OdbcThr
     assert set(server.stops) == {f"wait {turn}" for turn in range(50)} and server.overlaps == []
 
 
-@pytest.mark.parametrize("name", ["commit", "rollback", "close"])
+async def test_a_request_to_stop_that_is_slow_reaches_no_later_statement(server: Odbc, threads: OdbcThreads) -> None:
+    """The statement ends while the request is on its way: the next one starts only once the request has arrived."""
+    asked, go = threading.Event(), threading.Event()
+
+    def slow() -> None:
+        asked.set()
+        go.wait(10)
+
+    server.asked = slow
+    connection = await threads.connect(dsn="x")
+    cursor = await connection.execute(connection._conn.cursor)
+    await cancelled_in(connection, server, cursor.execute, "wait")
+    second = connection.execute(cursor.execute, "wait for the second")
+    await until(asked.is_set)
+    server.release.set()  # the first statement ends by itself
+    await until(lambda: server.connections[0].running != "wait")
+    await asyncio.sleep(0.1)
+    assert server.calls == ["wait"]
+    go.set()
+    await second
+    assert "wait for the second" not in server.stops
+
+
+async def test_a_request_to_stop_that_comes_too_late_is_not_sent(
+    server: Odbc, threads: OdbcThreads, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    go, gone = threading.Event(), threading.Event()
+    stop = odbc._Calls._stop  # pyright: ignore[reportPrivateUsage]
+
+    def late(*args: Any) -> None:
+        go.wait(10)
+        stop(*args)
+        gone.set()
+
+    monkeypatch.setattr(odbc._Calls, "_stop", late)  # pyright: ignore[reportPrivateUsage]
+    connection = await threads.connect(dsn="x")
+    cursor = await connection.execute(connection._conn.cursor)
+    await cancelled_in(connection, server, cursor.execute, "wait")
+    server.release.set()
+    await until(lambda: server.connections[0].running is None)
+    server.release.clear()
+    server.started.clear()
+    second = connection.execute(cursor.execute, "wait for the second")
+    await until(server.started.is_set)
+    go.set()
+    await until(gone.is_set)
+    assert server.stops == []
+    server.release.set()
+    await second
+
+
+async def test_a_server_that_does_not_answer_is_not_asked_for_ever(
+    server: Odbc, threads: OdbcThreads, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(odbc, "STOP_GRACE", 0.1)
+    server.answers = False
+    connection = await threads.connect(dsn="x")
+    cursor = await connection.execute(connection._conn.cursor)
+    await cancelled_in(connection, server, cursor.execute, "wait")
+    await until(lambda: "bast-odbc-stop" not in names())
+    assert server.stops and server.connections[0].running == "wait"
+
+
+async def test_a_cancelled_cursor_is_freed_on_the_thread_of_its_connection(server: Odbc, threads: OdbcThreads) -> None:
+    """Freeing one is a driver call too."""
+    connection = await threads.connect(dsn="x")
+    cursor = await connection.execute(connection._conn.cursor)
+    await cancelled_in(connection, server, cursor.execute, "wait")
+    del cursor
+    gc.collect()
+    await connection.execute(connection._conn.rollback)
+    assert server.freed_on == []
+    await connection.close()
+    await until(lambda: server.freed_on == ["bast-odbc"])
+
+
+async def test_a_call_has_left_the_queue_when_its_waiter_goes_on(
+    server: Odbc, threads: OdbcThreads, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Or a setting made right after a statement would be refused, as if the statement still ran."""
+    queued: list[bool] = []
+    answer = odbc._Call.answer  # pyright: ignore[reportPrivateUsage]
+
+    def noted(call: Any, *args: Any) -> None:
+        queued.append(call in call.calls._waiting)
+        answer(call, *args)
+
+    monkeypatch.setattr(odbc._Call, "answer", noted)  # pyright: ignore[reportPrivateUsage]
+    connection = await threads.connect(dsn="x")
+    await connection.execute(connection._conn.commit)
+    assert queued == [False, False]
+
+
+@pytest.mark.parametrize("name", ["commit", "rollback", "close", "cursor.close"])
 async def test_nothing_but_a_statement_is_stopped(server: Odbc, threads: OdbcThreads, name: str) -> None:
     server.hanging = {name}
     connection = await threads.connect(dsn="x")
-    await cancelled_in(connection, server, getattr(connection._conn, name))
+    cursor = await connection.execute(connection._conn.cursor)
+    await cancelled_in(connection, server, cursor.close if name == "cursor.close" else getattr(connection._conn, name))
     await asyncio.sleep(0.1)
     assert server.stops == []
 
@@ -351,6 +459,65 @@ async def test_all_the_waits_after_a_cancel_share_one_limit(
     server.release.set()
     await until(lambda: server.connections[0].closed)
     assert "commit" not in server.calls and server.overlaps == []
+
+
+async def test_a_commit_on_a_connection_that_was_given_up_is_refused(
+    server: Odbc, threads: OdbcThreads, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Through SQLAlchemy's own connection, whose commit does nothing on one that says it is closed: the call would be
+    answered as saved."""
+    monkeypatch.setattr(odbc, "STOP_GRACE", 0.05)
+    connection = await threads.connect(dsn="x")
+    cursor = await connection.execute(connection._conn.cursor)
+    server.hanging = {"cursor.close"}
+    await cancelled_in(connection, server, cursor.close)
+    await until(lambda: connection._executor.overdue)
+    adapted = AsyncAdapt_aioodbc_connection(server, connection)  # pyright: ignore[reportArgumentType]
+    with pytest.raises(Odbc.OperationalError) as refused:
+        await greenlet_spawn(adapted.commit)
+    assert refused.value.args[0] == "08S01"
+    await greenlet_spawn(adapted.close)
+    assert connection.closed
+    server.release.set()
+    await until(lambda: server.connections[0].closed)
+    assert server.calls == ["cursor.close", "close"] and server.overlaps == []
+
+
+async def test_the_limit_of_a_cancelled_call_does_not_cut_off_the_next_one(
+    server: Odbc, threads: OdbcThreads, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A commit that waited behind a cancelled call has all the time it needs once it runs."""
+    monkeypatch.setattr(odbc, "STOP_GRACE", 0.4)
+    committing, saved = threading.Event(), threading.Event()
+
+    def commit(connection: OdbcConnection) -> None:
+        def work() -> None:
+            committing.set()
+            saved.wait(10)
+
+        connection.run("commit", work)
+
+    monkeypatch.setattr(OdbcConnection, "commit", commit)
+    connection = await threads.connect(dsn="x")
+    cursor = await connection.execute(connection._conn.cursor)
+    server.hanging = {"cursor.close"}
+    await cancelled_in(connection, server, cursor.close)
+    waiting = connection.execute(connection._conn.commit)
+    server.release.set()
+    await until(committing.is_set)
+    await asyncio.sleep(0.6)  # past the limit
+    assert not waiting.done()
+    saved.set()
+    await waiting
+    await connection.close()
+    assert server.calls == ["cursor.close", "commit", "close"]
+
+
+def test_a_block_inside_one_that_does_not_wait_does_not_wait_either() -> None:
+    with odbc.without_waiting():
+        with odbc.without_waiting(False):
+            assert not odbc.waits()
+    assert odbc.waits()
 
 
 async def test_a_clean_up_nobody_waits_for_ends_at_once(server: Odbc, threads: OdbcThreads) -> None:
@@ -435,6 +602,85 @@ async def test_a_wait_for_a_thread_that_is_cancelled_loses_none(server: Odbc, th
     held = [await threads.connect(dsn="x") for _ in range(3)]
     for connection in held:
         await connection.close()
+
+
+async def test_a_wait_that_ends_leaves_nothing_behind(server: Odbc, threads: OdbcThreads) -> None:
+    held = [await threads.connect(dsn="x") for _ in range(3)]
+    for _ in range(3):
+        waiting = asyncio.create_task(threads.connect(dsn="x"))
+        await asyncio.sleep(0.01)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+    with pytest.raises(PoolTimeout):
+        await threads.connect(dsn="x")
+    assert not threads._waiting  # pyright: ignore[reportPrivateUsage]
+    for connection in held:
+        await connection.close()
+
+
+async def test_a_thread_given_to_a_wait_that_just_ended_goes_back(server: Odbc, threads: OdbcThreads) -> None:
+    held = [await threads.connect(dsn="x") for _ in range(3)]
+    waiting = asyncio.create_task(threads.connect(dsn="x"))
+    await asyncio.sleep(0.01)
+    threads.ended(held[0]._executor)  # its place goes to the one that waits,
+    waiting.cancel()  # which is cancelled before it can run again
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    assert len(threads._open) == 2  # pyright: ignore[reportPrivateUsage]
+    for connection in held:
+        await connection.close()
+
+
+@pytest.fixture
+def no_new_threads(monkeypatch: pytest.MonkeyPatch) -> set[str]:
+    """The names no thread can start with for now: what a machine at its limit does."""
+    refused: set[str] = set()
+    start = threading.Thread.start
+
+    def limited(thread: threading.Thread) -> None:
+        if thread.name in refused:
+            raise RuntimeError("can't start new thread")
+        start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", limited)
+    return refused
+
+
+async def test_connects_that_got_no_thread_do_not_use_up_the_places(
+    server: Odbc, threads: OdbcThreads, no_new_threads: set[str]
+) -> None:
+    no_new_threads.add("bast-odbc")
+    for _ in range(5):
+        with pytest.raises(RuntimeError, match="new thread"):
+            await threads.connect(dsn="x")
+    no_new_threads.clear()
+    for connection in [await threads.connect(dsn="x") for _ in range(3)]:
+        await connection.close()
+
+
+async def test_a_close_that_gets_no_thread_still_closes(
+    server: Odbc, threads: OdbcThreads, no_new_threads: set[str]
+) -> None:
+    connection = await threads.connect(dsn="x")
+    threads.shutdown()
+    await until(lambda: not names())
+    no_new_threads.add("bast-odbc")
+    await connection.close()
+    assert server.connections[0].closed and not threads._open  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_a_request_to_stop_that_got_no_thread_is_sent_later(
+    server: Odbc, threads: OdbcThreads, no_new_threads: set[str]
+) -> None:
+    no_new_threads.add("bast-odbc-stop")
+    connection = await threads.connect(dsn="x")
+    cursor = await connection.execute(connection._conn.cursor)
+    await cancelled_in(connection, server, cursor.execute, "wait")
+    assert server.stops == []
+    no_new_threads.clear()
+    await connection.close()
+    assert server.stops == ["wait"]
 
 
 async def test_a_connect_that_is_cancelled_is_closed_once_it_is_made(server: Odbc, threads: OdbcThreads) -> None:

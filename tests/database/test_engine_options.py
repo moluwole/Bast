@@ -12,7 +12,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
-from bast.database import Database
+from bast.database import Database, engine as engine_module
 from bast.database.dialect import dialect_name
 from bast.database.engine import engine_options
 from bast.errors import ConfigurationError
@@ -159,3 +159,22 @@ def test_aioodbc_gets_a_thread_for_every_pooled_connection() -> None:
     assert odbc_threads({}).limit == 5 + 10 + ODBC_THREADS_MARGIN  # an engine made without options
     assert odbc_threads({"max_overflow": -1}).limit is None  # a pool without a limit
     assert "connect_args" not in engine_options(make_url("postgresql+asyncpg://u:p@h/db"), Settings())
+
+
+def test_create_engine_runs_sql_server_calls_on_threads_of_their_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The way the migrations and an app's own engines are made, not only `engine_options`."""
+    made: list[dict[str, Any]] = []
+
+    def note(url: Any, **options: Any) -> None:
+        made.append(options["connect_args"])
+
+    monkeypatch.setattr(engine_module, "create_async_engine", note)
+
+    async def own(**options: Any) -> None: ...
+
+    url = "mssql+aioodbc://u:p@h/db"
+    engine_module.create_engine(url, pool_size=2, max_overflow=1, pool_timeout=7)
+    threads = made[0]["async_creator_fn"].__self__
+    assert (threads.limit, threads.wait) == (2 + 1 + engine_module.ODBC_THREADS_MARGIN, 7)
+    engine_module.create_engine(url, connect_args={"async_creator_fn": own})
+    assert made[1] == {"async_creator_fn": own}

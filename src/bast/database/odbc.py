@@ -1,15 +1,14 @@
 """The threads SQL Server's driver runs on, one for each open connection.
 
-pyodbc blocks, so aioodbc runs each of its calls on a thread. A cancelled call stops waiting, but its thread goes on, and
-aioodbc sends the clean-up that follows to another thread. pyodbc allows one thread at a time on a connection (its
-`threadsafety` is 1). Here every connection has a thread of its own, so its calls run one
-after the other, and a statement that nobody waits for any more is asked to stop.
+pyodbc blocks, so aioodbc runs each of its calls on a thread. Here every connection has a thread of its own, so its calls
+run one after the other, and a statement that nobody waits for any more is asked to stop.
 """
 
 import asyncio
 import contextlib
 import logging
 import threading
+import time
 from collections import deque
 from collections.abc import Callable, Generator
 from concurrent.futures import Executor, Future
@@ -28,6 +27,7 @@ in the background, and the connection is never used again."""
 _ASK_AGAIN: Final = 0.05
 """Seconds before the server is asked again to stop a statement (doubled each time, up to a second): a request that
 arrives before the statement has reached the server does nothing."""
+_LONGEST_PAUSE: Final = 1.0
 
 _NOT_STATEMENTS: Final = frozenset({"close", "commit", "rollback", "cancel"})
 _IN_MEMORY: Final = frozenset({"add_output_converter", "clear_output_converters"})
@@ -85,13 +85,15 @@ class OdbcThreads:
                 self._open.add(calls)
                 return calls
             turn: Future[None] = Future()
-            self._waiting.append((turn, calls))
+            place = turn, calls
+            self._waiting.append(place)
         try:
             async with asyncio.timeout(self.wait):
                 await asyncio.wrap_future(turn)
         except BaseException as error:
             with self._lock:
-                turn.cancel()
+                with contextlib.suppress(ValueError):
+                    self._waiting.remove(place)
                 self.ended(calls)  # given a thread at the very moment it stopped waiting
                 hung = sum(calls.overdue for calls in self._open)
             if not isinstance(error, TimeoutError):
@@ -171,6 +173,8 @@ class _Calls(Executor):
         """Its close was asked for."""
         self.lost = False
         """Nobody waits for it any more: only its close is still to run."""
+        self.given_up = False
+        """Closed by Bast, not by who uses it, who must be told."""
         self.overdue = False
         """The server did not stop a statement in time."""
         self._threads = threads
@@ -184,7 +188,8 @@ class _Calls(Executor):
         never reach the connection's next statement. The event loop never takes it."""
         self._thread: threading.Thread | None = None
         self._leaving = False
-        self._limit: asyncio.TimerHandle | None = None
+        self._limit: object | None = None
+        """Stands for the limit of the cancelled call that what runs now, or waits, follows from."""
         self._kept: list[Any] = []
         """Cursors kept until the connection is closed: freeing one is a driver call too, and must happen on its thread."""
 
@@ -193,13 +198,14 @@ class _Calls(Executor):
         with self._state:
             if self._limit is not None and self._waiting and not call.waits:
                 self._leave_behind()
+            if call.closes:
+                self.given_up = False
             if self.lost and (not call.closes or self.closing):
                 self._kept.append(call.work)
                 self._let_go(call)
                 return call
             if self._limit is not None and not self._waiting and not call.cleans_up:
-                self._limit.cancel()  # the cancelled statement has ended, and the connection is used again
-                self._limit = None
+                self._limit = None  # the cancelled statement has ended, and the connection is used again
             if call.in_memory and not self._waiting:  # here and now: nothing else runs, nor starts under this lock
                 try:
                     call.answer(call.work())
@@ -215,13 +221,26 @@ class _Calls(Executor):
                 thread = threading.Thread(target=self._work, name="bast-odbc", daemon=True)
                 try:
                     thread.start()
-                except RuntimeError:  # the process is ending
+                except RuntimeError as error:  # the machine is at its limit, or the process is ending
                     self._waiting.pop()
-                    raise
+                    if not call.closes:
+                        raise
+                    self._close_here(call, error)
+                    return call
                 self._thread = thread
             else:
                 self._state.notify()
         return call
+
+    def _close_here(self, call: _Call, error: RuntimeError) -> None:
+        """No thread to close it on, and none that uses it: close it now, so that its place is free again."""
+        logger.debug("No thread to close a SQL Server connection on: %s", error)
+        try:
+            self.close()
+        except Exception as failure:
+            call.answer(None, failure)
+        else:
+            call.answer(None)
 
     def close_later(self) -> None:
         """Close the connection on its thread, after what runs there, with nobody waiting."""
@@ -257,6 +276,8 @@ class _Calls(Executor):
                 wanted = call.cleans_up if call.answered else call.set_running_or_notify_cancel()
                 if wanted:
                     self._running = call
+                    if not call.cleans_up:
+                        self._limit = None  # the cancelled call has ended: this one has a time of its own
             outcome = self._run(call) if wanted else None
             with self._state:
                 self._waiting.popleft()
@@ -297,19 +318,28 @@ class _Calls(Executor):
             if call not in self._waiting:
                 return
             if self._limit is None and not self.overdue:
-                self._limit = self._loop.call_later(STOP_GRACE, self._give_up)
+                self._limit = object()
+                self._loop.call_later(STOP_GRACE, self._give_up, self._limit)
             if not call.waits:
                 self._leave_behind()
             if self._running is not call or call.cursor is None or call.over is not None:
                 return
             call.over = threading.Event()
             self._kept.append(call.cursor)
-        # Not on the event loop: the driver may block here too.
-        threading.Thread(target=self._stop, args=(call, call.cursor, call.over), name="bast-odbc-stop", daemon=True).start()
+        self._ask_to_stop(call, call.cursor, call.over)
+
+    def _ask_to_stop(self, call: _Call, cursor: Any, over: threading.Event) -> None:
+        """Not on the event loop: the driver may block here too."""
+        thread = threading.Thread(target=self._stop, args=(call, cursor, over), name="bast-odbc-stop", daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:  # the machine is at its limit: try again, as long as somebody waits
+            if not over.is_set() and not self.overdue:
+                self._loop.call_later(_ASK_AGAIN, self._ask_to_stop, call, cursor, over)
 
     def _stop(self, call: _Call, cursor: Any, over: threading.Event) -> None:
-        pause = _ASK_AGAIN
-        while not self.overdue:
+        pause, end = _ASK_AGAIN, time.monotonic() + STOP_GRACE
+        while time.monotonic() < end:
             with self._stopping:
                 if self._running is not call:
                     return
@@ -319,10 +349,12 @@ class _Calls(Executor):
                     logger.debug("Asking SQL Server to stop a statement failed", exc_info=True)
             if over.wait(pause):
                 return
-            pause = min(pause * 2, 1.0)
+            pause = min(pause * 2, _LONGEST_PAUSE)
 
-    def _give_up(self) -> None:
+    def _give_up(self, limit: object) -> None:
         with self._state:
+            if self._limit is not limit:
+                return  # what it was for has ended
             self._limit = None
             if not self._waiting:
                 return
@@ -339,7 +371,9 @@ class _Calls(Executor):
         if self.lost:
             return
         self.lost = True
-        self.close_later()
+        if not self.closing:
+            self.close_later()
+            self.given_up = True
         for call in self._waiting:
             self._let_go(call)
 
@@ -366,15 +400,15 @@ class OdbcConnection:
         object.__setattr__(self, "_calls", calls)
 
     def __bool__(self) -> bool:
-        """False once it is being closed: how aioodbc asks whether it is still open."""
-        return not self._calls.closing
+        """False once it is being closed: how aioodbc asks whether it is still open. True for one that Bast gave up, until
+        its user closes it: SQLAlchemy skips the commit of a closed connection without a word."""
+        return not self._calls.closing or self._calls.given_up
 
     def close(self) -> None:
         if self._calls.on_its_thread():
             self._calls.close()
         else:
-            with contextlib.suppress(RuntimeError):  # the process is ending: the server closes it
-                self._calls.close_later()
+            self._calls.close_later()
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._calls.driver, name)

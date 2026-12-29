@@ -17,6 +17,7 @@ import httpx
 import pytest
 from pydantic import SecretStr
 from sqlalchemy import event as sa_event, text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from bast import Action, Bast, Context, Settings, events
 from bast import pipeline
@@ -584,7 +585,9 @@ async def test_follow_ups_survive_a_time_limit_that_ends_during_the_rollback(
     assert ("late_refusal", "failed", "TimeoutError") in audit
 
 
-async def test_the_clean_up_of_a_refusal_with_follow_ups_is_not_waited_for(app: Bast) -> None:
+async def test_the_clean_up_of_a_refusal_with_follow_ups_is_not_waited_for(
+    app: Bast, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """What the driver's threads are told while each transaction rolls back (`bast.database.odbc`): wait for the clean-up
     of a call without follow-ups, and not of one that has some; nothing of it stays for the follow-ups themselves."""
     waited: list[bool] = []
@@ -592,6 +595,13 @@ async def test_the_clean_up_of_a_refusal_with_follow_ups_is_not_waited_for(app: 
     def note(connection: Any) -> None:
         waited.append(odbc.waits())
 
+    leave = AsyncSession.__aexit__
+
+    async def noted(session: AsyncSession, *error: Any) -> None:
+        waited.append(odbc.waits())
+        await leave(session, *error)
+
+    monkeypatch.setattr(AsyncSession, "__aexit__", noted)
     sa_event.listen(app.database.engine.sync_engine, "rollback", note)
     try:
         for name, inputs, expected in (
@@ -602,8 +612,11 @@ async def test_the_clean_up_of_a_refusal_with_follow_ups_is_not_waited_for(app: 
             waited.clear()
             with pytest.raises(BastError):
                 await run_action(actions[name], inputs, actor=SYSTEM, organization_id=None, via="internal")
-            assert waited and waited[0] is expected, name
+            assert waited[:2] == [expected, expected], name  # its rollback, and the end of its session
             assert odbc.waits()
+        waited.clear()
+        response = await client.post("/api/refuse-after-writing", json={"label": "rest"})  # on the request's session
+        assert response.status_code == 401 and waited[0] is False
     finally:
         sa_event.remove(app.database.engine.sync_engine, "rollback", note)
 

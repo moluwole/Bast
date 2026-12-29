@@ -217,11 +217,49 @@ def _is_named_tuple(tp: Any) -> bool:
 def _resolved_hints(cls: type) -> dict[str, Any]:
     """The type of each annotation of the class `cls` and of those it extends, a `ClassVar` too. `typing.get_type_hints`, but
     each class is read with its own names only, so a child's method or class never replaces a type of its parent's."""
+    if is_typeddict(cls):
+        return _typed_dict_hints(cls)
     found: dict[str, Any] = {}
-    for base in reversed(cls.__mro__):  # a TypedDict has no parent there, and lists the keys it inherits as its own
+    for base in reversed(cls.__mro__):
         if base.__module__ != "builtins":
             found |= _own_hints(base, inspect.get_annotations(base))
     return found
+
+
+def _typed_dict_hints(cls: type) -> dict[str, Any]:
+    """`_resolved_hints` of a TypedDict, which has no parent in its MRO and lists the keys it inherits as its own. Its module
+    may not hold it (it is made in a function or in a class), and then a key of its own may still name it. A key it inherits
+    may not: the name means something where the parent is."""
+    try:
+        return _only_types(typing.get_type_hints(cls, include_extras=True))
+    except NameError:
+        annotations = inspect.get_annotations(cls)
+        inherited = {
+            name: annotations[name]
+            for parent in _typed_dict_parents(cls)
+            if not _made_in_one_function(cls, parent)
+            for name in inspect.get_annotations(parent)
+        }
+        holder = type(cls.__name__, (), {"__annotations__": inherited, "__module__": cls.__module__})
+        hints = _only_types(typing.get_type_hints(holder, include_extras=True))
+        hints |= _own_hints(cls, {name: tp for name, tp in annotations.items() if name not in inherited})
+        return {name: hints[name] for name in annotations}
+
+
+def _typed_dict_parents(cls: type) -> list[type]:
+    """The TypedDicts that the TypedDict `cls` extends, directly or further up."""
+    found: list[type] = []
+    for base in types.get_original_bases(cls):
+        parent = typing.get_origin(base) or base
+        if is_typeddict(parent):
+            found += [parent, *_typed_dict_parents(parent)]
+    return found
+
+
+def _made_in_one_function(cls: type, other: type) -> bool:
+    """Whether both are made in the body of the same function, so that each may name the other."""
+    where = cls.__qualname__.rpartition(".")[0]
+    return where.endswith("<locals>") and (cls.__module__, where) == (other.__module__, other.__qualname__.rpartition(".")[0])
 
 
 def _own_hints(cls: type, annotations: dict[str, Any]) -> dict[str, Any]:

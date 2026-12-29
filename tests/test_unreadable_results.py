@@ -13,7 +13,7 @@ import pytest
 
 from bast import Bast
 from bast.errors import ConfigurationError
-from bast.serialization import ResultMismatch, renderer_for
+from bast.serialization import renderer_for
 from bast.settings import Settings
 from bast.testing import TestClient
 from tests.test_graphql_outputs import action
@@ -287,11 +287,7 @@ def test_a_childs_names_do_not_replace_the_types_of_its_parent(
     else:
         module = run(monkeypatch, spelling, PARENTS[kind] + source)
     row = {"label": "a", "token": "LEAK"}
-    try:
-        written = renderer_for(module.Made)(module.Made(row=row, rows=[row]))
-    except ResultMismatch as exc:  # Pydantic itself takes `Row` for the child there: see docs/limitations.md
-        assert kind == "TypedDict" and "LEAK" not in str(exc)
-        return
+    written = renderer_for(module.Made)(module.Made(row=row, rows=[row]))
     assert b"LEAK" not in written
     if kind != "TypedDict":  # Pydantic itself takes `Row` for the child there, and writes `{}`
         assert written.count(b'{"label":"a"}') == 2
@@ -447,3 +443,122 @@ class Data:
     assert renderer_for(module.Data)(module.Data(row, None, [1], "c", "a")) == (
         b'{"row":{"label":"a"},"when":null,"ids":[1],"code":"c","mode":"a"}'
     )
+
+
+FIRST = """
+from typing import TYPE_CHECKING, Annotated, NamedTuple, TypedDict
+from pydantic import Field
+
+if TYPE_CHECKING:
+    from elsewhere import Missing
+
+class Row(TypedDict):
+    label: str
+    token: Annotated[str, Field(exclude=True)]
+
+class Plain(TypedDict):
+    label: str
+
+class HasRow(TypedDict):
+    row: "Row"
+
+class HasRows(TypedDict):
+    rows: list["Row"]
+
+class HasMissing(TypedDict):
+    row: "Missing"
+"""
+SECOND = """
+from typing import TYPE_CHECKING, Annotated, NamedTuple, NewType, TypedDict
+from pydantic import Field
+from tests._unreadable_first import HasMissing, HasRow, HasRows, Plain
+
+if TYPE_CHECKING:
+    from tests._unreadable_first import Row
+
+Hidden = Annotated[str, Field(exclude=True)]
+
+class Local(TypedDict):
+    row: "Row"
+"""
+LEAKY = {"label": "a", "token": "LEAK"}
+SELF = {**LEAKY, "next": {**LEAKY, "next": None}}
+MADE_IN_TWO_MODULES: dict[str, tuple[str, Any, str | None]] = {
+    # The source of `Made`, a value of it, and what is written; None: the app does not start.
+    "a parent's name, nested": ("class V:\n    class Row(HasRow): ...\nMade = V.Row", {"row": LEAKY}, '{"row":{}}'),
+    "a parent's name in a list": ("class V:\n    class Row(HasRows): ...\nMade = V.Row", {"rows": [LEAKY]}, None),
+    "a parent's missing name": (
+        "class V:\n    class Missing(HasMissing): ...\nMade = V.Missing",
+        {"row": LEAKY},
+        None,
+    ),
+    "a parent of the same module": ("class V:\n    class Row(Local): ...\nMade = V.Row", {"row": LEAKY}, None),
+    "a parent of the same module, in a function": (
+        "def made():\n    class Row(Local): ...\n    return Row\nMade = made()",
+        {"row": LEAKY},
+        None,
+    ),
+    "a parent of another function": (
+        "def first():\n    class Base(TypedDict):\n        row: 'Row'\n    return Base\nBase = first()\n"
+        "def made():\n    class Row(Base): ...\n    return Row\nMade = made()",
+        {"row": LEAKY},
+        None,
+    ),
+    "nested in the function of its parent": (
+        "def made():\n    class Base(TypedDict):\n        row: 'Row'\n    class V:\n        class Row(Base): ...\n"
+        "    return V.Row\nMade = made()",
+        {"row": LEAKY},
+        None,
+    ),
+    "names itself, in a function": (
+        "def made():\n    class Node(Plain):\n        token: Hidden\n        next: 'Node | None'\n    return Node\nMade = made()",
+        SELF,
+        '{"label":"a","next":{"label":"a","next":null}}',
+    ),
+    "names itself, nested": (
+        "class V:\n    class Node(Plain):\n        token: Hidden\n        next: 'Node | None'\nMade = V.Node",
+        SELF,
+        '{"label":"a","next":{"label":"a","next":null}}',
+    ),
+    "names itself beside a parent's name": (
+        "def made():\n    class Node(HasRow):\n        next: 'Node | None'\n    return Node\nMade = made()",
+        {"row": LEAKY, "next": None},
+        '{"row":{"label":"a"},"next":null}',
+    ),
+    "a parent that names its child": (
+        "def made():\n    class Top(TypedDict):\n        token: Hidden\n        kid: 'Kid | None'\n    class Kid(Top):\n"
+        "        label: str\n    return Kid\nMade = made()",
+        {**LEAKY, "kid": {**LEAKY, "kid": None}},
+        '{"label":"a","kid":{"label":"a","kid":null}}',
+    ),
+}
+
+
+@pytest.mark.parametrize("held", ["Made", "Held", "Renamed"])
+@pytest.mark.parametrize("case", MADE_IN_TWO_MODULES)
+async def test_only_a_key_of_its_own_may_name_a_typed_dict(
+    monkeypatch: pytest.MonkeyPatch, case: str, held: str, settings: Settings, fresh_process: None
+) -> None:
+    """A TypedDict that its module does not hold may name itself. A key it inherits means a name where its parent is."""
+    source, value, written = MADE_IN_TWO_MODULES[case]
+    tail = "\nclass Held(NamedTuple):\n    made: Made\nRenamed = NewType('Renamed', Made)\n"
+    for name, text in [("first", FIRST), ("second", SECOND + source + tail)]:
+        module = types.ModuleType(f"tests._unreadable_{name}")
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+        exec(text, module.__dict__)  # noqa: S102
+    made = sys.modules["tests._unreadable_second"].__dict__
+    result = made["Held"](value) if held == "Held" else value
+    action("ShowMade", made[held], result)
+    if written is None:
+        with pytest.raises(ConfigurationError, match="cannot be read .name '(Row|Missing)' is not defined"):
+            Bast(features=[], settings=settings)
+        return
+    assert renderer_for(made[held])(result) == (f"[{written}]" if held == "Held" else written).encode()
+    if case == "a parent's name, nested" and held == "Made":  # both classes are results then
+        with pytest.raises(ConfigurationError, match="GraphQL type name clash: Row"):
+            Bast(features=[], settings=settings)
+        return
+    async with TestClient(Bast(features=[], settings=settings)) as client:
+        for door in ("rest", "graphql"):
+            answer = await client.call("show_made", {}, via=door)
+            assert answer.status == 200 and "LEAK" not in repr(answer), door

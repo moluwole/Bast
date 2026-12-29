@@ -761,14 +761,14 @@ async def _make_read_only(session: AsyncSession) -> None:
 
 def _on_begin(conn: Connection) -> None:
     """Every transaction starts read-write, as far as Bast is concerned, whatever the last one on its
-    connection was: only a flag Bast set itself is taken off. On SQL Server, a connection that was given up is replaced:
-    SQLAlchemy may not know, when the cancelled call was the close of a cursor (`bast.database.odbc`)."""
+    connection was: only a flag Bast set itself is taken off. On SQL Server, a connection that was given up is replaced
+    as a session begins: SQLAlchemy may not know, when the cancelled call was the close of a cursor (`bast.database.odbc`)."""
     record = conn.connection
     if conn.dialect.name == "mssql":
         driver = _odbc_connection(record.dbapi_connection)
         if isinstance(driver, OdbcConnection) and driver.lost:
             conn.invalidate()
-            record = conn.connection  # a new one
+            return  # SQLAlchemy takes a new one next, where it can fail cleanly: in here, later commits would do nothing
     if record.info.pop(_FLAGGED_READ_ONLY, False) and record.dbapi_connection is not None:
         dialect: Any = conn.dialect
         dialect.set_readonly(record.dbapi_connection, False)

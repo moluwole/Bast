@@ -255,7 +255,7 @@ async def test_a_close_that_is_cancelled_too_still_happens(server: Odbc, threads
     closing.cancel()
     with pytest.raises(asyncio.CancelledError):
         await closing
-    assert connection.closed and server.calls == ["wait"]
+    assert connection._conn.lost and server.calls == ["wait"]  # nothing else can be asked of it
     server.release.set()
     await until(lambda: server.connections[0].closed)
     assert server.calls == ["wait", "close"] and server.overlaps == []

@@ -3,7 +3,7 @@ SQL Server dialect and pool run over the stand-ins of `test_odbc_calls`."""
 
 import asyncio
 import sys
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
 from contextlib import AbstractAsyncContextManager
 from dataclasses import replace
 from functools import partial
@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 from pydantic import SecretStr
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.dialects.mssql.base import MSDialect
 
 from bast._context import Context, RequestJoin, current_context, open_context, system
@@ -109,14 +110,15 @@ async def database(request: pytest.FixtureRequest, server: Driver) -> AsyncItera
     await until(lambda: not calls.names())
 
 
-async def cut_off_in_a_close(server: Driver, statement: str = "select 1") -> None:
+async def cut_off_in_a_close(server: Driver, execute: Callable[..., Coroutine[Any, Any, Any]] | None = None) -> None:
     """The app cuts off its own statement, just while the driver closes the cursor: SQLAlchemy takes the connection for
     healthy after that."""
-    await current_context().session.execute(text("select 1"))  # the connection is made and set up
+    execute = execute or current_context().session.execute
+    await execute(text("select 1"))  # the connection is made and set up
     server.started.clear()
     server.release.clear()
     server.hanging = {"cursor.close"}
-    task = asyncio.create_task(current_context().session.execute(text(statement)))
+    task = asyncio.create_task(execute(text("select 1")))
     await until(server.started.is_set)
     server.hanging = set()
     task.cancel()
@@ -223,4 +225,88 @@ async def test_a_follow_up_in_a_request_runs_while_the_cancelled_call_ends(serve
     assert commits(server) == 1 and "sign out everywhere" in server.calls
     server.release.set()
     await until(lambda: given_up(server))
+    await works(database)
+
+
+async def test_a_connection_of_the_app_that_could_not_be_replaced_still_commits_later(
+    server: Driver, database: bast_db.Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SQLAlchemy must not be left in the middle of a begin: each later commit would then do nothing, without a word."""
+    monkeypatch.setattr(odbc, "STOP_GRACE", 0.05)
+    async with database.engine.connect() as connection:
+        await cut_off_in_a_close(server, connection.execute)
+        await asyncio.sleep(0.1)  # past the limit
+        await connection.rollback()
+        connect = server.connect
+        server.connect = lambda dsn, **_: (_ for _ in ()).throw(Odbc.OperationalError("08001", "unreachable"))
+        with pytest.raises(DBAPIError, match="unreachable"):
+            await connection.begin()
+        server.connect = connect
+        await connection.execute(text("insert"))
+        await connection.commit()
+    assert commits(server) == 1
+
+
+async def drop_in_a_close(server: Driver, connection: Aioodbc) -> None:
+    """The driver reports a dropped connection, aioodbc closes it, and the app's cancel lands in that close."""
+    server.started.clear()
+    server.release.clear()
+    server.hanging = {"close"}
+    task = asyncio.create_task(connection.close())
+    await until(server.started.is_set)
+    server.hanging = set()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def driver_connection() -> Aioodbc:
+    raw = await (await current_context().session.connection()).get_raw_connection()
+    connection: Any = raw.driver_connection
+    return connection
+
+
+@pytest.mark.parametrize("ended", [True, False], ids=["closed meanwhile", "still closing"])
+@pytest.mark.parametrize("bound", [None, 30.0], ids=["no limit", "a statement limit"])
+async def test_a_commit_on_a_connection_whose_close_was_cancelled_says_so(
+    server: Driver, database: bast_db.Database, bound: float | None, ended: bool
+) -> None:
+    with pytest.raises(DBAPIError):
+        async with opened(bound):
+            await current_context().session.execute(text("insert"))
+            await drop_in_a_close(server, await driver_connection())
+            if ended:
+                server.release.set()
+                await until(lambda: given_up(server))
+    assert commits(server) == 0
+    server.release.set()
+    await works(database)
+
+
+@pytest.mark.parametrize("in_request", [True, False], ids=["in a request", "alone"])
+async def test_an_error_on_a_connection_whose_close_was_cancelled_stays_the_error(
+    server: Driver, database: bast_db.Database, monkeypatch: pytest.MonkeyPatch, in_request: bool
+) -> None:
+    """At once: nothing waits for the close."""
+    monkeypatch.setattr(odbc, "STOP_GRACE", 60)
+    sink: Any = object()
+    install(replace(get_hooks(), audit=sink))
+
+    async def refused() -> None:
+        with pytest.raises(LookupError, match="refused"):
+            async with opened(None if in_request else 30.0, "finish" if in_request else None):
+                await current_context().session.execute(text("select 1"))
+                await drop_in_a_close(server, await driver_connection())
+                raise LookupError("refused")
+        async with write_session() as session:
+            await session.execute(text("insert the entry"))
+            await session.commit()
+
+    if in_request:
+        async with DatabaseSessions().request():
+            await refused()
+    else:
+        await refused()
+    assert commits(server) == 1
+    server.release.set()
     await works(database)

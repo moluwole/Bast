@@ -173,8 +173,6 @@ class _Calls(Executor):
         """Its close was asked for."""
         self.lost = False
         """Nobody waits for it any more: only its close is still to run."""
-        self.given_up = False
-        """Closed by Bast, not by who uses it, who must be told."""
         self.overdue = False
         """The server did not stop a statement in time."""
         self._threads = threads
@@ -198,9 +196,7 @@ class _Calls(Executor):
         with self._state:
             if self._limit is not None and self._waiting and not call.waits:
                 self._leave_behind()
-            if call.closes:
-                self.given_up = False
-            if self.lost and (not call.closes or self.closing):
+            if self.closing or (self.lost and not call.closes):
                 self._kept.append(call.work)
                 self._let_go(call)
                 return call
@@ -373,7 +369,6 @@ class _Calls(Executor):
         self.lost = True
         if not self.closing:
             self.close_later()
-            self.given_up = True
         for call in self._waiting:
             self._let_go(call)
 
@@ -389,7 +384,7 @@ def _gone() -> Exception:
     """08S01 (communication link failure): SQLAlchemy then takes the connection for lost."""
     import pyodbc  # pyright: ignore[reportMissingImports]
 
-    return pyodbc.OperationalError("08S01", "The connection was given up: a cancelled statement did not stop")  # pyright: ignore
+    return pyodbc.OperationalError("08S01", "The connection was given up after a cancelled call")  # pyright: ignore
 
 
 class OdbcConnection:
@@ -403,15 +398,11 @@ class OdbcConnection:
     def __init__(self, calls: _Calls) -> None:
         object.__setattr__(self, "_calls", calls)
 
-    def __bool__(self) -> bool:
-        """False once it is being closed: how aioodbc asks whether it is still open. True for one that Bast gave up, until
-        its user closes it: SQLAlchemy skips the commit of a closed connection without a word."""
-        return not self._calls.closing or self._calls.given_up
-
     @property
     def lost(self) -> bool:
-        """Given up: whatever is asked of it fails, but for a rollback, as its transaction ends with it."""
-        return self._calls.lost
+        """Given up, or being closed: whatever is asked of it fails, but for a rollback, as its transaction ends with it.
+        Its user may not know: whoever waited for the close may have been cancelled."""
+        return self._calls.lost or self._calls.closing
 
     def close(self) -> None:
         if self._calls.on_its_thread():

@@ -801,8 +801,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   a queued event handler, an after-action, an action middleware or an override's hook may name a type that is imported only for
   type checking. A field or a method named after a type can hide that type on 3.14: see
   [Common mistakes](https://bast.readthedocs.io/en/latest/orm/fields/#common-mistakes).
-- **A result whose annotation cannot be read is refused at start-up** (17tnw2bwxrd). The app started when a `NamedTuple` in an
-  action's return type named a type that does not exist when the app runs, such as one imported under `TYPE_CHECKING`, though
+- **A result whose annotation cannot be read is refused at start-up** (17tnw2bwxrd). The app started when a `NamedTuple`,
+  a `TypedDict` or a dataclass in an action's return type named a type that does not exist when the app runs, such as one imported under `TYPE_CHECKING`, though
   Bast could not know what the result holds. The error names the action, the class and the missing name. See the
   [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#a-result-whose-annotation-cannot-be-read-is-refused).
 - **A link to a soft-deleted record can be replaced by assigning the relation** (17tnw2bvq8w). `note.notebook = other`, or

@@ -200,9 +200,9 @@ def _declared_parts(named: Any) -> list[Any] | None:
         if is_type_alias(named):
             return [named.__value__]
         if is_typeddict(named) and not _is_customized(named):
-            return [strip_qualifiers(hint) for hint in typing.get_type_hints(named, include_extras=True).values()]
+            return [strip_qualifiers(hint) for hint in _resolved_hints(named).values()]
         if _is_named_tuple(named):
-            hints = _named_tuple_hints(named)
+            hints = _resolved_hints(named)
             return [hints[name] for name in named._fields]
     except Exception:  # noqa: BLE001  (a KeyError, a NameError, or whatever evaluating an annotation raises)
         pass
@@ -213,20 +213,23 @@ def _is_named_tuple(tp: Any) -> bool:
     return isinstance(tp, type) and issubclass(tp, tuple) and hasattr(cast(object, tp), "_fields")
 
 
-def _named_tuple_hints(cls: type) -> dict[str, Any]:
-    """The annotations of the `NamedTuple` `cls`, resolved. One made in a function may name itself, as for Pydantic."""
-    try:
-        return typing.get_type_hints(cls, include_extras=True)
-    except NameError as exc:
-        if exc.name != cls.__name__:
-            raise
-        module = getattr(sys.modules.get(cls.__module__), "__dict__", {})
-        return typing.get_type_hints(cls, None, {**vars(cls), **module, cls.__name__: cls}, include_extras=True)
+def _resolved_hints(cls: type) -> dict[str, Any]:
+    """`typing.get_type_hints` of the class `cls`, with two differences. A class made in a function may name itself, as for
+    Pydantic. And a field is never taken for the type it is named after, when that type does not exist."""
+    names: dict[str, Any] = {}
+    for base in reversed(cls.__mro__):
+        if base.__module__ == "builtins":
+            continue
+        module = getattr(sys.modules.get(base.__module__), "__dict__", {})
+        declared = {*getattr(base, "_fields", ()), *getattr(base, "__dataclass_fields__", ())}
+        own = {name: value for name, value in vars(base).items() if name not in declared or _is_type(value)}
+        names |= {name: value for name, value in {base.__name__: base, **own}.items() if name not in module}
+    return typing.get_type_hints(cls, None, names, include_extras=True)
 
 
-def refuse_unreadable_tuples(tp: Any) -> None:
-    """`ConfigurationError` when a `NamedTuple` anywhere in the return type `tp` has an annotation that cannot be read: what
-    it holds is then unknown, and so is how to write it. A Bast model is not looked into."""
+def refuse_unreadable(tp: Any) -> None:
+    """`ConfigurationError` when a `NamedTuple`, a `TypedDict` or a dataclass anywhere in the return type `tp` has an annotation
+    that cannot be read: what it holds is then unknown, and so is how to write it. A Bast model is not looked into."""
     pending: list[Any] = [tp]
     seen: dict[int, Any] = {}  # by identity, and kept: an id is used again once its object is gone
     while pending:
@@ -238,16 +241,18 @@ def refuse_unreadable_tuples(tp: Any) -> None:
         args = typing.get_args(current)
         pending.extend(args[:1] if origin is Annotated else args)
         named: Any = current if origin is None else origin
-        if _is_named_tuple(named):
+        a_dataclass = bool(is_dataclass(named)) and is_object_output(named)  # not a page
+        if a_dataclass or _is_named_tuple(named) or is_typeddict(named):
             try:
-                pending.extend(_named_tuple_hints(named).values())
+                hints = _dataclass_types(cast(type, named)) if a_dataclass else _resolved_hints(named)
             except Exception as exc:  # whatever evaluating an annotation raises
                 raise ConfigurationError(
                     f"the annotations of {named.__qualname__} cannot be read ({exc}). Import what they name normally, not "
                     "under TYPE_CHECKING, or define it at module level"
                 ) from exc
-        elif is_object_output(named):
-            pending.extend(object_field_types(named) or ())  # None: Pydantic refuses it
+            pending.extend(map(strip_qualifiers, hints.values()))
+        if is_object_output(named):
+            pending.extend(object_field_types(named) or ())  # a computed field's type too
         else:
             pending.extend(_declared_parts(named) or ())
 
@@ -387,7 +392,8 @@ def _dataclass_types(cls: type) -> dict[str, Any]:
             # named as its type (`date: "date | None" = None`).
             defaults = {item.name for item in fields(base)}
             body = {name: value for name, value in names.items() if name not in defaults or _is_type(value)}
-            found |= typing.get_type_hints(holder, names, {**module, **body}, include_extras=True)
+            # A class made in a function may name itself, as for Pydantic.
+            found |= typing.get_type_hints(holder, {base.__name__: base, **names}, {**module, **body}, include_extras=True)
     return {**left, **found}
 
 
@@ -405,9 +411,7 @@ def object_fields(cls: Any) -> list[ObjectField] | None:
     plain = cast(type, cls)
     a_dataclass = is_dataclass(cast(Any, cls))
     try:
-        hints = typing.get_type_hints(plain, include_extras=True)
-        if a_dataclass:
-            hints = _dataclass_types(plain)
+        hints = _dataclass_types(plain) if a_dataclass else _resolved_hints(plain)
     except Exception:  # noqa: BLE001  (a forward reference that names nothing, an annotation that is not a type)
         return None
     if a_dataclass:

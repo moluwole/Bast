@@ -1138,10 +1138,10 @@ def renderer_for(output_type: Any) -> Callable[[object], bytes]:
     the annotation mentions an object output class (a Pydantic model, a dataclass or a TypedDict; see
     `bast.output_types`), is a page of one (`typed_page`) or holds a `BigInt` (`holds_bigint`: its base-10 string comes from its declared type), else
     `dumps` itself, so every other result is sent as it always was. A new `JsonRenderer` is built on each call:
-    call it once per action. `ConfigurationError` when a `NamedTuple` in it has an annotation that cannot be read."""
-    from bast.output_types import contains_object_output, refuse_unreadable_tuples, typed_page  # on use: a feature module
+    call it once per action. `ConfigurationError` when a class in it has an annotation that cannot be read."""
+    from bast.output_types import contains_object_output, refuse_unreadable, typed_page  # on use: a feature module
 
-    refuse_unreadable_tuples(output_type)
+    refuse_unreadable(output_type)
 
     typed = contains_object_output(output_type) or typed_page(output_type) is not None or holds_bigint(output_type)
     return JsonRenderer(output_type) if typed else dumps

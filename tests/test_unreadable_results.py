@@ -1,6 +1,6 @@
 """A result whose annotation cannot be read is refused when the app starts (17tnw2bwxrd).
 
-The type of a `NamedTuple`'s field may name something that does not exist when the app runs, such as a class imported only for
+The type of a field of a `NamedTuple`, a `TypedDict` or a dataclass may name something that does not exist when the app runs, such as a class imported only for
 type checking. Bast then cannot tell how to write the result, so the app does not start, on any Python: in quotes, under
 `from __future__ import annotations`, and, from Python 3.14, with neither.
 """
@@ -170,3 +170,88 @@ def made():
     local = module.made()
     row = {"label": "a", "token": "LEAK"}
     assert renderer_for(local)(local(row, local(row))) == b'[{"label":"a"},[{"label":"a"},null]]'
+
+
+KINDS = {
+    "TypedDict": "class Bad(TypedDict):\n    price: «Money»\n    token: Annotated[str, Field(exclude=True)]\n",
+    "dataclass": "@dataclass\nclass Bad:\n    price: «Money»\n    token: Annotated[str, Field(exclude=True)]\n",
+    "generic TypedDict": "class Of[X](TypedDict):\n    price: «Money»\n    item: X\ntype Bad = Of[int]\n",
+    "generic dataclass": "@dataclass\nclass Of[X]:\n    price: «Money»\n    item: X\ntype Bad = Of[int]\n",
+    "child of a TypedDict": "class Top(TypedDict):\n    price: «Money»\nclass Bad(Top):\n    label: str\n",
+    "child of a dataclass": "@dataclass\nclass Top:\n    price: «Money»\n@dataclass\nclass Bad(Top):\n    label: str\n",
+}
+
+
+@pytest.mark.parametrize("spelling", SPELLINGS)
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("result", ["Bad", "list[Bad]", "Bad | None", "Page[Bad]", "Holder", "Holders", "Renamed", "Deep"])
+def test_a_typed_dict_or_a_dataclass_is_refused_too(
+    monkeypatch: pytest.MonkeyPatch, spelling: str, kind: str, result: str
+) -> None:
+    module = run(
+        monkeypatch,
+        spelling,
+        KINDS[kind]
+        + """
+class Holder(NamedTuple):
+    bad: Bad
+class Holders(NamedTuple):
+    bad: list[Bad]
+Renamed = NewType("Renamed", Bad)
+class Middle(TypedDict):
+    bad: Bad
+class Deep(NamedTuple):
+    middle: Middle
+""",
+    )
+    with pytest.raises(ConfigurationError, match="the annotations of (Bad|Of|Top) cannot be read .name 'Money' is not defined"):
+        renderer_for(eval(result, module.__dict__))  # noqa: S307
+
+
+@pytest.mark.parametrize("spelling", SPELLINGS)
+@pytest.mark.parametrize("kind", ["TypedDict", "dataclass"])
+def test_the_app_does_not_start_with_one(
+    monkeypatch: pytest.MonkeyPatch, spelling: str, kind: str, settings: Settings, fresh_process: None
+) -> None:
+    action("ShowBad", run(monkeypatch, spelling, KINDS[kind]).Bad)
+    with pytest.raises(ConfigurationError, match=r"^Action ShowBad \(show_bad\): its return type Bad cannot .*of Bad cannot be read"):
+        Bast(features=[], settings=settings)
+
+
+@pytest.mark.parametrize("spelling", SPELLINGS)
+@pytest.mark.parametrize("where", ["module", "function"])
+@pytest.mark.parametrize("held", [False, True], ids=["returned directly", "in a named tuple"])
+@pytest.mark.parametrize("kind", ["class Node(TypedDict):", "@dataclass\nclass Node:"], ids=["TypedDict", "dataclass"])
+def test_one_that_holds_itself_starts_and_hides_its_key(
+    monkeypatch: pytest.MonkeyPatch, spelling: str, where: str, held: bool, kind: str
+) -> None:
+    source = f"""{kind}
+    label: str
+    token: Annotated[str, Field(exclude=True)]
+    next: «Node | None»
+"""
+    if where == "function":  # the module never holds the class under its own name
+        body = "".join(f"    {line}\n" for line in source.splitlines())
+        source = f"def made():\n{body}    return Node\nMade = made()\n"
+    else:
+        source += "Made = Node\n"
+    module = run(monkeypatch, spelling, source + "class Holder(NamedTuple):\n    node: Made\n")
+    node = module.Made(label="a", token="LEAK", next=module.Made(label="b", token="LEAK", next=None))
+    written = b'{"label":"a","next":{"label":"b","next":null}}'
+    if held:
+        assert renderer_for(module.Holder)(module.Holder(node)) == b"[" + written + b"]"
+    else:
+        assert renderer_for(module.Made)(node) == written
+
+
+@pytest.mark.parametrize("where", ["module", "function"])
+def test_a_field_is_not_taken_for_the_type_it_is_named_after(monkeypatch: pytest.MonkeyPatch, where: str) -> None:
+    source = "class Loc(NamedTuple):\n    row: Row\n    next: «Loc | None»\n    Money: «Money»\n"
+    if where == "function":
+        body = "".join(f"    {line}\n" for line in source.splitlines())
+        source = f"def made():\n{body}    return Loc\nMade = made()\n"
+    else:
+        source += "Made = Loc\n"
+    module = run(monkeypatch, "quoted", source)
+    with pytest.raises(ConfigurationError, match=r"annotations of .*Loc cannot be read .name 'Money' is not defined"):
+        renderer_for(module.Made)

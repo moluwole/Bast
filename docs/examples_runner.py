@@ -157,7 +157,7 @@ def _free_names(source: str, tree: ast.Module) -> set[str]:
         for child in table.get_children():
             # Python 3.14 compiles annotations in a scope of their own, which sees the names of the class around it.
             annotations = str(child.get_type()) == "annotation" and str(table.get_type()) == "class"
-            visit(child, frozenset(s.get_name() for s in table.get_symbols() if s.is_assigned()) if annotations else frozenset())
+            visit(child, frozenset(s.get_name() for s in table.get_symbols() if s.is_assigned() or s.is_imported()) if annotations else frozenset())
 
     visit(module)
     return used - bound - _comprehension_walrus_targets(tree)

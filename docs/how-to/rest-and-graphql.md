@@ -466,7 +466,8 @@ sub-selection. A `JSON` result is whole: the client cannot choose its fields.
 
 A field whose type has no GraphQL shape is `JSON` for that field only, and the rest of the class is typed:
 `meta: dict[str, Any]` is `meta: JSON!`. A field of a Pydantic model whose annotation cannot be resolved is
-`JSON` the same way. A dataclass or `TypedDict` with such a field is `JSON` as a whole.
+`JSON` the same way. A dataclass, a `TypedDict` or a `NamedTuple` with an annotation that cannot be resolved stops the app at
+start-up.
 
 ### The value must match its declared type
 

@@ -147,9 +147,10 @@ def test_no_false_positives(source: str) -> None:
         "limit: int = 3",
         "class Note:\n    title: str\n    if True:\n        body: str",
         "class Note:\n    Text = str\n    title: Text",
+        "class Note:\n    from datetime import date\n    due: date",
         "import asyncio\nlimit: int = 3\nawait asyncio.sleep(0)",
     ],
-    ids=["a variable", "a condition in a class", "a name of the class", "top-level await"],
+    ids=["a variable", "a condition in a class", "a name of the class", "an import in the class", "top-level await"],
 )
 def test_annotations_do_not_make_a_block_partial(source: str) -> None:
     """Python 3.14 compiles annotations in a scope of their own, with names it adds itself."""

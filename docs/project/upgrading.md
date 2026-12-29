@@ -97,8 +97,9 @@ page = await User.query().order_by("internal_score").page(number)  # after
 
 ### A result whose annotation cannot be read is refused
 
-**Likelihood of impact: low.** Only for an action whose return type is or holds a `NamedTuple`, with a field whose type does
-not exist when the app runs: usually a class imported under `if TYPE_CHECKING:`.
+**Likelihood of impact: low.** Only for an action whose return type is or holds a `NamedTuple`, a `TypedDict` or a dataclass with an
+annotation that names something Python cannot find when the app runs: usually a class imported under `if TYPE_CHECKING:`.
+Any annotation of the class or of a class it extends counts, a `ClassVar` too.
 
 The app used to start, though Bast could not know what the result holds. Now it does not start, and the error names the
 action, the class and the missing name. Import the name normally:
@@ -112,8 +113,9 @@ if TYPE_CHECKING:
 from shop.money import Money  # after
 ```
 
-A class defined inside a function is not found either when it is named in quotes: define it at the top level of its module. A
-`NamedTuple` that names itself (`next: "Chain | None"`) is fine.
+A class defined inside a function or inside another class is not found either when it is named in quotes, or with no quotes
+under `from __future__ import annotations`: define it at the top level of its module. A class that names itself
+(`next: "Chain | None"`) is fine.
 
 ### A `float` field is 64 bits on MySQL and MariaDB: run a migration
 

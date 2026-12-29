@@ -393,6 +393,29 @@ More rules for the fields you add to Bast's models:
 | Write a `Check` on one of Bast's own columns | It could refuse what Bast itself writes |
 | Point at a model of one organization | See [the link above](#link-a-member-to-some-of-an-organizations-records) |
 | Use `on_delete="cascade"` | To delete one record would delete users or organizations |
+| Inherit `ChangeLogged`, `SoftDelete`, `CreatedBy`, `UserStamps` or `AppendOnly` | Only their fields would be added, not what they do |
+| Write a method or a property | It would never run for a `User`. Write a function that takes the user |
+| Leave out the type of a `field(...)` | It would not become a column |
+
+For example, this app would think that changes to its users are recorded:
+
+<!-- features: auth audit -->
+<!-- extend: User=AccountFields -->
+```python title="Model"
+from bast import ChangeLogged
+from bast.auth.models import User
+
+
+class AccountFields(ChangeLogged, abstract=True):
+    is_test: bool = False
+```
+
+```text title="Error"
+ConfigurationError: AccountFields: an extension cannot be ChangeLogged: it adds fields to User and nothing else, so changes to User would not be recorded; inherit Model instead, and call record_event() (the audit feature) where your code changes one; what Bast's own actions change is still not recorded
+```
+
+A constant or a nested class in the abstract model is fine, but it stays there: `AccountFields.MAX`, not `user.MAX`. It
+cannot have the name of something `User` has: `is_active = False` does not change that field.
 
 ## Add a field to a table that has rows
 

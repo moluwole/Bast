@@ -249,6 +249,8 @@ def build_aggregate[M: "Model"](query: "Query[M]", outputs: Mapping[str, "str | 
         )
     if query._offset:  # pyright: ignore[reportPrivateUsage]
         raise ConfigurationError("An aggregate takes no offset: aggregate the whole query")
+    if query._loads:  # pyright: ignore[reportPrivateUsage]
+        raise ConfigurationError("An aggregate takes no with_related: it returns no records")
     if not outputs:
         raise ConfigurationError("aggregate() needs at least one output")
     if not any(isinstance(spec, Measure) for spec in outputs.values()):

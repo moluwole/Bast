@@ -34,7 +34,7 @@ as a user error with an UPPER_CASE code. See [Two kinds of error](#two-kinds-of-
 | `AiInvalidAnswer` | 500 | `internal_error` | A typed answer from `ai.extract` that did not validate, even after its one retry. Every door answers it as its internal error and never shows the model's text | Yes |
 | `MissingContextError` | 500 | `internal_error` | Database code ran outside a Bast context | Yes |
 | `ConfigurationError` | 500 | `internal_error` | The app is set up wrongly: a feature is off, a setting is missing, a read-only action wrote | No: parked as `failed` |
-| `RelationNotLoaded` | 500 | `internal_error` | A relation attribute was read directly instead of through `await obj.related(name)` | Yes |
+| `RelationNotLoaded` | 500 | `internal_error` | A relation attribute was read before it was loaded, with `await obj.related(name)` or `with_related(name)` on the query | Yes |
 | `TransactionRolledBack` | 500 | `internal_error` | The code went on after a statement in the same context had failed (see [a database refusal](#a-database-refusal)). Nothing was stored | Yes |
 | Any other exception | 500 | `internal_error` | A bug, or a failure of a service | Yes, until retries run out |
 | `BastError` (base) | 500 | `internal_error` | Not raised on its own | Yes |

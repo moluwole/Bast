@@ -46,6 +46,26 @@ or `failed`.
 `unknown` means that the call was cancelled while it was being committed and the database did not say in time whether the
 change was saved. There is no migration to run.
 
+### An extension of a built-in model that would lose something is refused
+
+**Likelihood of impact: low.** Only for an app whose `model_extensions` holds more than fields.
+
+An extension only ever added its fields, relations, indexes and checks to `User`, `Organization`, `Membership` or
+`Invitation`. Anything else was left out with no error. Now the app does not start, and the error says what to change:
+
+- **It inherits `ChangeLogged`, `SoftDelete`, `CreatedBy` or `UserStamps`:** inherit `Model`. Nothing was recorded, soft-deleted
+  or stamped before, so nothing is lost. To keep the column a stamp added, declare it yourself:
+  `created_by: User | None = field(on_delete="set_null")`. Unlike a stamp, `input_model()` then takes `created_by_id`: leave
+  it out of what a client may send. `SoftDelete` was already refused on all but `Invitation`. An `is_deleted` column on `Invitation` goes with the next migration.
+- **It has a method or a property, its own or inherited:** move it to a function that takes the record, such as
+  `def full_name(user: User) -> str`. It never ran for the built-in model. If your own models share that base, move its
+  fields to a base with no methods, and let both the extension and the first base inherit it.
+- **It has a `field(...)` with no type annotation:** add the type, then run `panther migration:create` and
+  `panther migration:run`. There was no column.
+- **It has a value under a name the model has, such as `is_active = False`, or a new default for a field of its own base:**
+  remove it, or set the default where the field is declared. It changed nothing.
+- **It has a name that starts with `_bast_`:** remove it.
+
 ### `paginate()` refuses to sort by a hidden field
 
 **Likelihood of impact: low.** Only for a query with `order_by()` on a `field(hidden=True)`, or on `is_deleted`, that ends in

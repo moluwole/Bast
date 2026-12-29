@@ -495,10 +495,20 @@ def _record_json(record: Model) -> Any:
     return to_jsonable(record)
 
 
-class HasMany[T: Model]:
+if TYPE_CHECKING:
+    _Records = Sequence
+else:
+
+    class _Records[T]:
+        """Nothing when the app runs: the annotation is read when the model is declared, and never made."""
+
+
+class HasMany[T: Model](_Records[T]):
     """Annotation for the reverse side of a belongs-to: `items: HasMany["OrderItem"]`.
 
-    Load it explicitly with `await order.related("items")`.
+    Load it explicitly with `await order.related("items")`, or for a whole list with `Order.query().with_related("items")`,
+    after which `order.items` holds the records. To a type checker it is a sequence nothing can be added to, because
+    adding a record to it would save nothing: save the record with its link set instead.
     """
 
 

@@ -279,7 +279,17 @@ There is no `config/app.py` setting for this, because that file is read before y
 - A belongs-to can point at a global model, but not at one whose rows belong to an organization. Bast looks only at the
   target itself: a global model that reaches one organization through another model is not noticed.
 - `on_delete="cascade"` is refused. Use `set_null` or `restrict`.
-- An extension cannot inherit [`AppendOnly`](how-to/append-only.md): Bast changes and deletes the rows of its own models.
+- An extension adds fields, not behaviour. So it cannot inherit `ChangeLogged`, `SoftDelete`, `CreatedBy`, `UserStamps` or
+  `AppendOnly`: the app would start, and what they do would be missing. The error says what to do instead.
+- A method or a property on an extension is refused, inherited ones too, because it would never run for the built-in model.
+  Write a function that takes the record: `def full_name(user: User) -> str`. A function that is a field's default is fine,
+  if the field names it itself: `field(default=new_code)`, not a `lambda` that calls it.
+- A `field(...)` with no type annotation is refused, because it would not become a column. So is a name that starts with
+  `_bast_`.
+- A constant or a nested class, such as an enum, stays on the extension: write `AccountFields.MAX`, not `user.MAX`. It
+  cannot have the name of something the model has, such as `is_active = False`: that would change nothing.
+- A `created_by` you declare yourself is an ordinary link, not a stamp. `Organization.input_model()` takes `created_by_id`, so
+  leave it out of what a client may send.
 - A plain `<name>_id: int` is a number with no foreign key, so nothing keeps it pointing at a row.
 
 ### Defaults and migrations
@@ -723,7 +733,7 @@ do when a migration fails half-way.
 | `Unregistered policies: notes.get, ...` | Register a policy for every exposed operation |
 | `Tag.label: a unique or indexed str field needs a length: add max_length` | Give the field `max_length=` |
 | `MissingContextError: No active Bast context` | Wrap the code in `async with bast.context(...)` |
-| `RelationNotLoaded` | Load the relation with `await obj.related("name")` first |
+| `RelationNotLoaded` | Load the relation with `await obj.related("name")` first, or with `.with_related("name")` on the query |
 | `on_delete='set_null' needs an optional belongs-to` | Annotate the relation `Target \| None` |
 | `This X is still referenced by other records` | Rows still point at the record. Delete or move them first, or give their relation an [`on_delete`](#when-the-target-is-deleted-on_delete) |
 | `unsupported field type` | Use a supported type from [Field types](#field-types) |

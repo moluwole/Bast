@@ -95,6 +95,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from bast import actions, policies
 from bast._client import ClientAddresses
+from bast._context import finish_left_behind
 from bast._redaction import DEFAULT_AUDIT_REDACTION, AuditPrivacy, RedactionMode
 from bast.actions import ActionSpec, ensure_input_complete, runs_with
 from bast._after_actions import AfterAction
@@ -652,6 +653,8 @@ class Bast:
                     await lifespans.enter_async_context(lifespan())
                 yield
         finally:
+            # Before the callbacks: an entry or a handler a cancelled call left may need the queue or the disks.
+            await finish_left_behind()
             for callback in reversed(self._hooks.shutdown):
                 try:
                     await callback()

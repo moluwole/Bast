@@ -26,7 +26,9 @@ What becomes of a run:
 - it raises a `NotRetryable` error (a mail the provider refused for good): parked "failed" at once,
   whatever retries it has left;
 - any other error, its time limit included (TimeoutError): retried with backoff while it has
-  retries left, else parked "failed";
+  retries left, else parked "failed". A limit met while the run commits counts only when the commit is not
+  saved, or the database does not say in time (audited "unknown", and retried though it may be saved);
+- cancelled from outside once its work was committed: settled "succeeded", then the cancellation goes on;
 - otherwise "succeeded", and acknowledged.
 
 Settling is fenced on the delivery (see `bast.jobs.drivers`), and the finished status is written in
@@ -56,7 +58,7 @@ from typing import Any, Final, Literal
 
 from pydantic import ValidationError
 
-from bast._context import Actor, system
+from bast._context import Actor, Held, finish, system
 from bast.actions import ActionSpec, registry, runs_with
 from bast.actors import resolve_actor
 from bast.errors import (
@@ -75,7 +77,7 @@ from bast.jobs.envelope import REJECTED, Envelope, JobStatus, check_signature, c
 from bast.jobs.job import Job
 from bast.jobs.runtime import running_job, status_of
 from bast.jobs.sealed import unseal
-from bast.pipeline import record_audit, run_action
+from bast.pipeline import CancelledOnceDone, record_audit, run_action
 from bast.uploads.resolve import stored_audit_forms
 from bast.uploads.upload import JOB_CONTEXT
 
@@ -146,17 +148,21 @@ async def run_one(
         await _park_audited(driver, spec, envelope, "failed", InvalidInput.__name__)
         return None
 
+    stopped: CancelledOnceDone | None = None
     try:
         with running_job(driver, envelope, running) as job:
-            await run_action(
-                spec,
-                inputs,
-                actor=actor,
-                organization_id=envelope.organization_id,
-                via="job",
-                timeout=envelope.timeout,
-                audited_inputs=None if envelope.sealed is None else envelope.inputs,
-            )
+            try:
+                await run_action(
+                    spec,
+                    inputs,
+                    actor=actor,
+                    organization_id=envelope.organization_id,
+                    via="job",
+                    timeout=envelope.timeout,
+                    audited_inputs=None if envelope.sealed is None else envelope.inputs,
+                )
+            except CancelledOnceDone as exc:  # its work is saved: settled first, or it would be run again
+                stopped = exc
     except (PolicyDenied, OrganizationNotFound) as exc:  # an organization argument naming another: refused
         await _park(driver, envelope, "denied", type(exc).__name__)
         return None
@@ -172,11 +178,19 @@ async def run_one(
     # The status this worker last stored (the running one, with any progress since): only the holder
     # of the delivery writes it, so it is not read back.
     succeeded = replace(job.status, state="succeeded", finished_at=clock())
+    if stopped is not None:
+        await finish(_succeed(driver, spec, envelope, succeeded), Held(stopped), what=f"Settling job {envelope.job_id}")
+        raise stopped
+    return succeeded if await _succeed(driver, spec, envelope, succeeded) else None
+
+
+async def _succeed(driver: QueueDriver, spec: ActionSpec, envelope: Envelope, succeeded: JobStatus) -> bool:
+    """Acknowledge a job that succeeded; False if this worker no longer holds its delivery."""
     if not await driver.ack(envelope, status=succeeded):
         _stale(envelope)
-        return None
+        return False
     await _settled(spec, envelope, True)
-    return succeeded
+    return True
 
 
 async def _failed(driver: QueueDriver, spec: ActionSpec, envelope: Envelope, exc: Exception) -> bool:

@@ -273,7 +273,7 @@ On by default. See [Refuse cross-site requests (CSRF)](how-to/csrf.md).
 | `AUDIT_RETENTION_DAYS` | `365` | With `audit`: days an audit log entry is kept, `0` for ever. Entries are deleted only when `panther audit:prune` runs ([retention](features/audit.md#retention-and-pruning)) |
 | `CHANGE_LOG_RETENTION_DAYS` | `365` | With `audit`: days a change log entry is kept, `0` for ever; deleted only when `panther audit:prune --change-log` runs |
 | `JOB_STATUS_RETENTION` | `604800` | Seconds a finished job's status can be read (7 days) |
-| `JOB_VISIBILITY_MARGIN` | `30` | Seconds after a job's time limit before it is handed out again (at least 10) |
+| `JOB_VISIBILITY_MARGIN` | `30` | Seconds after a job's time limit before it is handed out again (at least 20) |
 | `JOB_PAYLOAD_MAX_BYTES` | `1048576` | Largest a job's inputs may be as JSON (1 MiB, at least 1024); larger is refused at `dispatch` |
 | `MAIL_MAILER` | `console` | The default mailer; see [Mail](features/mail.md) for the `MAIL_*`, `MAILGUN_*`, `RESEND_KEY` and `SES_*` settings |
 | `MAIL_FROM_ADDRESS` | none | The default from address |

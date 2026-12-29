@@ -21,7 +21,9 @@ loop asks for the next batch (or ends) after the job handled one, that chunk is 
    than race it.
 
 Events go before the checkpoint: a worker that dies between them runs the chunk again on the retry
-(its queued jobs twice) rather than losing them. A job left with `break` leaves that batch to the
+(its queued jobs twice) rather than losing them. The one exception: a job cancelled, or past its time limit, waits for
+a chunk's events `AFTER_COMMIT_GRACE` seconds at most, then writes the checkpoint while they finish on their own; a
+process that stops before they do loses them, as it would after the job's own commit. A job left with `break` leaves that batch to the
 job's own final commit, and does not count it as a chunk; an error in the body rolls back only the
 chunk not yet committed.
 
@@ -53,7 +55,6 @@ that context, not the one the loop commits, and a retry would skip them); and a 
 attempt (a checkpoint is one offset into one sequence of rows).
 """
 
-import asyncio
 import hashlib
 import hmac
 import json
@@ -63,7 +64,16 @@ from dataclasses import replace
 from itertools import islice
 from typing import Final, Protocol, runtime_checkable
 
-from bast._context import Context, apply_search_changes, current_context, invalidate_committed, job_context, outside_context
+from bast._context import (
+    Context,
+    Held,
+    apply_search_changes,
+    current_context,
+    finish,
+    invalidate_committed,
+    job_context,
+    outside_context,
+)
 from bast.errors import ConfigurationError, MissingContextError
 from bast.events import dispatch
 from bast.hooks import get_hooks
@@ -271,17 +281,19 @@ class _Loop[T]:
         """Commit the batch the job handled, dispatch its events, count it, and record the checkpoint."""
         ctx = self._ctx
         provider = get_hooks().session
+        held: Held | None = None
         if provider is not None and ctx.has_session:
-            await provider.commit(ctx)
+            held = await provider.commit(ctx)
         # Counted as soon as it is committed: a time limit while its events are dispatched still counts it.
         ctx.chunks_committed = (ctx.chunks_committed or 0) + 1
-        await apply_search_changes(ctx)  # never raises: the chunk is committed whatever the search backend does
+        # Never fails: the chunk is committed whatever the search backend does.
+        held = await finish(apply_search_changes(ctx), held, what="A search index update")
         # Never raises: the chunk is committed whatever the cache does. A time limit or a shutdown arriving
         # meanwhile is held until the chunk's events and checkpoint are out, then raised (see the end).
-        interrupted = await invalidate_committed(ctx)
+        held = await invalidate_committed(ctx, held)
         events = list(ctx.pending_events)
         with outside_context():  # as after the job's own commit: a handler never runs in the job's context
-            await dispatch(events)
+            held = await finish(dispatch(events), held, what=f"Dispatching the events of a chunk of {ctx.label}")
         # In place: the pipeline holds this list for the job's final dispatch.
         del ctx.pending_events[: len(events)]
         committed(ctx)  # this chunk's changes went out: the next chunk may publish the same record, in a new batch
@@ -309,6 +321,6 @@ class _Loop[T]:
                     f"job {self._envelope.name} (id {self._envelope.job_id}) is now run by another worker"
                 )
             running.status = written
-        if interrupted:  # the job's time limit (asyncio.timeout makes it its TimeoutError) or a shutdown
-            raise asyncio.CancelledError
+        if held is not None:  # the job's time limit (asyncio.timeout makes it its TimeoutError) or a shutdown
+            raise held.error
 

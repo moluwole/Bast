@@ -2,7 +2,6 @@
 how an action is run (`run_served`: inside the action middleware), and what an error may show.
 """
 
-import asyncio
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -14,7 +13,7 @@ from uuid import UUID
 from starlette.datastructures import Headers
 
 from bast._action_chain import ActionCall, run_chain
-from bast._context import ANONYMOUS, Via, caller_lookup, user_agent_of
+from bast._context import ANONYMOUS, Via, caller_lookup, shielded, user_agent_of
 from bast.actions import ActionSpec, runs_with
 from bast.errors import BastError, ConfigurationError, CredentialExpired, FieldError, InvalidInput, PolicyDenied, Unauthenticated, bare_copy
 from bast.hooks import (
@@ -373,7 +372,8 @@ async def audit_refused_caller(
         credential=credential,
         client_address=get_hooks().client_addresses.resolve(client, headers),
     )
-    await asyncio.shield(sink.record(entry))  # cancelling the request must not lose the entry
+    # Cancelling the request must not lose the entry.
+    await shielded(sink.record(entry), what=f"The audit entry of a refused caller of {spec.name}")
 
 
 def error_details(exc: BastError) -> Any:

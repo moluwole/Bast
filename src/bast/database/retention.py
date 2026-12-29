@@ -22,7 +22,6 @@ A prune that deleted leaves one audit entry of its own (`audit.prune`, the syste
 This module is part of the database layer: it imports only the kernel, and is handed the table and its triggers.
 """
 
-import asyncio
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -32,7 +31,7 @@ from typing import Final, Protocol
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from bast._context import system
+from bast._context import shielded, system
 from bast._dialects import MYSQL_FAMILY
 from bast.database.engine import get_database
 from bast.hooks import audit_record, get_hooks
@@ -127,7 +126,7 @@ async def _record(table: str, cutoff: datetime, deleted: int, error: BaseExcepti
         outcome="succeeded" if error is None else "failed", error=None if error is None else type(error).__name__,
         inputs={"table": table, "older_than": cutoff.isoformat(), "deleted": deleted},
     )
-    await asyncio.shield(sink.record(entry))
+    await shielded(sink.record(entry), what=f"The audit entry of a prune of {table}")
 
 
 async def prune(

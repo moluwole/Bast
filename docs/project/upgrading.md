@@ -55,6 +55,21 @@ records values nested more than 20 levels deep.
 The audit log had no limit, and now has the same one. Entries already stored are not rewritten. See
 [Large values](../features/audit.md#large-values).
 
+### `JOB_VISIBILITY_MARGIN` must be at least 20
+
+**Likelihood of impact: low.** Only if you set `JOB_VISIBILITY_MARGIN` to a value from 10 to 19.
+
+The app refuses to start with such a value. Set 20 or more, or remove the setting to use the default, 30. A job past its
+time limit may now wait 5 seconds for the database to answer its commit, and 5 more for its audit entry and event handlers.
+
+### The audit log can hold the outcome `unknown`
+
+**Likelihood of impact: low.** Only if your code or a report expects every `AuditEntry.outcome` to be `succeeded`, `denied`
+or `failed`.
+
+`unknown` means that the call was cancelled while it was being committed and the database did not say in time whether the
+change was saved. There is no migration to run.
+
 ### The organization of a global model's row is no longer an input
 
 **Likelihood of impact: low.** Only for a model with `Meta.global_model = True` and an `organization_id` or a belongs-to

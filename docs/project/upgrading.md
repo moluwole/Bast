@@ -34,7 +34,8 @@ These changes are on `main` after 2.0.0a1.
 ### The change log cuts a large value instead of keeping only its length
 
 **Likelihood of impact: low.** Only for code that reads the mark of a value over 10,000 characters in the change log, or that
-passes more than 10,000 characters to one argument of `record_event()`.
+passes more than 10,000 characters to one argument of `record_event()`, that reads audit `inputs` that large, or that records
+values nested more than 20 levels deep.
 
 - **A value over 10,000 characters** was stored as its length alone, `"[12,345 characters]"`. A text now keeps its first
   1,000 characters before the mark, and a list or a dictionary keeps what fits in 10,000 characters:
@@ -44,12 +45,12 @@ passes more than 10,000 characters to one argument of `record_event()`.
   "Dear Ada, ... [12,345 characters]"  after
   ```
 
-  Code that looked for a value that starts with `[` and ends with `characters]` should look for one that ends with
-  `characters]`.
+  Code that looked for that mark now needs three checks: a cut text ends with ` characters]`, a cut list has a last item
+  such as `"[4,295 more items]"`, and a cut dictionary has a key `"[more]"`.
 - **`record_event()`** had that limit for each key of `metadata`, `before` and `after`. Each of the three now has it as a
   whole, so three texts of 9,000 characters in one `metadata` are each cut to their first 1,000. Store a large value in a
   record or a file, and put its id in the event.
-- **Nesting** stops at 20 levels in both logs: what is deeper is `"[nested too deep]"`.
+- **Nesting** stops at 20 levels in both logs, in a value of any size: what is deeper is `"[nested too deep]"`.
 
 The audit log had no limit, and now has the same one. Entries already stored are not rewritten. See
 [Large values](../features/audit.md#large-values).

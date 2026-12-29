@@ -5,6 +5,7 @@ levels."""
 
 import json
 import random
+import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -13,10 +14,12 @@ import pytest
 
 from bast import Settings, record_event
 from bast._context import context, system
-from bast._redaction import kept, kept_each, storable
+from bast._redaction import AuditPrivacy, kept, kept_each, redact_personal, storable
 from bast.audit import AuditEntry
 from bast.audit import record as record_entry
 from bast.change_log import ChangeEntry
+from bast.hooks import audit_record, get_hooks
+from bast.jobs import run_pending
 from bast.testing import ALL_DOORS, TestClient, Via
 from tests.testing.conftest import built_app
 
@@ -31,8 +34,8 @@ KEPT = 10_000
 
 @pytest.fixture
 async def client(tmp_path: Path, settings: Settings, fresh_process: None) -> AsyncIterator[TestClient]:
-    limited = settings.model_copy(update={"rate_limit_store": "memory", "realtime_max_message_bytes": 2**20})
-    features = ("database", "audit", "mcp", "realtime", "rate_limits")
+    limited = settings.model_copy(update={"rate_limit_store": "memory", "queue_driver": "memory", "realtime_max_message_bytes": 2**20})
+    features = ("database", "audit", "mcp", "realtime", "rate_limits", "jobs")
     async with built_app(APP, features, tmp_path, limited) as built, TestClient(built) as c:
         yield c
 
@@ -89,6 +92,22 @@ async def test_an_input_keeps_ten_thousand_characters_whatever_its_shape(client:
         assert (await client.call("keep_data", {"data": shape}, via=via)).ok() is True
     sizes = [_size(inputs["data"]) for inputs in await _inputs()]
     assert len(sizes) == len(shapes) and max(sizes) <= KEPT, sizes
+
+
+async def test_a_job_leaves_a_cut_entry_too(client: TestClient) -> None:
+    async with context(actor=SYSTEM, org=None):
+        await sys.modules[APP].ImportText.dispatch(text="x" * N)
+    assert await run_pending() == 1
+    assert await _inputs() == [{"text": CUT}]
+
+
+@pytest.mark.parametrize(("action", "outcome"), [("deny_text", "denied"), ("fail_text", "failed")])
+async def test_a_call_that_does_not_succeed_leaves_a_cut_entry_too(client: TestClient, action: str, outcome: str) -> None:
+    response = await client.rest.post(f"/api/{action.replace('_', '-')}", json={"text": "x" * N})
+    assert response.status_code == (403 if outcome == "denied" else 500), response.text
+    async with context(actor=SYSTEM, org=None):
+        [entry] = await AuditEntry.where(action=action).get()
+    assert (entry.outcome, entry.inputs) == (outcome, {"text": CUT})
 
 
 # --- what is kept, and the marks ----------------------------------------------------------------------------------
@@ -206,6 +225,31 @@ async def test_a_masked_value_is_masked_before_the_cut_and_never_split(client: T
     assert kept["deep"]["email"] == "***dd"  # no domain is that long, so it is masked as text
 
 
+async def test_a_digest_is_of_the_whole_value_in_both_logs(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The digest the docs tell an app to search for."""
+    policy = AuditPrivacy(keys={"tax_id": "hash", "nick": "mask"}, hash_key=b"k" * 32)
+    monkeypatch.setattr(get_hooks(), "audit_privacy", policy)
+    sent = {"tax_id": "t" * 5_000 + "!", "nick": "n" * 5_000 + "zz", "padding": "x" * N}
+    searched = audit_record(actor=SYSTEM, organization_id=None, action="a", via="internal", outcome="succeeded", inputs=sent)
+    stored = {"tax_id": searched.inputs["tax_id"], "nick": "***zz", "padding": CUT}
+    assert stored["tax_id"].startswith("hmac:")
+    await record_entry(
+        ctx_actor=SYSTEM, organization_id=None, action="import", via="internal", record_id=None, inputs=sent, outcome="succeeded"
+    )
+    async with context(actor=SYSTEM, org=None):
+        await record_event("data.noted", after=sent, metadata=sent)
+        await sys.modules[APP].Sheet(data=sent).save()
+    assert (await _inputs())[0] == stored
+    event, row = await _changes()
+    assert (event.changes["after"], event.metadata, row.changes["after"]["data"]) == (stored, stored, stored)
+
+
+def test_a_domain_is_at_most_253_characters() -> None:
+    policy = AuditPrivacy(keys={"email": "mask"})
+    for length, masked in ((253, "a***@" + "d" * 253), (254, "***dd")):
+        assert redact_personal({"email": "ada@" + "d" * length}, policy) == {"email": masked}
+
+
 # --- the change log, and entries of the app's own code ------------------------------------------------------------
 
 
@@ -226,6 +270,19 @@ async def test_a_change_past_the_cut_is_still_a_change(client: TestClient) -> No
     assert entry.changes == {"before": {"v": CUT}, "after": {"v": "x" * 1_000 + "... [100,001 characters]"}}
 
 
+async def test_a_json_column_is_cut_and_a_change_past_the_cut_recorded(client: TestClient) -> None:
+    many = {f"k{number}": number for number in range(5_000)}
+    async with context(actor=SYSTEM, org=None):
+        sheet = sys.modules[APP].Sheet(data=many)
+        await sheet.save()
+        sheet.data = {**many, "k4999": -1}
+        await sheet.save()
+    created, updated = await _changes()
+    kept_data = created.changes["after"]["data"]
+    assert kept_data["[more]"].endswith(" more keys") and 9_000 < _size(kept_data) <= KEPT
+    assert updated.changes == {"before": {"data": kept_data}, "after": {"data": kept_data}}
+
+
 async def test_an_entry_the_app_records_is_cut(client: TestClient) -> None:
     many = {f"k{number}": "x" * 900 for number in range(100)}
     await record_entry(
@@ -236,10 +293,8 @@ async def test_an_entry_the_app_records_is_cut(client: TestClient) -> None:
 
 
 async def test_an_audit_sink_of_the_apps_own_gets_the_whole_input(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    from bast import hooks
-
     seen: list[Any] = []
-    sink = hooks.get_hooks().audit
+    sink = get_hooks().audit
     assert sink is not None
     record = type(sink).record
 
@@ -290,6 +345,17 @@ def test_the_limit_is_exact_for_a_list_and_a_mapping(around: Any) -> None:
     assert kept(fits) == fits
     over = around("x" * (KEPT + 1 - _size(around(""))))
     assert "characters]" in json.dumps(kept(over))
+
+
+def test_a_nested_list_or_mapping_keeps_what_fits() -> None:
+    inner = kept({"v": {f"k{number}": number for number in range(20_000)}, "after": 1})
+    assert inner["[more]"] == "1 more key" and inner["v"]["[more]"].endswith(" more keys")
+    assert 9_800 < _size(inner) <= KEPT
+
+
+def test_the_room_held_for_marks_is_given_back() -> None:
+    for small in ({"a": 1}, [1], {}, []):
+        assert 9_800 < _size(kept([small] * 5_000)) <= KEPT, small
 
 
 def test_a_key_that_does_not_fit_is_counted_as_left_out() -> None:

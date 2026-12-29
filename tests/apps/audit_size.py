@@ -2,7 +2,43 @@
 
 from typing import Any
 
-from bast import Action, Context, RateLimit, record_event
+from bast import Action, ChangeLogged, Context, Job, RateLimit, record_event
+from bast.errors import PolicyDenied
+
+
+class Sheet(ChangeLogged):
+    data: dict[str, Any]
+
+    class Meta:
+        table = "audit_size_sheets"
+        global_model = True
+
+
+class ImportText(Job):
+    """Take text of any length in a job."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, text: str) -> None:
+        return None
+
+
+class DenyText(Action):
+    """Refuse the caller after reading the text."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, text: str) -> bool:
+        raise PolicyDenied("no")
+
+
+class FailText(Action):
+    """Fail after reading the text."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, text: str) -> bool:
+        raise RuntimeError("no")
 
 
 class KeepText(Action):

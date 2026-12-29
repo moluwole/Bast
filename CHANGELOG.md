@@ -288,7 +288,7 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   organization and a global row's none. `record_event()` records a business event in the caller's transaction, in
   the context's organization only; `ChangeEntry.for_record()` shows an organization only its own entries and those
   of none. Bast refuses to change or delete an entry, or to save one built by hand, and triggers refuse a raw
-  `UPDATE` or `DELETE` on every database. A value longer than 10,000 characters of JSON is kept as its length. Raw
+  `UPDATE` or `DELETE` on every database. A value longer than 10,000 characters is cut, and says so. Raw
   SQL, bulk statements and `on_delete` actions are not captured. See
   [Record changes in the change log](https://bast.readthedocs.io/en/latest/how-to/change-log/).
 - **`ctx.user_agent`** (17tnw2bu95x): the caller's `User-Agent` header on every door (REST, GraphQL, MCP, the

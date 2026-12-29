@@ -431,8 +431,8 @@ def _hashed_value(value: Any, key: bytes | None) -> str:
         from bast.errors import ConfigurationError
 
         raise ConfigurationError("audit_redaction hashes a key, and there is no APP_KEY to hash it with")
-    kept = storable(value)  # what both logs store, whichever form of it they hold when it is hashed
-    text = kept if isinstance(kept, str) else json.dumps(kept, sort_keys=True, separators=(",", ":"), default=str)
+    stored = storable(value)  # what both logs store, whichever form of it they hold when it is hashed
+    text = stored if isinstance(stored, str) else json.dumps(stored, sort_keys=True, separators=(",", ":"), default=str)
     return "hmac:" + hmac.new(key, text.encode(), hashlib.sha256).hexdigest()[:32]
 
 
@@ -591,8 +591,9 @@ def kept(value: Any) -> Any:
 
     Up to `KEPT_LENGTH` characters it is whole. A larger one keeps that many: its texts and keys keep their first
     `KEPT_TEXT_LENGTH` characters and say their length, and a list or mapping with no room left says how many items or
-    keys are left out. Nesting stops at `KEPT_LEVELS` either way. Characters are counted as stored (a NUL is the
-    six of its escape), with the quotes, separators and brackets of JSON; the quotes of a text on its own are not.
+    keys are left out. Nesting stops at `KEPT_LEVELS` either way. Characters are counted in that form (a NUL is
+    the six of its escape), with the quotes, separators and brackets of JSON, but not the quotes of a text on its own, nor
+    the escapes JSON adds (a quote, a control character).
 
     Two walks at most, each of which stops at the limit, so a huge value costs no more than one just over it."""
     room = KEPT_LENGTH + 2 if isinstance(value, str) else KEPT_LENGTH
@@ -604,7 +605,8 @@ def kept(value: Any) -> Any:
 
 def kept_each(values: Mapping[str, Any]) -> dict[str, Any]:
     """`values` with each one bounded on its own (`kept`), so a large one takes no room from the others: an action's
-    inputs, a row's columns. The names are the app's, not a caller's: they are only made storable."""
+    inputs, a row's columns. The names are the app's, not a caller's: they are only made storable, neither cut nor
+    counted. A mapping whose keys a caller chooses goes through `kept` as a whole."""
     out: dict[str, Any] = {}
     copies: dict[str, int] = {}
     for name, value in values.items():

@@ -74,10 +74,10 @@ questions:
     Models cannot declare `SecretStr` or Bast's password field types, so a secret is either hidden or secret-named.
     Mark a secret column `hidden=True` rather than rely on its name: names catch only what they spell.
 
-    A column's value of up to 10,000 characters is kept whole. A larger one is cut, since an entry can never be shrunk:
+    A column's value of up to 10,000 characters is kept whole, down to 20 levels of nesting. A larger one is cut, since an entry can never be shrunk:
     a text keeps its first 1,000 characters and its length (`"Dear... [12,345 characters]"`), and a JSON column keeps
     10,000 characters and says what is left out, as [in the audit log](../features/audit.md#large-values). Values are
-    compared whole, so a change past the cut is still recorded.
+    compared whole, so a change past the cut is still recorded, though `before` and `after` may then look the same.
 
 ## Record a business event
 

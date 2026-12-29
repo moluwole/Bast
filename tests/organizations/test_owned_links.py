@@ -558,6 +558,39 @@ async def test_a_deleted_owner_is_an_empty_one(port: Port) -> None:
             await row.save()
 
 
+@pytest.mark.parametrize("twin", ["none", "theirs"])
+async def test_a_deleted_owner_is_an_empty_one_when_a_link_to_its_own_model_changes(port: Port, twin: str) -> None:
+    """SQLAlchemy then saves row by row, and by itself would skip the deletion and keep the old id."""
+    foreign = await stored("dock", port.theirs)
+    async with context(actor=SYSTEM, org=None):
+        kept, other = boat(owner_id=port.mine), boat(owner_id=port.theirs)
+        await kept.save()
+        await other.save()
+    async with context(actor=SYSTEM, org=port.theirs):
+        row = await model("boat").where(id=kept.id).with_related("owner").first()
+        row.twin = None if twin == "none" else await model("boat").find_or_fail(other.id)
+        del row.owner
+        row.dock_id = foreign.id
+        await row.save()
+    async with context(actor=SYSTEM, org=None):
+        row = await model("boat").find_or_fail(kept.id)
+        assert (row.owner_id, row.dock_id) == (None, foreign.id)
+
+
+async def test_a_moved_row_loses_a_link_it_deletes_when_a_link_to_its_own_model_changes(port: Port) -> None:
+    ours = await stored("memo", port.mine)
+    twin = await crane(port.theirs)
+    async with context(actor=SYSTEM, org=port.mine):
+        await model("crane")(title="new", organization_id=port.mine, memo_id=ours.id).save()
+    async with context(actor=SYSTEM, org=port.mine):
+        row, other = await model("crane").where(title="new").with_related("memo").first(), await model("crane").find_or_fail(twin.id)
+        row.organization_id = port.theirs
+        row.twin = other
+        del row.memo
+        await row.save()
+    assert await linked("crane", "memo_id") == [None]
+
+
 async def test_a_row_moves_without_a_link_it_deletes(port: Port) -> None:
     ours = await stored("memo", port.mine)
     async with context(actor=SYSTEM, org=port.mine):

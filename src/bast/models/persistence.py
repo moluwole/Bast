@@ -728,6 +728,9 @@ def _check_references(session: Session, ctx: Context | None, obj: Model, state: 
     (`ModelInfo.owned_by`). When the row itself changes organization, the ids it keeps are checked too, since each was
     right for the organization it leaves."""
     model = type(obj)
+    for relation in model.__bast__.relations.values():  # `del row.owner`: SQLAlchemy may skip it and keep the old id
+        if relation.kind == "belongs_to" and relation.name not in state.dict and _changed(state, relation.name):
+            setattr(obj, relation.name, None)
     owned_by = model.__bast__.owned_by
     moved = owned_by is not None and state.key is not None and _changed(state, owned_by, *_relations_over(model, owned_by))
     owner: Any = _UNREAD
@@ -766,7 +769,7 @@ def _written_ids(
     assert relation.column is not None
     held = state.dict.get(relation.name)
     held_state: InstanceState[Any] | None = None if held is None else sa_inspect(held)
-    relation_changed = _changed(state, relation.name)  # also when it was deleted, which empties the column
+    relation_changed = _changed(state, relation.name)
     column_changed = state.key is None or _changed(state, relation.column)
     kept = moved and (not relation_changed or _outside(session, held_state))
     if not (column_changed or relation_changed or kept):
@@ -808,7 +811,7 @@ def _owner(session: Session, obj: Model, state: InstanceState[Any]) -> Any:
         assert owned_by is not None  # else there is no owner
         names = " and ".join(_relations_over(type(obj), owned_by))
         raise InvalidInput(
-            f"{owned_by} and {names} disagree on the organization of this {type(obj).__name__}; set only one of them",
+            f"{owned_by} and {names} disagree on the organization of this {type(obj).__name__}",
             details={owned_by: FieldError(code="relation_mismatch", message=f"Disagrees with {names}")},
         )
     return owners[0] if owners else None
@@ -825,7 +828,7 @@ def _owners(session: Session, obj: Model, state: InstanceState[Any]) -> list[Any
     owners: list[Any] = []
     replaced = bool(assigned)  # the assigned record's id is written over the column's
     for name in assigned:
-        held = state.dict.get(name)  # missing: deleted, which SQLAlchemy writes as None
+        held = state.dict.get(name)  # missing: deleted, from a record not checked itself yet
         held_state: InstanceState[Any] | None = None if held is None else sa_inspect(held)
         owners.append(held if held_state is None or held_state.key is None else held_state.key[1][0])
         replaced = replaced and not _outside(session, held_state)

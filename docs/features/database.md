@@ -373,9 +373,9 @@ actions for now, not an API for yours. What it means for you:
   which the rollback has just freed. Size the pool for your requests, nothing more.
 - **It has a time budget:** what is left of the action's time limit, but at least 5 seconds and at
   most 30.
-- **`JOB_VISIBILITY_MARGIN` must be at least 15** (the default is 30). A job past its limit may
-  still spend 5 seconds waiting for its commit, those 5 seconds on follow-ups, and a moment on its audit entry before the
-  queue hands it out again;
+- **`JOB_VISIBILITY_MARGIN` must be at least 20** (the default is 30). A job past its limit may
+  still spend those 5 seconds on follow-ups, 5 on the last one's commit, and 5 on its audit entry and event handlers. The
+  other 5 are for settling the job before the queue hands it out again;
   a lower value is refused at start-up.
 
 ## Indexes, checks and triggers
@@ -612,7 +612,7 @@ for it:
 | `DATABASE_POOL_PRE_PING` | `true` | test a connection before each use |
 | `DATABASE_POOL_TIMEOUT` | `30` | seconds to wait for a free connection |
 | `DATABASE_LOCK_TIMEOUT` | unset | seconds a statement may wait for a lock |
-| `JOB_VISIBILITY_MARGIN` | `30` | at least 15: leaves a job room for its commit and its follow-ups (see [Refusals that leave work behind](#refusals-that-leave-work-behind)) |
+| `JOB_VISIBILITY_MARGIN` | `30` | at least 20: leaves a job room for its commit and its follow-ups (see [Refusals that leave work behind](#refusals-that-leave-work-behind)) |
 
 Details of each pool setting are in [Connection settings](#connection-settings), and every setting
 in the [settings reference](../reference/settings.md).

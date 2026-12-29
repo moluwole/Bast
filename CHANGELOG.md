@@ -610,8 +610,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
-- **Breaking: `JOB_VISIBILITY_MARGIN` must be at least 15** (17tnw2bwgrd), where it was 10. The default stays 30. A job
-  at its time limit may now wait 5 seconds for its commit. See the
+- **Breaking: `JOB_VISIBILITY_MARGIN` must be at least 20** (17tnw2bwgrd), where it was 10. The default stays 30. A job
+  past its time limit may now wait 5 seconds for its commit, and 5 more for its audit entry and event handlers. See the
   [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **The audit log has a fourth outcome, `unknown`** (17tnw2bwgrd): the call was cancelled while it was being committed, and
   the database did not say within 5 seconds whether it saved the change. `AuditEntry.outcome` and

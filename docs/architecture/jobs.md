@@ -150,7 +150,7 @@ interrupted by it. For such work the **visibility deadline** is the backstop: se
 ## 5. At-least-once delivery
 
 A reserved job is in flight until it is acknowledged, retried or parked. A job that is not settled within
-its `timeout` plus `JOB_VISIBILITY_MARGIN` (30 seconds by default, at least 15) is delivered again, with
+its `timeout` plus `JOB_VISIBILITY_MARGIN` (30 seconds by default, at least 20) is delivered again, with
 `attempt` one higher. So if a worker dies, hangs or loses its Redis connection, the job runs again on
 another worker.
 

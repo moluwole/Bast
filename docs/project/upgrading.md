@@ -31,12 +31,12 @@ for where the notes are.
 
 These changes are on `main` after 2.0.0a1.
 
-### `JOB_VISIBILITY_MARGIN` must be at least 15
+### `JOB_VISIBILITY_MARGIN` must be at least 20
 
-**Likelihood of impact: low.** Only if you set `JOB_VISIBILITY_MARGIN` to a value from 10 to 14.
+**Likelihood of impact: low.** Only if you set `JOB_VISIBILITY_MARGIN` to a value from 10 to 19.
 
-The app refuses to start with such a value. Set 15 or more, or remove the setting to use the default, 30. A job that
-reaches its time limit while it commits may now wait 5 seconds for the database's answer.
+The app refuses to start with such a value. Set 20 or more, or remove the setting to use the default, 30. A job past its
+time limit may now wait 5 seconds for the database to answer its commit, and 5 more for its audit entry and event handlers.
 
 ### The audit log can hold the outcome `unknown`
 

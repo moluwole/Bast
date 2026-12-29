@@ -185,6 +185,12 @@ Run as many workers as you like, on as many hosts as you like: a job is handed t
 time. A job handed to a worker that dies or hangs is handed out again once its `timeout` plus
 `JOB_VISIBILITY_MARGIN` has passed.
 
+<a id="slow-event-handlers"></a>
+**Slow event handlers need a larger margin.** A job's time limit covers its `handle`, not the event handlers that run after
+it, and Bast puts no limit on those when nobody cancels the job. If the handlers are still running once the margin has
+passed, another worker runs the job again. Set `JOB_VISIBILITY_MARGIN` above the time your slowest handlers take together,
+or let the handler queue a job of its own.
+
 Before each run, the worker looks the actor up again. If the user was deleted, deactivated or has
 left the organization, the job does not run.
 
@@ -648,7 +654,7 @@ read), raise an error that is `NotRetryable`: `class Unreadable(Exception, NotRe
 | `Job ID is parked, but its entry is not a job envelope: it cannot be retried ...` | `panther jobs:retry` | the stored entry is unreadable; there is no job to run |
 | `Job ID is no longer parked: someone else already queued it again ...` | `panther jobs:retry` | another command queued it first; check `panther jobs:failed` |
 | `JOB_STATUS_RETENTION must be at least 3600 seconds ...` | start-up | only with a schedule; raise it ([scheduling](scheduling.md)) |
-| `JOB_VISIBILITY_MARGIN` below 15 | start-up | it must be at least 15 |
+| `JOB_VISIBILITY_MARGIN` below 20 | start-up | it must be at least 20 |
 | `NAME cannot be queued: its inputs are N bytes as JSON, over JOB_PAYLOAD_MAX_BYTES (LIMIT) ...` | `dispatch`, `queue_as` | pass an id instead of the data, or raise the cap ([the size cap](#the-size-cap-on-inputs)) |
 | `JOB_PAYLOAD_MAX_BYTES` below 1024 | start-up | it must be at least 1024 |
 | `NAME.payload_max_bytes must be a positive whole number of bytes or None` | import | fix the attribute |
@@ -660,7 +666,7 @@ read), raise an error that is `NotRetryable`: `class Unreadable(Exception, NotRe
 | `QUEUE_DRIVER` | `redis` | `redis` (shared by the app and its workers) or `memory` (this process only; nothing runs the jobs except `run_pending`) |
 | `REDIS_URL` | none | for example `redis://localhost:6379/0`; kept secret in logs and errors |
 | `JOB_STATUS_RETENTION` | `604800` | seconds a finished job's status can be read (seven days); at least `3600` when `config/schedule.py` has entries (startup refuses less) |
-| `JOB_VISIBILITY_MARGIN` | `30` | seconds added to a job's time limit before a job nobody settled is handed out again. At least 15 |
+| `JOB_VISIBILITY_MARGIN` | `30` | seconds added to a job's time limit before a job nobody settled is handed out again. At least 20; more for jobs with slow event handlers ([why](#slow-event-handlers)) |
 | `JOB_PAYLOAD_MAX_BYTES` | `1048576` | the largest a job's inputs may be, as compact UTF-8 JSON (1 MiB); larger is refused at `dispatch`. At least 1024. A job's own `payload_max_bytes` replaces it |
 
 ## Related

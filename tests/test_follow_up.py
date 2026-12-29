@@ -5,6 +5,7 @@ cannot end its transaction itself and keep writing. Refresh revokes a reused tok
 """
 
 import asyncio
+import math
 import os
 import time
 import sys
@@ -19,7 +20,7 @@ from sqlalchemy import event as sa_event
 
 from bast import Action, Bast, Context, Settings, events
 from bast import pipeline
-from bast._context import ANONYMOUS, context, system
+from bast._context import AFTER_COMMIT_GRACE, ANONYMOUS, context, system
 from bast.actions import registry as actions, spec_for
 from bast.audit import AuditEntry
 from bast.auth import RefreshToken, User, decode_access_token
@@ -551,12 +552,17 @@ async def test_follow_ups_survive_a_time_limit_that_ends_during_the_rollback(
 
 
 def test_redelivery_waits_longer_than_a_follow_up_may_run() -> None:
-    """A job past its limit may still run follow-ups for FOLLOW_UP_FLOOR seconds and wait COMMIT_GRACE seconds for a
-    commit: the visibility margin must cover both and the audit, so the job is not delivered again meanwhile."""
+    """The longest a job past its limit may still wait must fit in the lowest visibility margin, with some seconds left
+    to settle it and for clocks that differ, or it is delivered again meanwhile. Raise one of the waits, and the lowest
+    margin (`Settings.job_visibility_margin`) must follow."""
+    spare = 5
+    refused = pipeline.FOLLOW_UP_FLOOR + COMMIT_GRACE + AFTER_COMMIT_GRACE  # its follow-ups, the last one's commit, its events
+    stopped = COMMIT_GRACE + AFTER_COMMIT_GRACE + AFTER_COMMIT_GRACE  # its commit, its events, its acknowledgement
+    lowest = math.ceil(max(refused, stopped)) + spare
+
+    assert Settings(job_visibility_margin=lowest).job_visibility_margin == lowest
     with pytest.raises(ConfigurationError):
-        Settings(job_visibility_margin=14)
-    assert Settings(job_visibility_margin=15).job_visibility_margin == 15
-    assert pipeline.FOLLOW_UP_FLOOR + COMMIT_GRACE + 5 <= 15
+        Settings(job_visibility_margin=lowest - 1)
 
 
 async def test_a_refusal_the_action_caught_runs_no_follow_up(app: Bast) -> None:

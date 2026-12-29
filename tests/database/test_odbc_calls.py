@@ -1,0 +1,467 @@
+"""The calls of one ODBC connection run one after the other, also when the call that waits for one is cancelled
+(17tnw2bwgre). Needs no server: `Odbc` stands in for pyodbc, and `Connection` for aioodbc, which hands every call to its
+executor and stops waiting when it is cancelled."""
+
+import asyncio
+import gc
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+from collections.abc import AsyncGenerator, Callable, Iterator
+from functools import partial
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from sqlalchemy.exc import TimeoutError as PoolTimeout
+
+from bast.database import odbc
+from bast.database.odbc import OdbcThreads
+
+
+class Odbc:
+    """A stand-in for pyodbc: what ran, whether two calls of one connection overlapped, and statements that wait."""
+
+    class Error(Exception): ...
+
+    class OperationalError(Error): ...
+
+    class ProgrammingError(Error): ...
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.overlaps: list[str] = []
+        self.stops: list[str | None] = []
+        """What ran each time the server was asked to stop."""
+        self.answers = True
+        """Whether the server stops a statement when asked."""
+        self.deaf_for = 0
+        """How many requests to stop come too early to matter."""
+        self.hanging: set[str] = set()
+        """The other calls that hang (`close`, `commit`, `cursor.close`)."""
+        self.release = threading.Event()
+        self.started = threading.Event()
+        self.connections: list[OdbcConnection] = []
+
+    def connect(self, dsn: str) -> "OdbcConnection":
+        if "connect" in self.hanging:
+            self.started.set()
+            self.release.wait(20)
+        connection = OdbcConnection(self)
+        self.connections.append(connection)
+        return connection
+
+
+class OdbcConnection:
+    def __init__(self, server: Odbc) -> None:
+        self.server = server
+        self.running: str | None = None
+        self.closed = False
+        self.settings: dict[str, Any] = {}
+
+    def run(self, name: str, work: Callable[[], Any] = lambda: None) -> Any:
+        if self.running is not None:
+            self.server.overlaps.append(f"{name} during {self.running}")
+        self.running = name
+        self.server.calls.append(name)
+        try:
+            if name in self.server.hanging:
+                self.server.started.set()
+                self.server.release.wait(20)
+            return work()
+        finally:
+            self.running = None
+
+    def cursor(self) -> "OdbcCursor":
+        return OdbcCursor(self)
+
+    def commit(self) -> None:
+        self.run("commit")
+
+    def rollback(self) -> None:
+        self.run("rollback")
+
+    def close(self) -> None:
+        self.run("close")
+        self.closed = True
+
+    @property
+    def timeout(self) -> int:
+        return self.settings.get("timeout", 0)
+
+    @timeout.setter
+    def timeout(self, value: int) -> None:
+        self.run("timeout")
+        self.settings["timeout"] = value
+
+    @property
+    def autocommit(self) -> bool:
+        return self.settings.get("autocommit", False)
+
+    @autocommit.setter
+    def autocommit(self, value: bool) -> None:
+        self.run("autocommit")
+        self.settings["autocommit"] = value
+
+
+class OdbcCursor:
+    def __init__(self, connection: OdbcConnection) -> None:
+        self.connection = connection
+        self.stopped = threading.Event()
+
+    def execute(self, sql: str) -> str:
+        def work() -> str:
+            if sql.startswith("wait"):
+                self.connection.server.started.set()
+                until = time.monotonic() + 20
+                while time.monotonic() < until and not self.stopped.is_set():
+                    if self.connection.server.release.wait(0.005):
+                        break
+            return sql
+
+        return self.connection.run(sql, work)
+
+    def cancel(self) -> None:
+        server = self.connection.server
+        server.stops.append(self.connection.running)
+        if server.deaf_for:
+            server.deaf_for -= 1
+        elif server.answers:
+            self.stopped.set()
+
+    def close(self) -> None:
+        self.connection.run("cursor.close")
+
+
+class Connection:
+    """aioodbc's connection, as far as Bast meets it (0.5.0)."""
+
+    def __init__(self, executor: Any, driver: Any) -> None:
+        self._executor, self._conn = executor, driver
+
+    def execute(self, func: Callable[..., Any], *args: Any) -> "asyncio.Future[Any]":
+        return asyncio.get_running_loop().run_in_executor(self._executor, partial(func, *args))
+
+    @property
+    def closed(self) -> bool:
+        return not self._conn
+
+    async def close(self) -> None:
+        if not self._conn:
+            return
+        await self.execute(self._conn.close)
+        self._conn = None
+
+    def __del__(self) -> None:
+        if not self.closed:
+            self._conn.close()
+
+
+@pytest.fixture
+def server(monkeypatch: pytest.MonkeyPatch) -> Iterator[Odbc]:
+    server = Odbc()
+
+    async def connect(*, dsn: str, executor: Any) -> Connection:
+        driver = await asyncio.get_running_loop().run_in_executor(executor, partial(server.connect, dsn))
+        return Connection(executor, driver)
+
+    monkeypatch.setitem(sys.modules, "pyodbc", server)
+    monkeypatch.setitem(sys.modules, "aioodbc", SimpleNamespace(connect=connect))
+    yield server
+    server.release.set()
+
+
+@pytest.fixture
+async def threads(server: Odbc) -> AsyncGenerator[OdbcThreads]:
+    threads = OdbcThreads(3, wait=0.2)
+    yield threads
+    server.release.set()
+    threads.shutdown()
+    await until(lambda: not names())
+
+
+def names() -> list[str]:
+    return [thread.name for thread in threading.enumerate() if thread.name.startswith("bast-odbc")]
+
+
+async def until(true: Callable[[], bool]) -> None:
+    async with asyncio.timeout(10):
+        while not true():
+            await asyncio.sleep(0.005)
+
+
+async def cancelled_in(connection: Connection, server: Odbc, func: Callable[..., Any], *args: Any) -> None:
+    """Cancel the task that waits for `func`, once `func` runs on its thread."""
+    server.started.clear()
+
+    async def wait() -> None:
+        await connection.execute(func, *args)
+
+    task = asyncio.create_task(wait())
+    await until(server.started.is_set)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def test_a_close_waits_for_the_statement_that_was_cancelled(server: Odbc, threads: OdbcThreads) -> None:
+    connection = await threads.connect(dsn="x")
+    cursor = await connection.execute(connection._conn.cursor)
+    await cancelled_in(connection, server, cursor.execute, "wait")
+    await connection.close()
+    assert server.calls == ["wait", "close"] and server.overlaps == []
+    assert server.stops == ["wait"]
+    await until(lambda: not names())  # its thread went with it
+
+
+async def test_every_clean_up_call_waits_for_the_statement(server: Odbc, threads: OdbcThreads) -> None:
+    connection = await threads.connect(dsn="x")
+    cursor = await connection.execute(connection._conn.cursor)
+    await cancelled_in(connection, server, cursor.execute, "wait")
+    await connection.execute(cursor.close)
+    await connection.execute(connection._conn.rollback)
+    await connection.close()
+    assert server.calls == ["wait", "cursor.close", "rollback", "close"] and server.overlaps == []
+
+
+async def test_a_close_that_is_cancelled_too_still_happens(server: Odbc, threads: OdbcThreads) -> None:
+    server.answers = False
+    connection = await threads.connect(dsn="x")
+    cursor = await connection.execute(connection._conn.cursor)
+    await cancelled_in(connection, server, cursor.execute, "wait")
+    closing = asyncio.create_task(connection.close())
+    await asyncio.sleep(0)
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    assert connection.closed and server.calls == ["wait"]
+    server.release.set()
+    await until(lambda: server.connections[0].closed)
+    assert server.calls == ["wait", "close"] and server.overlaps == []
+
+
+async def test_a_connection_python_collects_is_closed_after_its_statement(server: Odbc, threads: OdbcThreads) -> None:
+    server.answers = False
+    connection = await threads.connect(dsn="x")
+    cursor = await connection.execute(connection._conn.cursor)
+    await cancelled_in(connection, server, cursor.execute, "wait")
+    del connection
+    gc.collect()
+    assert server.calls == ["wait"]
+    server.release.set()
+    await until(lambda: server.connections[0].closed)
+    assert server.calls == ["wait", "close"] and server.overlaps == []
+
+
+@pytest.mark.parametrize("setting", ["timeout", "autocommit"])
+async def test_a_setting_is_refused_while_a_statement_runs(server: Odbc, threads: OdbcThreads, setting: str) -> None:
+    server.answers = False
+    connection = await threads.connect(dsn="x")
+    setattr(connection._conn, setting, 1)
+    assert getattr(connection._conn, setting) == 1
+    cursor = await connection.execute(connection._conn.cursor)
+    await cancelled_in(connection, server, cursor.execute, "wait")
+    with pytest.raises(Odbc.ProgrammingError, match="still running"):
+        setattr(connection._conn, setting, 0)
+    assert server.overlaps == [] and getattr(connection._conn, setting) == 1
+
+
+async def test_a_request_to_stop_that_came_too_early_is_sent_again(server: Odbc, threads: OdbcThreads) -> None:
+    server.deaf_for = 2
+    connection = await threads.connect(dsn="x")
+    cursor = await connection.execute(connection._conn.cursor)
+    await cancelled_in(connection, server, cursor.execute, "wait")
+    await connection.close()
+    assert server.stops == ["wait"] * 3
+
+
+async def test_a_later_statement_is_never_stopped(server: Odbc, threads: OdbcThreads) -> None:
+    connection = await threads.connect(dsn="x")
+    for turn in range(50):
+        cursor = await connection.execute(connection._conn.cursor)
+        await cancelled_in(connection, server, cursor.execute, f"wait {turn}")
+        assert await connection.execute(cursor.execute, "next") == "next"
+    assert set(server.stops) == {f"wait {turn}" for turn in range(50)} and server.overlaps == []
+
+
+@pytest.mark.parametrize("name", ["commit", "rollback", "close"])
+async def test_nothing_but_a_statement_is_stopped(server: Odbc, threads: OdbcThreads, name: str) -> None:
+    server.hanging = {name}
+    connection = await threads.connect(dsn="x")
+    await cancelled_in(connection, server, getattr(connection._conn, name))
+    await asyncio.sleep(0.1)
+    assert server.stops == []
+
+
+async def test_a_statement_cancelled_before_it_starts_is_never_sent(server: Odbc, threads: OdbcThreads) -> None:
+    server.answers = False
+    connection = await threads.connect(dsn="x")
+    cursor = await connection.execute(connection._conn.cursor)
+    await cancelled_in(connection, server, cursor.execute, "wait")
+    queued = connection.execute(cursor.execute, "second")
+    queued.cancel()
+    await asyncio.sleep(0.01)
+    server.release.set()
+    await connection.close()
+    assert server.calls == ["wait", "close"]
+
+
+async def test_all_the_waits_after_a_cancel_share_one_limit(
+    server: Odbc, threads: OdbcThreads, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(odbc, "STOP_GRACE", 0.3)
+    server.answers = False
+    connection = await threads.connect(dsn="x")
+    cursor = await connection.execute(connection._conn.cursor)
+    await cancelled_in(connection, server, cursor.execute, "wait")
+    began = time.monotonic()
+    await connection.execute(cursor.close)
+    with pytest.raises(Odbc.OperationalError) as refused:
+        await connection.execute(connection._conn.commit)
+    await connection.close()
+    assert time.monotonic() - began < 0.6
+    assert refused.value.args[0] == "08S01"  # SQLAlchemy takes the connection for lost
+    assert connection.closed and server.calls == ["wait"]
+    assert "did not stop" in caplog.text
+    server.release.set()
+    await until(lambda: server.connections[0].closed)
+    assert "commit" not in server.calls and server.overlaps == []
+
+
+async def test_a_connection_can_be_used_again_after_its_statement_stopped(
+    server: Odbc, threads: OdbcThreads, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(odbc, "STOP_GRACE", 0.1)
+    connection = await threads.connect(dsn="x")
+    cursor = await connection.execute(connection._conn.cursor)
+    await cancelled_in(connection, server, cursor.execute, "wait")
+    await until(lambda: server.connections[0].running is None)
+    server.answers = False
+    second = connection.execute((await connection.execute(connection._conn.cursor)).execute, "wait again")
+    await asyncio.sleep(0.3)  # past the first statement's limit, which is not this one's
+    server.release.set()
+    assert await second == "wait again"
+
+
+async def test_a_new_connection_is_refused_in_time_when_every_thread_hangs(
+    server: Odbc, threads: OdbcThreads, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(odbc, "STOP_GRACE", 0.05)
+    server.answers = False
+    healthy = await threads.connect(dsn="x")
+    for _ in range(2):
+        connection = await threads.connect(dsn="x")
+        cursor = await connection.execute(connection._conn.cursor)
+        await cancelled_in(connection, server, cursor.execute, "wait")
+        await connection.close()
+    with pytest.raises(PoolTimeout, match="2 of its 3 threads"):
+        await threads.connect(dsn="x")
+    await healthy.execute(healthy._conn.commit)  # an open connection always has its thread
+    waiting = asyncio.create_task(threads.connect(dsn="x"))
+    await asyncio.sleep(0.01)
+    server.release.set()
+    await (await waiting).close()  # as soon as one ends, the next gets its thread
+    await healthy.close()
+
+
+async def test_a_wait_for_a_thread_that_is_cancelled_loses_none(server: Odbc, threads: OdbcThreads) -> None:
+    held = [await threads.connect(dsn="x") for _ in range(3)]
+    waiting = asyncio.create_task(threads.connect(dsn="x"))
+    await asyncio.sleep(0.01)
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    for connection in held:
+        await connection.close()
+    held = [await threads.connect(dsn="x") for _ in range(3)]
+    for connection in held:
+        await connection.close()
+
+
+async def test_a_connect_that_is_cancelled_is_closed_once_it_is_made(server: Odbc, threads: OdbcThreads) -> None:
+    server.hanging = {"connect"}
+    connecting = asyncio.create_task(threads.connect(dsn="x"))
+    await until(server.started.is_set)
+    connecting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await connecting
+    server.release.set()
+    await until(lambda: bool(server.connections) and server.connections[0].closed)
+    await until(lambda: not names())
+
+
+async def test_a_failed_connect_gives_its_thread_back(
+    server: Odbc, threads: OdbcThreads, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(dsn: str) -> OdbcConnection:
+        raise Odbc.OperationalError("28000", "refused")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(server, "connect", refuse)
+        for _ in range(5):
+            with pytest.raises(Odbc.OperationalError, match="refused"):
+                await threads.connect(dsn="x")
+    await (await threads.connect(dsn="x")).close()
+
+
+@pytest.mark.parametrize("hangs", [True, False])
+def test_a_process_ends_with_a_connection_still_open(hangs: bool) -> None:
+    code = """
+        import asyncio, sys, threading
+        from functools import partial
+        from types import SimpleNamespace
+        from bast.database.odbc import OdbcThreads
+
+        class Connection:
+            def __init__(self, driver):
+                self._conn = driver
+            def __del__(self):
+                if self._conn:
+                    self._conn.close()
+
+        started = threading.Event()
+
+        class Cursor:
+            def execute(self):
+                started.set()
+                if HANGS:
+                    threading.Event().wait()
+            def cancel(self): ...
+
+        class Driver:
+            cursor = Cursor
+            def close(self): ...
+
+        async def connect(*, executor):
+            return executor, Connection(await asyncio.get_running_loop().run_in_executor(executor, Driver))
+
+        sys.modules["pyodbc"] = SimpleNamespace()
+        sys.modules["aioodbc"] = SimpleNamespace(connect=connect)
+
+        async def main():
+            global connection
+            loop = asyncio.get_running_loop()
+            executor, connection = await OdbcThreads(2, wait=1).connect()
+            cursor = await loop.run_in_executor(executor, connection._conn.cursor)
+            hung = loop.run_in_executor(executor, cursor.execute)
+            while not started.is_set():
+                await asyncio.sleep(0.01)
+            hung.cancel()
+
+        asyncio.run(main())
+        print("ended")
+    """
+    done = subprocess.run([sys.executable, "-c", textwrap.dedent(code).replace("HANGS", str(hangs))], capture_output=True, text=True, timeout=30)
+    assert (done.returncode, done.stdout, done.stderr) == (0, "ended\n", "")
+
+
+async def test_threads_end_with_their_engine_and_come_back_on_use(server: Odbc, threads: OdbcThreads) -> None:
+    connection = await threads.connect(dsn="x")
+    assert names() == ["bast-odbc"]
+    threads.shutdown()
+    await until(lambda: not names())
+    await connection.execute(connection._conn.commit)  # an engine used again after its dispose
+    await connection.close()
+    assert server.calls == ["commit", "close"]

@@ -78,6 +78,7 @@ from bast.database.dialect import (
 )
 from bast.database.engine import BastSession, get_database
 from bast.database.refusal import is_refused_value, refused_input, refused_pending_change, refused_write, refusal_of
+from bast.database.odbc import OdbcConnection
 from bast.database.rolled_back import forget_ended, make_bast_transaction, note_refusal, refuse_failed, root_has_failed
 from bast.errors import BastError, Busy
 from bast.hooks import audit_record, get_hooks
@@ -555,8 +556,8 @@ def _odbc_connection(dbapi_connection: Any) -> Any:
     """The pyodbc connection under SQLAlchemy's adapter (`_connection`) and aioodbc's (`_conn`), whose `timeout`
     applies to the cursors it creates from then on; None when there is none (the statements are then unbounded)."""
     candidate = dbapi_connection
-    for _ in range(3):  # SQLAlchemy's adapter, aioodbc's connection, pyodbc's
-        if candidate is None or type(candidate).__module__ == "pyodbc":
+    for _ in range(3):  # SQLAlchemy's adapter, aioodbc's connection, pyodbc's (behind Bast's)
+        if candidate is None or isinstance(candidate, OdbcConnection) or type(candidate).__module__ == "pyodbc":
             return candidate
         candidate = getattr(candidate, "_connection", None) or getattr(candidate, "_conn", None)
     return None

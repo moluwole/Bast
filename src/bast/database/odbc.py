@@ -1,0 +1,338 @@
+"""The threads SQL Server's driver runs on, one for each open connection.
+
+pyodbc blocks, so aioodbc runs each of its calls on a thread. A cancelled call stops waiting, but its thread goes on, and
+aioodbc sends the clean-up that follows to another thread. pyodbc allows one thread at a time on a connection (its
+`threadsafety` is 1): two can end the whole process. Here every connection has a thread of its own, so its calls run one
+after the other, and a statement that nobody waits for any more is asked to stop.
+"""
+
+import asyncio
+import contextlib
+import logging
+import threading
+from collections import deque
+from collections.abc import Callable
+from concurrent.futures import Executor, Future
+from functools import partial
+from typing import Any, Final
+
+from sqlalchemy.exc import TimeoutError as PoolTimeout
+
+logger = logging.getLogger("bast.database")
+
+STOP_GRACE: Final = 5.0
+"""Seconds a cancelled call waits, in all, for its statement to stop and its connection to close. After that both go on
+in the background, and the connection is never used again."""
+
+_ASK_AGAIN: Final = 0.05
+"""Seconds before the server is asked again to stop a statement (doubled each time, up to a second): a request that
+arrives before the statement has reached the server does nothing."""
+
+_NOT_STATEMENTS: Final = frozenset({"close", "commit", "rollback", "cancel"})
+_CLEAN_UP: Final = frozenset({"close", "rollback"})
+
+
+class OdbcThreads:
+    """The threads of one engine: at most `limit` (None: no limit), so at most `limit` connections. One whose statement never ends keeps
+    its thread, and a new connection waits up to `wait` seconds for a free one."""
+
+    def __init__(self, limit: int | None, wait: float) -> None:
+        self.limit = limit
+        self.wait = wait
+        self._lock = threading.RLock()  # re-entrant: Python may collect a connection, and so close it, at any point
+        self._open: set[_Calls] = set()
+        self._waiting: deque[tuple[Future[None], _Calls]] = deque()
+
+    async def connect(self, **options: Any) -> Any:
+        """A new aioodbc connection (SQLAlchemy's `async_creator_fn`), on a thread of its own."""
+        import aioodbc  # pyright: ignore[reportMissingImports]
+
+        calls = await self._reserve()
+        try:
+            return await aioodbc.connect(executor=calls, **options)  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
+        except BaseException:
+            calls.close_later()  # refused, or cancelled: once it is made, nobody has it
+            raise
+
+    async def _reserve(self) -> "_Calls":
+        loop = asyncio.get_running_loop()
+        calls = _Calls(self, loop)
+        with self._lock:
+            if self.limit is None or len(self._open) < self.limit:
+                self._open.add(calls)
+                return calls
+            turn: Future[None] = Future()
+            self._waiting.append((turn, calls))
+        try:
+            async with asyncio.timeout(self.wait):
+                await asyncio.wrap_future(turn)
+        except BaseException as error:
+            with self._lock:
+                turn.cancel()
+                self.ended(calls)  # given a thread at the very moment it stopped waiting
+                hung = sum(calls.lost for calls in self._open)
+            if not isinstance(error, TimeoutError):
+                raise
+            raise PoolTimeout(
+                f"No thread for a new SQL Server connection within {self.wait:g} seconds: {hung} of its {self.limit} "
+                "threads are held by statements that the server does not stop"
+            ) from None
+        return calls
+
+    def ended(self, calls: "_Calls") -> None:
+        """The connection of `calls` is closed: its place goes to the next that waits."""
+        with self._lock:
+            if calls in self._open:
+                self._open.discard(calls)
+                self._next()
+
+    def _next(self) -> None:
+        while self._waiting:
+            turn, calls = self._waiting.popleft()
+            if turn.set_running_or_notify_cancel():
+                self._open.add(calls)
+                turn.set_result(None)
+                return
+
+    def shutdown(self) -> None:
+        """End every thread that has nothing to run. A connection still open gets a new one with its next call."""
+        with self._lock:
+            open_now = list(self._open)
+        for calls in open_now:
+            calls.leave()
+
+
+class _Call(Future[Any]):
+    """One driver call, and what may be done to it when nobody waits for it any more."""
+
+    def __init__(self, calls: "_Calls", work: Callable[[], Any]) -> None:
+        super().__init__()
+        self.calls = calls
+        self.work = work
+        function = work.func if isinstance(work, partial) else work
+        name, owner = getattr(function, "__name__", ""), getattr(function, "__self__", None)
+        self.cleans_up = name in _CLEAN_UP
+        self.closes = name == "close" and isinstance(owner, OdbcConnection)
+        self.cursor = owner if name not in _NOT_STATEMENTS and hasattr(owner, "cancel") else None
+        """The cursor whose statement this is; None for a call that must not be stopped."""
+        self.answered = False
+        """Its waiter was let go before it ran, or while it did."""
+        self.over: threading.Event | None = None
+
+    def cancel(self) -> bool:
+        """Called on the event loop when the task that waits is cancelled. A clean-up still runs: dropped, it would leave
+        the transaction's locks in place."""
+        dropped = not self.cleans_up and super().cancel()
+        self.calls.unwanted(self)
+        return dropped
+
+    def answer(self, result: Any, error: BaseException | None = None) -> None:
+        with contextlib.suppress(Exception):  # answered already (InvalidStateError)
+            if error is None:
+                self.set_result(result)
+            else:
+                self.set_exception(error)
+
+
+class _Calls(Executor):
+    """The calls of one connection, run one after the other on its thread: aioodbc's `executor` for it."""
+
+    def __init__(self, threads: OdbcThreads, loop: asyncio.AbstractEventLoop) -> None:
+        self.driver: Any = None
+        """pyodbc's connection, once made."""
+        self.closing = False
+        """Its close was asked for."""
+        self.lost = False
+        """The server did not stop a statement in time: only its close is still to run."""
+        self._threads = threads
+        self._loop = loop
+        self._state = threading.Condition(threading.RLock())
+        self._waiting: deque[_Call] = deque()
+        """The calls not yet ended; the first one is running."""
+        self._running: _Call | None = None
+        self._stopping = threading.Lock()
+        """Held while the server is asked to stop a statement, and while a statement is marked as ended: so a request can
+        never reach the connection's next statement. The event loop never takes it."""
+        self._thread: threading.Thread | None = None
+        self._leaving = False
+        self._limit: asyncio.TimerHandle | None = None
+        self._kept: list[Any] = []
+        """Cursors kept until the connection is closed: freeing one is a driver call too, and must happen on its thread."""
+
+    def submit(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Future[Any]:
+        call = _Call(self, partial(fn, *args, **kwargs) if args or kwargs else fn)
+        with self._state:
+            if self.lost and not call.closes:
+                self._kept.append(call.work)
+                self._let_go(call)
+                return call
+            if self._limit is not None and not self._waiting and not call.cleans_up:
+                self._limit.cancel()  # the cancelled statement has ended, and the connection is used again
+                self._limit = None
+            if call.closes:
+                self.closing = True
+            self._waiting.append(call)
+            if self._thread is None:
+                self._leaving = False
+                # A daemon: a statement the server never ends must not keep the process from ending.
+                thread = threading.Thread(target=self._work, name="bast-odbc", daemon=True)
+                try:
+                    thread.start()
+                except RuntimeError:  # the process is ending
+                    self._waiting.pop()
+                    raise
+                self._thread = thread
+            else:
+                self._state.notify()
+        return call
+
+    def close_later(self) -> None:
+        """Close the connection on its thread, after what runs there, with nobody waiting."""
+        if not self.closing:
+            self.submit(OdbcConnection(self).close)
+
+    def leave(self) -> None:
+        with self._state:
+            self._leaving = True
+            self._state.notify()
+
+    def on_its_thread(self) -> bool:
+        return threading.current_thread() is self._thread
+
+    def refuse_while_running(self) -> None:
+        """For what SQLAlchemy and Bast do straight on the connection, on the event loop's thread."""
+        with self._state:
+            busy = bool(self._waiting)
+        if busy and not self.on_its_thread():
+            import pyodbc  # pyright: ignore[reportMissingImports]
+
+            raise pyodbc.ProgrammingError("HY010", "A statement of this connection is still running")  # pyright: ignore
+
+    def _work(self) -> None:
+        while True:
+            with self._state:
+                while not self._waiting:
+                    if self._leaving:
+                        self._thread = None
+                        return
+                    self._state.wait()
+                call = self._waiting[0]
+                wanted = call.cleans_up if call.answered else call.set_running_or_notify_cancel()
+                if wanted:
+                    self._running = call
+            outcome = self._run(call) if wanted else None
+            with self._state:
+                self._waiting.popleft()
+            if outcome is not None:  # after it has ended: its waiter may use the connection at once
+                call.answer(*outcome)
+            del call, outcome  # what nobody waits for is freed here, on the connection's own thread
+
+    def _run(self, call: _Call) -> tuple[Any, BaseException | None]:
+        result, failure = None, None
+        try:
+            result = call.work()
+            if self.driver is None and not call.closes:  # the first call made the connection
+                self.driver, result = result, OdbcConnection(self)
+        except BaseException as error:
+            failure = error
+        with self._stopping:
+            self._running = None
+        if call.over is not None:
+            call.over.set()
+        return result, failure
+
+    def close(self) -> None:
+        """On its thread only: close the driver's connection."""
+        driver, self.driver = self.driver, None
+        try:
+            if driver is not None:
+                driver.close()
+        finally:
+            del driver
+            self._kept.clear()
+            self._leaving = True
+            self._threads.ended(self)
+
+    def unwanted(self, call: _Call) -> None:
+        """On the event loop: nobody waits for `call` any more. Its statement is asked to stop, and what follows on the
+        connection waits for it until one limit."""
+        with self._state:
+            if call not in self._waiting:
+                return
+            if self._limit is None and not self.lost:
+                self._limit = self._loop.call_later(STOP_GRACE, self._give_up)
+            if self._running is not call or call.cursor is None or call.over is not None:
+                return
+            call.over = threading.Event()
+            self._kept.append(call.cursor)
+        # Not on the event loop: the driver may block here too.
+        threading.Thread(target=self._stop, args=(call, call.cursor, call.over), name="bast-odbc-stop", daemon=True).start()
+
+    def _stop(self, call: _Call, cursor: Any, over: threading.Event) -> None:
+        pause = _ASK_AGAIN
+        while not self.lost:
+            with self._stopping:
+                if self._running is not call:
+                    return
+                try:
+                    cursor.cancel()
+                except Exception:
+                    logger.debug("Asking SQL Server to stop a statement failed", exc_info=True)
+            if over.wait(pause):
+                return
+            pause = min(pause * 2, 1.0)
+
+    def _give_up(self) -> None:
+        with self._state:
+            self._limit = None
+            if not self._waiting:
+                return
+            self.lost = True
+            self.close_later()
+            for call in self._waiting:
+                self._let_go(call)
+        logger.warning(
+            "SQL Server did not stop a cancelled call within %g seconds. Its connection is closed in the background "
+            "and not used again; until then the statement may hold its locks",
+            STOP_GRACE,
+        )
+
+    def _let_go(self, call: _Call) -> None:
+        call.answered = True
+        if call.cleans_up:
+            call.answer(None)
+            return
+        import pyodbc  # pyright: ignore[reportMissingImports]
+
+        # 08S01 (communication link failure): SQLAlchemy then takes the connection for lost.
+        call.answer(None, pyodbc.OperationalError("08S01", "The connection was given up: a cancelled statement did not stop"))  # pyright: ignore
+
+
+class OdbcConnection:
+    """pyodbc's connection as aioodbc and SQLAlchemy see it. aioodbc closes it on the spot when Python collects it, and
+    SQLAlchemy sets `autocommit` on it directly: neither may happen while a statement runs."""
+
+    __slots__ = ("_calls",)
+
+    _calls: _Calls
+
+    def __init__(self, calls: _Calls) -> None:
+        object.__setattr__(self, "_calls", calls)
+
+    def __bool__(self) -> bool:
+        """False once it is being closed: how aioodbc asks whether it is still open."""
+        return not self._calls.closing
+
+    def close(self) -> None:
+        if self._calls.on_its_thread():
+            self._calls.close()
+        else:
+            with contextlib.suppress(RuntimeError):  # the process is ending: the server closes it
+                self._calls.close_later()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._calls.driver, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        self._calls.refuse_while_running()
+        setattr(self._calls.driver, name, value)

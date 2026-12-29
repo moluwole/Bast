@@ -95,7 +95,7 @@ on every change to `main`: SQLite on all three, the other databases on the oldes
 version is dropped only in a minor release, never in a patch release, and not before CPython's own end of
 life for it.
 
-On Python 3.14, Bast is tested on 3.14.4 and 3.14.5. **Use 3.14.5 or newer in production**:
+On Python 3.14, Bast is tested on 3.14.4 to 3.14.6. **Use 3.14.5 or newer in production**:
 
 - **Cost:** 3.14.0 to 3.14.4 have another garbage collector, which
   [3.14.5 took out again](https://www.python.org/downloads/release/python-3145/). On 3.14.4, a 1 MiB request body full of

@@ -20,6 +20,7 @@ from bast.actions import spec_for
 from bast.reports import Column, Report, ReportData, SeriesOut, cache
 from bast.reports.shape import ColumnOut
 from bast.reports.report import _cache_inputs  # pyright: ignore[reportPrivateUsage]
+from tests.conftest import ALL_FEATURES
 from tests.reports.test_doors import (
     SYSTEM,
     _build,  # pyright: ignore[reportPrivateUsage]
@@ -179,7 +180,8 @@ async def test_run_from_a_job_uses_the_cache(app: Bast) -> None:
 async def test_new_app_starts_with_an_empty_cache(app: Bast, tmp_path: Path) -> None:
     await cache.remember("left over", 60, _counting([]))
     assert cache._store  # pyright: ignore[reportPrivateUsage]
-    Bast(modules=[], features=("database", "reports"), settings=_settings(tmp_path))
+    # The features of `app`: with others the model registry starts over, and `app`'s tables are never dropped.
+    Bast(modules=[], features=(*ALL_FEATURES, "reports"), settings=_settings(tmp_path))
     assert not cache._store  # pyright: ignore[reportPrivateUsage]
 
 

@@ -1238,6 +1238,28 @@ GraphQL had `token` in the schema and sent it. REST, MCP and the WebSocket did n
 - **A description that Pydantic took from the parent's docstrings** (`use_attribute_docstrings`) is no longer in the GraphQL schema of a standard child. Pydantic does not pass it on.
 - **If GraphQL sent a hidden value, treat it as seen.** Rotate a token or a password that such a result held.
 
+### A serializer in a return type applies on every door
+
+**Likelihood of impact: high if an action's return type holds a `PlainSerializer`, a `WrapSerializer` or a class with a serializer in one of the forms below; low for an app that caches action results; none otherwise.** Bast ignored the serializer and sent the real value, on every door and in page templates. These results are now written by their declared type, which runs it:
+
+| Form | Example, where `Masked` is `Annotated[str, PlainSerializer(mask)]` |
+|---|---|
+| Around a plain value, alone or in a container, a union or a `NamedTuple` | `Masked`, `list[Masked]`, `dict[str, Masked]`, `Masked \| None` |
+| Around a Bast model, or a list or page of one | `Annotated[Note, PlainSerializer(public)]` |
+| In a page, or around one | `Page[Annotated[Card, PlainSerializer(public)]]` |
+| Behind a `type` alias or a `NewType` | `NewType("PublicCard", Annotated[Card, PlainSerializer(public)])` |
+| In a generic dataclass or `TypedDict` that is filled in | `Box[Masked]`, or `Row[int]` where `Row` has a `@field_serializer` |
+| In a mark's or a plain class's own `__get_pydantic_core_schema__` | `Annotated[str, MyMark()]` |
+
+- **If a masked value was sent, treat it as seen.** Rotate a token or a password that such a result held.
+- **On GraphQL the whole result becomes `JSON`** when the serializer is outside a class, also around a Bast model. A query with a sub-selection on it is refused (`bad_request`): remove the sub-selection. A generic class that is filled in keeps the type it had.
+- **A value that does not match its declared type is `internal_error`, and a mutation saves nothing.** Before, it was sent. Keys that a `TypedDict` does not declare are no longer sent.
+- **A child class that hides or masks a field its declared parent shows is refused,** also with `internal_error`, in a generic class that is filled in (`Box[Masked]`, returning a child of `Box`). Declare the child in the return type. See [a serializer in the return type](../how-to/rest-and-graphql.md#a-serializer-in-the-return-type).
+- **An MCP tool whose result is a class inside a serializer declares no `outputSchema`,** and its result has no `structuredContent`: the serializer may write anything.
+- **The app does not start if the serializer cannot apply:** one with `when_used="json"` or `"json-unless-none"`, or one in a type that Pydantic cannot build. The error names the action.
+
+**Every cached action runs once more after you deploy,** on REST, MCP and the WebSocket. An answer cached by an older Bast may hold a masked value, so none is read.
+
 ### GraphQL sends what a serializer writes, not the value it masks
 
 **Likelihood of impact: high if an action returns, alone or inside another result, a class with a serializer, or `SerializeAsAny`, in one of the forms below; high if it returns a class with `polymorphic_serialization=True`; medium if it returns a number in a class with a serializer, with `extra="allow"`, or that is `JSON` on GraphQL. None otherwise.** GraphQL ignored these serializers and sent the real value. REST, MCP and the WebSocket sent what the serializer writes, and now GraphQL does too.

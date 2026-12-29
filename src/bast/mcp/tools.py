@@ -11,7 +11,7 @@ from pydantic_core import core_schema
 
 from bast.actions import ActionSpec, runs_with
 from bast.errors import ConfigurationError
-from bast.output_types import is_object_output
+from bast.output_types import app_serializer, is_object_output
 
 TOOL_NAME_RE: Final = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 """What MCP allows in a tool name."""
@@ -80,12 +80,13 @@ _declares: dict[str, tuple[ActionSpec, bool]] = {}
 def declares_output_schema(spec: ActionSpec) -> bool:
     """Whether the tool declares an output schema, so its result carries structured content: only when the
     action is declared to return one object class (a Pydantic model, a dataclass or a TypedDict), not an
-    optional one nor a list of them (MCP wants an object at the root of the schema). Decided once per spec,
+    optional one nor a list of them (MCP wants an object at the root of the schema), nor one inside a serializer, which
+    may write anything. Decided once per spec,
     kept by action name (bounded by the registry, as `serialization.renderer_of`)."""
     held = _declares.get(spec.name)
     if held is not None and held[0] is spec:
         return held[1]
-    found = is_object_output(_root(spec.output_type))
+    found = is_object_output(_root(spec.output_type)) and not app_serializer(spec.output_type, in_classes=False)
     _declares[spec.name] = (spec, found)
     return found
 

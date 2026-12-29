@@ -14,7 +14,8 @@ import re
 import sys
 import types
 import typing
-from collections.abc import Callable, Mapping
+from collections import deque
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, fields, is_dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
@@ -22,6 +23,7 @@ from enum import Enum
 from functools import partial
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, cast
 from uuid import UUID
+from weakref import WeakKeyDictionary
 
 # Pydantic's own collector of a class's decorators (`serializes_itself`), the one private module of Pydantic that Bast takes.
 # Imported here, not on use: should a release of Pydantic move it, Bast does not start, where a later failure, or a rule of
@@ -385,6 +387,264 @@ def object_fields(cls: Any) -> list[ObjectField] | None:
         ObjectField(name, strip_qualifiers(annotation), name not in required, _field_info(strip_qualifiers(annotation), None))
         for name, annotation in hints.items()
     ]
+
+
+# --- a serializer of the app's own, anywhere in a return type ------------------------------------------
+
+
+LIBRARY_WRITERS: Final = frozenset(
+    {
+        "pydantic._internal._generate_schema.GenerateSchema._ip_schema.<locals>.ser_ip",
+        "pydantic._internal._generate_schema.GenerateSchema._mapping_schema.<locals>.<lambda>",
+        "pydantic._internal._generate_schema.GenerateSchema._path_schema.<locals>.ser_path",
+        "pydantic._internal._serializers.serialize_sequence_via_list",
+        "pydantic.networks._BaseMultiHostUrl.serialize_url",
+        "pydantic.networks._BaseUrl.serialize_url",
+        "pydantic.types.EncodedBytes.encode",
+        "pydantic.types.EncodedStr.encode_str",
+        "pydantic.types.ImportString._serialize",
+        "pydantic.types._serialize_secret",
+        "pydantic.types._serialize_secret_field",
+        "bast.models.base.Model.__get_pydantic_core_schema__.<locals>.record_json",
+        "bast.types.bigint_text",
+    }
+)
+"""The functions that Pydantic writes its own types with (tests/test_masked_returns.py pins them), and Bast its own: every
+door writes those types already. Any other function counts as the app's (`app_serializer`)."""
+_FUNCTION_WRITERS: Final = ("function-plain", "function-wrap")
+_FILTERS: Final = ("include-exclude-dict", "include-exclude-sequence")
+_PLAIN: Final = (*_SAFE, Any, None, object, list, tuple, set, frozenset, dict)
+
+
+def writer_name(function: Any) -> str:
+    """The name that `LIBRARY_WRITERS` knows a serializer's function by."""
+    return f"{getattr(function, '__module__', None)}.{getattr(function, '__qualname__', None)}"
+
+
+def _is_apps(node: dict[str, Any]) -> bool:
+    """Whether the core schema `node` is written by a serializer that is not listed in `LIBRARY_WRITERS`."""
+    writer = node.get("serialization")
+    if not isinstance(writer, dict):
+        return False
+    known = cast(dict[str, Any], writer)
+    if known.get("type") in _FILTERS:
+        return True
+    return known.get("type") in _FUNCTION_WRITERS and writer_name(known.get("function")) not in LIBRARY_WRITERS
+
+
+def _class_writer(node: dict[str, Any]) -> Any:
+    """The `model_serializer` of the class that `node` is of, when it writes `node`; None for a serializer around the class."""
+    writer, cls = node.get("serialization"), node.get("cls")
+    if not isinstance(writer, dict) or not isinstance(cls, type):
+        return None
+    function = cast(dict[str, Any], writer).get("function")
+    return function if any(function == own.func for own in _decorators(cls).model_serializers.values()) else None
+
+
+def _nodes(schema: Any, enter: Callable[[dict[str, Any]], bool]) -> Iterator[dict[str, Any]]:
+    """Every node of a core schema, once each, the outer before the inner; what `enter` refuses is not looked into."""
+    seen: set[int] = set()
+    pending: list[Any] = [schema]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, list | tuple):
+            pending.extend(cast(list[Any], node))
+        elif isinstance(node, dict) and id(cast(object, node)) not in seen:
+            found = cast(dict[str, Any], node)
+            seen.add(id(found))
+            yield found
+            if enter(found):
+                pending.extend(found.values())
+
+
+def app_serializer(tp: Any, *, in_classes: bool = True) -> bool:
+    """Whether Pydantic runs a serializer of the app's own where it writes a value declared `tp`, and only the declared type
+    knows it: every door then writes the result by that type. It is read in the schema that Pydantic builds of `tp`, so each
+    form that Pydantic follows is found.
+
+    An instance of a class writes itself, with the serializers of its class, so a class is looked into only when the type
+    says more than the instance knows: a `TypedDict` (its value is a plain dict) and a generic class (`Box[Masked]`). With
+    `in_classes=False` no class but a page is looked into, only what is around them.
+
+    `ConfigurationError` when Pydantic cannot build the schema of a type that is seen to hold a serializer."""
+    if any(tp is known for known in _PLAIN) or is_model_class(tp):
+        return False
+    schema = _schema_of(tp)
+    if schema is None:
+        if _holds_serializer(tp, set()):
+            raise ConfigurationError(
+                f"The return type {type_label(tp)} holds a serializer, and Pydantic cannot build a schema of the type, so the "
+                "serializer would not apply"
+            )
+        return False
+
+    def enter(node: dict[str, Any]) -> bool:
+        cls = node.get("cls")
+        if node.get("type") not in ("model", "dataclass", "typed-dict") or not isinstance(cls, type) or _is_page(cls):
+            return True
+        if not in_classes:
+            return False
+        generic = cast(dict[str, Any], getattr(cls, "__pydantic_generic_metadata__", None) or {})
+        return node["type"] == "typed-dict" or bool(getattr(cls, "__parameters__", ()) or generic.get("args"))
+
+    return any(_is_apps(node) and (_class_writer(node) is None or (in_classes and enter(node))) for node in _nodes(schema, enter))
+
+
+def _schema_of(tp: Any) -> Any:
+    """Pydantic's core schema of `tp`; None when it cannot build one. A class that Pydantic does not know is no reason."""
+    from pydantic import ConfigDict, TypeAdapter
+
+    for config in (None, ConfigDict(arbitrary_types_allowed=True)):
+        try:
+            adapter: Any = TypeAdapter(tp, config=config)
+            if not adapter.pydantic_complete:
+                adapter.rebuild(raise_errors=True)
+            return adapter.core_schema
+        except Exception:  # noqa: BLE001, S112  (whatever building a schema raises, the app's own hooks included)
+            continue
+    return None
+
+
+def _holds_serializer(tp: Any, seen: set[int]) -> bool:
+    """Whether a serializer can be seen in the annotation `tp`, with no help from Pydantic."""
+    if id(tp) in seen:
+        return False
+    seen.add(id(tp))
+    if typing.get_origin(tp) is Annotated and any(has_serializer(item) for item in tp.__metadata__):
+        return True
+    named = typing.get_origin(tp) or tp
+    return any(_holds_serializer(part, seen) for part in (*typing.get_args(tp), *(_declared_parts(named) or ())))
+
+
+@dataclass(frozen=True, slots=True)
+class _Written:
+    """How Pydantic writes a class: the `model_serializer` (None: field by field), and each field it writes, by name, with
+    whether a serializer writes it. A field that is left out, always or for some values, is not in `fields`."""
+
+    by: Any
+    fields: dict[str, bool]
+
+
+def _written(node: dict[str, Any]) -> _Written:
+    shown: dict[str, bool] = {}
+    for inner in _nodes(node["schema"], _always):
+        if inner.get("type") not in ("dataclass-args", "model-fields"):
+            continue
+        declared: Any = inner["fields"]
+        named = cast(dict[str, Any], declared).items() if isinstance(declared, dict) else ((item["name"], item) for item in declared)
+        items: list[tuple[str, dict[str, Any]]] = list(named)
+        items += [(item["property_name"], item) for item in inner.get("computed_fields") or ()]
+        for name, item in items:
+            if not item.get("serialization_exclude") and item.get("serialization_exclude_if") is None:
+                shown[name] = any(_is_apps(part) for part in _nodes(item, _always))
+        break
+    return _Written(_class_writer(node), shown)
+
+
+def _always(node: dict[str, Any]) -> bool:
+    return True
+
+
+def _not_replaced(node: dict[str, Any]) -> bool:
+    """Whether a value at `node` is written by the schema below it, and not by a function in its place."""
+    return cast(dict[str, Any], node.get("serialization") or {}).get("type") != "function-plain"
+
+
+def child_check(tp: Any) -> "ChildCheck | None":
+    """The `ChildCheck` of a result that is written by its declared type only because of `app_serializer`; None when `tp`
+    declares no class that can have a child, or was always written by its type."""
+    from bast.serialization import always_typed  # on use: it imports this module on use
+
+    if always_typed(tp):
+        return None
+    schema = _schema_of(tp)
+    declared: dict[type, list[_Written]] = {}
+    for node in _nodes(schema, _not_replaced):
+        cls = node.get("cls")
+        if node.get("type") in ("model", "dataclass") and isinstance(cls, type) and not _is_page(cls):
+            declared.setdefault(cls, []).append(_written(node))
+    return ChildCheck(declared) if declared else None
+
+
+class ChildCheck:
+    """Refuses a child of a declared class that hides or masks a field which the declared class shows. A result written by its
+    declared type is written by the parent's fields, so what the child hides would be sent; written by itself, as it is
+    where no serializer is in the return type, the child hides it. Each class is judged once."""
+
+    __slots__ = ("declared", "judged", "named")
+
+    def __init__(self, declared: dict[type, list[_Written]]) -> None:
+        self.declared = declared
+        self.named: dict[type, tuple[str, ...] | None] = {cls: _value_names(cls) for cls in declared}
+        """The attributes of each class to look into; None for a Pydantic model, which holds its values in one dict."""
+        self.judged: WeakKeyDictionary[type, tuple[str, ...] | None] = WeakKeyDictionary()
+        """The same for each other class that was met, and not refused."""
+
+    def __call__(self, value: Any) -> None:
+        """`ResultMismatch`, naming the classes and the field only. `value` is one that Pydantic could write, so it does not
+        hold itself."""
+        pending: list[Any] = [value]
+        while pending:
+            item = pending.pop()
+            cls: Any = item.__class__
+            if item is None or cls is str or cls is int or cls is float or cls is bool:
+                continue
+            if cls is list or cls is tuple:
+                pending.extend(item)
+            elif cls is dict:
+                pending.extend(item.values())
+            elif cls in self.named:
+                self._look_into(item, self.named[cls], pending)
+            elif cls in self.judged:
+                self._look_into(item, self.judged[cls], pending)
+            elif is_model_class(cls):
+                continue  # a record: its output model writes it
+            elif is_dataclass(cls) or hasattr(cls, "__pydantic_fields__"):
+                child = cast(type, cls)
+                self._judge(child)
+                names = self.judged[child] = _value_names(child)
+                self._look_into(item, names, pending)
+            elif isinstance(item, Mapping):
+                pending.extend(cast(Mapping[Any, Any], item).values())
+            elif isinstance(item, list | tuple | set | frozenset | deque):
+                pending.extend(cast(list[Any], item))
+
+    @staticmethod
+    def _look_into(item: Any, names: tuple[str, ...] | None, pending: list[Any]) -> None:
+        if names is None:
+            pending.extend(item.__dict__.values())
+            pending.extend(cast(dict[str, Any], item.__pydantic_extra__ or {}).values())
+        else:
+            pending.extend([getattr(item, name, None) for name in names])
+
+    def _judge(self, cls: type) -> None:
+        parents = [parent for parent in self.declared if issubclass(cls, parent)]
+        if not parents:
+            return
+        schema = _schema_of(cls)
+        own = next((_written(node) for node in _nodes(schema, _always) if node.get("cls") is cls and "schema" in node), None)
+        for parent in parents:
+            for written in self.declared[parent]:
+                if own is None:
+                    raise _refused_child(cls, parent, "cannot be read by Pydantic, so what it hides is not known")
+                if own.by is not None and own.by != written.by:
+                    raise _refused_child(cls, parent, f"has a model_serializer of its own, which {parent.__qualname__} does not run")
+                for name, masked in written.fields.items():
+                    if name not in own.fields or (own.fields[name] and not masked):
+                        raise _refused_child(cls, parent, f"hides or masks {name}, which {parent.__qualname__} shows")
+
+
+def _value_names(cls: Any) -> tuple[str, ...] | None:
+    return tuple(item.name for item in fields(cls)) if is_dataclass(cls) else None
+
+
+def _refused_child(cls: type, parent: type, why: str) -> Exception:
+    from bast.serialization import ResultMismatch  # on use: it imports this module on use
+
+    return ResultMismatch(
+        f"The result holds a {cls.__qualname__} where {parent.__qualname__} is declared: {cls.__qualname__} {why}. Declare "
+        f"{cls.__qualname__} in the return type, or return a {parent.__qualname__}"
+    )
 
 
 # --- a page of a result class -----------------------------------------------------------------------
@@ -1370,7 +1630,14 @@ def _holds(tp: Any, seen: set[int]) -> bool:  # noqa: C901  (one branch per kind
         return True
     if tp in _CONTAINERS or tp is typing.Union:
         return True  # unparameterized: holds anything
+    if isinstance(tp, typing.NewType):
+        return _holds(tp.__supertype__, seen)
+    if _is_named_tuple(tp):
+        parts = _declared_parts(tp)
+        return parts is None or any(_holds(part, seen) for part in parts)
     origin = typing.get_origin(tp)
+    if is_object_output(origin):
+        return True  # a generic class: its own fields may hold one, whatever fills it
     if isinstance(origin, typing.TypeAliasType):
         return True  # a generic type alias, subscripted: as a plain one, assumed to hold one
     if origin is Literal:

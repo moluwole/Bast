@@ -372,6 +372,14 @@ def _is_bigint_serializer(serializer: dict[str, Any]) -> bool:
     return serializer.get("function") is bigint_text
 
 
+def _is_record(schema: dict[str, Any]) -> bool:
+    """Whether a core schema node is a record written by its own hook, with no serializer of the app's around it."""
+    from bast.output_types import LIBRARY_WRITERS, writer_name  # on use: the kernel takes no feature module at import
+
+    writer = cast(dict[str, Any], schema.get("serialization") or {})
+    return schema.get("type") == "is-instance" and is_model_class(schema.get("cls")) and writer_name(writer.get("function")) in LIBRARY_WRITERS
+
+
 def json_only_serializer(core_schema: Any) -> str | None:
     """What, in the core schema of a declared type, Pydantic applies only in JSON mode, which a typed result does
     not (it is dumped in Python mode, then turned into JSON values by `json_values`): a `field_serializer`,
@@ -393,8 +401,8 @@ def json_only_serializer(core_schema: Any) -> str | None:
             continue
         seen.add(id(schema))
         kind = schema.get("type")
-        if kind == "is-instance" and is_model_class(schema.get("cls")):
-            continue  # a record: its output model, in either mode
+        if _is_record(schema):
+            continue  # its output model, in either mode
         if kind in ("model", "dataclass", "typed-dict") and isinstance(schema.get("cls"), type):
             owner = cast(type, schema["cls"]).__qualname__
             config = cast(dict[str, Any], schema.get("config") or {})
@@ -986,17 +994,19 @@ class JsonRenderer:
     non-list at `list[...]` and a non-instance at a record. The dump is turned into JSON values by `to_jsonable`'s
     rules (`json_values`, compiled per type by `_Converter`): a `datetime` through `_datetime`, so a naive one is
     UTC and written `Z` as in a plain result, a record through its output model. A refused value raises a
-    `ResultMismatch` naming types only. An instance of a subclass dumps the declared fields only.
+    `ResultMismatch` naming types only. An instance of a subclass dumps the declared fields only; where the result is
+    written by its type only for a serializer in it, one that hides a field its parent shows is refused
+    (`output_types.ChildCheck`).
 
     A serializer Pydantic applies only in JSON mode (`when_used="json"`, a `ser_json_*` setting) would not apply
     to that dump: a declared type holding one is a `ConfigurationError` (`json_only_serializer`). Build one per
     action (see `renderer_of`), not per call."""
 
-    __slots__ = ("adapter", "check", "convert", "fast", "output_type", "page", "scan", "serializer", "verified")
+    __slots__ = ("adapter", "check", "children", "convert", "fast", "output_type", "page", "scan", "serializer", "verified")
 
     def __init__(self, output_type: Any) -> None:
         from bast.errors import ConfigurationError
-        from bast.output_types import shape_check, typed_page  # on use: the kernel takes no feature module at import
+        from bast.output_types import child_check, shape_check, typed_page  # on use: the kernel takes no feature module at import
 
         self.output_type: Any = output_type
         self.adapter: TypeAdapter[Any] = TypeAdapter(output_type)
@@ -1012,12 +1022,13 @@ class JsonRenderer:
                 "(or 'unless-none'), or the default setting"
             )
         self.check = shape_check(output_type)
+        self.children = child_check(output_type)
         converter = _Converter(verify=False)
         self.convert = converter.converter(output_type)
         self.verified = _Converter(verify=True).converter(output_type)
-        self.fast = not converter.open_ended
+        self.fast = not converter.open_ended and self.children is None
         """Whether a result may be written by Pydantic's JSON dump: every position the type foretells, so the shape
-        scan sees every datetime (see `__call__`)."""
+        scan sees every datetime (see `__call__`), and no child of a declared class must be looked for (`ChildCheck`)."""
         self.scan = None if self.check is None or not self.fast else self.check.scan
 
     def __call__(self, value: object) -> bytes:
@@ -1067,6 +1078,8 @@ class JsonRenderer:
             raise result_mismatch(self.output_type, value) from None  # the other kind of page: a field it lacks
         if self.check is not None:
             self.check(value)
+        if self.children is not None:
+            self.children(value)
         return dumped
 
     def values(self, value: object) -> Any:
@@ -1136,13 +1149,20 @@ class TemplateRenderer:
 def renderer_for(output_type: Any) -> Callable[[object], bytes]:
     """How a door that sends JSON renders an action declared to return `output_type`: a `JsonRenderer` when
     the annotation mentions an object output class (a Pydantic model, a dataclass or a TypedDict; see
-    `bast.output_types`), is a page of one (`typed_page`) or holds a `BigInt` (`holds_bigint`: its base-10 string comes from its declared type), else
-    `dumps` itself, so every other result is sent as it always was. A new `JsonRenderer` is built on each call:
-    call it once per action."""
+    `bast.output_types`), is a page of one (`typed_page`), holds a `BigInt` (`holds_bigint`: its base-10 string comes from its
+    declared type) or holds a serializer of the app's own (`app_serializer`), else `dumps` itself, so every other result is
+    sent as it always was. A new `JsonRenderer` is built on each call: call it once per action."""
+    from bast.output_types import app_serializer  # on use: the kernel takes no feature module at import
+
+    return JsonRenderer(output_type) if always_typed(output_type) or app_serializer(output_type) else dumps
+
+
+def always_typed(output_type: Any) -> bool:
+    """Whether a result declared `output_type` is written by that type, whatever serializers it holds: it names an object
+    output class, is a page of one or holds a `BigInt`."""
     from bast.output_types import contains_object_output, typed_page  # on use: the kernel takes no feature module at import
 
-    typed = contains_object_output(output_type) or typed_page(output_type) is not None or holds_bigint(output_type)
-    return JsonRenderer(output_type) if typed else dumps
+    return contains_object_output(output_type) or typed_page(output_type) is not None or holds_bigint(output_type)
 
 
 _renderers: dict[str, tuple["ActionSpec", Callable[[object], bytes]]] = {}

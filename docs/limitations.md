@@ -107,7 +107,6 @@ a generic dataclass.
 | A generic base action whose `handle` returns its own type variable (`-> T`) | `handle` again in the concrete action: `-> CardRow` |
 | A generic `TypedDict` with anything but [plain types](#what-hides-the-key-of-a-generic-typeddict) in it or beside it: `Row[Any]`, `Row[Color]`, `Box[Row[int]]`, `Sequence[Row[int]]` | A Pydantic model in place of the `TypedDict`; or a `TypedDict` that is not generic |
 | A `TypedDict` in a `NamedTuple`, behind a `NewType` or an alias made by `typing_extensions`, or in a page of `CardRow \| None` or of lists, with anything but plain types in it or beside it | A Pydantic model in place of the `TypedDict` |
-| A `TypedDict` in any form of the two rows above, with a key that a serializer masks | A Pydantic model |
 | A generic dataclass with a hidden field, inside another generic dataclass: `Box[Data[int]]` | A Pydantic model for the inner class |
 | A record or a `BigInt` in a union with a `TypedDict` or a standard dataclass: `Note \| CardRow`, `BigInt \| Card` | A Pydantic model for the class |
 | A child class that hides a field, returned where its parent is declared: `-> Card`, returning `HiddenCard` | The child as the return type |
@@ -119,8 +118,11 @@ a generic dataclass.
 | A union with a loose type: `JsonValue \| CardRow`, `Any \| Card`, `Box[Any] \| Box[CardRow]` | The class alone |
 | `dict`, `Any`, and the payload of an event | A result class; leave the value out of an event |
 
-- **On GraphQL only, a serializer set in `__get_pydantic_core_schema__` is ignored, and a value it masks is sent raw.** This
-  is a class, or an item in `Annotated`, with that method of its own. Write a `@field_serializer`, a `@model_serializer` or a
+- **A child of a filled generic `TypedDict` loses its parent's serializer.** With `class CardRow(Row[int])`, where `Row` has a
+  `@field_serializer` or a masked key, Pydantic does not pass it on, so the value is sent as it is. Return `Row[int]` itself, or
+  write the serializer again in the child.
+- **On GraphQL only, a serializer that a class, or the mark on a field, sets in `__get_pydantic_core_schema__` is ignored, and
+  a value it masks is sent raw.** In the return type itself such a mark applies on every door. Write a `@field_serializer`, a `@model_serializer` or a
   `PlainSerializer` instead.
 - **Your own serializer writes what it likes.** With a `model_serializer`, or a serializer on a field that holds the
   class, leave the value out yourself.

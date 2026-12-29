@@ -936,6 +936,14 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   renames the keys of a dataclass or a `TypedDict`. In a class with `polymorphic_serialization=True`, GraphQL now sends a
   child's own fields too, and a `BigInt` that only the child has is a number, where REST sent digits. What a `model_serializer(mode="wrap")` puts under a declared field follows
   that field's type. Treat a value that was sent as seen. See the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
+- **A serializer in a return type applies on every door** (17tnw2bwghq, 17tnw2bwk1a). A `PlainSerializer`, a
+  `WrapSerializer` or a serializer in a generic class was ignored in many forms of return type, and the value it masks was
+  sent and cached: around a plain value or a Bast model, in a page, behind a `NewType`, in a `NamedTuple`, and in a generic
+  dataclass or `TypedDict` that is filled in. Such a result is now written by its declared type on REST, GraphQL, MCP and the
+  WebSocket and in page templates. A value that does not match the type is `internal_error` with nothing saved, and so is a
+  child class that hides or masks a field its declared parent shows. On GraphQL, a result with a serializer outside a class
+  is `JSON`. Answers cached before are not read, so each cached action runs once more after the deploy. Treat a value that was
+  sent as seen. See the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **A `TypedDict`'s key marked `exclude=True` or `exclude_if` is hidden in more forms of return type** (17tnw2bwghf). It
   was sent on every door, and cached, when the class was generic (`Row[int]`), or sat behind a `NewType`, in a
   `NamedTuple`, or in a page of `Row | None` or inside another type. Such a result is now written by its declared type when

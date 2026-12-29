@@ -268,7 +268,7 @@ from bast.errors import BastError, Busy, ConfigurationError, InvalidInput, TooLa
 from bast.hooks import Caller, get_hooks
 from bast.json_depth import too_deep, too_deep_message
 from bast.types import BIGINT_MAX, BIGINT_MIN, INT32_MAX, INT32_MIN, ApiMarker, Id, api_marker, bigint_text, parse_bigint
-from bast.output_types import bare, contains_object_output, has_serializer, is_object_output, object_fields, reshapes, serializes_itself
+from bast.output_types import app_serializer, bare, contains_object_output, has_serializer, is_object_output, object_fields, reshapes, serializes_itself
 from bast.output_types import TypedPage, may_be_null, resolve_references, strip_qualifiers, typed_page, typeddict_required_keys
 from bast.output_types import valid_graphql_name, writes_children_whole
 from bast.output_types import is_typeddict as _is_typeddict
@@ -2901,6 +2901,8 @@ class _Builder:
         """(GraphQL type, presenter) for an action's return annotation."""
         if annotation is None or annotation is type(None):
             return bool, _Output("none")
+        if app_serializer(annotation, in_classes=False):  # what the serializer writes, whole: no static type follows it
+            return JSON, _Output("whole", _declared_values(annotation))
         tp, nullable = _unwrap_output_optional(annotation)
         if is_model_class(tp):
             return _nullable(self.object_class(tp), nullable), _Output("model")
@@ -2927,6 +2929,8 @@ class _Builder:
             return _nullable(graphql_type, nullable), _Output("typed", present)
         if _bigint_in_json(tp):  # `BigInt | str`, `dict[str, BigInt]`: REST's values, each BigInt its string
             return _nullable(_value_type(tp, result=True), nullable), _Output("typed", _declared_values(tp))
+        if app_serializer(tp):  # in a generic class that is filled in: REST's values
+            return _nullable(_value_type(tp, self.enum_type, result=True), nullable), _Output("typed", _declared_values(tp))
         return _nullable(_value_type(tp, self.enum_type, result=True), nullable), _Output("value")
 
     def finish_types(self) -> None:

@@ -446,10 +446,12 @@ sub-selection. A `JSON` result is whole: the client cannot choose its fields.
   `field_serializer` writes follows its type: a `BigInt` is a string of digits, and your
   own `5` under it is sent as `"5"`. A number past 64 bits there is an `internal_error`. Text such as `"***"`, `None` and
   undeclared keys are sent as returned.
-- A result with a `PlainSerializer`, a `WrapSerializer` or `SerializeAsAny` in its return type, when the type holds a
-  result class or a `BigInt` (`list[Annotated[Card, PlainSerializer(public)]]`). The whole result is `JSON`.
-  Around another plain value or a Bast model (`Annotated[str, PlainSerializer(mask)]`) in a return type, no door runs the
-  serializer: put it on a field of a result class.
+- A result with a serializer in its return type, outside a class: `Annotated[str, PlainSerializer(mask)]`,
+  `list[Annotated[Note, PlainSerializer(public)]]`, `Page[Annotated[Card, PlainSerializer(public)]]`, or the same behind a
+  `type` alias or a `NewType`, or in a `NamedTuple`. The whole result is `JSON`, also around a Bast model. See
+  [a serializer in the return type](#a-serializer-in-the-return-type).
+- A result with `SerializeAsAny` in its return type, when the type holds a result class or a `BigInt`. The whole result is
+  `JSON`.
 - A class with `polymorphic_serialization=True` in its config: REST sends a child of it by the child's own class. The class
   is `JSON` as a whole.
 - A class with a field name that is not a valid GraphQL name, or two fields that are one name in camelCase
@@ -496,7 +498,7 @@ any other offset as it is. GraphQL's `DateTime` fields and `JSON` leaves use the
 
 The result is dumped once by its declared type in Python mode, then written as JSON by Bast's rules. So a
 serializer that Pydantic runs only in JSON mode cannot apply, and the app refuses to start when a result class
-has one, naming the action and the class:
+or a return type has one, naming the action:
 
 - a `field_serializer`, `model_serializer`, `PlainSerializer` or `WrapSerializer` with `when_used="json"` or
   `"json-unless-none"`. Use the default, `when_used="always"`, or `"unless-none"`;
@@ -506,7 +508,40 @@ has one, naming the action and the class:
 MCP does the same, and tells the client the shape. A tool whose action returns an object class declares an
 `outputSchema`, the JSON Schema of that class, and every result carries `structuredContent` with the same
 JSON as the text item. This holds when the return type is one object class. A tool that returns `X | None`,
-`list[X]`, a page, a model, a `dict` or a scalar declares no output schema and sends text only. See [MCP](../features/mcp.md#what-a-tool-returns).
+`list[X]`, a page, a model, a `dict`, a scalar or a class inside a serializer declares no output schema and sends text only. See [MCP](../features/mcp.md#what-a-tool-returns).
+
+### A serializer in the return type
+
+A serializer of yours anywhere in the return type applies on every door, in a page template and in a cached answer: around a
+value, a Bast model or a page, inside a `list` or another container, or in a generic class that you fill in
+(`Box[Annotated[str, PlainSerializer(mask)]]`). Such a result is written by its declared type, so it must match it: a value of
+the wrong type is `internal_error`, and a mutation saves nothing.
+
+**A child class that hides or masks more than its parent is refused there.** In this example `Box[...]` is written by the
+fields of `Box`, which would show the `token` that `PrivateBox` hides:
+
+```python
+type Masked = Annotated[str, PlainSerializer(lambda value: "***")]
+
+@dataclass
+class Box(Generic[T]):
+    item: T
+    token: str
+
+@dataclass
+class PrivateBox(Box[T], Generic[T]):
+    token: Annotated[str, Field(exclude=True)]
+
+async def handle(self, ctx: Context) -> Box[Masked]:
+    return PrivateBox("a", "secret")  # internal_error, nothing saved
+```
+
+The log names both classes and the field. Declare the class you return: `-> PrivateBox[Masked]`. The same holds for a child
+with `exclude_if` or a serializer of its own, also in a list, in a page or inside another class. A child that only adds fields
+or narrows a type is sent with its parent's fields.
+
+If the return type is a result class, or holds one outside a page (`-> Card`, `list[Card]`, `Card | None`), a child is not
+refused: it is sent with its parent's fields. See [the limitations](../limitations.md#hidden-fields).
 
 ### When GraphQL cannot send a mutation's result
 

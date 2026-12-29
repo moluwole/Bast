@@ -144,6 +144,10 @@ a generic dataclass.
   can stand in four places: on one member of a union (`Annotated[Card, AfterValidator(token_of)] | str`), on the whole union,
   on the field (`@field_validator`), or in the class itself (a `@model_validator(mode="wrap")`). Bast does not run your
   validators at start, so it cannot see this. Return the class from the validator.
+- **In a union, put a class before a `TypedDict` that has a `@model_serializer`.** The `TypedDict`'s serializer may be given an
+  object of a class that stands after it, and write a field that the class masks. Or use a Pydantic model in place of the
+  `TypedDict`. Beside [a serializer in the return type](how-to/rest-and-graphql.md#a-serializer-in-the-return-type), the app
+  does not start with such a union.
 - **Your own serializer writes what it likes.** With a `model_serializer`, or a serializer on a field that holds the
   class, leave the value out yourself.
 

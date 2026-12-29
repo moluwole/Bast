@@ -55,7 +55,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Final, cast
 
-from bast._context import Actor, Context, Via, cancelling, finish, held_from_outside, open_context
+from bast._context import Actor, Context, Via, cancelling, finish, held_from_outside, open_context, write_entry
 from bast.errors import AUDITED_NAME_LENGTH, ConfigurationError
 from bast.hooks import AuditOutcome, audit_record, get_hooks
 
@@ -245,7 +245,7 @@ async def run_after_actions(
             if cancelled:
                 hook.give_back(key, taken)  # a raise uses its turn: a hook failing every time is not run every call
             outcome = "unknown" if own is not None and own.commit_unknown else "failed"
-            await _audit(hook, finished, outcome, type(failure).__name__, credential, client_address)
+            await _audit(hook, finished, outcome, failure, credential, client_address)
             if cancelled:
                 raise
             logger.exception("After-action hook %r failed after %r; the action's answer stands", hook.name, finished.action)
@@ -266,7 +266,7 @@ async def _audit(
     hook: AfterAction,
     finished: Finished,
     outcome: AuditOutcome,
-    error: str | None,
+    error: BaseException | None,
     credential: str | None,
     client_address: str | None,
 ) -> None:
@@ -279,11 +279,17 @@ async def _audit(
         action=hook.name,
         via=finished.via,
         outcome=outcome,
-        error=error,
+        error=None if error is None else type(error).__name__,
         credential=credential,
         client_address=client_address,
     )
     try:
-        await asyncio.shield(sink.record(entry))  # a cancellation must not lose the entry
+        # A cancellation must not lose the entry.
+        await write_entry(
+            sink.record(entry),
+            error,
+            unknown=outcome == "unknown",
+            what=f"The audit entry of {hook.name!r} (organization {finished.organization_id})",
+        )
     except Exception:
         logger.exception("Could not audit after-action hook %r", hook.name)

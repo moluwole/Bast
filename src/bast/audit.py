@@ -1,4 +1,4 @@
-"""The audit log: every mutating action leaves exactly one entry, whether it succeeded, was denied or failed.
+"""The audit log: every mutating action leaves exactly one entry, whether it succeeded, was denied, failed or is unknown.
 
 `record()` writes in its own transaction and commits at once, so a denied or failed entry survives
 the rollback of the action it describes. Inside a REST request that transaction is on the

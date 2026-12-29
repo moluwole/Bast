@@ -63,6 +63,7 @@ from bast._context import (
     held_from_outside,
     open_context,
     owned_by_job,
+    write_entry,
 )
 from bast.errors import BastError, ConfigurationError, FieldError, FollowUp, InvalidInput, NotFound, PolicyDenied, Unauthenticated, field_path, input_names, logged, validation_details
 from bast.events import dispatch
@@ -357,11 +358,20 @@ async def run_action(
         chunks = None if opened is None else opened.chunks_committed
 
         async def audit_failed() -> None:
-            if audited:
+            if not audited:
+                return
+            try:
                 await record_audit(
                     spec, actor, organization_id, via, record_id, inputs, "unknown" if unknown else "failed", name, force=attempted, credential=credential, chunks=chunks,
-                    client_address=client_address,
+                    client_address=client_address, cause=exc,
                 )
+            except Exception:
+                if unknown:  # the only trace that the change may be saved
+                    logger.error(
+                        "The commit of %s (organization %s, record %s) was not answered, and its audit entry could not be "
+                        "written: its change may be saved", spec.name, organization_id, record_id,
+                    )
+                raise
 
         await _finish_failed(exc, spec.name, leaving.follow_ups, via, deadline, audit_failed, client_address, user_agent)
         raise
@@ -386,20 +396,16 @@ async def run_action(
             force=opened.write_refused, credential=credential, chunks=opened.chunks_committed, client_address=client_address,
             held=held,
         )
-    try:
-        await _release_request()
-    except asyncio.CancelledError as error:  # the provider shields its own close
-        held = held or Held(error)
+    held = await _release_request(held)
     if hooks.after_actions and via in _CLIENT_DOORS and not opened.write_refused and held is None:
         followed: list[tuple[str, Any]] = []
         try:
             await _after_actions(
                 spec, actor, organization_id, via, followed, credential, credential_id, client_address, user_agent
             )
-        except BaseException:
+        except BaseException as error:
             # A hook was cancelled: the committed action's events, and those of the hooks that committed, still go.
-            if events or followed:
-                await asyncio.shield(dispatch([*events, *followed]))
+            await _dispatch_before(error, [*events, *followed], f"Dispatching the events of {spec.name}")
             raise
         events = [*events, *followed]
     if events:
@@ -590,15 +596,28 @@ async def _finish_failed(
                     raise  # auditing fails closed
                 logger.exception("Could not audit failed action %r; %s propagates", action, type(pending).__name__)
             finally:
-                await _release_request()
-    except BaseException:
+                stopping = Held(pending) if isinstance(pending, asyncio.CancelledError) else None
+                held = await _release_request(stopping)
+                if held is not None and stopping is None:
+                    raise held.error
+    except BaseException as error:
         # A follow-up was cancelled, or the action's audit write failed: the events of the follow-ups
         # that committed are still dispatched, and the error propagates.
-        if emitted:
-            await asyncio.shield(dispatch(emitted))
+        await _dispatch_before(error, emitted, "Dispatching the events of follow-ups")
         raise
     if emitted and (held := await finish(dispatch(emitted), what="Dispatching the events of follow-ups")) is not None:
         raise held.error
+
+
+async def _dispatch_before(error: BaseException, events: list[tuple[str, Any]], what: str) -> None:
+    """Dispatch committed `events` before `error` goes on to the caller. A cancellation waits for them as long as it has
+    left (`Held`); one that comes meanwhile takes the place of another error."""
+    if not events:
+        return
+    held = Held(error) if isinstance(error, asyncio.CancelledError) else None
+    later = await finish(dispatch(events), held, what=what)
+    if held is None and later is not None:
+        raise later.error
 
 
 async def _run_follow_ups(
@@ -666,7 +685,7 @@ async def _run_follow_up(
                 await follow_up.work(own)
     except BaseException as failure:
         outcome = "unknown" if own is not None and own.commit_unknown else "failed"
-        await _audit_follow_up(follow_up, via, outcome, type(failure).__name__, client_address)
+        await _audit_follow_up(follow_up, via, outcome, failure, client_address)
         if not isinstance(failure, Exception):
             raise
         logger.exception("Follow-up %r of a failed action failed", follow_up.label)
@@ -684,7 +703,7 @@ async def _run_follow_up(
 
 
 async def _audit_follow_up(
-    follow_up: FollowUp, via: Via, outcome: AuditOutcome, error: str | None, client_address: str | None
+    follow_up: FollowUp, via: Via, outcome: AuditOutcome, error: BaseException | None, client_address: str | None
 ) -> None:
     sink = get_hooks().audit
     if sink is None:
@@ -695,23 +714,33 @@ async def _audit_follow_up(
         action=follow_up.label,
         via=via,
         outcome=outcome,
-        error=error,
+        error=None if error is None else type(error).__name__,
         client_address=client_address,
     )
     try:
-        await asyncio.shield(sink.record(entry))  # a cancellation must not lose the entry
+        # A cancellation must not lose the entry.
+        await write_entry(sink.record(entry), error, unknown=outcome == "unknown", what=f"The audit entry of {follow_up.label!r} (organization {follow_up.org})")
     except Exception:
         # The action's own error, and the follow-ups after this one, stand.
         logger.exception("Could not audit follow-up %r", follow_up.label)
 
 
-async def _release_request() -> None:
+async def _release_request(held: Held | None = None) -> Held | None:
     """Return the REST request's connection once the action is over and audited (see
-    `bast.hooks.SessionProvider.release_request`): nothing after it, the events above all, holds it."""
+    `bast.hooks.SessionProvider.release_request`): nothing after it, the events above all, holds it. Returns the
+    cancellation held back: `held`, or one that came meanwhile. The close waits for an entry still being written on that
+    connection, so a cancelled call waits for it only as long as for the rest (`finish`)."""
     provider = get_hooks().session
-    if provider is not None:
+    if provider is None:
+        return held
+    if held is not None:
+        return await finish(provider.release_request(), held, what="Returning a request's connection")
+    try:
         # Not shielded here: the provider shields its own close (one task per request, not two).
         await provider.release_request()
+    except asyncio.CancelledError as error:
+        return Held(error)
+    return None
 
 
 async def load_records(spec: ActionSpec, validated: Any) -> dict[str, Any]:
@@ -745,17 +774,24 @@ async def record_audit(
     credential: str | None = None,
     chunks: int | None = None,
     client_address: str | None = None,
+    cause: BaseException | None = None,
 ) -> None:
     """Framework-internal (the pipeline, and the job runner for attempts stopped before the run):
     hand one entry to the audit hook, if the action mutates, audits its reads, or `force`. Shielded.
     `chunks` is the committed-chunk count of a job's `ctx.chunks` loop (None without one).
-    `client_address` is the caller's address after the trusted proxies (None for a job)."""
+    `client_address` is the caller's address after the trusted proxies (None for a job). `cause` is what ended the
+    call: a cancelled one waits for the entry only so long (`write_entry`)."""
     if not (spec.mutates or spec.audit_reads or force):
         return
     if get_hooks().audit is None:
         return  # nothing would be recorded: no shielded task for it
     # Shielded: cancelling the caller mid-write must not lose the entry.
-    await asyncio.shield(_write_audit(spec, actor, organization_id, via, record_id, inputs, outcome, error, credential, chunks, client_address))
+    await write_entry(
+        _write_audit(spec, actor, organization_id, via, record_id, inputs, outcome, error, credential, chunks, client_address),
+        cause,
+        unknown=outcome == "unknown",
+        what=f"The audit entry of {spec.name} (organization {organization_id}, record {record_id})",
+    )
 
 
 async def _record_committed(

@@ -794,7 +794,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   the call was audited `failed` and its events were dropped, and a job was run again. Bast now waits up to 5 seconds for
   the database's answer: saved is audited `succeeded` and the events go out, and a job that was ending is not run again. A cancellation
   just after the commit no longer drops the events either. The caller still gets the cancellation, after 5 more seconds
-  at most for the audit entry and the event handlers.
+  at most for the audit entry and the event handlers. What takes longer finishes on its own, and an app or a worker that
+  stops waits up to 10 seconds for it.
 - **A cursor never shows the id of a model with a public id** (17tnw2bvq8w), also when `paginate()` sorts by a link to one,
   as `order_by("vault_id")` does. Such a cursor is now sealed; one handed out before is refused once with `invalid_cursor`.
 - **The second page of a list sorted by a `bool` field** (17tnw2bvq8w) answers, where `paginate()` raised SQLAlchemy's

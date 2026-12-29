@@ -91,7 +91,8 @@ What gets an entry:
   exception, a cancellation included, is `failed` with its class name.
 - **A call cancelled while it was being committed** is `succeeded` or `failed`, as the database answers. If it does not
   answer within 5 seconds, the entry is `unknown`: the change may or may not be saved. Check the data of these entries
-  (`AuditEntry.where(outcome="unknown")`). See
+  (`AuditEntry.where(outcome="unknown")`). A database that does not answer may refuse the entry too: Bast then logs an
+  error naming the action, the organization and the record. See
   [cancelled during the commit](database.md#cancelled-during-the-commit).
 - **A request refused while the caller was being resolved** (a bad token, naming an organization the
   caller is not in) to a mutating action is `denied`, with the organization from the header in `inputs`.

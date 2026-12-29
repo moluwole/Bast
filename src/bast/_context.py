@@ -11,7 +11,7 @@ from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from itertools import count
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from anyio import CancelScope
 
@@ -46,14 +46,16 @@ if TYPE_CHECKING:
     from bast.search.drivers import Entry, EntryKey
 
 _logger = logging.getLogger("bast.cache")
-_finishing: "set[asyncio.Future[Any]]" = set()
-"""Invalidations left to finish in the background after their caller's deadline passed (kept referenced)."""
+_finishing: "dict[asyncio.Future[Any], str]" = {}
+"""Work left to finish in the background once its caller was cancelled, and what it is (kept referenced)."""
 
 
-def _finished(future: "asyncio.Future[Any]", what: str) -> None:
-    _finishing.discard(future)
-    if not future.cancelled() and (error := future.exception()) is not None:
-        _logger.error("%s failed after a commit; the commit stands", what, exc_info=error)
+def _finished(future: "asyncio.Future[Any]") -> None:
+    what = _finishing.pop(future)
+    if future.cancelled():
+        _logger.error("%s was cut off: the process stopped before it finished", what)
+    elif (error := future.exception()) is not None:
+        _logger.error("%s failed in the background, after its call was cancelled", what, exc_info=error)
 
 
 ActorType = Literal["user", "api_key", "agent", "system", "anonymous"]
@@ -352,13 +354,28 @@ AFTER_COMMIT_GRACE: Final[float] = 5.0
 class Held:
     """Framework-internal: a cancellation held back while what follows a commit is finished (`finish`), for
     `AFTER_COMMIT_GRACE` seconds at most. `error` is the cancellation itself: raise that one, for an anyio scope takes
-    back only its own."""
+    back only its own. The time goes with it: held again further out, it gets no more."""
 
-    __slots__ = ("error", "until")
+    __slots__ = ("error",)
 
     def __init__(self, error: asyncio.CancelledError) -> None:
         self.error = error.with_traceback(None)
-        self.until = asyncio.get_running_loop().time() + AFTER_COMMIT_GRACE
+        if not hasattr(error, "bast_until"):
+            self.until = asyncio.get_running_loop().time() + AFTER_COMMIT_GRACE
+
+    @property
+    def until(self) -> float:
+        return cast(Any, self.error).bast_until
+
+    @until.setter
+    def until(self, when: float) -> None:
+        cast(Any, self.error).bast_until = when
+
+    def committed(self) -> "Held":
+        """The wait for the commit is over: the time for what follows starts now, unless a second one came."""
+        if self.until:
+            self.until = asyncio.get_running_loop().time() + AFTER_COMMIT_GRACE
+        return self
 
     def again(self, error: asyncio.CancelledError) -> None:
         """Another cancellation came: no more waiting."""
@@ -405,9 +422,61 @@ async def _wait_held(task: "asyncio.Future[Any]", held: Held) -> None:
 
 
 def keep_until_done(task: "asyncio.Future[Any]", what: str) -> None:
-    """Framework-internal: hold a reference to work nobody waits for any more, so it is not collected half way."""
-    _finishing.add(task)
-    task.add_done_callback(lambda done: _finished(done, what))
+    """Framework-internal: hold a reference to work nobody waits for any more, so it is not collected half way, and log
+    its error. An app that stops waits for it (`finish_left_behind`)."""
+    _finishing[task] = what
+    task.add_done_callback(_finished)
+
+
+async def shielded[T](work: Awaitable[T], *, what: str) -> T:
+    """Framework-internal: `asyncio.shield`, for an audit entry above all: a cancellation goes on at once, and `work` is
+    left to finish on its own (`keep_until_done`)."""
+    task = asyncio.ensure_future(work)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        if not task.done():
+            keep_until_done(task, what)
+        raise
+
+
+async def write_entry(work: Awaitable[object], error: BaseException | None, *, unknown: bool = False, what: str) -> None:
+    """Framework-internal: write the audit entry of a call `error` ended (`shielded`). A cancelled call waits for it only as
+    long as it has left (`Held`), and one whose commit nobody answered (`unknown`) for `AFTER_COMMIT_GRACE` seconds: the
+    database may not answer this either. The entry is then left to finish on its own. An error of `work` is raised."""
+    if not unknown and not isinstance(error, asyncio.CancelledError):
+        await shielded(work, what=what)
+        return
+    task = asyncio.ensure_future(work)
+    if isinstance(error, asyncio.CancelledError):
+        await _wait_held(task, Held(error))
+    else:
+        try:
+            await asyncio.wait({task}, timeout=AFTER_COMMIT_GRACE)
+        except asyncio.CancelledError:
+            keep_until_done(task, what)
+            raise
+    if task.done():
+        task.result()
+    else:
+        keep_until_done(task, what)
+
+
+SHUTDOWN_WAIT: Final[float] = 10.0
+"""Seconds an app that stops waits for the work cancelled calls left behind, before it closes what that work uses."""
+
+
+async def finish_left_behind(timeout: float = SHUTDOWN_WAIT) -> None:
+    """Framework-internal: wait for the audit entries, event handlers and the rest that cancelled calls left to finish on
+    their own, for `timeout` seconds at most. What is still running then is named in the log: it may be lost."""
+    loop = asyncio.get_running_loop()
+    end = loop.time() + timeout
+    while running := [task for task in _finishing if task.get_loop() is loop and not task.done()]:
+        if (left := end - loop.time()) <= 0:
+            for task in running:
+                _logger.error("%s was still running %s s after the app began to stop: it may be lost", _finishing[task], timeout)
+            return
+        await asyncio.wait(running, timeout=left)
 
 
 def cancelling() -> int:
@@ -562,8 +631,7 @@ async def open_context(
     if hooks.search is not None and ctx.search_changes:  # else nothing to apply
         ctx.interrupted = await finish(apply_search_changes(ctx), ctx.interrupted, what="A search index update")
     if hooks.cache is not None and (ctx.invalidates or ctx.declared_invalidates):  # else nothing to invalidate
-        absorbed = await invalidate_committed(ctx)
-        ctx.interrupted = ctx.interrupted or absorbed
+        ctx.interrupted = await invalidate_committed(ctx, ctx.interrupted)
     if not defer_events and ctx.pending_events:
         ctx.interrupted = await finish(dispatch(ctx.pending_events), ctx.interrupted, what="Dispatching events")
     if ctx.interrupted is not None and not hold_cancel:
@@ -587,7 +655,7 @@ async def apply_search_changes(ctx: Context) -> None:
     await apply_committed(ctx)
 
 
-async def invalidate_committed(ctx: Context) -> Held | None:
+async def invalidate_committed(ctx: Context, held: Held | None = None) -> Held | None:
     """Invalidate the cache tags `ctx`'s committed writes touched and its action declares (feature `cache`), and
     forget the written ones: called once the context commits, and by a job's `chunks` loop as each chunk
     commits, so a later chunk that fails does not leave a committed chunk's entries to live until their TTL.
@@ -596,14 +664,16 @@ async def invalidate_committed(ctx: Context) -> Held | None:
     already committed, nor keep its events from going out: an error is logged, and a deadline or cancellation
     arriving meanwhile (a slow store) is absorbed while the invalidation finishes in the background. That
     one is returned: the end of a context raises it once its events are out (`Context.interrupted`), a chunk once the
-    chunk is counted."""
+    chunk is counted. With one `held` already, the invalidation is waited for as the rest is (`finish`)."""
     from bast.hooks import get_hooks  # bast.hooks imports this module
 
     cache = get_hooks().cache
     if cache is None or not (ctx.invalidates or ctx.declared_invalidates):
-        return None
+        return held
     written, ctx.invalidates = ctx.invalidates | ctx.declared_invalidates, set()
     invalidating = asyncio.ensure_future(cache.invalidate_written(written))
+    if held is not None:
+        return await finish(invalidating, held, what="Invalidating the cache")
     try:
         await asyncio.shield(invalidating)
     except asyncio.CancelledError as error:

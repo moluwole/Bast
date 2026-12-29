@@ -67,7 +67,7 @@ from sqlalchemy.orm import Session, SessionTransaction, UOWTransaction
 from sqlalchemy.pool import ConnectionPoolEntry, Pool
 from sqlalchemy.sql.elements import ReleaseSavepointClause, RollbackToSavepointClause, SavepointClause
 
-from bast._context import SESSION_CONTEXT_KEY, Context, Held, RequestJoin, finish
+from bast._context import SESSION_CONTEXT_KEY, Context, Held, RequestJoin, finish, shielded, write_entry
 from bast._dialects import MYSQL_FAMILY
 from bast.database._writes import is_write_sql
 from bast.database.cancel_safe import cancel_safely
@@ -224,13 +224,21 @@ class DatabaseSessions:
         """One session for a REST request, shared by the contexts that join it; see `SessionProvider.request`."""
         state = _RequestSession(read_only=read_only)
         token = _request.set(state)
+        held: Held | None = None
         try:
             yield
+        except asyncio.CancelledError as error:
+            held = Held(error)
+            raise
         finally:
             _request.reset(token)
             try:
-                if not state.done():  # usually closed already by `release_request`: no task then
-                    await asyncio.shield(state.close())  # a cancelled request still returns its connection
+                if state.done():  # usually closed already by `release_request`: no task then
+                    pass
+                elif held is None:
+                    await shielded(state.close(), what="Closing a request's session")
+                else:  # a cancelled request still returns its connection, and waits for it only so long
+                    await finish(state.close(), held, what="Closing a request's session")
             except Exception:
                 if not state.finished:
                     raise
@@ -243,7 +251,7 @@ class DatabaseSessions:
         if state is None or not state.releasable():
             return
         try:
-            await asyncio.shield(state.close())
+            await shielded(state.close(), what="Closing a request's session")
         except Exception:
             # The action's transaction has ended: a failure to close must not replace its answer.
             logger.exception("Closing the request session failed")
@@ -294,14 +302,15 @@ class DatabaseSessions:
         except BaseException as exc:
             if audit_writes and ctx.wrote:
                 try:
-                    await _audit_exit(ctx, type(exc).__name__)
+                    await _audit_exit(ctx, exc)
                 except Exception:
                     if isinstance(exc, Exception):
                         raise  # auditing fails closed
                     # A cancellation always propagates, as from an action (`bast.pipeline._finish_failed`).
                     logger.exception(
-                        "Could not audit the cancelled context %r (organization %s); %s propagates",
+                        "Could not audit the cancelled context %r%s (organization %s); %s propagates",
                         ctx.label,
+                        ", whose commit was not answered: its change may be saved" if ctx.commit_unknown else "",
                         ctx.organization_id,
                         type(exc).__name__,
                     )
@@ -451,12 +460,13 @@ async def _commit(ctx: Context, session: AsyncSession, state: _RequestSession | 
     end = asyncio.get_running_loop().time() + COMMIT_GRACE
     stopped = not session.info.get(_COMMIT_SENT)
     if stopped:
-        task.cancel()
-    await _wait_for_answer(task, held, None if stopped else end)
+        await _wait_until_stopped(task, held)
+    else:
+        await _wait_for_answer(task, held, end)
     if not task.done():
         ctx.commit_unknown = True
         _give_up(task, session, state)
-        raise held.error
+        raise held.committed().error  # its audit entry has time of its own
     if task.cancelled():  # before the COMMIT was sent, or the event loop is closing and cancelled the commit itself
         ctx.commit_unknown = bool(session.info.get(_COMMIT_SENT))
         raise held.error
@@ -465,19 +475,31 @@ async def _commit(ctx: Context, session: AsyncSession, state: _RequestSession | 
         ctx.commit_unknown = not stopped and isinstance(error, DBAPIError) and error.connection_invalidated
         logger.warning("The commit of a cancelled call failed: %s", type(error).__name__)
         raise held.error
-    ctx.interrupted = Held(held.error)
+    ctx.interrupted = held.committed()
     return ctx.interrupted
 
 
-async def _wait_for_answer(task: "asyncio.Task[None]", held: Held, end: float | None) -> None:
+async def _wait_for_answer(task: "asyncio.Task[None]", held: Held, end: float) -> None:
     """Wait for a commit whose call is cancelled, until `end` whatever other cancellations come."""
     loop = asyncio.get_running_loop()
-    while not task.done() and (end is None or loop.time() < end):
+    while not task.done() and (left := end - loop.time()) > 0:
         try:
             with CancelScope(shield=True):  # anyio's scope cancels again on every turn of the loop
-                await asyncio.wait({task}, timeout=None if end is None else end - loop.time())
+                await asyncio.wait({task}, timeout=left)
         except asyncio.CancelledError as error:
             held.again(error)
+
+
+async def _wait_until_stopped(task: "asyncio.Task[None]", held: Held) -> None:
+    """Cancel a commit not sent yet, and wait for its end. Every further cancellation goes on to it, as if it ran in the
+    call's own task: a rollback or a close that hangs can be cut off."""
+    task.cancel()
+    while not task.done():
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError as error:
+            held.again(error)
+            task.cancel()
 
 
 def _on_commit(conn: Connection) -> None:
@@ -593,7 +615,7 @@ async def write_session() -> AsyncGenerator[AsyncSession]:
         state.writers.discard(task)
 
 
-async def _audit_exit(ctx: Context, error: str | None) -> None:
+async def _audit_exit(ctx: Context, error: BaseException | None) -> None:
     sink = get_hooks().audit
     if sink is None:
         return
@@ -603,13 +625,13 @@ async def _audit_exit(ctx: Context, error: str | None) -> None:
         action=ctx.label,
         via=ctx.via,
         outcome="succeeded" if error is None else "unknown" if ctx.commit_unknown else "failed",
-        error=error,
+        error=None if error is None else type(error).__name__,
     )
+    what = f"The audit entry of {ctx.label!r} (organization {ctx.organization_id})"
     if error is None:  # committed: the context's events still have to go out
-        what = f"The audit entry of {ctx.label!r} (organization {ctx.organization_id})"
         ctx.interrupted = await finish(sink.record(entry), ctx.interrupted, what=what)
     else:
-        await asyncio.shield(sink.record(entry))  # cancelling the caller must not lose the entry
+        await write_entry(sink.record(entry), error, unknown=ctx.commit_unknown, what=what)
 
 
 def owning_context(session: Session) -> Context | None:

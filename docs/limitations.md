@@ -240,6 +240,9 @@ re-check. Beyond those:
 - When a call is cancelled while the database commits, and the database does not answer within 5 seconds, Bast cannot
   tell whether the change was saved. The call is audited as `unknown`, its events are not dispatched, and a job is
   retried. See [cancelled during the commit](features/database.md#cancelled-during-the-commit).
+- An event handler can be cut off when the process stops. The handlers of a cancelled call may still be running after the
+  call has ended, and nothing limits how many or how long. An app that stops waits up to 10 seconds for them. Give a
+  handler a time limit of its own, and send work that must not be lost as a [job](features/jobs.md).
 - An in-memory SQLite database is lost when a statement on it is cancelled
   ([configuring in code](configuration.md#configuring-in-code)).
 - Turning `organizations` on in a project that already has rows needs

@@ -288,11 +288,10 @@ class _Loop[T]:
         held = await finish(apply_search_changes(ctx), held, what="A search index update")
         # Never raises: the chunk is committed whatever the cache does. A time limit or a shutdown arriving
         # meanwhile is held until the chunk's events and checkpoint are out, then raised (see the end).
-        absorbed = await invalidate_committed(ctx)
-        held = held or absorbed
+        held = await invalidate_committed(ctx, held)
         events = list(ctx.pending_events)
         with outside_context():  # as after the job's own commit: a handler never runs in the job's context
-            await dispatch(events)
+            held = await finish(dispatch(events), held, what=f"Dispatching the events of a chunk of {ctx.label}")
         # In place: the pipeline holds this list for the job's final dispatch.
         del ctx.pending_events[: len(events)]
         committed(ctx)  # this chunk's changes went out: the next chunk may publish the same record, in a new batch

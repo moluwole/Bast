@@ -147,7 +147,7 @@ feature, nothing is written.
 
 A cancellation that arrives once the `COMMIT` is sent is held back until the database answers, 5 seconds at most. A commit
 that succeeds is audited `succeeded` and its events are dispatched, for 5 more seconds at most before they are left to
-finish on their own; then the cancellation propagates. See
+finish on their own; then the cancellation propagates. An app that stops waits up to 10 seconds for what was left. See
 [cancelled during the commit](../features/database.md#cancelled-during-the-commit).
 
 An action is audited when it mutates (the default) or sets `audit_reads`. Two cases differ. A

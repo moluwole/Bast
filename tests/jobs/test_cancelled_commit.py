@@ -8,12 +8,13 @@ from typing import Any
 
 import pytest
 
-from bast._context import context
+from bast._context import context, finish_left_behind
 from bast.auth import User
 from bast.database.engine import get_database
 from bast.events import on
 from bast.jobs import run_pending
 from bast.jobs.envelope import JobStatus
+from bast.jobs.runner import run_one
 from bast.jobs.runtime import runtime
 from tests.jobs.conftest import SYSTEM, Build, audit_entries, both_drivers, queued, shop
 from tests.support.held_commit import commit_gate, seen_by, time_limits
@@ -183,3 +184,107 @@ async def test_a_chunk_whose_commit_nobody_answers_is_unknown_and_not_counted(
     assert (await status_of(job_id)).checkpoint in (None, 0)
     [entry] = await audit_entries(via="job")
     assert (entry.outcome, entry.error, entry.chunks) == ("unknown", "CancelledError", 0)
+
+
+@pytest.mark.parametrize("limit", [False, True])
+async def test_a_handler_that_hangs_after_a_cancelled_chunk_does_not_hold_the_job(
+    build: Build, monkeypatch: pytest.MonkeyPatch, end_limit: Any, limit: bool
+) -> None:
+    monkeypatch.setattr("bast._context.AFTER_COMMIT_GRACE", 0.05)
+    await build()
+    job_id = await import_rows(monkeypatch)
+    tasks: list[asyncio.Task[Any]] = []
+    release, started = asyncio.Event(), asyncio.Event()
+
+    async def hang(events: object) -> None:
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(sys.modules["bast.jobs.chunks"], "dispatch", hang)
+
+    async def stop(commit: Callable[[], None]) -> None:
+        end_limit(tasks[0]) if limit else tasks[0].cancel()
+        await seen_by(tasks[0])
+        commit()
+
+    async def attempt() -> None:
+        reserved = await runtime().driver.reserve(("default",), wait=0)
+        assert reserved is not None
+        await run_one(runtime().driver, reserved)
+
+    with commit_gate(get_database(), stop):
+        tasks.append(asyncio.ensure_future(attempt()))
+        await asyncio.wait({tasks[0]}, timeout=30)
+    ended = tasks[0].done()
+    release.set()
+    await finish_left_behind()
+
+    assert ended and started.is_set()
+    assert (await status_of(job_id)).checkpoint == 2
+
+
+async def test_a_job_whose_settling_is_left_behind_is_settled_once_as_the_worker_stops(
+    build: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await build(modules=[SAVING])
+    job_id = await sys.modules[SAVING].SaveUser.dispatch(actor=SYSTEM)
+    tasks: list[asyncio.Task[Any]] = []
+    release = asyncio.Event()
+    driver = runtime().driver
+    real = driver.ack
+    acks: list[bool] = []
+
+    async def slow(envelope: Any, *, status: Any) -> bool:
+        tasks[0].cancel()
+        await release.wait()
+        acks.append(await real(envelope, status=status))
+        return acks[-1]
+
+    monkeypatch.setattr(driver, "ack", slow)
+
+    async def stop(commit: Callable[[], None]) -> None:
+        tasks[0].cancel()
+        await seen_by(tasks[0])
+        commit()
+
+    with commit_gate(get_database(), stop):
+        tasks.append(asyncio.ensure_future(run_pending()))
+        await asyncio.wait({tasks[0]}, timeout=30)
+    assert tasks[0].cancelled()
+    asyncio.get_running_loop().call_soon(release.set)
+    await finish_left_behind()
+
+    assert acks == [True]
+    assert (await status_of(job_id)).state == "succeeded"
+    assert await queued() == []
+    assert await outcomes() == [("succeeded", None)]
+
+
+@pytest.mark.parametrize("limit", [False, True])
+async def test_a_chunk_cancelled_in_its_events_sends_them_all_and_is_counted(
+    build: Build, monkeypatch: pytest.MonkeyPatch, end_limit: Any, limit: bool
+) -> None:
+    await build()
+    job_id = await import_rows(monkeypatch)
+    tasks: list[asyncio.Task[Any]] = []
+    heard: list[int] = []
+
+    async def slow(events: list[Any]) -> None:
+        if not heard:
+            end_limit(tasks[0]) if limit else tasks[0].cancel()
+            await seen_by(tasks[0])
+        heard.append(len(events))
+
+    monkeypatch.setattr(sys.modules["bast.jobs.chunks"], "dispatch", slow)
+
+    async def attempt() -> None:
+        reserved = await runtime().driver.reserve(("default",), wait=0)
+        assert reserved is not None
+        await run_one(runtime().driver, reserved)
+
+    tasks.append(asyncio.ensure_future(attempt()))
+    await asyncio.wait({tasks[0]}, timeout=30)
+
+    assert tasks[0].done() and len(heard) == 1
+    assert (await status_of(job_id)).checkpoint == 2
+    assert await emails() == ["row1@example.com", "row2@example.com"]

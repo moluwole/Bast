@@ -141,7 +141,7 @@ nothing is written. See [`worker`](../cli/commands.md#worker) and
 | `QUEUE_DRIVER` | `redis` or `memory` | `redis` | `jobs` | Where work is queued. `memory` is one process, for tests and scripts |
 | `REDIS_URL` | secret text | none | `jobs`, `rate_limits`, `realtime`, `cache`, `views` | The Redis (or Valkey) server. Required with `QUEUE_DRIVER=redis`; also used by `rate_limits`, `realtime`, `cache` and `views` (`SESSION_STORE=redis`). With `rate_limits`, a single Redis or Valkey server, not Cluster |
 | `JOB_STATUS_RETENTION` | integer (seconds) | `604800` | `jobs` | How long a finished job's status is kept (seven days) |
-| `JOB_VISIBILITY_MARGIN` | integer, at least 10 | `30` | `jobs` | Seconds added to a job's time limit before an unsettled job is delivered again |
+| `JOB_VISIBILITY_MARGIN` | integer, at least 15 | `30` | `jobs` | Seconds added to a job's time limit before an unsettled job is delivered again |
 | `JOB_PAYLOAD_MAX_BYTES` | integer, at least 1024 | `1048576` | `jobs` | The largest a job's inputs may be, as compact UTF-8 JSON (1 MiB). Larger is a `ConfigurationError` at `dispatch` and `queue_as`, and nothing is queued. A job's own `payload_max_bytes` replaces it ([the size cap](../features/jobs.md#the-size-cap-on-inputs)) |
 
 ## Mail

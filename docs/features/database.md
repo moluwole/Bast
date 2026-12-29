@@ -220,13 +220,17 @@ Once the `COMMIT` has been sent, only the database knows how it ends. Bast holds
 | did not answer in time, or the connection was lost | `unknown` | dropped | gets the cancellation |
 
 - **`unknown` means the change may or may not be saved.** Look at the data before you repeat the work, or make it safe to
-  run twice.
+  run twice. The entry has 5 seconds of its own; past that the caller goes on, and the entry is written as soon as the
+  database answers. One that cannot be written is logged as an error.
 - **A time limit** that ends during a commit counts as met when the change is saved: the job
   succeeds. This is so for the commit that ends the job. A limit that ends during the commit of a
   [chunk](jobs.md#chunked-commits), or of a context the job opened, still ends the attempt. Your own
   `asyncio.timeout` around the call still raises `TimeoutError`, though the change is saved.
 - **After the commit**, the cancellation also waits for the audit entry and the event handlers, 5 seconds at most for both
   together. Past that, or at a second cancellation, it goes on to the caller, and they finish on their own.
+- **An app that stops** waits up to 10 seconds for the entries and handlers still finishing on their own. A handler that
+  takes longer is cut off, as is everything when the process is killed. Bast logs an error naming what it stopped waiting
+  for. Give a handler that calls another service a time limit of its own (`asyncio.timeout`): Bast sets none.
 - **A context whose commit was `unknown`** cannot be used again: a later use raises
   [`TransactionRolledBack`](../reference/errors.md#after-a-refusal-the-context-is-finished).
 - [After-action hooks](../actions.md#after-action-hooks) do not run for a call that was cancelled.

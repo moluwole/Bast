@@ -509,13 +509,22 @@ async def test_own_is_deleted_column_recorded_on_plain_change_logged_model(build
     assert updated.changes == {"before": {"is_deleted": False}, "after": {"is_deleted": True}}
 
 
-async def test_long_value_recorded_as_its_length(build: Build) -> None:
+async def test_a_text_of_ten_thousand_characters_recorded_whole(build: Build) -> None:
+    async with build():
+        async with context(actor=USER, org=None):
+            counter = Models.counter(body="z" * 10_000)
+            await counter.save()
+        [created] = await _entries()
+    assert created.changes["after"]["body"] == "z" * 10_000
+
+
+async def test_long_value_recorded_as_its_start_and_length(build: Build) -> None:
     async with build():
         async with context(actor=USER, org=None):
             counter = Models.counter(body="z" * 20_000)
             await counter.save()
         [created] = await _entries()
-    assert created.changes["after"]["body"] == "[20,000 characters]"
+    assert created.changes["after"]["body"] == "z" * 1_000 + "... [20,000 characters]"
 
 
 async def test_failed_flush_leaves_no_notes_for_the_next(build: Build) -> None:

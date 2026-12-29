@@ -356,12 +356,12 @@ async def load_record(model: "type[Model]", value: Any, *, across: bool = False)
     """The record of `model` that a validated id (`record_ref`'s value) names, in the current context's
     organization and the actor's scopes; `NotFound` when there is none: an unknown id and another
     organization's are the same answer, from the same one query. A global model whose rows belong to an
-    organization is held to the context's too (`_held`), unless `across` (`Action.across_organizations`)."""
+    organization is held to the context's too (`in_organization`), unless `across` (`Action.across_organizations`)."""
     from bast.models.base import Model
 
     public = public_id_of(model)
     query = model.where(**{public or "id": value})
-    held = query if across else _held(query, model)
+    held = query if across else in_organization(query, model)
     if public is None and held is query:
         return await model.find_or_fail(value)  # not the query: a model may override it
     record = await held._only()  # pyright: ignore[reportPrivateUsage]
@@ -374,7 +374,7 @@ async def load_record(model: "type[Model]", value: Any, *, across: bool = False)
     return record
 
 
-def _held(query: "Query[Model]", model: "type[Model]") -> "Query[Model]":
+def in_organization[M: "Model"](query: "Query[M]", model: type[M]) -> "Query[M]":
     """`query`, held to the context's organization when `model` is global but each of its rows belongs to one
     (`organization_column`): a tenant model's own filter does that, and a query of such a model has none. A row of
     no organization (NULL) matches in none, and with no organization in the context nothing does, as for a tenant
@@ -398,10 +398,10 @@ def _held(query: "Query[Model]", model: "type[Model]") -> "Query[Model]":
 
 
 async def find_by_key(model: "type[Model]", key: int) -> "Model | None":
-    """The record of `model` with the primary key `key`, in the current context's organization (`_held`) and the
-    actor's scopes, or None. Only for a key Bast holds itself (a broker message, a subscription that resolved
+    """The record of `model` with the primary key `key`, in the current context's organization
+    (`in_organization`) and the actor's scopes, or None. Only for a key Bast holds itself (a broker message, a subscription that resolved
     the client's id when it subscribed): never a value a client sent, which `load_record` reads."""
-    return await _held(model.where(id=key), model).first()
+    return await in_organization(model.where(id=key), model).first()
 
 
 async def find_by_public_id(model: "type[Model]", value: Any) -> "Model | None":

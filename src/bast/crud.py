@@ -33,7 +33,7 @@ from bast._naming import snake_case
 from bast.models.base import Model
 from bast.models.fields import FieldSpec, is_filterable
 from bast.models.schema import input_type, is_input, marked_type
-from bast.models.ids import resolve_filters, resolve_references
+from bast.models.ids import in_organization, resolve_filters, resolve_references
 from bast.models.query import OffsetPage, Page, page_bounds
 
 _ORDER: tuple[CrudOp, ...] = ("list", "get", "create", "update", "delete")
@@ -161,11 +161,12 @@ def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[...,
             number = kwargs.pop("page")
             size = kwargs.pop("page_size")
             number = 1 if number is None else number
+            held = in_organization(model.query(), model)  # first: a refusal must not depend on what a filter names
             exact = await resolve_filters(model, {key: value for key, value in kwargs.items() if value is not None})
             if exact is None:  # a belongs-to filter names no record this caller can see: no rows, same checks
                 number, size = page_bounds(number, size)
                 return OffsetPage[Any](items=[], total_count=0, page=number, page_size=size, has_next_page=False)
-            return await model.where(**exact).page(number=number, size=size)
+            return await held.where(**exact).page(number=number, size=size)
 
         handle = offset_list_handle
     elif op == "list":
@@ -176,10 +177,11 @@ def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[...,
 
         async def list_handle(self: Action, ctx: Context, **kwargs: Any) -> Any:
             page_args = {key: kwargs.pop(key) for key in ("first", "after")}
+            held = in_organization(model.query(), model)  # first: a refusal must not depend on what a filter names
             exact = await resolve_filters(model, {key: value for key, value in kwargs.items() if value is not None})
             if exact is None:  # a belongs-to filter names no record this caller can see
                 return Page[Any](items=[], next_cursor=None)
-            return await model.where(**exact).paginate(**page_args)
+            return await held.where(**exact).paginate(**page_args)
 
         handle = list_handle
     elif op == "get":

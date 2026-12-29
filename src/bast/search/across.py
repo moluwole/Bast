@@ -50,12 +50,16 @@ async def search(
     in_: "Sequence[type[Model]]",
     limit: int = 10,
     per: Literal["record"] = "record",
+    across_organizations: bool = False,
 ) -> SearchResults:
     """Search several models at once in the current context and merge their hits by reciprocal rank fusion:
     `await search("late fee", in_=[Contract, Note], limit=10)`.
 
     Each model is searched with its own scoping and ranking; a hit's score is `1 / (60 + rank)` in its model, and
     hits are ordered by it, ties going to the model listed first in `in_`.
+
+    A global model whose rows belong to an organization is searched in the context's, as `Model.search` does it;
+    `across_organizations=True` searches every organization's rows of such models. A tenant model stays in its own.
 
     Raises `MissingContextError` outside a context, `ConfigurationError` when the `search` feature is off or a model
     has no `Meta.search`, and `InvalidInput` for an empty `in_`, a `limit` under 1 or over `max_page_size`, an unusable query or a `per` that
@@ -87,7 +91,9 @@ async def search(
 
     from bast.search.database import Ranked, RankedPage, finish, rank_model
 
-    pages: list[RankedPage[Model]] = [await rank_model(model, q, first=limit) for model in models]
+    pages: list[RankedPage[Model]] = [
+        await rank_model(model, q, first=limit, across_organizations=across_organizations) for model in models
+    ]
     fused: list[tuple[float, int, int, Ranked]] = []
     for position, page in enumerate(pages):
         fused.extend((1 / (RANK_OFFSET + rank), position, rank, hit) for rank, hit in enumerate(page.hits, start=1))

@@ -153,9 +153,10 @@ count = await Country.query().count()
 ```
 
 !!! warning "Bast's own models are shared"
-    `User`, `Organization`, `Membership` and `Invitation` are global models, so Bast does not filter them. Add the
+    `User`, `Organization`, `Membership` and `Invitation` are global models, so Bast does not filter your queries on them. Add the
     filter yourself: `Membership.where(organization_id=ctx.organization_id)`. Take the organization from the context,
-    never from what the client sent.
+    never from what the client sent. The same holds for a global model of yours with an `organization_id`. Only its
+    generated `list` and its [search](../features/search.md#scoping) keep to the caller's organization for you.
 
     In a [filter by a relation](queries.md#filter-by-a-relation), what Bast does depends on the model with the link to
     `Membership`:

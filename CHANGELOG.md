@@ -783,6 +783,12 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **An extension of a built-in model never loses something without a word** (17tnw2bwvdj). An app that attached an abstract
+  model inheriting `ChangeLogged`, `SoftDelete`, `CreatedBy` or `UserStamps` to `User`, `Organization`, `Membership` or
+  `Invitation` started with no error, and nothing was recorded, soft-deleted or stamped. It is now refused at start-up, as
+  `AppendOnly` was, with an error that names the extension, the model and what to do instead. So are a `field(...)` with no
+  type annotation and a name that starts with `_bast_`. See
+  [Rules for extension fields](https://bast.readthedocs.io/en/latest/models/#rules-for-extension-fields).
 - **A cursor never shows the id of a model with a public id** (17tnw2bvq8w), also when `paginate()` sorts by a link to one,
   as `order_by("vault_id")` does. Such a cursor is now sealed; one handed out before is refused once with `invalid_cursor`.
 - **The second page of a list sorted by a `bool` field** (17tnw2bvq8w) answers, where `paginate()` raised SQLAlchemy's

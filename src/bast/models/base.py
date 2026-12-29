@@ -417,10 +417,15 @@ class Model:
         first: int | None = None,
         after: str | None = None,
         facets: "bool | Sequence[str]" = False,
+        across_organizations: bool = False,
         **filters: Any,
     ) -> "SearchPage[Self]":
         """Full-text search of this model's records in the current context, scoped as `list` is (organization
         first, then the actor's policy scopes): `await Contract.search("late fee", status="signed", facets=True)`.
+
+        A global model whose rows belong to an organization is searched in the context's, as its generated list is.
+        `across_organizations=True` searches every organization's rows of such a model; a tenant model stays in its
+        own.
 
         `filters` are the model's declared `Meta.search` filters, `facets` the declared facets to count (`True`
         for all). Raises `ConfigurationError` when the `search` feature is off or the model has no
@@ -433,7 +438,9 @@ class Model:
             raise ConfigurationError(f"{cls.__name__} is not searchable: declare what it searches in Meta.search")
         from bast.search.database import search_model  # lazy: nothing of search is imported with it off
 
-        return await search_model(cls, q, first=first, after=after, facets=facets, filters=filters)
+        return await search_model(
+            cls, q, first=first, after=after, facets=facets, across_organizations=across_organizations, filters=filters
+        )
 
     async def save(self) -> None:
         """Insert or update this record in the current context."""

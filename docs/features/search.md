@@ -101,7 +101,9 @@ at startup, naming the command, about a model whose declaration changed and abou
 **Taking a field out of `Meta.search`, or making it `hidden`, does not take its text out of the index.** Until the
 reindex runs, the text of that field in every entry built before is still matched, and still quoted in snippets to
 anyone who can see the record. When a field leaves search because its text should not be found, run
-`panther search:reindex` as you deploy the change, before the app serves searches with it.
+`panther search:reindex` as you deploy the change, before the app serves searches with it. On a backend other than
+`database`, do the same after you add an `organization_id` or a belongs-to `Organization` to a searchable global model, or
+turn `organizations` on: a search in one organization does not find an entry built before.
 
 ## Searching a model
 

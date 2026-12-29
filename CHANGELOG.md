@@ -973,7 +973,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **Breaking: the generated `list` and the search of a global model whose rows belong to an organization hold the caller's
   organization only** (17tnw2bwgk3), as for a tenant model, with their totals, next pages and facets. Rows of no organization
-  are left out, and a call that names no organization answers `organization_required`. `Model.search` and `search()` take
+  are left out, and a call that names no organization answers `organization_required`; a `public` action, which runs in no
+  organization, finds nothing. A search backend other than `database` needs a `panther search:reindex` of these models, and
+  its driver must filter by any column of `Entry.values`. `Model.search` and `search()` take
   `across_organizations=True` for every organization's rows; a shared list is an
   [action of your own](https://bast.readthedocs.io/en/latest/actions/#a-list-that-every-organization-shares). See the
   [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).

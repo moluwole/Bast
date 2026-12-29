@@ -169,6 +169,9 @@ class Context:
     """The cancellation held back while committed work is finished: whoever opened the context raises it after."""
     commit_unknown: bool = field(default=False, repr=False)
     """The database did not answer a commit in time: saved or not, nobody knows, and the session is given up."""
+    has_follow_ups: bool = field(default=False, repr=False)
+    """The error that ends it carries work for after the rollback (`BastError.after_rollback`), so the clean-up of its
+    transaction does not wait for a cancelled statement (`bast.database.odbc.without_waiting`)."""
     missing_organization: "MissingOrganization | None" = field(default=None, repr=False)
     """The mark of a door's call that names no organization (`bast._missing_organization`); None for every other
     context."""

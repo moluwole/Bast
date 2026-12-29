@@ -2,7 +2,7 @@
 
 pyodbc blocks, so aioodbc runs each of its calls on a thread. A cancelled call stops waiting, but its thread goes on, and
 aioodbc sends the clean-up that follows to another thread. pyodbc allows one thread at a time on a connection (its
-`threadsafety` is 1): two can end the whole process. Here every connection has a thread of its own, so its calls run one
+`threadsafety` is 1). Here every connection has a thread of its own, so its calls run one
 after the other, and a statement that nobody waits for any more is asked to stop.
 """
 
@@ -11,8 +11,9 @@ import contextlib
 import logging
 import threading
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from concurrent.futures import Executor, Future
+from contextvars import ContextVar
 from functools import partial
 from typing import Any, Final
 
@@ -30,6 +31,26 @@ arrives before the statement has reached the server does nothing."""
 
 _NOT_STATEMENTS: Final = frozenset({"close", "commit", "rollback", "cancel"})
 _CLEAN_UP: Final = frozenset({"close", "rollback"})
+
+
+_waits: ContextVar[bool] = ContextVar("bast_odbc_waits", default=True)
+
+
+def waits() -> bool:
+    """Whether a call sent now waits for a cancelled statement of its connection to stop (`without_waiting`)."""
+    return _waits.get()
+
+
+@contextlib.contextmanager
+def without_waiting(when: bool = True) -> Generator[None]:
+    """In this block (when `when`), a clean-up does not wait for a cancelled statement, nor go on waiting once it is
+    cancelled itself: the connection is closed in the background at once, and never used again. For a call that has
+    follow-ups: they have little time, and take another connection."""
+    token = _waits.set(_waits.get() and not when)
+    try:
+        yield
+    finally:
+        _waits.reset(token)
 
 
 class OdbcThreads:
@@ -70,7 +91,7 @@ class OdbcThreads:
             with self._lock:
                 turn.cancel()
                 self.ended(calls)  # given a thread at the very moment it stopped waiting
-                hung = sum(calls.lost for calls in self._open)
+                hung = sum(calls.overdue for calls in self._open)
             if not isinstance(error, TimeoutError):
                 raise
             raise PoolTimeout(
@@ -115,6 +136,8 @@ class _Call(Future[Any]):
         self.closes = name == "close" and isinstance(owner, OdbcConnection)
         self.cursor = owner if name not in _NOT_STATEMENTS and hasattr(owner, "cancel") else None
         """The cursor whose statement this is; None for a call that must not be stopped."""
+        self.waits = waits()
+        """Its connection waits for a cancelled statement to stop (`without_waiting`)."""
         self.answered = False
         """Its waiter was let go before it ran, or while it did."""
         self.over: threading.Event | None = None
@@ -143,7 +166,9 @@ class _Calls(Executor):
         self.closing = False
         """Its close was asked for."""
         self.lost = False
-        """The server did not stop a statement in time: only its close is still to run."""
+        """Nobody waits for it any more: only its close is still to run."""
+        self.overdue = False
+        """The server did not stop a statement in time."""
         self._threads = threads
         self._loop = loop
         self._state = threading.Condition(threading.RLock())
@@ -162,7 +187,9 @@ class _Calls(Executor):
     def submit(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Future[Any]:
         call = _Call(self, partial(fn, *args, **kwargs) if args or kwargs else fn)
         with self._state:
-            if self.lost and not call.closes:
+            if self._limit is not None and self._waiting and not call.waits:
+                self._leave_behind()
+            if self.lost and (not call.closes or self.closing):
                 self._kept.append(call.work)
                 self._let_go(call)
                 return call
@@ -259,8 +286,10 @@ class _Calls(Executor):
         with self._state:
             if call not in self._waiting:
                 return
-            if self._limit is None and not self.lost:
+            if self._limit is None and not self.overdue:
                 self._limit = self._loop.call_later(STOP_GRACE, self._give_up)
+            if not call.waits:
+                self._leave_behind()
             if self._running is not call or call.cursor is None or call.over is not None:
                 return
             call.over = threading.Event()
@@ -270,7 +299,7 @@ class _Calls(Executor):
 
     def _stop(self, call: _Call, cursor: Any, over: threading.Event) -> None:
         pause = _ASK_AGAIN
-        while not self.lost:
+        while not self.overdue:
             with self._stopping:
                 if self._running is not call:
                     return
@@ -287,15 +316,22 @@ class _Calls(Executor):
             self._limit = None
             if not self._waiting:
                 return
-            self.lost = True
-            self.close_later()
-            for call in self._waiting:
-                self._let_go(call)
+            self.overdue = True
+            self._leave_behind()
         logger.warning(
             "SQL Server did not stop a cancelled call within %g seconds. Its connection is closed in the background "
             "and not used again; until then the statement may hold its locks",
             STOP_GRACE,
         )
+
+    def _leave_behind(self) -> None:
+        """Let every waiter go now, and close the connection after what still runs on it."""
+        if self.lost:
+            return
+        self.lost = True
+        self.close_later()
+        for call in self._waiting:
+            self._let_go(call)
 
     def _let_go(self, call: _Call) -> None:
         call.answered = True

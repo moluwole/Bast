@@ -803,6 +803,10 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **SQL Server: a cancelled call stops its statement** (17tnw2bwgre). Bast now asks the server to stop it, waits at most 5
+  seconds, and runs the calls of one connection one after the other. A connection whose statement does not stop is closed
+  in the background and not used again. See
+  [Database notes](https://bast.readthedocs.io/en/latest/features/database/#database-notes).
 - **A call cancelled while it was being committed is recorded as it ended** (17tnw2bwgrd). Its change could be saved, yet
   the call was audited `failed` and its events were dropped, and a job was run again. Bast now waits up to 5 seconds for
   the database's answer: saved is audited `succeeded` and the events go out, and a job that was ending is not run again. A cancellation

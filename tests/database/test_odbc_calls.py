@@ -330,6 +330,40 @@ async def test_all_the_waits_after_a_cancel_share_one_limit(
     assert "commit" not in server.calls and server.overlaps == []
 
 
+async def test_a_clean_up_nobody_waits_for_ends_at_once(server: Odbc, threads: OdbcThreads) -> None:
+    """A refused call with follow-ups, cancelled in its rollback: it goes on at once, and the connection is closed on its
+    thread, after the rollback."""
+    connection = await threads.connect(dsn="x")
+    server.hanging.add("rollback")
+    with odbc.without_waiting():
+        await cancelled_in(connection, server, connection._conn.rollback)
+        async with asyncio.timeout(1):
+            await connection.close()
+    assert server.calls == ["rollback"]
+    server.release.set()
+    await until(lambda: server.connections[0].closed)
+    assert server.calls == ["rollback", "close"] and server.overlaps == []
+
+
+@pytest.mark.parametrize("rolls_back", [True, False])
+async def test_a_clean_up_nobody_waits_for_still_asks_the_statement_to_stop(
+    server: Odbc, threads: OdbcThreads, rolls_back: bool
+) -> None:
+    server.answers = False
+    connection = await threads.connect(dsn="x")
+    cursor = await connection.execute(connection._conn.cursor)
+    await cancelled_in(connection, server, cursor.execute, "wait")
+    with odbc.without_waiting():
+        async with asyncio.timeout(1):
+            if rolls_back:
+                await connection.execute(connection._conn.rollback)
+            await connection.close()
+    await until(lambda: bool(server.stops))
+    server.answers = True  # asked again, although the call has gone on
+    await until(lambda: server.connections[0].closed)
+    assert set(server.stops) == {"wait"} and server.overlaps == [] and server.calls == ["wait", "close"]
+
+
 async def test_a_connection_can_be_used_again_after_its_statement_stopped(
     server: Odbc, threads: OdbcThreads, monkeypatch: pytest.MonkeyPatch
 ) -> None:

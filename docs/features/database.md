@@ -335,7 +335,11 @@ MySQL's `only_full_group_by` mode satisfied on every database.
 - **SQL Server runs its driver calls on threads of its own.** aioodbc blocks a thread for every call,
   a lock wait included. Each SQL Server engine has a thread for every connection the pool can open
   (`DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW`, plus 4), so requests queued on one row lock can never
-  take the thread the lock holder needs to finish.
+  take the thread the lock holder needs to finish. The calls of one connection run one after the other.
+- **SQL Server: a cancelled call stops its statement.** Bast asks the server to stop it and waits at most 5 seconds.
+  A server that does not answer in time costs the pool that connection: it is closed in the background and never used
+  again, a warning is logged, and until it is closed the statement may hold its locks and its thread. When every
+  thread is held that way, a new connection fails after `DATABASE_POOL_TIMEOUT` seconds with an error that says so.
 - **MySQL and MariaDB: DDL is not transactional.** Each `CREATE`, `ALTER` and `DROP` commits by
   itself, so a migration that fails part-way leaves a half-applied schema that Alembic cannot roll
   back. The same holds on Oracle. Back up first. On these databases `panther migration:run`,
@@ -370,7 +374,8 @@ follow-up) right after the rollback, in a transaction of its own. It is internal
 actions for now, not an API for yours. What it means for you:
 
 - **No extra connection.** On the REST door the follow-up runs on the request's own connection,
-  which the rollback has just freed. Size the pool for your requests, nothing more.
+  which the rollback has just freed. Size the pool for your requests, nothing more. On SQL Server it takes another when
+  the refused action's statement was cancelled and has not stopped yet.
 - **It has a time budget:** what is left of the action's time limit, but at least 5 seconds and at
   most 30.
 - **`JOB_VISIBILITY_MARGIN` must be at least 20** (the default is 30). A job past its limit may

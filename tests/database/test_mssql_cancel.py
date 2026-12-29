@@ -1,4 +1,4 @@
-"""On SQL Server itself: a cancelled call stops its statement, keeps no lock, and leaves the pool usable (17tnw2bwgre)."""
+"""On SQL Server itself: a cancelled call stops its statement and leaves the pool usable (17tnw2bwgre)."""
 
 import asyncio
 import os
@@ -49,7 +49,7 @@ async def row_is_free(database: Database) -> None:
         await conn.execute(text("SET LOCK_TIMEOUT -1"))
 
 
-async def test_a_cancelled_statement_is_stopped_and_its_lock_released(database: Database) -> None:
+async def test_a_cancelled_statement_is_stopped(database: Database) -> None:
     sent = asyncio.Event()
     task = asyncio.create_task(write(database, SLOW, sent))
     await sent.wait()
@@ -62,7 +62,7 @@ async def test_a_cancelled_statement_is_stopped_and_its_lock_released(database: 
     await row_is_free(database)
 
 
-async def test_a_cancel_that_is_repeated_leaves_no_lock(database: Database) -> None:
+async def test_a_repeated_cancel_is_cleaned_up_too(database: Database) -> None:
     for sql in (SLOW, "UPDATE cancelled_rows SET name = 'changed' WHERE id = 1"):
         async with anyio.create_task_group() as group:  # cancels again on every turn of the loop
 

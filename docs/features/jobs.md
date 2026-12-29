@@ -191,6 +191,10 @@ it, and Bast puts no limit on those when nobody cancels the job. If the handlers
 passed, another worker runs the job again. Set `JOB_VISIBILITY_MARGIN` above the time your slowest handlers take together,
 or let the handler queue a job of its own.
 
+On SQL Server, a job whose error has [work for after its rollback](database.md#refusals-that-leave-work-behind) does not
+wait for its cancelled statement to stop, so that work may wait a moment for a row the statement still locks, and is
+audited as failed when its own 5 seconds end first.
+
 Before each run, the worker looks the actor up again. If the user was deleted, deactivated or has
 left the organization, the job does not run.
 

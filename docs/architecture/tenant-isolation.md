@@ -123,7 +123,7 @@ at a foreign notebook. The check refuses it.
 
 ## Global models
 
-A model with `Meta.global_model = True` has no `organization_id` and is shared by every organization.
+A model with `Meta.global_model = True` gets no automatic `organization_id` and is shared by every organization.
 The filter and the flush check do not apply. Use it for data that is the same for everyone, such as
 the built-in `User` (an account belongs to no single organization). What a global model returns is
 limited only by its scopes and the policies of the actions that expose it.
@@ -136,6 +136,10 @@ query, so another organization's row, a row of none, and any row in a call with 
 checks a subscription to one record; `find_by_key` does the same when realtime re-reads a changed record for a
 subscriber. An action opts a parameter out with
 [`across_organizations`](../actions.md#records-that-belong-to-an-organization).
+
+The generated `create` sets that column from the context, and refuses a call with no organization, as for a tenant model.
+Neither it nor the generated `update` takes the column as an input (`ModelInfo.never_inputs`, `is_input` in
+`bast.models.schema`). A `save()` in your own code may still write any organization.
 
 ## Files
 

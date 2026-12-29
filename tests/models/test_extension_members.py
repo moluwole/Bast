@@ -8,6 +8,7 @@ database. The doors are in tests/test_model_extension_members_doors.py.
 
 import abc
 import asyncio
+import dataclasses
 import enum
 import functools
 import types
@@ -360,8 +361,14 @@ def test_every_other_special_method_is_refused(name: str) -> None:
 def test_an_own_special_method_says_which_two_are_allowed() -> None:
     assert _refusal(User, _abstract("Holder", {"__len__": _member})) == (
         "Holder.__len__: of the special methods, an extension may define only __str__ and __repr__, because the others "
-        "change how Python treats every User; write a method with a name of its own instead"
+        "change how Python treats every User; write a method with a name of its own, or leave out the base or the decorator "
+        "that brings it"
     )
+
+
+@pytest.mark.parametrize("base", [dataclasses.make_dataclass("Data", []), type("Problem", (Exception,), {}), type("Table", (dict,), {})])
+def test_a_base_that_brings_a_special_method_says_to_leave_it_out(base: type) -> None:
+    assert _refusal(User, _abstract("Child", {}, Model, base)).endswith("leave out the base or the decorator that brings it")
 
 
 @pytest.mark.parametrize("how", ["own", "from a plain base"])
@@ -700,6 +707,28 @@ def test_when_the_earlier_app_cannot_come_back_the_first_error_leads() -> None:
             assert not target.__bast__.extension_fields
         assert not registry.metadata.tables
         assert XmOrphan.__name__ == "XmOrphan"
+
+
+def test_a_second_error_is_noted_on_a_first_of_another_kind(monkeypatch: pytest.MonkeyPatch) -> None:
+    _attach(User, Members)
+    messages = iter(["first", "second"])
+
+    def broken(_: object) -> None:
+        raise RuntimeError(next(messages))
+
+    with monkeypatch.context() as patched:
+        patched.setattr(registry, "_map", broken)
+        with pytest.raises(RuntimeError) as raised:
+            registry.configure(features=ALL)
+    assert str(raised.value) == "first"
+    assert raised.value.__notes__ == ["The app configured before could not be put back either (RuntimeError: second)"]
+
+
+def test_a_cached_schema_does_not_outlive_the_extension() -> None:
+    _attach(User, Base)
+    assert "given" in User.output_model().model_fields
+    registry.configure(features=ALL)
+    assert "given" not in User.output_model().model_fields
 
 
 def test_a_model_declared_since_that_is_refused_leaves_the_app_as_it_was() -> None:

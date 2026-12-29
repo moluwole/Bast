@@ -338,7 +338,8 @@ def _is_special(name: str) -> bool:
 def _not_this_special(target: type[Model]) -> str:
     return (
         "of the special methods, an extension may define only __str__ and __repr__, because the others change how Python "
-        f"treats every {target.__name__}; write a method with a name of its own instead"
+        f"treats every {target.__name__}; write a method with a name of its own, or leave out the base or the "
+        "decorator that brings it"
     )
 
 

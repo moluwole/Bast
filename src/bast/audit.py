@@ -8,6 +8,7 @@ it is never swallowed.
 """
 
 import enum
+import math
 import re
 from collections.abc import Mapping
 from datetime import date, datetime
@@ -19,7 +20,7 @@ from bast.errors import AUDITED_NAME_LENGTH
 from bast._context import Actor, current_context
 from bast._missing_organization import refuse
 from bast._redaction import REDACTED as REDACTED  # the one marker, defined in `bast._redaction`
-from bast._redaction import SENSITIVE_NAME, redact_personal, stored_address
+from bast._redaction import SENSITIVE_NAME, redact_personal, storable_text, stored_address
 from bast.database.session import write_session
 from bast.hooks import AuditRecord, get_hooks
 from bast.models.base import Model
@@ -80,14 +81,46 @@ class AuditEntry(Model):
         return cls.query().where(organization_id=org)
 
 
+def _number(value: int | float) -> int | float | str:
+    """`value`, or its text when a database's JSON refuses it: a NaN or an infinity (`"nan"`, `"inf"`), and a whole
+    number past the float range (its digits), which MySQL refuses. One too long for Python to write in decimal is
+    written in hexadecimal."""
+    try:
+        if math.isfinite(value):
+            return value
+    except OverflowError:  # a whole number no float can hold
+        pass
+    try:
+        return str(value)
+    except ValueError:  # over `sys.get_int_max_str_digits()` digits
+        return f"{value:#x}"
+
+
+def _unused(name: str, taken: Mapping[str, Any], copies: dict[str, int]) -> str:
+    """`name`, or `name (2)`, `name (3)`... when another key of the same mapping is stored under it, so that none is
+    lost. `copies` is how many each name has so far: a caller can send thousands that become the same text."""
+    unused = name
+    while unused in taken:
+        copies[name] = copies.get(name, 1) + 1
+        unused = f"{name} ({copies[name]})"
+    return unused
+
+
 def _clean(value: Any, seen: frozenset[int] = frozenset(), *, names: bool = True) -> Any:
-    """`value` as plain JSON: sensitive keys redacted when `names`, everything else stringified or reduced to ids."""
-    if value is None or isinstance(value, bool | int | float | str):
+    """`value` as plain JSON that every database takes: sensitive keys redacted when `names`, everything else
+    stringified or reduced to ids. Text is made storable (`storable_text`), keys too; a number JSON or a database has
+    no form for (`_number`) is kept as text. A value refused here would cost the caller the action's answer and the log
+    its entry."""
+    if value is None or isinstance(value, bool):
         return value
+    if isinstance(value, str):
+        return storable_text(value)
+    if isinstance(value, int | float):
+        return _number(value)
     if isinstance(value, Model):
-        return getattr(value, "id", None) or str(value)
+        return getattr(value, "id", None) or storable_text(str(value))
     if isinstance(value, Decimal | UUID | enum.Enum):
-        return str(value.value if isinstance(value, enum.Enum) else value)
+        return storable_text(str(value.value if isinstance(value, enum.Enum) else value))
     if isinstance(value, datetime | date):
         return value.isoformat()
     if id(value) in seen:
@@ -95,13 +128,14 @@ def _clean(value: Any, seen: frozenset[int] = frozenset(), *, names: bool = True
     seen = seen | {id(value)}
     if isinstance(value, Mapping):
         out: dict[str, Any] = {}
+        copies: dict[str, int] = {}
         for key, item in value.items():  # pyright: ignore[reportUnknownVariableType]
-            name = str(key)  # pyright: ignore[reportUnknownArgumentType]
+            name = _unused(storable_text(str(key)), out, copies)  # pyright: ignore[reportUnknownArgumentType]
             out[name] = REDACTED if names and SENSITIVE_NAME.search(name) else _clean(item, seen, names=names)
         return out
     if isinstance(value, list | tuple | set | frozenset):
         return [_clean(item, seen, names=names) for item in value]  # pyright: ignore[reportUnknownVariableType]
-    return str(value)
+    return storable_text(str(value))
 
 
 def redact(inputs: Mapping[str, Any]) -> dict[str, Any]:

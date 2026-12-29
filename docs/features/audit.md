@@ -119,6 +119,23 @@ commits at once, so a `denied` or `failed` entry survives the rollback of the ac
 Events are dispatched only after a successful action has been audited. A failed audit write raises: it
 is never swallowed, so an action does not quietly go unrecorded.
 
+### Values JSON cannot hold
+
+A database's JSON refuses a few values a caller can send. The entry stores them as text, in `inputs` and in the
+[change log](../how-to/change-log.md), so the caller gets the action's own answer and the entry is written on every
+database:
+
+| In the inputs | Stored as |
+|---|---|
+| a NUL character | the six characters `\u0000` |
+| half of a surrogate pair on its own (it is not valid Unicode) | its escape, such as `\ud800` |
+| a float that is not a number, or is infinite | `"nan"`, `"inf"` or `"-inf"` |
+| a whole number past the range of a float (over 308 digits) | its digits, as text (in hexadecimal over 4,300 digits) |
+
+Dictionary keys are stored the same way. If two keys become the same text, the later one gets a number
+(`a\u0000 (2)`), so neither is lost. A caller who types the six characters `\u0000` leaves the same entry as one who
+sends a NUL, so the entry alone does not tell you which it was.
+
 ### Redacted from the stored inputs
 
 Bast redacts the inputs before the entry reaches any audit sink, not inside the database sink, so
@@ -241,7 +258,8 @@ The `audit` feature installs a sink that writes to `bast_audit_entries`. You can
 your own, through `bast.hooks`: an `AuditSink` is an object with `async record(entry: AuditRecord)`,
 set as `Hooks.audit`. Bast redacts the entry's `inputs` (both kinds above) before it calls the sink,
 so a custom sink never receives a hidden field or a secret-named key in clear. The database sink
-then only converts the inputs to JSON; it does not redact a second time. The sink gets a redacted
+then only converts the inputs to JSON, with [the values JSON cannot hold](#values-json-cannot-hold) as text; it does
+not redact a second time. A custom sink gets those values as they were sent. The sink gets a redacted
 copy built from plain dicts and lists: a tuple arrives as a list, a mapping subclass as a dict, and
 a structure that contains itself shows as `"[circular]"`.
 

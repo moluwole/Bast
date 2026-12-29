@@ -141,3 +141,17 @@ def test_none_stays_none(mode: str) -> None:
 def test_a_6to4_address_keeps_only_the_network_of_its_ipv4_address() -> None:
     # 2002:cb00:7107::/48 holds all of 203.0.113.7: truncating it to /48 would keep the whole client address.
     assert stored_address("2002:cb00:7107::1", "truncate") == "2002:cb00:7100::"
+
+
+def test_hash_takes_text_with_no_utf8_form() -> None:
+    policy = _policy(tax_id="hash")
+    digest = redact_personal({"tax_id": "a\ud800"}, policy)["tax_id"]
+    assert digest.startswith("hmac:")
+    assert digest != redact_personal({"tax_id": "a\ud801"}, policy)["tax_id"]
+
+
+@pytest.mark.parametrize("value", ["a\x00", "a\ud800"])
+def test_hash_is_the_same_before_and_after_the_text_is_made_safe(value: str) -> None:
+    """The audit log hashes the value as received, the change log once it is plain JSON (17tnw2bwj4f)."""
+    policy = _policy(tax_id="hash")
+    assert redact_personal({"tax_id": value}, policy) == redact_personal(bast.audit.redact({"tax_id": value}), policy)

@@ -14,7 +14,6 @@ administrator, so the runtime role gets INSERT and SELECT only and must not own 
 """
 
 import json
-import math
 import re
 from collections.abc import Mapping, Set
 from copy import deepcopy
@@ -307,19 +306,8 @@ def _json_like(value: Any) -> bool:
 
 
 def _plain(values: Mapping[str, Any]) -> dict[str, Any]:
-    """`values` as plain JSON, nothing masked yet: a NaN or an infinity becomes its name (`"nan"`, `"inf"`), which
-    every database's JSON takes."""
-    return {str(key): _finite(_clean(value, names=False)) for key, value in values.items()}
-
-
-def _finite(value: Any) -> Any:
-    if isinstance(value, float) and not math.isfinite(value):
-        return str(value)
-    if isinstance(value, dict):
-        return {key: _finite(item) for key, item in cast("dict[str, Any]", value).items()}
-    if isinstance(value, list):
-        return [_finite(item) for item in cast("list[Any]", value)]
-    return value
+    """`values` as plain JSON that every database takes, keys too (`bast.audit._clean`), nothing masked yet."""
+    return _clean(values, names=False)
 
 
 def _masked(values: dict[str, Any], hidden: frozenset[str]) -> dict[str, Any]:

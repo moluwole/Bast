@@ -783,6 +783,11 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **The audit log and the change log store every value a caller can send** (17tnw2bwj4f). PostgreSQL's JSON refuses a NUL
+  character; it, MySQL and MariaDB refuse a lone surrogate, a NaN and an infinity; MySQL refuses a whole number of over 308
+  digits. An audited action or a `record_event` holding one answered `internal_error`. Each is now stored as text (a NUL as
+  `\u0000`, a NaN as `"nan"`), in keys too, and the caller gets the action's own answer. `audit_redaction`'s `hash` mode takes
+  a lone surrogate. See [Values JSON cannot hold](https://bast.readthedocs.io/en/latest/features/audit/#values-json-cannot-hold).
 - **A cursor never shows the id of a model with a public id** (17tnw2bvq8w), also when `paginate()` sorts by a link to one,
   as `order_by("vault_id")` does. Such a cursor is now sealed; one handed out before is refused once with `invalid_cursor`.
 - **The second page of a list sorted by a `bool` field** (17tnw2bvq8w) answers, where `paginate()` raised SQLAlchemy's

@@ -408,6 +408,18 @@ class AuditPrivacy:
         object.__setattr__(self, "keys", MappingProxyType(folded))
 
 
+_UNSTORABLE: Final = re.compile("[\x00\ud800-\udfff]")
+
+
+def storable_text(text: str) -> str:
+    """`text` as every database's JSON takes it: a NUL character written out as `\\u0000`, and a lone surrogate as its
+    own escape (`\\ud800`), six characters each. PostgreSQL refuses the first in JSON; it, MySQL and MariaDB refuse the
+    second. A client that sends those six characters is stored the same."""
+    if text.isascii() and "\0" not in text:
+        return text
+    return _UNSTORABLE.sub(lambda found: f"\\u{ord(found[0]):04x}", text)
+
+
 def _masked_value(value: Any) -> Any:
     if not isinstance(value, str):
         return REDACTED
@@ -422,7 +434,8 @@ def _hashed_value(value: Any, key: bytes | None) -> str:
         from bast.errors import ConfigurationError
 
         raise ConfigurationError("audit_redaction hashes a key, and there is no APP_KEY to hash it with")
-    text = value if isinstance(value, str) else json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+    # The stored form, so the change log (which hashes a value already made storable) gives the same digest.
+    text = storable_text(value) if isinstance(value, str) else json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
     return "hmac:" + hmac.new(key, text.encode(), hashlib.sha256).hexdigest()[:32]
 
 

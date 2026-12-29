@@ -45,7 +45,6 @@ class _Shop:
             note = await self.note(note_id)
             return note.notebook_id, None if note.notebook is None else note.notebook.name
 
-
     async def relink(self, note_id: int, notebook_id: int) -> None:
         """Point the note at a deleted notebook, which a save refuses."""
         async with self.reading() as ctx:
@@ -276,6 +275,17 @@ async def test_a_generated_update_writes_a_link_a_policy_had_loaded(shop: _Shop)
     assert await shop.stored(shop.lost) == (None, None)
 
 
+async def test_a_loaded_record_assigned_again_is_forgotten_when_the_id_changes(shop: _Shop) -> None:
+    async with shop.reading():
+        note = await shop.note(shop.at_home)
+        note.notebook = note.notebook  # changes nothing
+        note.notebook_id = shop.work
+        await note.save()
+        with pytest.raises(RelationNotLoaded, match=r"ClNote\.notebook is no longer loaded"):
+            note.notebook  # noqa: B018
+    assert await shop.stored(shop.at_home) == (shop.work, "Work")
+
+
 async def test_a_record_loaded_in_an_earlier_context_can_be_saved_in_another(shop: _Shop) -> None:
     async with shop.reading():
         note = await shop.note(shop.at_home)
@@ -285,7 +295,8 @@ async def test_a_record_loaded_in_an_earlier_context_can_be_saved_in_another(sho
         home = await shop.Notebook.find_or_fail(shop.home)  # this context has a Home of its own
         await note.save()
         assert home.name == "Home"
-        assert note.notebook.name == "never saved"  # still what the caller holds
+        with pytest.raises(RelationNotLoaded):
+            note.notebook  # noqa: B018
     async with shop.reading():
         assert (await shop.note(shop.at_home)).title == "later"
     assert await shop.stored(shop.at_home) == (shop.home, "Home")

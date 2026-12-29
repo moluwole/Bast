@@ -64,7 +64,6 @@ from bast.models.changes import note_changes
 from bast.models.extensions import organization_column
 from bast.models.on_delete import emulate_delete_actions, fix_up_after_flush, refuse_referenced_deletes, run_delete_actions
 from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]
-from bast.models.related_load import attach
 from bast.models.relations import scoped_rows
 from bast.models.soft_delete import is_soft_delete
 from bast.models.values import check_values
@@ -139,7 +138,7 @@ async def save(obj: Model) -> None:
             # Same rule as the flush check; also refuses a foreign instance with no pending
             # changes, which the flush would otherwise skip silently.
             _check_organization(ctx, obj, sa_inspect(obj))
-        attach(session.sync_session, obj)
+        session.add(obj)
         if hook is None:
             await session.flush()
         else:
@@ -676,11 +675,12 @@ def _stamp(session: Session, ctx: Context | None) -> None:
 
 def _drop_held(session: Session, state: InstanceState[Any], name: str, user_id: int | None) -> None:
     """Forget the record (or None) relation `name` holds when it would disagree with the id the stamp writes (and, on
-    a new row, write its own over it): it is read again on use, as for a row just loaded. A held None with no user to
-    stamp agrees, and is kept."""
+    a new row, write its own over it): it is read again on use, as for a row just loaded. The stamped user's own record
+    agrees, as does None with no user to stamp, and is kept."""
     if name not in state.dict:
         return
-    if state.dict[name] is None and user_id is None:
+    held = state.dict[name]
+    if (None if held is None else held.__dict__.get("id")) == user_id:
         return
     if state.key is not None:
         session.expire(state.obj(), [name])

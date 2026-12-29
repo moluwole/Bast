@@ -39,7 +39,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   fills `note.notebook` on every note with one more statement, whatever the length of the page, and a dot leads further:
   `with_related("tag_links.tag")`. It works with `get()`, `first()`, `first_or_fail()`, `page()` and `paginate()`, and calls add
   up. A related record the caller may not read is `None`, or not in the list; a `HasMany` holds at most `MAX_PAGE_SIZE` records for
-  each parent. Setting `note.notebook_id` to another id forgets the loaded notebook. See
+  each parent. Setting `note.notebook_id` to another id forgets the notebook, loaded or assigned earlier, and so
+  does saving the note in a later context for one that was loaded: reading it raises `RelationNotLoaded`. See
   [Load them for a whole list](https://bast.readthedocs.io/en/latest/orm/relations/#load-them-for-a-whole-list).
 - **A `HasMany` attribute is a read-only sequence to a type checker** (17tnw2bvq8w): `for note in notebook.notes` and `len()`
   type-check, and `append()`, which saves nothing, is reported.

@@ -1,0 +1,246 @@
+"""A record saved in a later context than it was read in (17tnw2bvq8w): what `with_related` loaded with it is forgotten, and
+what the app assigned to it goes along, as it always did."""
+
+from collections.abc import AsyncIterator, Callable
+from typing import Any
+
+import pytest
+
+from bast import HasMany, Model, field
+from bast._context import context, system
+from bast.database import Database
+from bast.errors import RelationNotLoaded
+from bast.models import registry
+from bast.organizations import Organization
+from tests.conftest import ALL_FEATURES
+
+pytestmark = pytest.mark.filterwarnings("ignore:This declarative base already contains a class")
+
+SYSTEM = system("test")
+
+
+async def make_org(slug: str) -> int:
+    async with context(actor=SYSTEM, org=None):
+        org = Organization(name=slug, slug=slug)
+        await org.save()
+        return org.id
+
+
+class _Library:
+    """A room holds shelves, a shelf holds books; and a notice, a global record, names a shelf. One of each is stored."""
+
+    Room: Any
+    Shelf: Any
+    Book: Any
+    Notice: Any
+    org: int
+    other: int
+
+    def reading(self, org: int | None = None) -> Any:
+        return context(actor=SYSTEM, org=org or self.org)
+
+    async def one(self, model: Any, *loaded: str) -> Any:
+        query = model.query()
+        return await (query.with_related(*loaded) if loaded else query).first_or_fail()
+
+    async def named(self, model: Any) -> str:
+        """The name stored for the one record of `model`, as a context of its own reads it."""
+        async with self.reading():
+            return (await self.one(model)).name
+
+
+@pytest.fixture
+async def library(database: Database) -> AsyncIterator[_Library]:
+    with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+
+        class LcRoom(Model):
+            name: str = field(max_length=50)
+
+        class LcShelf(Model):
+            name: str = field(max_length=50)
+            room: LcRoom | None
+            books: HasMany["LcBook"]
+
+        class LcBook(Model):
+            name: str = field(max_length=50)
+            shelf: LcShelf | None
+
+        class LcNotice(Model):
+            name: str = field(max_length=50)
+            shelf: LcShelf | None
+
+            class Meta:
+                global_model = True
+
+        registry.configure(features=frozenset(ALL_FEATURES))
+        models = (LcRoom, LcShelf, LcBook, LcNotice)
+        tables = [registry.metadata.tables[model.__bast__.table_name] for model in models]
+        async with database.engine.begin() as connection:
+            await connection.run_sync(lambda sync: registry.metadata.create_all(sync, tables=tables))
+        try:
+            library = _Library()
+            library.Room, library.Shelf, library.Book, library.Notice = models
+            library.org, library.other = await make_org("one"), await make_org("two")
+            async with library.reading():
+                room = LcRoom(name="room")
+                await room.save()
+                shelf = LcShelf(name="shelf", room_id=room.id)
+                await shelf.save()
+                await LcBook(name="book", shelf_id=shelf.id).save()
+                await LcNotice(name="notice", shelf_id=shelf.id).save()
+            yield library
+        finally:
+            async with database.engine.begin() as connection:
+                await connection.run_sync(lambda sync: registry.metadata.drop_all(sync, tables=tables))
+
+
+# --- assigned by the app: as before `with_related` -----------------------------------------------
+
+
+async def test_a_record_assigned_and_not_saved_yet_is_saved_with_its_holder(library: _Library) -> None:
+    async with library.reading():
+        book, shelf = await library.one(library.Book), await library.one(library.Shelf)
+    shelf.name = "edited"
+    book.shelf = shelf
+    async with library.reading():
+        await book.save()
+        assert book.shelf is shelf
+    assert await library.named(library.Shelf) == "edited"
+
+
+async def test_a_new_record_assigned_is_created_with_its_holder(library: _Library) -> None:
+    async with library.reading():
+        book = await library.one(library.Book)
+    book.shelf = library.Shelf(name="new")
+    async with library.reading():
+        await book.save()
+    async with library.reading():
+        assert (await (await library.one(library.Book)).related("shelf")).name == "new"
+
+
+async def test_a_record_assigned_and_saved_stays_with_its_holder(library: _Library) -> None:
+    async with library.reading():
+        book = await library.one(library.Book)
+        book.shelf = await library.one(library.Shelf)
+        await book.save()
+    book.shelf.name = "edited"
+    async with library.reading():
+        await book.save()
+        assert book.shelf.name == "edited"
+    assert await library.named(library.Shelf) == "edited"
+
+
+# --- loaded by `with_related`: forgotten ---------------------------------------------------------
+
+
+async def _saved(library: _Library, shelf: Any) -> None:
+    await shelf.save()
+
+
+async def _saved_twice(library: _Library, shelf: Any) -> None:
+    await shelf.save()
+    shelf.name = "saved again"
+    await shelf.save()
+
+
+async def _on_a_new_record(library: _Library, shelf: Any) -> None:
+    await library.Book(name="new", shelf=shelf).save()
+
+
+async def _on_a_stored_record(library: _Library, shelf: Any) -> None:
+    book = await library.one(library.Book)
+    book.shelf = shelf
+    await book.save()
+
+
+async def _on_a_record_saved_twice(library: _Library, shelf: Any) -> None:
+    book = library.Book(name="new", shelf=shelf)
+    await book.save()
+    book.name = "again"
+    await book.save()
+
+
+@pytest.mark.parametrize("holds_its_own", [False, True])
+@pytest.mark.parametrize("join", [_saved, _saved_twice, _on_a_new_record, _on_a_stored_record, _on_a_record_saved_twice])
+async def test_what_was_loaded_is_forgotten_and_never_written(
+    library: _Library, join: Callable[[_Library, Any], Any], holds_its_own: bool
+) -> None:
+    async with library.reading():
+        shelf = await library.one(library.Shelf, "room", "books")
+    shelf.name = "edited"
+    shelf.room.name = shelf.books[0].name = "never saved"
+    link = shelf.room_id
+    async with library.reading():
+        own = [await library.one(model) for model in (library.Room, library.Book)] if holds_its_own else []
+        await join(library, shelf)
+        assert [record.name for record in own if record.name == "never saved"] == []
+        for name in ("room", "books"):
+            with pytest.raises(RelationNotLoaded, match=rf'LcShelf\.{name} is no longer loaded.* again .*related\("{name}"\)'):
+                getattr(shelf, name)
+        assert shelf.room_id == link
+        assert (await shelf.related("room")).name == "room"
+    async with library.reading():
+        stored = await library.one(library.Shelf, "room")
+        assert (stored.name, stored.room_id, stored.room.name) == (shelf.name, link, "room")
+        assert await library.Book.where(name="never saved").count() == 0
+
+
+@pytest.mark.parametrize("holds_its_own", [False, True])
+@pytest.mark.parametrize("to", ["new", None])
+async def test_a_link_assigned_over_a_loaded_record_is_written_without_it(
+    library: _Library, to: str | None, holds_its_own: bool
+) -> None:
+    async with library.reading():
+        book = await library.one(library.Book, "shelf.room")
+    old = book.shelf
+    old.name = old.room.name = "never saved"
+    book.shelf = None if to is None else library.Shelf(name=to)
+    async with library.reading():
+        own = [await library.one(model) for model in (library.Shelf, library.Room)] if holds_its_own else []
+        await book.save()
+        assert [record.name for record in own] == (["shelf", "room"] if holds_its_own else [])
+        assert (book.shelf and book.shelf.name) == to
+    async with library.reading():
+        stored = await library.one(library.Book, "shelf")
+        assert (stored.shelf and stored.shelf.name) == to
+        assert await library.Shelf.where(name="never saved").count() == await library.Room.where(name="never saved").count() == 0
+
+
+async def test_a_record_assigned_in_place_of_a_loaded_one_stays_once_saved(library: _Library) -> None:
+    async with library.reading():
+        book = await library.one(library.Book, "shelf")
+        book.shelf = library.Shelf(name="new")
+        await book.save()
+    async with library.reading():
+        await book.save()
+        assert book.shelf.name == "new"  # assigned, not loaded
+
+
+async def test_a_record_carried_to_another_organization_shows_nothing_of_the_first(library: _Library) -> None:
+    async with library.reading():
+        notice = await library.one(library.Notice, "shelf")
+        assert notice.shelf.name == "shelf"
+    async with library.reading(library.other):
+        await notice.save()
+        for found in (notice, await library.one(library.Notice)):
+            with pytest.raises(RelationNotLoaded):
+                found.shelf  # noqa: B018
+        assert (await library.one(library.Notice, "shelf")).shelf is None
+
+
+async def test_what_was_forgotten_can_be_loaded_again(library: _Library) -> None:
+    async with library.reading():
+        shelf = await library.one(library.Shelf, "room", "books")
+    async with library.reading():
+        await shelf.save()
+        again = await library.one(library.Shelf, "room", "books")
+        assert again is shelf
+        assert (shelf.room.name, [book.name for book in shelf.books]) == ("room", ["book"])
+
+
+async def test_a_record_kept_after_its_context_still_reads_what_it_loaded(library: _Library) -> None:
+    async with library.reading():
+        shelf = await library.one(library.Shelf, "room")
+        await shelf.save()  # of this context: it joins no other
+    async with library.reading():
+        assert shelf.room.name == "room"

@@ -1,8 +1,8 @@
 """A result whose annotation cannot be read is refused when the app starts (17tnw2bwxrd).
 
-The type of a field of a `NamedTuple`, a `TypedDict` or a dataclass may name something that does not exist when the app runs, such as a class imported only for
-type checking. Bast then cannot tell how to write the result, so the app does not start, on any Python: in quotes, under
-`from __future__ import annotations`, and, from Python 3.14, with neither.
+The type of a field of a `NamedTuple`, a `TypedDict` or a dataclass may name something that does not exist when the app runs,
+such as a class imported only for type checking. Bast then cannot tell how to write the result, so the app does not start, on
+any Python: in quotes, under `from __future__ import annotations`, and, from Python 3.14, with neither.
 """
 
 import sys
@@ -255,3 +255,120 @@ def test_a_field_is_not_taken_for_the_type_it_is_named_after(monkeypatch: pytest
     module = run(monkeypatch, "quoted", source)
     with pytest.raises(ConfigurationError, match=r"annotations of .*Loc cannot be read .name 'Money' is not defined"):
         renderer_for(module.Made)
+
+
+PARENTS = {
+    "NamedTuple": "class Base(NamedTuple):\n    row: «Row»\n    rows: «list[Row]»\n",
+    "TypedDict": "class Base(TypedDict):\n    row: «Row»\n    rows: «list[Row]»\n",
+    "dataclass": "@dataclass\nclass Base:\n    row: «Row»\n    rows: «list[Row]»\n",
+}
+CHILDREN = {
+    "a method": ("class Child(Base):\n    def Row(self): ...\n    def list(self): ...\nMade = Child\n", ["NamedTuple", "dataclass"]),
+    "a property": ("class Child(Base):\n    @property\n    def Row(self): ...\nMade = Child\n", ["NamedTuple", "dataclass"]),
+    "a constant": ("class Child(Base):\n    Row = 5\nMade = Child\n", ["NamedTuple", "dataclass"]),
+    "a class in the child": ("class Child(Base):\n    class Row: ...\nMade = Child\n", ["NamedTuple", "dataclass"]),
+    "the child itself": ("class Views:\n    class Row(Base): ...\nMade = Views.Row\n", list(PARENTS)),
+}
+
+
+@pytest.mark.parametrize("spelling", SPELLINGS)
+@pytest.mark.parametrize("apart", [True, False], ids=["two modules", "one module"])
+@pytest.mark.parametrize("kind,child", [(kind, child) for child, (_, kinds) in CHILDREN.items() for kind in kinds])
+def test_a_childs_names_do_not_replace_the_types_of_its_parent(
+    monkeypatch: pytest.MonkeyPatch, spelling: str, kind: str, child: str, apart: bool
+) -> None:
+    source = CHILDREN[child][0]
+    if apart:
+        base = run(monkeypatch, spelling, PARENTS[kind]).Base
+        module = types.ModuleType("tests._unreadable_child")
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+        module.__dict__["Base"] = base
+        exec(source, module.__dict__)  # noqa: S102
+    else:
+        module = run(monkeypatch, spelling, PARENTS[kind] + source)
+    row = {"label": "a", "token": "LEAK"}
+    written = renderer_for(module.Made)(module.Made(row=row, rows=[row]))
+    assert b"LEAK" not in written
+    if kind != "TypedDict":  # Pydantic itself takes `Row` for the child there, and writes `{}`
+        assert written.count(b'{"label":"a"}') == 2
+
+
+@pytest.mark.parametrize("spelling", SPELLINGS)
+@pytest.mark.parametrize("head", ["class Loc(NamedTuple):", "@dataclass\nclass Loc:"], ids=["NamedTuple", "dataclass"])
+@pytest.mark.parametrize(
+    "body", ["def Money(self): ...", "@property\n    def Money(self): ...", "Money = 5"], ids=["method", "property", "constant"]
+)
+@pytest.mark.parametrize("annotation", ["Money", "list[Money]"])
+def test_a_member_is_not_taken_for_a_missing_type(
+    monkeypatch: pytest.MonkeyPatch, spelling: str, head: str, body: str, annotation: str
+) -> None:
+    module = run(monkeypatch, spelling, f"{head}\n    row: Row\n    due: «{annotation}»\n    {body}\n")
+    with pytest.raises(ConfigurationError, match="the annotations of Loc cannot be read"):
+        renderer_for(module.Loc)
+
+
+@pytest.mark.parametrize("spelling", SPELLINGS)
+def test_a_default_is_not_taken_for_a_missing_type(monkeypatch: pytest.MonkeyPatch, spelling: str) -> None:
+    module = run(monkeypatch, spelling, "@dataclass\nclass Loc:\n    row: Row\n    Money: «Money» = 5\n")
+    with pytest.raises(ConfigurationError, match="the annotations of Loc cannot be read"):
+        renderer_for(module.Loc)
+
+
+@pytest.mark.parametrize("spelling", SPELLINGS)
+@pytest.mark.parametrize(
+    "source",
+    [
+        "@dataclass\nclass Bad:\n    row: Row\n    rate: «ClassVar[Money]»\n",
+        "@dataclass\nclass Bad:\n    row: Row\n    rate: «InitVar[Money]»\n",
+        "@dataclass\nclass Bad:\n    row: Row\n    rate: InitVar[«Money»]\n",
+        "@dataclass\nclass Top:\n    row: Row\nclass Bad(Top):\n    rate: «Money»\n",
+        "class Top(NamedTuple):\n    row: Row\nclass Bad(Top):\n    rate: «ClassVar[Money]»\n",
+    ],
+    ids=["ClassVar", "InitVar", "quotes inside InitVar", "child with no decorator", "ClassVar of a named tuple"],
+)
+def test_an_annotation_that_is_no_field_counts(monkeypatch: pytest.MonkeyPatch, spelling: str, source: str) -> None:
+    module = run(monkeypatch, spelling, "from dataclasses import InitVar\nfrom typing import ClassVar\n" + source)
+    with pytest.raises(ConfigurationError, match="the annotations of Bad cannot be read .name 'Money' is not defined"):
+        renderer_for(module.Bad)
+
+
+@pytest.mark.parametrize("spelling", SPELLINGS)
+def test_what_a_class_body_may_name_is_still_read(monkeypatch: pytest.MonkeyPatch, spelling: str) -> None:
+    source = """
+import datetime
+from collections.abc import Callable
+from dataclasses import InitVar
+from typing import ClassVar, Literal
+
+class Pair(NamedTuple):
+    row: «Row»
+    when: «datetime.date | None»
+    size: «tuple[int, ...]»
+
+class Named(Pair):
+    type Ids = list[int]
+    Code = NewType("Code", str)
+    ids: «ClassVar[Ids]»
+    code: «ClassVar[Code]»
+    call: «ClassVar[Callable[[int], str] | None]»
+
+@dataclass
+class Data:
+    import datetime as moments
+    type Ids = list[int]
+    Code = NewType("Code", str)
+    row: «Row»
+    when: «moments.date | None»
+    ids: «Ids»
+    code: «Code»
+    mode: «Literal['a', 'b']»
+    call: «ClassVar[Callable[[int], str] | None]»
+    seed: «InitVar[int]» = 0
+    other: InitVar[«Row | None»] = None
+"""
+    module = run(monkeypatch, spelling, source)
+    row = {"label": "a", "token": "LEAK"}
+    assert renderer_for(module.Named)(module.Named(row, None, (1, 2))) == b'[{"label":"a"},null,[1,2]]'
+    assert renderer_for(module.Data)(module.Data(row, None, [1], "c", "a")) == (
+        b'{"row":{"label":"a"},"when":null,"ids":[1],"code":"c","mode":"a"}'
+    )

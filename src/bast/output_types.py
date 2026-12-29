@@ -15,7 +15,7 @@ import sys
 import types
 import typing
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import InitVar, dataclass, fields, is_dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum
@@ -214,17 +214,68 @@ def _is_named_tuple(tp: Any) -> bool:
 
 
 def _resolved_hints(cls: type) -> dict[str, Any]:
-    """`typing.get_type_hints` of the class `cls`, with two differences. A class made in a function may name itself, as for
-    Pydantic. And a field is never taken for the type it is named after, when that type does not exist."""
-    names: dict[str, Any] = {}
-    for base in reversed(cls.__mro__):
-        if base.__module__ == "builtins":
-            continue
-        module = getattr(sys.modules.get(base.__module__), "__dict__", {})
-        declared = {*getattr(base, "_fields", ()), *getattr(base, "__dataclass_fields__", ())}
-        own = {name: value for name, value in vars(base).items() if name not in declared or _is_type(value)}
-        names |= {name: value for name, value in {base.__name__: base, **own}.items() if name not in module}
-    return typing.get_type_hints(cls, None, names, include_extras=True)
+    """The type of each annotation of the class `cls` and of those it extends, a `ClassVar` too. `typing.get_type_hints`, but
+    each class is read with its own names only, so a child's method or class never replaces a type of its parent's."""
+    if not is_typeddict(cls):
+        found: dict[str, Any] = {}
+        for base in reversed(cls.__mro__):
+            if base.__module__ != "builtins":
+                found |= _own_hints(base, inspect.get_annotations(base))
+        return found
+    # A TypedDict keeps no parent in its MRO, and lists the keys it inherits as its own.
+    annotations = inspect.get_annotations(cls)
+    above: dict[str, Any] = {}
+    found = {}
+    for base in types.get_original_bases(cls):
+        parent = typing.get_origin(base) or base
+        if is_typeddict(parent):
+            above |= inspect.get_annotations(parent)
+            found |= _resolved_hints(parent)
+    found |= _own_hints(cls, {name: tp for name, tp in annotations.items() if name not in above or above[name] != tp})
+    return {name: found[name] for name in annotations}
+
+
+def _own_hints(cls: type, annotations: dict[str, Any]) -> dict[str, Any]:
+    """The types that `annotations`, of the class `cls`, name. The names of its module win over those of its body, as for
+    `typing.get_type_hints`. A class made in a function may name itself, as for Pydantic."""
+    module = getattr(sys.modules.get(cls.__module__), "__dict__", {})
+    body = {cls.__name__: cls, **{name: value for name, value in vars(cls).items() if _names_a_type(value)}}
+    names = {name: value for name, value in body.items() if name not in module}
+    names |= {param.__name__: param for param in getattr(cls, "__type_params__", ())}
+
+    def read(annotations: dict[str, Any]) -> dict[str, Any]:
+        # A stand-in class, so that `get_type_hints` reads these annotations alone.
+        holder = type(cls.__name__, (), {"__annotations__": annotations, "__module__": cls.__module__})
+        return typing.get_type_hints(holder, None, names, include_extras=True)
+
+    hints = read(annotations)
+    # `get_type_hints` does not look inside an `InitVar`.
+    return _only_types(hints | read({name: cast(Any, hint).type for name, hint in hints.items() if isinstance(hint, InitVar)}))
+
+
+def _names_a_type(value: Any) -> bool:
+    """Whether an annotation may name `value`, which a class body holds: not a method, a property or a constant."""
+    if _is_type(value) or isinstance(value, types.ModuleType):
+        return True
+    return type(value).__module__ in ("typing", "typing_extensions")  # a `NewType`, a type variable, a type alias
+
+
+def _only_types(hints: dict[str, Any]) -> dict[str, Any]:
+    """`hints`; a `TypeError` when one holds what is no type. With no quotes, Python 3.14 takes a method, a property or a field
+    of the class for the type it is named after."""
+    for name, hint in hints.items():
+        pending = [hint]
+        while pending:
+            part = pending.pop()
+            if isinstance(part, list):  # the parameters of a `Callable`
+                pending.extend(cast(list[Any], part))
+            elif typing.get_origin(part) is Annotated:
+                pending.append(typing.get_args(part)[0])
+            elif typing.get_origin(part) is not Literal:
+                if not (_names_a_type(part) or part in (None, ...) or hasattr(part, "__get_pydantic_core_schema__")):
+                    raise TypeError(f"{name!r} is annotated with {part!r}, which is not a type")
+                pending.extend(typing.get_args(part))
+    return hints
 
 
 def refuse_unreadable(tp: Any) -> None:
@@ -244,7 +295,9 @@ def refuse_unreadable(tp: Any) -> None:
         a_dataclass = bool(is_dataclass(named)) and is_object_output(named)  # not a page
         if a_dataclass or _is_named_tuple(named) or is_typeddict(named):
             try:
-                hints = _dataclass_types(cast(type, named)) if a_dataclass else _resolved_hints(named)
+                hints = _resolved_hints(named)
+                if a_dataclass:  # as Pydantic reads its fields, and no other annotation
+                    hints = _dataclass_types(cast(type, named))
             except Exception as exc:  # whatever evaluating an annotation raises
                 raise ConfigurationError(
                     f"the annotations of {named.__qualname__} cannot be read ({exc}). Import what they name normally, not "
@@ -393,8 +446,8 @@ def _dataclass_types(cls: type) -> dict[str, Any]:
             defaults = {item.name for item in fields(base)}
             body = {name: value for name, value in names.items() if name not in defaults or _is_type(value)}
             # A class made in a function may name itself, as for Pydantic.
-            found |= typing.get_type_hints(holder, {base.__name__: base, **names}, {**module, **body}, include_extras=True)
-    return {**left, **found}
+            found |= typing.get_type_hints(holder, {base.__name__: base}, {**module, **body}, include_extras=True)
+    return _only_types({**left, **found})
 
 
 def object_fields(cls: Any) -> list[ObjectField] | None:

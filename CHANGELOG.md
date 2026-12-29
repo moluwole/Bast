@@ -802,8 +802,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   type checking. A field or a method named after a type can hide that type on 3.14: see
   [Common mistakes](https://bast.readthedocs.io/en/latest/orm/fields/#common-mistakes).
 - **A result whose annotation cannot be read is refused at start-up** (17tnw2bwxrd). The app started when a `NamedTuple`,
-  a `TypedDict` or a dataclass in an action's return type named a type that does not exist when the app runs, such as one imported under `TYPE_CHECKING`, though
-  Bast could not know what the result holds. The error names the action, the class and the missing name. See the
+  a `TypedDict` or a dataclass in an action's return type named a type that does not exist when the app runs, such as one
+  imported under `TYPE_CHECKING`, though Bast could not know what the result holds. The error names the action, the class and
+  the missing name. See the
   [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#a-result-whose-annotation-cannot-be-read-is-refused).
 - **The audit log and the change log store every value a caller can send** (17tnw2bwj4f). PostgreSQL's JSON refuses a NUL
   character; it, MySQL and MariaDB refuse a lone surrogate, a NaN and an infinity; MySQL refuses a whole number of over 308

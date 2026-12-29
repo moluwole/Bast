@@ -177,7 +177,7 @@ def changing_links(session: Session, model: "type[Model]", columns: Iterable[str
     def forget_changed() -> None:
         for state, column, name, before in held:
             now, loaded = state.dict.get(column), state.dict.get(name)
-            if now != before and (loaded is None or loaded.id != now):
+            if now != before and (loaded is None or sa_inspect(loaded).identity != (now,)):  # not `.id`: it may be expired
                 forget(state, name)
 
     return forget_changed

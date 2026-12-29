@@ -108,6 +108,19 @@ async def test_a_record_assigned_and_not_saved_yet_is_saved_with_its_holder(libr
     assert await library.named(library.Shelf) == "edited"
 
 
+async def test_a_record_assigned_saved_and_then_replaced_still_goes_along(library: _Library) -> None:
+    async with library.reading():
+        book, second = await library.one(library.Book), library.Shelf(name="second")
+        book.shelf = second
+        await book.save()
+    second.name = "edited"
+    book.shelf = library.Shelf(name="third")
+    async with library.reading():
+        await book.save()
+    async with library.reading():
+        assert await library.Shelf.where(name="edited").count() == 1
+
+
 async def test_a_new_record_assigned_is_created_with_its_holder(library: _Library) -> None:
     async with library.reading():
         book = await library.one(library.Book)
@@ -267,6 +280,19 @@ async def test_a_record_assigned_after_one_was_forgotten_is_no_new_change(librar
         await book.save()  # not refused: the shelf assigned before is no change of this save
     async with library.reading():
         assert (await library.one(library.Book)).shelf_id == (first if change == "id" else third.id)
+
+
+async def test_a_record_assigned_over_a_loaded_one_goes_along_when_replaced(library: _Library) -> None:
+    async with library.reading():
+        book, second = await library.one(library.Book, "shelf"), library.Shelf(name="second")
+        book.shelf = second
+        await book.save()
+    second.name = "edited"
+    book.shelf = library.Shelf(name="third")
+    async with library.reading():
+        await book.save()
+    async with library.reading():
+        assert await library.Shelf.where(name="edited").count() == 1  # as when nothing was loaded
 
 
 async def test_a_record_carried_to_another_organization_shows_nothing_of_the_first(library: _Library) -> None:

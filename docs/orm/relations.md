@@ -174,8 +174,7 @@ RelationNotLoaded: Note.notebook is no longer loaded: ...
 To use it there, load it again: `await note.related("notebook")` gives the notebook as this context reads it.
 
 It is the same when you assign `note` to another record and save that one, and for a loaded list. `note.notebook_id` stays,
-and a change you made to the loaded notebook without saving it is not written. So one context never shows or saves what another
-one loaded.
+and a change you made to the loaded notebook without saving it is not written.
 
 A record that you assigned yourself, with `note.notebook = notebook`, is not forgotten: it is saved with the note.
 

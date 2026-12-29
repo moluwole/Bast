@@ -275,6 +275,25 @@ async def test_a_generated_update_writes_a_link_a_policy_had_loaded(shop: _Shop)
     assert await shop.stored(shop.lost) == (None, None)
 
 
+@pytest.mark.parametrize("assigned", [False, True])
+async def test_an_update_after_a_savepoint_was_rolled_back(shop: _Shop, assigned: bool) -> None:
+    """The rollback expires the notebook the note holds: the update must not read it again."""
+    async with shop.reading() as ctx:
+        note = await (shop.Note.find_or_fail(shop.at_home) if assigned else shop.note(shop.at_home))
+        home = await shop.Notebook.find_or_fail(shop.home)
+        if assigned:
+            note.notebook = home
+            await note.save()
+        nested = await ctx.session.begin_nested()
+        home.name = "rolled back"
+        await home.save()
+        await nested.rollback()
+        assert await shop.Note.where(id=note.id).update(notebook_id=shop.work) == 1
+        with pytest.raises(RelationNotLoaded):
+            note.notebook  # noqa: B018
+    assert await shop.stored(shop.at_home) == (shop.work, "Work")
+
+
 async def test_a_link_cleared_and_then_set_by_its_id_is_the_id(shop: _Shop) -> None:
     async with shop.reading():
         note = await shop.note(shop.lost)  # its notebook is deleted: None was loaded

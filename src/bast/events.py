@@ -186,7 +186,7 @@ def deliveries(
 
     Empty (one shared empty tuple, and nothing encoded) when the event has no queued handler. With the
     `jobs` feature, a ConfigurationError when the handler job's inputs (the encoded payload) are larger
-    than `JOB_PAYLOAD_MAX_BYTES`: the queue and every attempt's audit entry would store them whole, and
+    than `JOB_PAYLOAD_MAX_BYTES`: the queue would store them whole, and
     the job is only queued after the commit, where a refusal could only be logged. So it is refused here,
     and the emitting action rolls back. The message gives the sizes, never the payload.
     """

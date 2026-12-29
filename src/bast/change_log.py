@@ -13,7 +13,6 @@ dropping the table or a trigger, skip them: append-only stops the app and its da
 administrator, so the runtime role gets INSERT and SELECT only and must not own the table.
 """
 
-import json
 import re
 from collections.abc import Mapping, Set
 from copy import deepcopy
@@ -26,7 +25,7 @@ from uuid import UUID
 from bast._context import USER_AGENT_LENGTH as _USER_AGENT_LENGTH
 from bast._context import Context, current_context
 from bast._missing_organization import refuse
-from bast._redaction import REDACTED, hidden_names_of_class, is_sensitive_name, redact_personal, storable, stored_address, stored_user_agent
+from bast._redaction import REDACTED, hidden_names_of_class, is_sensitive_name, kept, kept_each, redact_personal, stored_address, stored_user_agent
 from bast.audit import _clean  # pyright: ignore[reportPrivateUsage]  # the audit log's JSON cleaning, shared
 from bast.errors import ConfigurationError, InvalidInput, PolicyDenied
 from bast.hooks import get_hooks
@@ -55,10 +54,6 @@ CLIENT_ADDRESS_LENGTH: Final = 45
 """The `client_address` column's length, as the audit log's."""
 USER_AGENT_LENGTH: Final = _USER_AGENT_LENGTH
 """The `user_agent` column's length; `ctx.user_agent` is cut to it where a door reads the header."""
-
-MAX_VALUE_LENGTH: Final = 10_000
-"""The longest value an entry keeps, in characters of its JSON: a longer one is recorded as its length only
-(`"[12,345 characters]"`), since an entry can never be shrunk."""
 
 AUTOMATIC_ACTIONS: Final = frozenset({"created", "updated", "deleted", "soft_deleted", "restored"})
 """The actions Bast records for a change to a `ChangeLogged` row; `record_event` refuses them."""
@@ -270,7 +265,11 @@ def _copy(entry: ChangeEntry, stamps: Set[str], replaced: Mapping[str, Any]) -> 
 
 
 def diff(
-    model: type[Model] | None, before: Mapping[str, Any] | None, after: Mapping[str, Any] | None
+    model: type[Model] | None,
+    before: Mapping[str, Any] | None,
+    after: Mapping[str, Any] | None,
+    *,
+    event: bool = False,
 ) -> dict[str, Any]:
     """`{"before": ..., "after": ...}` for a change from `before` to `after` (either may be None: a row created or
     deleted, kept whole), as plain JSON.
@@ -278,7 +277,8 @@ def diff(
     With both, only the keys whose values differ are kept, compared once both are plain JSON (so `Decimal("1.50")`
     and itself are no change). Then, and only then, values are masked as `"[redacted]"`: a top-level key that is a
     hidden field of `model` (`field(hidden=True)`, whatever it is called), and a key at any depth whose name is a
-    secret's (`bast._redaction.SENSITIVE_NAME`). A changed secret so still shows as changed, masked on both sides."""
+    secret's (`bast._redaction.SENSITIVE_NAME`). A changed secret so still shows as changed, masked on both sides. Last,
+    each value is bounded on its own, or, for an `event`, whose keys may come from a caller, each side as a whole."""
     plain_before = None if before is None else _plain(before)
     plain_after = None if after is None else _plain(after)
     if plain_before is not None and plain_after is not None:
@@ -288,9 +288,9 @@ def diff(
     hidden = hidden_names_of_class(model) if model is not None else frozenset[str]()
     changes: dict[str, Any] = {}
     if plain_before is not None:
-        changes["before"] = _masked(plain_before, hidden)
+        changes["before"] = _masked(plain_before, hidden, event=event)
     if plain_after is not None:
-        changes["after"] = _masked(plain_after, hidden)
+        changes["after"] = _masked(plain_after, hidden, event=event)
     return changes
 
 
@@ -310,23 +310,12 @@ def _plain(values: Mapping[str, Any]) -> dict[str, Any]:
     return _clean(values, names=False)
 
 
-def _masked(values: dict[str, Any], hidden: frozenset[str]) -> dict[str, Any]:
+def _masked(values: dict[str, Any], hidden: frozenset[str], *, event: bool) -> dict[str, Any]:
     """`values` with hidden fields and secret-named keys masked, then the app's personal-data keys
-    (`Hooks.audit_privacy`), then what a database's JSON refuses made storable, then each value capped."""
+    (`Hooks.audit_privacy`), then bounded and made storable (`bast._redaction.kept`)."""
     masked = {key: REDACTED if key in hidden else _mask_names(key, value) for key, value in values.items()}
     personal: dict[str, Any] = redact_personal(masked, get_hooks().audit_privacy)
-    return {key: _capped(value) for key, value in storable(personal).items()}
-
-
-def _capped(value: Any) -> Any:
-    """`value`, or its length when its JSON is longer than `MAX_VALUE_LENGTH`."""
-    if isinstance(value, str):
-        length = len(value)
-    elif isinstance(value, dict | list):
-        length = len(json.dumps(value, separators=(",", ":"), default=str))
-    else:
-        return value
-    return cast("Any", value) if length <= MAX_VALUE_LENGTH else f"[{length:,} characters]"
+    return kept(personal) if event else kept_each(personal)
 
 
 def _mask_names(key: str, value: Any) -> Any:
@@ -357,6 +346,7 @@ async def record_event(
     automatic names (`AUTOMATIC_ACTIONS`): `InvalidInput`. `target` is a saved record, or None for an event about no
     row. `before` and `after` are diffed and masked as an automatic entry's (the target's hidden fields included), and
     `metadata` has its secret-named keys masked at any depth, then the app's personal-data keys (`audit_redaction`).
+    Each of the three keeps at most 10,000 characters, and says what it cut.
 
     The entry's organization is the context's. Passing another is `PolicyDenied`; passing None records none, except for
     a tenant target, which needs the context's organization and must belong to it (`PolicyDenied` otherwise)."""
@@ -379,7 +369,7 @@ async def record_event(
     if target is not None and not is_saved(target):
         raise InvalidInput(f"This {type(target).__name__} has not been saved: record_event needs a saved record")
     organization_id = _event_organization(ctx, target, organization)
-    values = diff(model, before, after) if before is not None or after is not None else {}
+    values = diff(model, before, after, event=True) if before is not None or after is not None else {}
     row = _row(
         ctx,
         action,
@@ -387,7 +377,7 @@ async def record_event(
         None if target is None else getattr(target, "id"),  # noqa: B009  (declared on every saved model)
         organization_id,
         values,
-        _masked(_plain(metadata or {}), frozenset()),
+        _masked(_plain(metadata or {}), frozenset(), event=True),
     )
     entry = ChangeEntry(**row)
     permit_insert(entry)

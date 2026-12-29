@@ -238,11 +238,11 @@ async def test_values_that_are_not_json_refused(database: Database, value: objec
     assert await _entries() == []
 
 
-async def test_long_value_kept_as_its_length(database: Database) -> None:
+async def test_long_value_kept_as_its_start_and_length(database: Database) -> None:
     async with context(actor=USER, org=None):
-        await record_event("import.started", metadata={"note": "x" * 10_001, "short": "y" * 10_000})
+        await record_event("import.started", metadata={"note": "x" * 10_001, "short": "y" * 1_000})
     [entry] = await _entries()
-    assert entry.metadata == {"note": "[10,001 characters]", "short": "y" * 10_000}
+    assert entry.metadata == {"note": "x" * 1_000 + "... [10,001 characters]", "short": "y" * 1_000}
 
 
 async def test_long_user_agent_and_address_cut_to_their_columns(

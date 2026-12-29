@@ -645,7 +645,7 @@ async def resolve_references(model: "type[Model]", values: dict[str, Any]) -> di
             continue
         if not _is_public_value(value):
             continue
-        if is_held(target):  # refused as the save refuses a primary key, not as an unknown id
+        if is_held(target):  # looked for in the context's organization: with none, say so, not that the id is unknown
             context_organization(current_context(), model, column, target)
         pk = await _reference_pk(target, value, held=True)
         if pk is None:

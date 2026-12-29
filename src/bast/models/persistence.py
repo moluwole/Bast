@@ -719,6 +719,9 @@ def _check_organization(ctx: Context | None, obj: Model, state: InstanceState[An
     return org
 
 
+_UNREAD: Any = object()  # the owner of a row whose links have not needed it yet
+
+
 def _check_references(session: Session, ctx: Context | None, obj: Model, state: InstanceState[Any]) -> None:
     """Every belongs-to id that may be written must point at a record of the organization of the row it is written in
     (`_organization_for`): of a tenant model, or of a global model whose rows each belong to one organization
@@ -727,7 +730,7 @@ def _check_references(session: Session, ctx: Context | None, obj: Model, state: 
     model = type(obj)
     owned_by = model.__bast__.owned_by
     moved = owned_by is not None and state.key is not None and _changed(state, owned_by, *_relations_over(model, owned_by))
-    owners: list[Any] | None = None
+    owner: Any = _UNREAD
     for relation in model.__bast__.relations.values():
         if relation.kind != "belongs_to":
             continue
@@ -741,11 +744,11 @@ def _check_references(session: Session, ctx: Context | None, obj: Model, state: 
             ids = [each for each in ids if each != state.key[1][0]]  # a row is always of its own organization
         if not ids and pending is None:
             continue
-        if owners is None:
-            owners = _owners(session, obj, state)
-        organization = _organization_for(ctx, model, relation.column, target, owners, ids[0] if ids else None)
+        if owner is _UNREAD:
+            owner = _owner(session, obj, state)
+        organization = _organization_for(ctx, model, relation.column, target, owner, ids[0] if ids else None)
         if pending is not None:
-            _check_pending_reference(relation.column, target, pending, scope, organization)
+            _check_pending_reference(session, relation.column, target, pending, organization)
         for target_id in ids:
             _check_reference(session, relation.column, target, target_id, scope, organization)
 
@@ -763,7 +766,7 @@ def _written_ids(
     assert relation.column is not None
     held = state.dict.get(relation.name)
     held_state: InstanceState[Any] | None = None if held is None else sa_inspect(held)
-    relation_changed = _changed(state, relation.name) if relation.name in state.dict else False
+    relation_changed = _changed(state, relation.name)  # also when it was deleted, which empties the column
     column_changed = state.key is None or _changed(state, relation.column)
     kept = moved and (not relation_changed or _outside(session, held_state))
     if not (column_changed or relation_changed or kept):
@@ -796,6 +799,21 @@ def _relations_over(model: type[Model], column: str) -> list[str]:
     return [relation.name for relation in model.__bast__.relations.values() if relation.kind == "belongs_to" and relation.column == column]
 
 
+def _owner(session: Session, obj: Model, state: InstanceState[Any]) -> Any:
+    """The one organization the flush writes as the owner of `obj` (`_owners`), None for none; InvalidInput when its id
+    and its relation name two."""
+    owners = _owners(session, obj, state)
+    if len(owners) > 1:
+        owned_by = type(obj).__bast__.owned_by
+        assert owned_by is not None  # else there is no owner
+        names = " and ".join(_relations_over(type(obj), owned_by))
+        raise InvalidInput(
+            f"{owned_by} and {names} disagree on the organization of this {type(obj).__name__}; set only one of them",
+            details={owned_by: FieldError(code="relation_mismatch", message=f"Disagrees with {names}")},
+        )
+    return owners[0] if owners else None
+
+
 def _owners(session: Session, obj: Model, state: InstanceState[Any]) -> list[Any]:
     """Every organization the flush may write as the owner of `obj`, a row of a global model, each once: its id, the held
     record itself while it is not stored, or None for a row that is left with none. Empty for a tenant row and for a model
@@ -803,11 +821,11 @@ def _owners(session: Session, obj: Model, state: InstanceState[Any]) -> list[Any
     owned_by = type(obj).__bast__.owned_by
     if owned_by is None:
         return []
-    assigned = [name for name in _relations_over(type(obj), owned_by) if name in state.dict and _changed(state, name)]
+    assigned = [name for name in _relations_over(type(obj), owned_by) if _changed(state, name)]
     owners: list[Any] = []
     replaced = bool(assigned)  # the assigned record's id is written over the column's
     for name in assigned:
-        held = state.dict[name]
+        held = state.dict.get(name)  # missing: deleted, which SQLAlchemy writes as None
         held_state: InstanceState[Any] | None = None if held is None else sa_inspect(held)
         owners.append(held if held_state is None or held_state.key is None else held_state.key[1][0])
         replaced = replaced and not _outside(session, held_state)
@@ -818,17 +836,11 @@ def _owners(session: Session, obj: Model, state: InstanceState[Any]) -> list[Any
 
 
 def _organization_for(
-    ctx: Context | None, model: type[Model], column: str, target: type[Model], owners: Sequence[Any], target_id: Any
+    ctx: Context | None, model: type[Model], column: str, target: type[Model], own: Any, target_id: Any
 ) -> Any:
-    """The one organization a `target` row must be of to be linked from `column` of rows of `model` that belong to
-    `owners`: the rows' own. The context's for a tenant row and for a row of no organization; a tenant target must be of
+    """The one organization a `target` row must be of to be linked from `column` of a row of `model` that belongs to
+    `own` (None: to none): the row's own. The context's for a tenant row and for a row of no organization; a tenant target must be of
     both, as every tenant row is written and read in the context's. `target_id` is the id sent, for the error."""
-    if len(owners) > 1:
-        raise InvalidInput(
-            f"{column}: the {model.__name__} rows to write are of more than one organization, and a link stays inside one",
-            details={column: FieldError(code="relation_mismatch", message="The rows to write are of more than one organization")},
-        )
-    own = owners[0] if owners else None
     if own is not None and not target.__bast__.tenant:
         return own
     organization = context_organization(ctx, model, column, target)
@@ -858,21 +870,15 @@ def _missing_reference(column: str, target: type[Model], target_id: Any) -> Inva
 
 
 def _check_pending_reference(
-    column: str, target: type[Model], assigned: InstanceState[Any], scope: str, organization: Any
+    session: Session, column: str, target: type[Model], assigned: InstanceState[Any], organization: Any
 ) -> None:
-    """A not yet stored `target` row held in a row's relation must be of `organization`: its `scope` column and any
-    record held over it must all be it. Refused as if it did not exist (no id: it has none yet)."""
+    """A not yet stored `target` row held in a row's relation must be of `organization`, whichever of its owner's id and
+    relation the flush writes (`_owners`). Refused as if it did not exist (no id: it has none yet)."""
     if target.__bast__.tenant:
         return  # inserted in the context's organization, under its own check
-    # Every value the flush may write: the column, and each held relation over it (the flush writes a held relation's
-    # key over the column). None at all is refused.
-    written: list[Any] = [assigned.dict[scope]] if assigned.dict.get(scope) is not None else []
-    for name in _relations_over(target, scope):
-        held = assigned.dict.get(name)
-        if held is not None:
-            held_state: InstanceState[Any] = sa_inspect(held)
-            written.append(held if held_state.key is None else held_state.key[1][0])
-    if not written or any(not _same_organization(value, organization) for value in written):
+    record = assigned.obj()
+    assert record is not None  # the row's relation holds it
+    if any(not _same_organization(owner, organization) for owner in _owners(session, record, assigned)):
         raise _missing_reference(column, target, None)
 
 
@@ -929,7 +935,12 @@ async def check_reference(
     target = _target(relation.target)
     scope = _reference_scope(target)
     assert scope is not None  # `is_held`: the caller asks for no other
-    organization = _organization_for(ctx, model, column, target, owners, target_id)
+    if len(owners) > 1:
+        raise InvalidInput(
+            f"{column}: the {model.__name__} rows to write are of more than one organization, and a link stays inside one",
+            details={column: FieldError(code="relation_mismatch", message="The rows to write are of more than one organization")},
+        )
+    organization = _organization_for(ctx, model, column, target, owners[0] if owners else None, target_id)
     if not _is_key(target_id):
         raise _missing_reference(column, target, target_id)
     found = await _execute(ctx.session, _reference_lookup(target, target_id, scope, organization))

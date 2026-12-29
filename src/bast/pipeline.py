@@ -15,7 +15,9 @@ check that it can send what the client selected, which returns the result as it 
 changes are flushed (as the commit would, under the same checks), then the result is rendered
 inside the action's context, before its transaction ends, so the records it holds are dropped
 before the commit is awaited rather than kept alive across it. A result that cannot be rendered
-fails the action like any other error in it (rolled back, audited "failed"). The audit entry is written only after the action's context has exited, committed
+fails the action like any other error in it (rolled back, audited "failed"). A cancellation that arrives once
+the COMMIT is sent waits for the database's answer (`bast.database.session.COMMIT_GRACE`), and one after it for the
+audit entry and the events; it goes on to the caller last. The audit entry is written only after the action's context has exited, committed
 or rolled back (ruling R11), so it never competes with the action's own transaction; events are
 dispatched only after a successful action has been audited. Inside a REST request the request's
 session is released once the action is audited (succeeded, failed or denied), so neither event
@@ -48,11 +50,23 @@ from bast._action_chain import take_passed
 from bast._json import JsonNumber
 from bast._lazy import is_model_instance
 from bast.actions import ActionSpec, ExtraInput, give_extra, runs_with
-from bast._context import ANONYMOUS, NOTHING, Actor, Context, Via, current_context_or_none, open_context, owned_by_job
+from bast._context import (
+    ANONYMOUS,
+    NOTHING,
+    Actor,
+    Context,
+    Via,
+    cancelled_from_outside,
+    cancelling,
+    current_context_or_none,
+    finish,
+    open_context,
+    owned_by_job,
+)
 from bast.errors import BastError, ConfigurationError, FieldError, FollowUp, InvalidInput, NotFound, PolicyDenied, Unauthenticated, field_path, input_names, logged, validation_details
 from bast.events import dispatch
 from bast.serialization import CHECKING_RENDERERS, DECIMAL_TEXT_MOST, declared_check
-from bast.hooks import OrganizationNotFound, audit_record, get_hooks
+from bast.hooks import AuditOutcome, OrganizationNotFound, audit_record, get_hooks
 from bast.uploads.resolve import audit_forms, resolve_uploads, stored_audit_forms
 from bast.uploads.upload import JOB_CONTEXT
 
@@ -145,6 +159,7 @@ async def run_action(
         raise ConfigurationError(
             f"{spec.name} cannot run inside a hook's child context (an override's `accepted`): write the rows directly"
         )
+    pending = cancelling()
     deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
     validated: BaseModel | None = None
     errors: list[ErrorDetails] = []
@@ -212,6 +227,7 @@ async def run_action(
                     audit_writes=False,
                     join_request="finish",
                     missing_organization=missing,
+                    hold_cancel=True,
                 ) as ctx,
                 owned_by_job(ctx, via == "job"),  # the job's own context: the one its chunked loop may run in
                 leaving,  # exits first: sees the error leaving the action, before the rollback
@@ -331,6 +347,7 @@ async def run_action(
             raise
         name = type(exc).__name__
         # A job's every attempt is audited, a record gone by the time it runs included.
+        unknown = opened is not None and opened.commit_unknown
         audited = phase == "run" or via == "job" or not isinstance(exc, NotFound | InvalidInput)
         if phase == "load" and asked_to_sign_in:
             audited = False  # as a record not found is not, or anyone could fill the log
@@ -341,7 +358,7 @@ async def run_action(
         async def audit_failed() -> None:
             if audited:
                 await record_audit(
-                    spec, actor, organization_id, via, record_id, inputs, "failed", name, force=attempted, credential=credential, chunks=chunks,
+                    spec, actor, organization_id, via, record_id, inputs, "unknown" if unknown else "failed", name, force=attempted, credential=credential, chunks=chunks,
                     client_address=client_address,
                 )
 
@@ -349,22 +366,28 @@ async def run_action(
         raise
     if record_id is None:
         record_id = _record_id(result)
+    # The job's own time limit, met while the commit it waited for was saved, is not an interruption: it was in time.
+    interrupted = cancelled_from_outside(opened, pending)
     # Committed: audit first, then events, so a slow or cancelled handler cannot cost the entry. A
     # refused write the action caught itself is still an attempt: audited as failed, whatever its
     # audit settings.
     # With no audit sink nothing is recorded (as `record_audit` itself decides); a refused write is
     # always handed to it, so a sink installed meanwhile still records the attempt.
     if auditing or opened.write_refused:
-        outcome: Literal["succeeded", "failed"] = "failed" if opened.write_refused else "succeeded"
+        outcome: AuditOutcome = "failed" if opened.write_refused else "succeeded"
         error = ConfigurationError.__name__ if opened.write_refused else None
         # A public action whose hook wrote in another organization (`AcceptInvitation`'s `accepted`) records that one.
         audited_organization = organization_id if opened.audit_organization_id is None else opened.audit_organization_id
-        await record_audit(
+        interrupted = await _record_committed(
             spec, actor, audited_organization, via, record_id, inputs, outcome, error,
             force=opened.write_refused, credential=credential, chunks=opened.chunks_committed, client_address=client_address,
+            interrupted=interrupted,
         )
-    await _release_request()
-    if hooks.after_actions and via in _CLIENT_DOORS and not opened.write_refused:
+    try:
+        await _release_request()
+    except asyncio.CancelledError:  # the provider shields its own close
+        interrupted = True
+    if hooks.after_actions and via in _CLIENT_DOORS and not opened.write_refused and not interrupted:
         followed: list[tuple[str, Any]] = []
         try:
             await _after_actions(
@@ -377,8 +400,15 @@ async def run_action(
             raise
         events = [*events, *followed]
     if events:
-        await dispatch(events)
+        interrupted = await finish(dispatch(events), interrupted=interrupted, leave=True)
+    if interrupted:  # nothing of what was committed is lost: now the cancellation reaches whoever sent it
+        raise CancelledOnceDone if via == "job" else asyncio.CancelledError
     return result
+
+
+class CancelledOnceDone(asyncio.CancelledError):
+    """Framework-internal: a job cancelled from outside once its work was committed. The runner settles it as succeeded
+    before the cancellation goes on: left unsettled, it would be delivered and run again."""
 
 
 async def _after_actions(
@@ -562,7 +592,8 @@ async def _finish_failed(
         if emitted:
             await asyncio.shield(dispatch(emitted))
         raise
-    await dispatch(emitted)
+    if emitted and await finish(dispatch(emitted), leave=True):
+        raise asyncio.CancelledError
 
 
 async def _run_follow_ups(
@@ -609,6 +640,8 @@ async def _run_follow_up(
 ) -> None:
     """One follow-up: an Exception is audited and logged; a BaseException is audited and propagates.
     A committed one's events go into `emitted` before its audit entry is written."""
+    pending = cancelling()
+    own: Context | None = None
     try:
         async with asyncio.timeout(limit):
             async with open_context(
@@ -621,22 +654,31 @@ async def _run_follow_up(
                 audit_writes=False,
                 # Inside a REST request: on the request's session, rolled back and idle by now (one connection).
                 join_request="follow_up",
+                hold_cancel=True,
             ) as own:
                 own.client_address = client_address
                 own.user_agent = user_agent
                 await follow_up.work(own)
     except BaseException as failure:
-        await _audit_follow_up(follow_up, via, type(failure).__name__, client_address)
+        outcome = "unknown" if own is not None and own.commit_unknown else "failed"
+        await _audit_follow_up(follow_up, via, outcome, type(failure).__name__, client_address)
         if not isinstance(failure, Exception):
             raise
         logger.exception("Follow-up %r of a failed action failed", follow_up.label)
         return
     emitted.extend(own.pending_events)
+    interrupted = cancelled_from_outside(own, pending)
     if own.wrote:
-        await _audit_follow_up(follow_up, via, None, client_address)
+        interrupted = await finish(
+            _audit_follow_up(follow_up, via, "succeeded", None, client_address), interrupted=interrupted
+        )
+    if interrupted:
+        raise asyncio.CancelledError
 
 
-async def _audit_follow_up(follow_up: FollowUp, via: Via, error: str | None, client_address: str | None) -> None:
+async def _audit_follow_up(
+    follow_up: FollowUp, via: Via, outcome: AuditOutcome, error: str | None, client_address: str | None
+) -> None:
     sink = get_hooks().audit
     if sink is None:
         return
@@ -645,7 +687,7 @@ async def _audit_follow_up(follow_up: FollowUp, via: Via, error: str | None, cli
         organization_id=follow_up.org,
         action=follow_up.label,
         via=via,
-        outcome="succeeded" if error is None else "failed",
+        outcome=outcome,
         error=error,
         client_address=client_address,
     )
@@ -689,7 +731,7 @@ async def record_audit(
     via: Via,
     record_id: int | None,
     inputs: dict[str, Any],
-    outcome: Literal["succeeded", "denied", "failed"],
+    outcome: AuditOutcome,
     error: str | None,
     *,
     force: bool = False,
@@ -709,6 +751,32 @@ async def record_audit(
     await asyncio.shield(_write_audit(spec, actor, organization_id, via, record_id, inputs, outcome, error, credential, chunks, client_address))
 
 
+async def _record_committed(
+    spec: ActionSpec,
+    actor: Actor,
+    organization_id: int | None,
+    via: Via,
+    record_id: int | None,
+    inputs: dict[str, Any],
+    outcome: AuditOutcome,
+    error: str | None,
+    *,
+    force: bool,
+    credential: str | None,
+    chunks: int | None,
+    client_address: str | None,
+    interrupted: bool,
+) -> bool:
+    """`record_audit` for an action that has committed: a cancellation waits for the entry, as its events are still to
+    go out. Whether one is held back (`finish`)."""
+    if not (spec.mutates or spec.audit_reads or force) or get_hooks().audit is None:
+        return interrupted
+    return await finish(
+        _write_audit(spec, actor, organization_id, via, record_id, inputs, outcome, error, credential, chunks, client_address),
+        interrupted=interrupted,
+    )
+
+
 async def _write_audit(
     spec: ActionSpec,
     actor: Actor,
@@ -716,7 +784,7 @@ async def _write_audit(
     via: Via,
     record_id: int | None,
     inputs: dict[str, Any],
-    outcome: Literal["succeeded", "denied", "failed"],
+    outcome: AuditOutcome,
     error: str | None,
     credential: str | None,
     chunks: int | None,

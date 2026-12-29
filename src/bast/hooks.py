@@ -290,11 +290,12 @@ class SessionProvider(Protocol):
         shields it). A failure to close is logged, not raised."""
         ...
 
-    async def commit(self, ctx: "Context") -> None:
+    async def commit(self, ctx: "Context") -> bool:
         """Commit `ctx`'s transaction now (on its own session or the joined request session alike);
         its next statement begins the next transaction, which the context's exit commits or rolls
         back as before. What this committed stays committed if the context later fails. A job's
-        chunked loop commits each chunk with it."""
+        chunked loop commits each chunk with it. True when a cancellation arrived once the commit had started: it was
+        held back until the database answered, and the caller raises it once what follows the commit is done."""
         ...
 
     async def cancel_safely[T](self, work: Callable[[], Awaitable[T]], *, deadline: float | None = None) -> T:
@@ -330,6 +331,11 @@ class OrganizationClaims(Protocol):
         ...
 
 
+AuditOutcome = Literal["succeeded", "denied", "failed", "unknown"]
+"""What became of an audited call. "unknown": it was cancelled while its transaction was being committed and the
+database did not answer in time, so its change may be saved or not."""
+
+
 @dataclass(frozen=True)
 class AuditRecord:
     """One audit entry, as the pipeline, the doors and contexts hand it to the audit hook."""
@@ -340,7 +346,7 @@ class AuditRecord:
     via: str
     record_id: int | None
     inputs: Mapping[str, Any]
-    outcome: Literal["succeeded", "denied", "failed"]
+    outcome: AuditOutcome
     error: str | None = None
     credential: str | None = None
     """The credential the call came through when it is not the actor itself: a personal MCP token's name."""
@@ -356,7 +362,7 @@ def audit_record(
     organization_id: int | None,
     action: str,
     via: str,
-    outcome: Literal["succeeded", "denied", "failed"],
+    outcome: AuditOutcome,
     inputs: Mapping[str, Any] | None = None,
     record_id: int | None = None,
     error: str | None = None,

@@ -560,9 +560,11 @@ in the REST log; the job's inputs are never logged by Bast itself). A job parked
 line too, with the class of its error alone. With [error reporting](../deployment/error-reporting.md) on, a job
 sends one event, when it is parked as `failed`; an attempt that will be retried sends none.
 
-Delivery is at least once, so write jobs that can safely run twice. In particular, a job cancelled
-at its time limit while its transaction is committing may already have committed: its attempt is
-recorded as failed and the job is retried.
+Delivery is at least once, so write jobs that can safely run twice. In particular, when a job
+reaches its time limit while its transaction is committing, and the database does not say within 5 seconds how the commit
+ended, the attempt is audited as `unknown` and the job is retried. The retry may repeat work that was saved. A commit the
+database does confirm counts: the job succeeded and is not run again. See
+[cancelled during the commit](database.md#cancelled-during-the-commit).
 
 To fail a job at once instead of retrying (a file that will never be there, a format you cannot
 read), raise an error that is `NotRetryable`: `class Unreadable(Exception, NotRetryable)` from
@@ -645,7 +647,7 @@ read), raise an error that is `NotRetryable`: `class Unreadable(Exception, NotRe
 | `Job ID is parked, but its entry is not a job envelope: it cannot be retried ...` | `panther jobs:retry` | the stored entry is unreadable; there is no job to run |
 | `Job ID is no longer parked: someone else already queued it again ...` | `panther jobs:retry` | another command queued it first; check `panther jobs:failed` |
 | `JOB_STATUS_RETENTION must be at least 3600 seconds ...` | start-up | only with a schedule; raise it ([scheduling](scheduling.md)) |
-| `JOB_VISIBILITY_MARGIN` below 10 | start-up | it must be at least 10 |
+| `JOB_VISIBILITY_MARGIN` below 15 | start-up | it must be at least 15 |
 | `NAME cannot be queued: its inputs are N bytes as JSON, over JOB_PAYLOAD_MAX_BYTES (LIMIT) ...` | `dispatch`, `queue_as` | pass an id instead of the data, or raise the cap ([the size cap](#the-size-cap-on-inputs)) |
 | `JOB_PAYLOAD_MAX_BYTES` below 1024 | start-up | it must be at least 1024 |
 | `NAME.payload_max_bytes must be a positive whole number of bytes or None` | import | fix the attribute |
@@ -657,7 +659,7 @@ read), raise an error that is `NotRetryable`: `class Unreadable(Exception, NotRe
 | `QUEUE_DRIVER` | `redis` | `redis` (shared by the app and its workers) or `memory` (this process only; nothing runs the jobs except `run_pending`) |
 | `REDIS_URL` | none | for example `redis://localhost:6379/0`; kept secret in logs and errors |
 | `JOB_STATUS_RETENTION` | `604800` | seconds a finished job's status can be read (seven days); at least `3600` when `config/schedule.py` has entries (startup refuses less) |
-| `JOB_VISIBILITY_MARGIN` | `30` | seconds added to a job's time limit before a job nobody settled is handed out again. At least 10 |
+| `JOB_VISIBILITY_MARGIN` | `30` | seconds added to a job's time limit before a job nobody settled is handed out again. At least 15 |
 | `JOB_PAYLOAD_MAX_BYTES` | `1048576` | the largest a job's inputs may be, as compact UTF-8 JSON (1 MiB); larger is refused at `dispatch`. At least 1024. A job's own `payload_max_bytes` replaces it |
 
 ## Related

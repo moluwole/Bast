@@ -6,7 +6,7 @@ sees only its own. This isolation is what keeps organizations apart.
 
 import asyncio
 import logging
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Generator, Iterable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Generator, Iterable, Mapping
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -44,11 +44,11 @@ if TYPE_CHECKING:
     from bast.search.drivers import Entry, EntryKey
 
 _logger = logging.getLogger("bast.cache")
-_finishing: "set[asyncio.Future[None]]" = set()
+_finishing: "set[asyncio.Future[Any]]" = set()
 """Invalidations left to finish in the background after their caller's deadline passed (kept referenced)."""
 
 
-def _finished(future: "asyncio.Future[None]") -> None:
+def _finished(future: "asyncio.Future[Any]") -> None:
     _finishing.discard(future)
     if not future.cancelled() and future.exception() is not None:
         _logger.error("Invalidating the cache after a commit failed; the commit stands", exc_info=future.exception())
@@ -159,6 +159,11 @@ class Context:
     # Framework-internal state, set by the jobs runtime's chunked loop (see `bast.jobs.chunks`).
     chunks_committed: int | None = field(default=None, repr=False)
     """Committed chunks of the running job's `chunks` loop; None if it never started one."""
+    # Framework-internal state of a cancellation that arrived once the commit had started (17tnw2bwgrd).
+    interrupted: bool = field(default=False, repr=False)
+    """A cancellation was held back while committed work was finished: whoever opened the context raises it after."""
+    commit_unknown: bool = field(default=False, repr=False)
+    """The database did not answer a commit in time: saved or not, nobody knows, and the session is given up."""
     missing_organization: "MissingOrganization | None" = field(default=None, repr=False)
     """The mark of a door's call that names no organization (`bast._missing_organization`); None for every other
     context."""
@@ -337,6 +342,49 @@ def take_span(exc: BaseException, here: SpanIds | None) -> SpanIds | None:
     return here
 
 
+async def finish(work: Awaitable[object], *, interrupted: bool = False, leave: bool = False) -> bool:
+    """Framework-internal: run `work`, which follows a commit, to its end though the caller is cancelled. True when a
+    cancellation was held back (or one was already, `interrupted`): the caller raises it once it has finished.
+
+    With `leave` a second cancellation stops the wait, and `work` finishes on its own. An error of `work` is raised,
+    unless a cancellation is held: it is then logged, since the cancellation always propagates."""
+    task = asyncio.ensure_future(work)
+    while not task.done():
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            if interrupted and leave:
+                keep_until_done(task)
+                raise
+            interrupted = True
+    try:
+        task.result()
+    except Exception:
+        if not interrupted:
+            raise
+        _logger.exception("What follows a commit failed while the call was being cancelled; the commit stands")
+    return interrupted
+
+
+def keep_until_done(task: "asyncio.Future[Any]") -> None:
+    """Framework-internal: hold a reference to work nobody waits for any more, so it is not collected half way."""
+    _finishing.add(task)
+    task.add_done_callback(_finished)
+
+
+def cancelled_from_outside(ctx: Context, before: int) -> bool:
+    """Framework-internal: whether the cancellation held back in `ctx` came from outside the time limit its opener put
+    on it. `asyncio.timeout` takes its own back as it exits; `before` is the task's `cancelling()` count before it."""
+    task = asyncio.current_task()
+    return ctx.interrupted and task is not None and task.cancelling() > before
+
+
+def cancelling() -> int:
+    """Framework-internal: how many cancellations of the current task are pending."""
+    task = asyncio.current_task()
+    return 0 if task is None else task.cancelling()
+
+
 _job_context: ContextVar[Context | None] = ContextVar("bast_job_context", default=None)
 
 
@@ -418,6 +466,7 @@ async def open_context(
     join_request: RequestJoin | None = None,
     statement_timeout: float | None = None,
     missing_organization: "MissingOrganization | None" = None,
+    hold_cancel: bool = False,
 ) -> AsyncGenerator[Context]:
     """Framework-internal: `context()` with the switches the pipeline needs.
 
@@ -440,6 +489,10 @@ async def open_context(
     a context that joins a request's transaction (`join_request`) cannot have one (ConfigurationError).
 
     `missing_organization` marks a door's call that names no organization (`bast._missing_organization`).
+
+    A cancellation that arrives once the commit has started waits for the context's work to finish (its commit, its
+    audit entry, its events) and is raised at the end. With `hold_cancel` it is not raised: `ctx.interrupted` says it
+    came, and the caller, which has more to finish, raises it.
     """
     from bast.hooks import get_hooks  # bast.hooks imports this module
 
@@ -470,11 +523,13 @@ async def open_context(
     finally:
         _current.reset(token)
     if hooks.search is not None and ctx.search_changes:  # else nothing to apply
-        await apply_search_changes(ctx)
+        ctx.interrupted = await finish(apply_search_changes(ctx), interrupted=ctx.interrupted)
     if hooks.cache is not None and (ctx.invalidates or ctx.declared_invalidates):  # else nothing to invalidate
-        await invalidate_committed(ctx)
+        ctx.interrupted = await invalidate_committed(ctx) or ctx.interrupted
     if not defer_events and ctx.pending_events:
-        await dispatch(ctx.pending_events)
+        ctx.interrupted = await finish(dispatch(ctx.pending_events), interrupted=ctx.interrupted, leave=True)
+    if ctx.interrupted and not hold_cancel:
+        raise asyncio.CancelledError
 
 
 async def apply_search_changes(ctx: Context) -> None:
@@ -502,9 +557,8 @@ async def invalidate_committed(ctx: Context) -> bool:
     Committed: whoever wrote reads their own write once this returns. Nothing the cache does may fail what
     already committed, nor keep its events from going out: an error is logged, and a deadline or cancellation
     arriving meanwhile (a slow store) is absorbed while the invalidation finishes in the background. True when
-    one was absorbed: the end of a context lets it go (re-raising it would report a committed action as failed,
-    and a job would run it again), a chunk re-raises it once the chunk is counted, or the job's time limit and
-    a worker's shutdown would be lost for the chunks after it."""
+    one was absorbed: the end of a context raises it once its events are out (`Context.interrupted`), a chunk once the
+    chunk is counted."""
     from bast.hooks import get_hooks  # bast.hooks imports this module
 
     cache = get_hooks().cache
@@ -515,8 +569,7 @@ async def invalidate_committed(ctx: Context) -> bool:
     try:
         await asyncio.shield(invalidating)
     except asyncio.CancelledError:
-        _finishing.add(invalidating)
-        invalidating.add_done_callback(_finished)
+        keep_until_done(invalidating)
         _logger.warning("The cache was still being invalidated when the caller's deadline passed; the commit stands")
         return True
     except Exception:
@@ -595,7 +648,8 @@ def context(
 
     If anything was written, one audit entry is recorded once the transaction has ended: action
     `label`, the context's actor and organization, outcome "succeeded" (committed) or "failed" with
-    the error's class name (rolled back). A context that only reads records nothing.
+    the error's class name (rolled back), or "unknown" (cancelled while committing, with no answer from the
+    database). A context that only reads records nothing.
 
     Events emitted inside are dispatched after the commit. With `defer_events=True` they are not:
     they stay in `ctx.pending_events` for the caller to dispatch.

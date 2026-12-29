@@ -55,9 +55,9 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Final, cast
 
-from bast._context import Actor, Context, Via, open_context
+from bast._context import Actor, Context, Via, cancelled_from_outside, cancelling, finish, open_context
 from bast.errors import AUDITED_NAME_LENGTH, ConfigurationError
-from bast.hooks import audit_record, get_hooks
+from bast.hooks import AuditOutcome, audit_record, get_hooks
 
 logger = logging.getLogger("bast.after_actions")
 
@@ -222,6 +222,8 @@ async def run_after_actions(
         taken = hook.claim(key)
         if taken is None:
             continue
+        pending = cancelling()
+        own: Context | None = None
         try:
             async with asyncio.timeout_at(deadline):
                 async with open_context(
@@ -232,6 +234,7 @@ async def run_after_actions(
                     defer_events=True,
                     read_only=False,
                     audit_writes=False,
+                    hold_cancel=True,
                 ) as own:
                     own.credential_id = credential_id
                     own.client_address = client_address
@@ -241,18 +244,29 @@ async def run_after_actions(
             cancelled = not isinstance(failure, Exception)
             if cancelled:
                 hook.give_back(key, taken)  # a raise uses its turn: a hook failing every time is not run every call
-            await _audit(hook, finished, type(failure).__name__, credential, client_address)
+            outcome = "unknown" if own is not None and own.commit_unknown else "failed"
+            await _audit(hook, finished, outcome, type(failure).__name__, credential, client_address)
             if cancelled:
                 raise
             logger.exception("After-action hook %r failed after %r; the action's answer stands", hook.name, finished.action)
             continue
         emitted.extend(own.pending_events)
+        interrupted = cancelled_from_outside(own, pending)
         if own.wrote:
-            await _audit(hook, finished, None, credential, client_address)
+            interrupted = await finish(
+                _audit(hook, finished, "succeeded", None, credential, client_address), interrupted=interrupted
+            )
+        if interrupted:
+            raise asyncio.CancelledError
 
 
 async def _audit(
-    hook: AfterAction, finished: Finished, error: str | None, credential: str | None, client_address: str | None
+    hook: AfterAction,
+    finished: Finished,
+    outcome: AuditOutcome,
+    error: str | None,
+    credential: str | None,
+    client_address: str | None,
 ) -> None:
     sink = get_hooks().audit
     if sink is None:
@@ -262,7 +276,7 @@ async def _audit(
         organization_id=finished.organization_id,
         action=hook.name,
         via=finished.via,
-        outcome="succeeded" if error is None else "failed",
+        outcome=outcome,
         error=error,
         credential=credential,
         client_address=client_address,

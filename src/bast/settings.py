@@ -466,9 +466,10 @@ class Settings(BaseSettings):
     Read as redis-py reads it when the settings are built, so a URL it cannot read is refused at start-up."""
     job_status_retention: int = 604_800
     """Seconds a finished job's status is kept (seven days)."""
-    job_visibility_margin: int = Field(default=30, ge=10)
-    """Seconds added to a job's time limit before an unacknowledged job is delivered again. At least 10: a
-    job past its limit may still run follow-ups for 5 s (`bast.pipeline.FOLLOW_UP_FLOOR`) and be audited."""
+    job_visibility_margin: int = Field(default=30, ge=15)
+    """Seconds added to a job's time limit before an unacknowledged job is delivered again. At least 15: a
+    job past its limit may still run follow-ups for 5 s (`bast.pipeline.FOLLOW_UP_FLOOR`), wait 5 s for a commit
+    (`bast.database.session.COMMIT_GRACE`) and be audited."""
     mail_job_max_age: int = Field(default=86_400, ge=3600)
     """Seconds after it was queued that a mail job (`mail` with `jobs`) may still be sent: one that is older
     when a worker takes it (a long outage, an operator's late retry, or a captured job queued again by

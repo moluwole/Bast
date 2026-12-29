@@ -24,6 +24,7 @@ from bast.actions import registry as actions, spec_for
 from bast.audit import AuditEntry
 from bast.auth import RefreshToken, User, decode_access_token
 from bast.database import engine as bast_db
+from bast.database.session import COMMIT_GRACE
 from bast.errors import BastError, ConfigurationError, NotFound, PolicyDenied, Unauthenticated
 from bast.models import registry
 from bast.pipeline import run_action
@@ -550,13 +551,12 @@ async def test_follow_ups_survive_a_time_limit_that_ends_during_the_rollback(
 
 
 def test_redelivery_waits_longer_than_a_follow_up_may_run() -> None:
-    """A job past its limit may still run follow-ups for FOLLOW_UP_FLOOR seconds: the visibility margin
-    must cover that and the audit, so the job is not delivered again meanwhile."""
-    
+    """A job past its limit may still run follow-ups for FOLLOW_UP_FLOOR seconds and wait COMMIT_GRACE seconds for a
+    commit: the visibility margin must cover both and the audit, so the job is not delivered again meanwhile."""
     with pytest.raises(ConfigurationError):
-        Settings(job_visibility_margin=9)
-    assert Settings(job_visibility_margin=10).job_visibility_margin == 10
-    assert pipeline.FOLLOW_UP_FLOOR + 5 <= 10
+        Settings(job_visibility_margin=14)
+    assert Settings(job_visibility_margin=15).job_visibility_margin == 15
+    assert pipeline.FOLLOW_UP_FLOOR + COMMIT_GRACE + 5 <= 15
 
 
 async def test_a_refusal_the_action_caught_runs_no_follow_up(app: Bast) -> None:

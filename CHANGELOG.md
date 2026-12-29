@@ -610,6 +610,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
+- **Breaking: `JOB_VISIBILITY_MARGIN` must be at least 15** (17tnw2bwgrd), where it was 10. The default stays 30. A job
+  at its time limit may now wait 5 seconds for its commit. See the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
+- **The audit log has a fourth outcome, `unknown`** (17tnw2bwgrd): the call was cancelled while it was being committed, and
+  the database did not say within 5 seconds whether it saved the change. `AuditEntry.outcome` and
+  `assert_audited(outcome=...)` take it. A job is retried after it, so make jobs safe to run twice. See
+  [cancelled during the commit](https://bast.readthedocs.io/en/latest/features/database/#cancelled-during-the-commit).
 - **Breaking: `paginate()` refuses to sort by a `hidden` field** (17tnw2bwhac), `is_deleted` included, with
   `ConfigurationError`: a cursor holds the values a page is sorted by. `get()`, `first()` and `page()` still sort by one. See
   the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
@@ -783,6 +790,10 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **A call cancelled while it was being committed is recorded as it ended** (17tnw2bwgrd). Its change could be saved, yet
+  the call was audited `failed` and its events were dropped, and a job was run again. Bast now waits up to 5 seconds for
+  the database's answer: saved is audited `succeeded` and the events go out, and a job is not run again. A cancellation
+  just after the commit no longer drops the events either. The caller still gets the cancellation.
 - **A cursor never shows the id of a model with a public id** (17tnw2bvq8w), also when `paginate()` sorts by a link to one,
   as `order_by("vault_id")` does. Such a cursor is now sealed; one handed out before is refused once with `invalid_cursor`.
 - **The second page of a list sorted by a `bool` field** (17tnw2bvq8w) answers, where `paginate()` raised SQLAlchemy's

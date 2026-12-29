@@ -202,12 +202,30 @@ an audit entry that cannot be written still fails the job with the audit's own e
   its end. A second cancellation returns at once, and the connection closes when the statement ends. A context that
   had written, or an audited action, then writes its failure audit entry, which can wait for the lock as long again;
   if it cannot be written, it is logged.
-- **During the commit**, the database may have stored the change already. The caller still gets the
-  cancellation, the action is audited as `failed` with `CancelledError`, and its events are not dispatched. Do not
-  take a cancellation as proof that nothing was saved: make work that you retry safe to run twice.
+- **During the commit**, the database may be storing the change already, so Bast waits for its answer: see
+  [below](#cancelled-during-the-commit).
 - **If you catch the cancellation inside a context** (an `asyncio.timeout` around one query), the context cannot
   go on once a statement was cut off: its next use, or its commit, raises
   [`TransactionRolledBack`](../reference/errors.md#after-a-refusal-the-context-is-finished).
+
+### Cancelled during the commit
+
+Once the `COMMIT` has been sent, only the database knows how it ends. Bast holds the cancellation back and waits up to
+5 seconds for the answer. The time is fixed, and an ordinary commit has no such limit.
+
+| The database | Audited as | Events | The caller |
+|---|---|---|---|
+| saved the change | `succeeded` | dispatched | gets the cancellation, after the audit entry and the events |
+| refused it | `failed` | dropped | gets the cancellation |
+| did not answer in time, or the connection was lost | `unknown` | dropped | gets the cancellation |
+
+- **`unknown` means the change may or may not be saved.** Look at the data before you repeat the work, or make it safe to
+  run twice.
+- **A time limit** that ends during a commit counts as met when the change is saved: the call or the job succeeds. Your own
+  `asyncio.timeout` around the call still raises `TimeoutError`, though the change is saved.
+- **A cancellation just after the commit** is held back in the same way until the audit entry is written and the event
+  handlers have run. A second cancellation stops the wait for the handlers, which then finish on their own.
+- [After-action hooks](../actions.md#after-action-hooks) do not run for a call that was cancelled.
 
 On SQLite, Bast opens its own kind of connection, which releases the database's lock as it closes. An engine you
 make with `create_engine` and your own `creator`, `async_creator` or `connect_args["async_creator_fn"]` opens
@@ -347,8 +365,9 @@ actions for now, not an API for yours. What it means for you:
   which the rollback has just freed. Size the pool for your requests, nothing more.
 - **It has a time budget:** what is left of the action's time limit, but at least 5 seconds and at
   most 30.
-- **`JOB_VISIBILITY_MARGIN` must be at least 10** (the default is 30). A job past its limit may
-  still spend those 5 seconds on follow-ups and its audit entry before the queue hands it out again;
+- **`JOB_VISIBILITY_MARGIN` must be at least 15** (the default is 30). A job past its limit may
+  still spend 5 seconds waiting for its commit, those 5 seconds on follow-ups, and a moment on its audit entry before the
+  queue hands it out again;
   a lower value is refused at start-up.
 
 ## Indexes, checks and triggers
@@ -585,7 +604,7 @@ for it:
 | `DATABASE_POOL_PRE_PING` | `true` | test a connection before each use |
 | `DATABASE_POOL_TIMEOUT` | `30` | seconds to wait for a free connection |
 | `DATABASE_LOCK_TIMEOUT` | unset | seconds a statement may wait for a lock |
-| `JOB_VISIBILITY_MARGIN` | `30` | at least 10: leaves a job room for its follow-ups (see [Refusals that leave work behind](#refusals-that-leave-work-behind)) |
+| `JOB_VISIBILITY_MARGIN` | `30` | at least 15: leaves a job room for its commit and its follow-ups (see [Refusals that leave work behind](#refusals-that-leave-work-behind)) |
 
 Details of each pool setting are in [Connection settings](#connection-settings), and every setting
 in the [settings reference](../reference/settings.md).

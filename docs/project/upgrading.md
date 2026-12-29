@@ -31,6 +31,21 @@ for where the notes are.
 
 These changes are on `main` after 2.0.0a1.
 
+### `JOB_VISIBILITY_MARGIN` must be at least 15
+
+**Likelihood of impact: low.** Only if you set `JOB_VISIBILITY_MARGIN` to a value from 10 to 14.
+
+The app refuses to start with such a value. Set 15 or more, or remove the setting to use the default, 30. A job that
+reaches its time limit while it commits may now wait 5 seconds for the database's answer.
+
+### The audit log can hold the outcome `unknown`
+
+**Likelihood of impact: low.** Only if your code or a report expects every `AuditEntry.outcome` to be `succeeded`, `denied`
+or `failed`.
+
+`unknown` means that the call was cancelled while it was being committed and the database did not say in time whether the
+change was saved. There is no migration to run.
+
 ### `paginate()` refuses to sort by a hidden field
 
 **Likelihood of impact: low.** Only for a query with `order_by()` on a `field(hidden=True)`, or on `is_deleted`, that ends in

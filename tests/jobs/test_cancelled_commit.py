@@ -288,3 +288,28 @@ async def test_a_chunk_cancelled_in_its_events_sends_them_all_and_is_counted(
     assert tasks[0].done() and len(heard) == 1
     assert (await status_of(job_id)).checkpoint == 2
     assert await emails() == ["row1@example.com", "row2@example.com"]
+
+
+async def test_the_cache_is_invalidated_for_a_chunk_cancelled_as_it_commits(
+    build: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await build()
+    await import_rows(monkeypatch)
+    tasks: list[asyncio.Task[Any]] = []
+    asked: list[bool] = []
+
+    async def invalidate(ctx: Any, held: Any = None) -> Any:
+        asked.append(held is not None)
+        return held
+
+    async def stop(commit: Callable[[], None]) -> None:
+        tasks[0].cancel()
+        await seen_by(tasks[0])
+        commit()
+
+    monkeypatch.setattr(sys.modules["bast.jobs.chunks"], "invalidate_committed", invalidate)
+    with commit_gate(get_database(), stop):
+        tasks.append(asyncio.ensure_future(run_pending()))
+        await asyncio.wait({tasks[0]}, timeout=120)
+
+    assert tasks[0].cancelled() and asked == [True]

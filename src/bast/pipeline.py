@@ -324,9 +324,9 @@ async def run_action(
         name = type(exc).__name__
         chunks = None if opened is None else opened.chunks_committed
 
-        async def audit_denied() -> None:
+        async def audit_denied(cause: BaseException) -> None:
             await record_audit(spec, actor, organization_id, via, record_id, inputs, "denied", name, credential=credential, chunks=chunks,
-                client_address=client_address,
+                client_address=client_address, cause=cause,
             )
 
         await _finish_failed(exc, spec.name, leaving.follow_ups, via, deadline, audit_denied, client_address, user_agent)
@@ -337,12 +337,12 @@ async def run_action(
             # A credential a step kept as refused (`refusal_is_anonymous`), answered by the policy or because a
             # record the action takes is an organization's: audited as the doors audit a refused credential
             # (`bast.doors.audit_refused_caller`), none of the inputs recorded.
-            async def audit_refused() -> None:
+            async def audit_refused(cause: BaseException) -> None:
                 if headers is not None and "authorization" not in headers and "x-api-key" not in headers:
                     return  # as `audit_refused_caller`: a credential from another header is not audited
                 await record_audit(
                     spec, ANONYMOUS, None, via, None, {"claimed_organization": None}, "denied", "Unauthenticated",
-                    credential=getattr(exc, "credential", None), client_address=client_address,
+                    credential=getattr(exc, "credential", None), client_address=client_address, cause=cause,
                 )
 
             await _finish_failed(exc, spec.name, leaving.follow_ups, via, deadline, audit_refused, client_address, user_agent)
@@ -357,13 +357,13 @@ async def run_action(
         attempted = opened is not None and opened.write_refused
         chunks = None if opened is None else opened.chunks_committed
 
-        async def audit_failed() -> None:
+        async def audit_failed(cause: BaseException) -> None:
             if not audited:
                 return
             try:
                 await record_audit(
                     spec, actor, organization_id, via, record_id, inputs, "unknown" if unknown else "failed", name, force=attempted, credential=credential, chunks=chunks,
-                    client_address=client_address, cause=exc,
+                    client_address=client_address, cause=cause,
                 )
             except Exception:
                 if unknown:  # the only trace that the change may be saved
@@ -561,7 +561,7 @@ async def _finish_failed(
     follow_ups: list[FollowUp],
     via: Via,
     deadline: float | None,
-    audit: Callable[[], Awaitable[None]],
+    audit: Callable[[BaseException], Awaitable[None]],
     client_address: str | None,
     user_agent: str | None = None,
 ) -> None:
@@ -590,7 +590,7 @@ async def _finish_failed(
             raise
         finally:
             try:
-                await audit()
+                await audit(exc if pending is None else pending)  # cancelled in a follow-up, it waits only so long
             except Exception:
                 if pending is None:
                     raise  # auditing fails closed

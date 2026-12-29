@@ -1103,3 +1103,390 @@ async def test_the_entry_of_a_failed_call_cancelled_as_it_is_written_is_kept(
     await context_module.finish_left_behind()
 
     assert await audited(spec_for(refuse_with_follow_up).name) == [("denied", "PolicyDenied")]
+
+
+# --- what follows the commit, step by step -------------------------------------------------------------------
+
+
+def both(tasks: "list[asyncio.Task[Any]]") -> list[str]:
+    """Two handlers of "customer.saved"; the call is cancelled in the first. The names of those that ran."""
+    ran: list[str] = []
+
+    @on("customer.saved")
+    async def first(name: str) -> None:  # pyright: ignore[reportUnusedFunction]
+        tasks[0].cancel()
+        await seen_by(tasks[0])
+        ran.append("first")
+
+    @on("customer.saved")
+    async def second(name: str) -> None:  # pyright: ignore[reportUnusedFunction]
+        ran.append("second")
+
+    return ran
+
+
+@pytest.fixture
+def note_after_looking(monkeypatch: pytest.MonkeyPatch) -> Iterator[type[Action]]:
+    """A read that a hook writes a note after."""
+
+    class Peek(Action):
+        """Look."""
+
+        policy = "public"
+        mutates = False
+
+        async def handle(self, ctx: Context, name: str) -> str:
+            return name
+
+    async def note(ctx: Context, finished: Finished) -> None:
+        await Customer(name="Ada", email="ada@example.com").save()
+        ctx.emit("customer.saved", "Ada")
+
+    monkeypatch.setattr("bast._after_actions.AFTER_ACTIONS_TIMEOUT", 60.0)
+    previous = get_hooks()
+    install(replace(previous, after_actions=(AfterAction(note, name="note.look", reads=True),)))
+    yield Peek
+    install(previous)
+
+
+async def test_a_context_cancelled_in_a_handler_still_runs_the_handlers_after_it(database: Database) -> None:
+    org = await make_org()
+    tasks: list[asyncio.Task[Any]] = []
+    ran = both(tasks)
+
+    async def write() -> None:
+        async with context(actor=SYSTEM, org=org) as ctx:
+            await Customer(name="Ada", email="ada@example.com").save()
+            ctx.emit("customer.saved", "Ada")
+
+    task = await ended(write, tasks)
+
+    assert ran == ["first", "second"]
+    assert task.cancelled()
+
+
+async def test_a_call_cancelled_in_a_handler_of_its_follow_up_still_runs_the_handlers_after_it(
+    database: Database, refuse_with_follow_up: type[Action]
+) -> None:
+    org = await make_org()
+    tasks: list[asyncio.Task[Any]] = []
+    ran = both(tasks)
+
+    task = await ended(act(refuse_with_follow_up, org), tasks)
+
+    assert ran == ["first", "second"]
+    assert task.cancelled()
+
+
+async def test_a_cancel_takes_the_place_of_an_audit_error_once_the_follow_ups_events_are_out(
+    database: Database, refuse_with_follow_up: type[Action]
+) -> None:
+    org = await make_org()
+    tasks: list[asyncio.Task[Any]] = []
+    ran = both(tasks)
+    previous = get_hooks()
+    sink = previous.audit
+    assert sink is not None
+
+    class FailingOnce:
+        async def record(self, entry: AuditRecord) -> None:
+            if entry.action != "note.refusal":
+                raise RuntimeError("no room")
+            await sink.record(entry)
+
+    install(replace(previous, audit=FailingOnce()))
+    try:
+        task = await ended(act(refuse_with_follow_up, org), tasks)
+    finally:
+        install(previous)
+
+    assert ran == ["first", "second"]
+    assert task.cancelled()
+
+
+async def test_a_follow_up_cancelled_as_it_is_audited_still_sends_its_events(
+    database: Database, refuse_with_follow_up: type[Action], heard: list[str], cancel_as_audited: Any
+) -> None:
+    org = await make_org()
+    tasks: list[asyncio.Task[Any]] = []
+    cancel_as_audited("note.refusal", tasks)
+    task = await ended(act(refuse_with_follow_up, org), tasks)
+
+    assert heard == ["Ada"]
+    assert await audited("note.refusal") == [("succeeded", None)]
+    assert task.cancelled()
+
+
+async def test_a_hook_cancelled_as_it_is_audited_still_sends_its_events(
+    database: Database, note_after_looking: type[Action], heard: list[str], cancel_as_audited: Any
+) -> None:
+    org = await make_org()
+    tasks: list[asyncio.Task[Any]] = []
+    cancel_as_audited("note.look", tasks)
+    task = await ended(act(note_after_looking, org, via="rest"), tasks)
+
+    assert heard == ["Ada"]
+    assert await audited("note.look") == [("succeeded", None)]
+    assert task.cancelled()
+
+
+@pytest.mark.parametrize("refused", [False, True])
+async def test_a_request_cancelled_as_its_connection_is_returned_still_sends_its_events(
+    database: Database, save_and_tell: type[Action], refuse_with_follow_up: type[Action], heard: list[str],
+    monkeypatch: pytest.MonkeyPatch, refused: bool,
+) -> None:
+    org = await make_org()
+    tasks: list[asyncio.Task[Any]] = []
+    provider = get_hooks().session
+    assert provider is not None
+    real = provider.release_request
+
+    async def cancelled() -> None:
+        tasks[0].cancel()
+        await real()
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(provider, "release_request", cancelled)
+
+    async def in_request() -> None:
+        async with provider.request():
+            await act(refuse_with_follow_up if refused else save_and_tell, org, via="rest")()
+
+    task = await ended(in_request, tasks)
+
+    assert heard == ["Ada"]
+    assert await saved(org) == ["Ada"]
+    assert task.cancelled()
+
+
+async def test_a_search_index_update_ends_before_a_cancelled_context_does(
+    database: Database, heard: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    org = await make_org()
+    tasks: list[asyncio.Task[Any]] = []
+    indexed: list[str] = []
+
+    async def index(ctx: Context) -> None:
+        tasks[0].cancel()
+        await seen_by(tasks[0])
+        indexed.append("done")
+
+    async def write() -> None:
+        async with context(actor=SYSTEM, org=org) as ctx:
+            await Customer(name="Ada", email="ada@example.com").save()
+            ctx.search_changes.append(cast(Any, object()))
+            ctx.emit("customer.saved", "Ada")
+
+    monkeypatch.setattr(context_module, "apply_search_changes", index)
+    previous = get_hooks()
+    install(replace(previous, search=cast(Any, object())))
+    try:
+        task = await ended(write, tasks)
+    finally:
+        install(previous)
+
+    assert indexed == ["done"] and heard == ["Ada"]
+    assert task.cancelled()
+
+
+async def test_the_cache_is_invalidated_before_a_context_cancelled_as_it_commits_ends(database: Database) -> None:
+    org = await make_org()
+    tasks: list[asyncio.Task[Any]] = []
+    invalidated: list[str] = []
+
+    class Slow:
+        async def invalidate_written(self, written: Any) -> None:
+            for _ in range(20):
+                await asyncio.sleep(0)
+            invalidated.append("done")
+
+    async def write() -> None:
+        async with context(actor=SYSTEM, org=org) as ctx:
+            await Customer(name="Ada", email="ada@example.com").save()
+            ctx.invalidates.add((None, "customers"))
+
+    previous = get_hooks()
+    install(replace(previous, cache=cast(Any, Slow())))
+    try:
+        with commit_gate(database, cancelling(tasks)):
+            tasks.append(asyncio.ensure_future(cast(Any, write())))
+            await asyncio.wait({tasks[0]}, timeout=120)
+            done = list(invalidated)
+    finally:
+        install(previous)
+
+    assert tasks[0].cancelled() and done == ["done"]
+
+
+# --- the 5 seconds -------------------------------------------------------------------------------------------
+
+
+async def test_a_held_cancellation_gets_no_more_time_further_out() -> None:
+    error = asyncio.CancelledError()
+    held = context_module.Held(error)
+    held.until = 1.0
+    assert context_module.Held(held.error).until == 1.0
+
+
+async def test_a_second_cancellation_of_an_anyio_scope_is_the_one_raised() -> None:
+    """The scope takes back only its own, which it knows by its message."""
+    held = context_module.Held(asyncio.CancelledError())
+    scopes = asyncio.CancelledError("Cancelled via cancel scope")
+    held.again(scopes)
+    held.again(asyncio.CancelledError())
+    assert held.error is scopes and not held.until
+
+
+@pytest.mark.parametrize("answered", [True, False])
+async def test_what_follows_a_commit_has_its_time_from_the_answer_on(
+    database: Database, save_and_tell: type[Action], monkeypatch: pytest.MonkeyPatch, answered: bool
+) -> None:
+    """The wait for the commit used up what a cancellation has: the entry is still waited for."""
+    if not answered:
+        monkeypatch.setattr(session_module, "COMMIT_GRACE", 0.05)
+    monkeypatch.setattr(context_module, "AFTER_COMMIT_GRACE", 0.0)
+    org = await make_org()
+    tasks: list[asyncio.Task[Any]] = []
+    written: list[str] = []
+    previous = get_hooks()
+
+    class Slow:
+        async def record(self, entry: AuditRecord) -> None:
+            for _ in range(20):
+                await asyncio.sleep(0)
+            written.append(entry.outcome)
+
+    async def at_commit(commit: Callable[[], None]) -> None:
+        tasks[0].cancel()
+        await seen_by(tasks[0])
+        monkeypatch.setattr(context_module, "AFTER_COMMIT_GRACE", 60.0)
+        if not answered:
+            await asyncio.Event().wait()
+        commit()
+
+    install(replace(previous, audit=Slow()))
+    try:
+        with commit_gate(database, at_commit):
+            tasks.append(asyncio.ensure_future(cast(Any, act(save_and_tell, org)())))
+            await asyncio.wait({tasks[0]}, timeout=120)
+            in_time = list(written)
+    finally:
+        install(previous)
+
+    assert tasks[0].cancelled()
+    assert in_time == ["succeeded" if answered else "unknown"]
+
+
+@pytest.mark.parametrize("kind", ["action", "follow-up", "hook"])
+async def test_an_entry_that_hangs_does_not_hold_a_call_cancelled_before_its_commit(
+    database: Database, note_after_looking: type[Action], monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    monkeypatch.setattr(context_module, "AFTER_COMMIT_GRACE", 0.05)
+    org = await make_org()
+    tasks: list[asyncio.Task[Any]] = []
+    release = asyncio.Event()
+
+    async def stop() -> None:
+        tasks[0].cancel()
+        await asyncio.Event().wait()
+
+    class Stopped(Action):
+        """Never ends."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, name: str) -> None:
+            async def note(own: Context) -> None:
+                await stop()
+
+            if kind == "action":
+                await stop()
+            denied = PolicyDenied("no")
+            denied.follow_ups.append(FollowUp(actor=SYSTEM, org=ctx.organization_id, label="note.refusal", work=note))
+            raise denied
+
+    async def hook(ctx: Context, finished: Finished) -> None:
+        await stop()
+
+    previous = get_hooks()
+    sink = previous.audit
+    assert sink is not None
+
+    class Hanging:
+        async def record(self, entry: AuditRecord) -> None:
+            await release.wait()
+            await sink.record(entry)
+
+    after = (AfterAction(hook, name="note.look", reads=True),)
+    install(replace(previous, audit=Hanging(), after_actions=after))
+    try:
+        call = act(note_after_looking, org, via="rest") if kind == "hook" else act(Stopped, org)
+        task = await ended(call, tasks, within=30)
+    finally:
+        install(previous)
+        release.set()
+    await context_module.finish_left_behind()
+
+    assert task.cancelled()
+    label = {"action": "stopped", "follow-up": "note.refusal", "hook": "note.look"}[kind]
+    assert await audited(label) == [("failed", "CancelledError")]
+
+
+async def test_a_connection_that_cannot_be_returned_does_not_hold_a_cancelled_request(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(context_module, "AFTER_COMMIT_GRACE", 0.05)
+    org = await make_org()
+    tasks: list[asyncio.Task[Any]] = []
+    release = asyncio.Event()
+    provider = get_hooks().session
+    assert provider is not None
+    real = provider.release_request
+
+    class Halted(Action):
+        """Never ends."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, name: str) -> None:
+            tasks[0].cancel()
+            await asyncio.Event().wait()
+
+    async def hang() -> None:
+        await release.wait()
+        await real()
+
+    monkeypatch.setattr(provider, "release_request", hang)
+    task = await ended(act(Halted, org, via="rest"), tasks, within=30)
+    release.set()
+    await context_module.finish_left_behind()
+
+    assert task.cancelled()
+
+
+async def test_a_request_goes_on_with_another_session_after_a_commit_nobody_answers(
+    database: Database, save_and_tell: type[Action], no_patience: None
+) -> None:
+    org = await make_org()
+    tasks: list[asyncio.Task[Any]] = []
+
+    async def silence(commit: Callable[[], None]) -> None:
+        tasks[0].cancel()
+        await asyncio.Event().wait()
+
+    async def in_request() -> None:
+        provider = get_hooks().session
+        assert provider is not None
+        async with provider.request():
+            with pytest.raises(asyncio.CancelledError):
+                await act(save_and_tell, org, via="rest")()
+            tasks[0].uncancel()
+            await context_module.finish_left_behind()  # the connection given up is closed: it holds a lock on SQLite
+            async with context(actor=SYSTEM, org=org, via="rest"):
+                await Customer(name="Bob", email="bob@example.com").save()
+
+    with commit_gate(database, silence):
+        task = await ended(in_request, tasks)
+
+    assert task.exception() is None
+    assert await saved(org) == ["Bob"]

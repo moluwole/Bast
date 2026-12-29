@@ -1241,10 +1241,13 @@ GraphQL had `token` in the schema and sent it. REST, MCP and the WebSocket did n
 
 - **If a masked value was sent, treat it as seen.** Rotate a token or a password that such a result held.
 - **On GraphQL the whole result becomes `JSON`** when the serializer is outside a class, also around a Bast model. A query with a sub-selection on it is refused (`bad_request`): remove the sub-selection. A generic class that is filled in keeps the type it had.
-- **A value that does not match its declared type is `internal_error`, and a mutation saves nothing.** Before, it was sent. The value a `PlainSerializer` writes is not checked: your function gets it as it is. Keys that a `TypedDict` does not declare are no longer sent.
+- **A value that does not match its declared type is `internal_error`, and a mutation saves nothing.** Before, it was sent. The value that a `PlainSerializer` is given is not checked: your function gets it as it is. Keys that a `TypedDict` does not declare are no longer sent.
 - **A child class that hides or masks a field its declared parent shows is refused,** also with `internal_error`, in a generic class that is filled in (`Box[Masked]`, returning a child of `Box`). Declare the child in the return type. See [a serializer in the return type](docs/how-to/rest-and-graphql.md#a-serializer-in-the-return-type).
+- **An object of a class that is not the declared one is refused too,** even with the same fields, and so is one inside a `JsonValue`. Declare the class you return.
+- **A generator or another iterator in such a result is `internal_error` on every door,** also where `Iterable[...]` is declared. Return a list.
+- **A `model_dump()` that you override is no longer called** for these results, so a field it leaves out is sent. Use `Field(exclude=True)` or a `@model_serializer`.
 - **An MCP tool whose result is a class inside a serializer declares no `outputSchema`,** and its result has no `structuredContent`: the serializer may write anything.
-- **The app does not start if the serializer cannot apply:** one with `when_used="json"` or `"json-unless-none"`, or one in a type that Pydantic cannot build. The error names the action.
+- **The app does not start if the serializer cannot apply:** one with `when_used="json"` or `"json-unless-none"`, or one in a type that Pydantic does not know, such as `Collection[...]` (use `list` or `Sequence`). The error names the action.
 
 **Every cached action runs once more after you deploy,** on REST, MCP and the WebSocket. An answer cached by an older Bast may hold a masked value, so none is read.
 

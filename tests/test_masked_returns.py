@@ -6,14 +6,16 @@ import dataclasses
 import json
 import re
 import typing
-from collections.abc import AsyncIterator, Iterable
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Collection, Iterable, Iterator
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from enum import Enum
 from fractions import Fraction
 from ipaddress import IPv4Address, IPv4Interface, IPv4Network, IPv6Address, IPv6Interface, IPv6Network
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Any, Generic, Literal, NamedTuple, TypeVar, cast
+from types import MappingProxyType, SimpleNamespace
+from typing import Annotated, Any, ClassVar, Generic, Literal, NamedTuple, TypedDict, TypeVar, cast
 from uuid import UUID
 
 import pytest
@@ -23,6 +25,7 @@ from pydantic import (
     Base64Str,
     BaseModel,
     ByteSize,
+    ConfigDict,
     EncodedStr,
     EncoderProtocol,
     Field,
@@ -46,6 +49,7 @@ from pydantic import (
     WrapSerializer,
     field_serializer,
     model_serializer,
+    with_config,
 )
 from pydantic_core import core_schema
 
@@ -330,6 +334,10 @@ def _is_empty(value: str) -> bool:
     return value == ""
 
 
+class Colour(Enum):
+    RED = "red"
+
+
 class SerializerMark:
     """An `Annotated` item that sets the serializer it is given."""
 
@@ -509,7 +517,209 @@ class PairWithAny(NamedTuple):
     rest: Any
 
 
+@dataclass
+class Helped(Generic[T]):
+    kept: ClassVar[int] = 4
+    item: T
+    code: str = "seenLEAK"
+
+    @classmethod
+    def cut(cls) -> int:
+        return cls.kept
+
+    @field_serializer("code")
+    @classmethod
+    def shorten(cls, value: str) -> str:
+        return value[: cls.cut()]
+
+
+@dataclass
+class HelpedLess(Helped[T], Generic[T]):
+    kept: ClassVar[int] = 0
+
+
+@dataclass
+class HelpedAdds(Helped[T], Generic[T]):
+    more: int = 1
+
+
+class Trimmed(BaseModel, Generic[T]):
+    item: T
+    code: str = "seenLEAK"
+
+    @field_serializer("code")
+    @classmethod
+    def shorten(cls, value: str) -> str:
+        return value[:4]
+
+
+class TrimmedAdds(Trimmed[T], Generic[T]):
+    more: int = 1
+
+
 WHOLE = {"value": 1, "code": "***"}
+
+
+@dataclass
+class Unrelated:
+    """No child of `Card`, with the same field names."""
+
+    item: str
+    token: Hidden
+
+
+class UnrelatedModel(BaseModel):
+    item: str
+    token: str = Field(exclude=True)
+
+
+@dataclass
+class Token:
+    token: str
+
+
+@dataclass
+class HiddenToken:
+    token: Hidden
+
+
+class TwoKeys(TypedDict):
+    first: Masked
+    second: str
+
+
+class BothMasked(TypedDict):
+    first: Masked
+    second: Masked
+
+
+class OneKey(TypedDict):
+    first: Masked
+
+
+@with_config(ConfigDict(extra="allow"))
+class OpenRow(TypedDict, Generic[T]):
+    item: T
+
+
+@dataclass
+class Places(Generic[T]):
+    """One field for each kind of place that a child can declare anew."""
+
+    item: T
+    pair: tuple[T, str] = cast(Any, ("seen", "LEAK"))
+    row: TwoKeys = field(default_factory=lambda: TwoKeys(first="LEAK", second="LEAK"))
+    inner: Any = None
+    box: Card[str] = field(default_factory=lambda: Card("LEAK", "LEAK"))
+    page: Page[str] = field(default_factory=lambda: Page(["LEAK"], None))
+    either: str | int = "LEAK"
+
+
+@dataclass
+class OtherPair(Places[T], Generic[T]):
+    pair: tuple[T, Masked] = cast(Any, ("seen", "LEAK"))
+
+
+@dataclass
+class OtherKey(Places[T], Generic[T]):
+    row: BothMasked = field(default_factory=lambda: BothMasked(first="LEAK", second="LEAK"))  # pyright: ignore
+
+
+@dataclass
+class FewerKeys(Places[T], Generic[T]):
+    row: OneKey = field(default_factory=lambda: cast(Any, TwoKeys(first="LEAK", second="LEAK")))  # pyright: ignore
+
+
+@dataclass
+class MaskedBox(Places[T], Generic[T]):
+    box: Card[Masked] = field(default_factory=lambda: Card("LEAK", "LEAK"))
+
+
+@dataclass
+class MaskedPage(Places[T], Generic[T]):
+    page: Page[Masked] = field(default_factory=lambda: Page(["LEAK"], None))
+
+
+@dataclass
+class MaskedEither(Places[T], Generic[T]):
+    either: Masked | int = "LEAK"
+
+
+@dataclass
+class SamePlaces(Places[T], Generic[T]):
+    """Declares each field again as it was, or narrower."""
+
+    pair: tuple[T, str] = cast(Any, ("LEAK", "seen"))
+    row: TwoKeys = field(default_factory=lambda: TwoKeys(first="LEAK", second="seen"))
+    inner: int | None = 1
+    box: Card[str] = field(default_factory=lambda: Card("seen", "seen"))
+    page: Page[str] = field(default_factory=lambda: Page(["seen"], None))
+    either: str = "seen"  # pyright: ignore
+
+
+@dataclass
+class Inner(Generic[T]):
+    item: T
+    inner: Token
+
+
+@dataclass
+class OtherInner(Inner[T], Generic[T]):
+    inner: HiddenToken  # pyright: ignore
+
+
+class Whichever(BaseModel, Generic[T]):
+    model_config = ConfigDict(polymorphic_serialization=True)
+    item: T
+    token: str = "seen"
+
+
+class GenericChild(Whichever[T], Generic[T]):
+    token: str = Field(default="LEAK", exclude=True)
+
+
+class RealChild(Whichever[Masked]):
+    token: str = Field(default="LEAK", exclude=True)
+
+
+class Shortened:
+    """A mark that builds its function anew for each field."""
+
+    def __init__(self, length: int) -> None:
+        self.length = length
+
+    def __get_pydantic_core_schema__(self, source: Any, handler: Any) -> Any:
+        length = self.length
+        writer = core_schema.plain_serializer_function_ser_schema(lambda value: value[:length])
+        return {**handler(source), "serialization": writer}
+
+
+@dataclass
+class Rebuilt(Generic[T]):
+    kept: ClassVar[int] = 4
+    item: T
+    note: Annotated[str, Shortened(4)] = "seenLEAK"
+    code: str = "seenLEAK"
+
+    @field_serializer("code")
+    @classmethod
+    def shorten(cls, value: str) -> str:
+        return value[: cls.kept]
+
+
+@dataclass
+class RebuiltAdds(Rebuilt[T], Generic[T]):
+    more: int = 1
+
+
+@dataclass
+class RebuiltShorter(Rebuilt[T], Generic[T]):
+    note: Annotated[str, Shortened(2)] = "seenLEAK"
+
+
+@dataclass
+class RebuiltKeepsLess(Rebuilt[T], Generic[T]):
+    kept: ClassVar[int] = 0
 
 
 def _loops() -> Any:
@@ -546,6 +756,38 @@ GUARDED: dict[str, tuple[Any, Any, Any]] = {
     ),
     "in a union": (Card[Masked] | int, HidingCard("LEAK", "LEAK"), None),
     "in a union that has it": (Card[Masked] | HidingCard[Masked], HidingCard("LEAK", "LEAK"), {"item": "***"}),
+    "a class method that reads another value through another": (Helped[Masked], HelpedLess("LEAK"), None),
+    "a class method": (Helped[Masked], HelpedAdds("LEAK"), {"item": "***", "code": "seen"}),
+    "a class method, Pydantic": (
+        Page[Trimmed[Masked] | None], Page([TrimmedAdds[Masked](item="LEAK")], None),
+        {"items": [{"item": "***", "code": "seen"}], "next_cursor": None},
+    ),
+    # a class that is no child, and a child whose field hides more in some place of it
+    "no child": (Card[Masked], Unrelated("LEAK", "LEAK"), None),
+    "no child in a page": (Page[Card[Masked]], Page([Unrelated("LEAK", "LEAK")], None), None),
+    "no child, Pydantic": (Page[PydanticCard[Masked] | None], Page([UnrelatedModel(item="LEAK", token="LEAK")], None), None),
+    "no child in a field": (Inner[Masked], OtherInner("LEAK", HiddenToken("LEAK")), None),
+    "a generic child for a polymorphic one": (Page[Whichever[Masked] | None], Page([GenericChild[Masked](item="LEAK")], None), None),
+    "a real polymorphic child": (
+        Page[Whichever[Masked] | None], Page([RealChild(item="LEAK")], None), {"items": [{"item": "***"}], "next_cursor": None},
+    ),
+    "a plain object": (Page[PydanticCard[Masked] | None], Page([cast(Any, SimpleNamespace(item="LEAK", token="LEAK"))], None), None),
+    "a dict": (Card[Masked], cast(Any, {"item": "LEAK", "token": "LEAK"}), None),
+    "a class": (Card[Masked], cast(Any, HidingCard), None),
+    "another item of a tuple": (Places[Masked], OtherPair("LEAK"), None),
+    "another key": (Places[Masked], OtherKey("LEAK"), None),
+    "fewer keys": (Places[Masked], FewerKeys("LEAK"), None),
+    "a class that is filled": (Places[Masked], MaskedBox("LEAK"), None),
+    "a page that is filled": (Places[Masked], MaskedPage("LEAK"), None),
+    "a member of a union": (Places[Masked], MaskedEither("LEAK"), None),
+    "the same places": (
+        Places[Masked], SamePlaces("LEAK"),
+        {"item": "***", "pair": ["***", "seen"], "row": {"first": "***", "second": "seen"}, "inner": 1,
+         "box": {"item": "seen", "token": "seen"}, "page": {"items": ["seen"], "next_cursor": None}, "either": "seen"},
+    ),
+    "a function made anew": (Rebuilt[Masked], RebuiltAdds("LEAK"), {"item": "***", "note": "seen", "code": "seen"}),
+    "made with another value": (Rebuilt[Masked], RebuiltShorter("LEAK"), None),
+    "a class method that reads another value": (Rebuilt[Masked], RebuiltKeepsLess("LEAK"), None),
     "beside a mask": (StrippedCard[Masked], MaskedStripped("LEAK", " LEAK "), None),
     "in a set": (Holding[Masked], Holding("LEAK", {Frozen(1)}), {"item": "***", "held": [{"value": 1}]}),
     "a child in a set": (Holding[Masked], Holding("LEAK", {HidingFrozen(1)}), None),
@@ -565,6 +807,18 @@ GUARDED: dict[str, tuple[Any, Any, Any]] = {
     "bare sequence": (tuple[Masked, typing.Sequence], ("LEAK", [Whole(1)]), ["***", [WHOLE]]),  # type: ignore[type-arg]
     "serialize as any": (Page[SerializeAsAny[Whole] | Masked], Page([Whole(1)], None), {"items": [WHOLE], "next_cursor": None}),
     "what a serializer returns": (Annotated[str, PlainSerializer(lambda value: Whole(1))], "LEAK", WHOLE),
+    "a key that is not declared": (OpenRow[Masked], {"item": "LEAK", "more": Whole(1)}, {"item": "***", "more": WHOLE}),
+    "bare json": (tuple[Masked, cast(Any, Json)], ("LEAK", Whole(1)), ["***", WHOLE]),
+    "an iterator": (tuple[Masked, Any], ("LEAK", iter([Whole(1)])), None),
+    "a mapping": (tuple[Masked, Any], ("LEAK", MappingProxyType({"a": Whole(1)})), None),
+    "an object": (tuple[Masked, Any], ("LEAK", SimpleNamespace(a=Whole(1))), None),
+    "plain values": (tuple[Masked, Any], ("LEAK", [UUID(int=1), Colour.RED]), ["***", [str(UUID(int=1)), "red"]]),
+    # an `Iterable` takes a list, and no iterator, which could be read only once
+    "a generator": (Iterable[Masked], (text for text in ["LEAK"]), None),
+    "a generator in any": (tuple[Masked, Any], ("LEAK", (text for text in ["LEAK"])), None),
+    "a list": (Iterable[Masked], ["LEAK"], ["***"]),
+    "a list in a field": (Holder[Iterable[Masked]], Holder(["LEAK"]), {"item": ["***"]}),
+    "text for a list": (Iterable[Masked], "LEAK", None),
     # serializers that are not functions, and Pydantic's own around the app's
     "format": (Annotated[str, SerializerMark(core_schema.format_ser_schema(".1s", when_used="always"))], "LEAK", "L"),
     "app encoder": (Annotated[str, EncodedStr(encoder=StarsEncoder)], "LEAK", "***"),
@@ -591,6 +845,11 @@ def test_what_an_instance_hides_is_hidden_or_the_result_is_refused(case: str) ->
 def test_a_json_only_mask_applies_where_the_type_is_loose() -> None:
     """On the doors that send JSON, as in any result with no declared type."""
     assert renderer_for(tuple[Masked, Any])(("LEAK", JsonMasked())) == b'["***",{"code":"***"}]'
+
+
+def test_a_refused_child_is_named_however_deep_it_sits() -> None:
+    with pytest.raises(ResultMismatch, match="holds a HiddenToken where Token is declared: HiddenToken is no Token"):
+        renderer_for(Inner[Masked])(OtherInner("LEAK", HiddenToken("LEAK")))
 
 
 type Money = Annotated[int, PlainSerializer(lambda value: f"${value}")]
@@ -620,6 +879,10 @@ def test_a_mark_that_cannot_be_applied_is_refused() -> None:
     mark = SerializerMark(core_schema.plain_serializer_function_ser_schema(last_four))
     with pytest.raises(ConfigurationError, match="holds a serializer"):
         renderer_for(Annotated[str, mark] | list["Nowhere"])  # type: ignore[name-defined]  # noqa: F821
+    for unknown in (Collection[Masked], tuple[int, Collection[Masked]], Page[Collection[Masked]], Iterator[Masked]):
+        with pytest.raises(ConfigurationError, match="holds a serializer"):
+            renderer_for(unknown)
+    assert renderer_for(Collection[str]) is dumps
     with pytest.raises(ConfigurationError, match="JSON mode only"):
         renderer_for(Annotated[str, SerializerMark(core_schema.format_ser_schema(".1s"))])
 

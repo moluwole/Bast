@@ -444,7 +444,7 @@ def type_label_of(core_schema: Any) -> str:
 class _Leaf:
     """A leaf position of a declared kind: `int` (a `bool` written as a number), `float` (an `int` or a `bool`
     written as a float), `bigint` (a `BigInt`: its base-10 string), `datetime`, `date`, `Decimal`, `record` (through
-    its output model), `json` (a plain leaf `json_values` writes, see `_plain_json_leaf`) or `any` (`json_values`,
+    its output model), `json` (a plain leaf `json_values` writes, see `is_plain_leaf`) or `any` (`json_values`,
     whole: a dump the type does not foretell)."""
 
     kind: str
@@ -499,7 +499,7 @@ type _ConvertNode = _Leaf | _List | _AsList | _DictValues | _Fields | _Tuple | _
 _ANY: Final = _Leaf("any")
 
 
-def _plain_json_leaf(cls: type) -> bool:
+def is_plain_leaf(cls: type) -> bool:
     """Whether a value of `cls` is a leaf whose JSON Pydantic writes as `json_values` writes it, never holding a
     datetime (a `UUID`, an enum of plain values, a `timedelta`, `bytes`, a path...): `json` in the plan."""
     from enum import Enum
@@ -619,7 +619,7 @@ class _Converter:
                 return self.compile(tuple[fields])  # pyright: ignore[reportInvalidTypeArguments]
             finally:
                 self.aliases.discard(id(tp))
-        if isinstance(tp, type) and _plain_json_leaf(tp):
+        if isinstance(tp, type) and is_plain_leaf(tp):
             return self.leaf("json")
         if isinstance(tp, type) and is_object_output(tp):
             return self.object(tp)

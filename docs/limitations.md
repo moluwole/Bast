@@ -122,6 +122,9 @@ a generic dataclass.
   `@field_serializer`, Pydantic does not pass it on, so the value is sent as it is. Return `Row[int]` itself, or
   write the serializer again in the child. A class of your own based on a container (`class Names(list[Masked])`) loses it too:
   return `list[Masked]`.
+- **A `model_dump()` that you override is not called where a result is written by its declared type:** a result class, a page of
+  one, or a type that holds a serializer. A field it leaves out is sent. Declare the field with `Field(exclude=True)`, or write
+  a `@model_serializer`.
 - **`to_string_ser_schema()` runs only in JSON mode unless you say `when_used="always"`,** so by default it does not apply, and
   Bast does not warn you. Pydantic writes some of its own types that way, and the two look the same.
 - **On GraphQL only, inside a result class, a serializer set in `__get_pydantic_core_schema__` is ignored, and a value it masks

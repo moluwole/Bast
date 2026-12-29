@@ -95,13 +95,13 @@ on every change to `main`: SQLite on all three, the other databases on the oldes
 version is dropped only in a minor release, never in a patch release, and not before CPython's own end of
 life for it.
 
-Bast works on every Python 3.14, but **use 3.14.5 or newer in production**:
+On Python 3.14, Bast is tested on 3.14.4 and 3.14.5. **Use 3.14.5 or newer in production**:
 
 - **Cost:** 3.14.0 to 3.14.4 have another garbage collector, which
-  [3.14.5 took out again](https://www.python.org/downloads/release/python-3145/). With it, a 1 MiB request body full of
-  decimal numbers took up to 4.4 times the CPU time of the costliest ordinary body of that size. On the other
-  versions it stays below 1.75 times.
-- **An error message:** the start-up error for an unsupported field type can show part of the type as
+  [3.14.5 took out again](https://www.python.org/downloads/release/python-3145/). On 3.14.4, a 1 MiB request body full of
+  decimal numbers took up to 4.4 times the CPU time of the costliest ordinary body of that size. On 3.12, 3.13 and
+  3.14.5 it stays below 1.75 times.
+- **An error message:** on 3.14.4, the start-up error for an unsupported field type can show part of the type as
   `__annotationlib_name_1__` instead of its name. It still names the field.
 
 ## Supported databases

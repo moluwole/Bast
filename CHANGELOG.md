@@ -626,6 +626,10 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   the database did not say within 5 seconds whether it saved the change. `AuditEntry.outcome` and
   `assert_audited(outcome=...)` take it. A job is retried after it, so make jobs safe to run twice. See
   [cancelled during the commit](https://bast.readthedocs.io/en/latest/features/database/#cancelled-during-the-commit).
+- **Breaking: the organization of a generated row is set from the call** (17tnw2bwxpk), for a global model whose rows belong
+  to an organization too. Its organization column is no longer an input of the generated `create` and `update`, nor of
+  `Model.input_model()`, and a `create` that names no organization answers `organization_required`. Tenant models do not
+  change. See the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **Breaking: `paginate()` refuses to sort by a `hidden` field** (17tnw2bwhac), `is_deleted` included, with
   `ConfigurationError`: a cursor holds the values a page is sorted by. `get()`, `first()` and `page()` still sort by one. See
   the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
@@ -805,6 +809,11 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   just after the commit no longer drops the events either. The caller still gets the cancellation, after 5 more seconds
   at most for the audit entry and the event handlers. What takes longer finishes on its own, and an app or a worker that
   stops waits up to 10 seconds for it.
+- **The audit log and the change log store every value a caller can send** (17tnw2bwj4f). PostgreSQL's JSON refuses a NUL
+  character; it, MySQL and MariaDB refuse a lone surrogate, a NaN and an infinity; MySQL refuses a whole number of over 308
+  digits. An audited action or a `record_event` holding one answered `internal_error`. Each is now stored as text (a NUL as
+  `\u0000`, a NaN as `"nan"`), in keys too, and the caller gets the action's own answer. `audit_redaction`'s `hash` mode takes
+  a lone surrogate. See [Values JSON cannot hold](https://bast.readthedocs.io/en/latest/features/audit/#values-json-cannot-hold).
 - **A link to a soft-deleted record can be replaced by assigning the relation** (17tnw2bvq8w). `note.notebook = other`, or
   `= None`, was refused with "no Notebook with id", about the old notebook. The old id is no longer checked, only the new one.
 - **An extension of a built-in model never loses something without a word** (17tnw2bwvdj). An app that attached an abstract

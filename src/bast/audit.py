@@ -8,6 +8,7 @@ it is never swallowed.
 """
 
 import enum
+import math
 import re
 from collections.abc import Mapping
 from datetime import date, datetime
@@ -19,7 +20,7 @@ from bast.errors import AUDITED_NAME_LENGTH
 from bast._context import Actor, current_context
 from bast._missing_organization import refuse
 from bast._redaction import REDACTED as REDACTED  # the one marker, defined in `bast._redaction`
-from bast._redaction import SENSITIVE_NAME, redact_personal, stored_address
+from bast._redaction import SENSITIVE_NAME, number_text, redact_personal, storable, stored_address
 from bast.database.session import write_session
 from bast.hooks import AuditRecord, get_hooks
 from bast.models.base import Model
@@ -81,7 +82,10 @@ class AuditEntry(Model):
 
 
 def _clean(value: Any, seen: frozenset[int] = frozenset(), *, names: bool = True) -> Any:
-    """`value` as plain JSON: sensitive keys redacted when `names`, everything else stringified or reduced to ids."""
+    """`value` as plain JSON: sensitive keys redacted when `names`, everything else stringified or reduced to ids.
+    What a database's JSON refuses is still in it: `storable` is the last step before it is stored."""
+    if isinstance(value, float) and value != value:
+        return math.nan  # one object, so that containers of it compare equal (`change_log.diff`)
     if value is None or isinstance(value, bool | int | float | str):
         return value
     if isinstance(value, Model):
@@ -96,7 +100,7 @@ def _clean(value: Any, seen: frozenset[int] = frozenset(), *, names: bool = True
     if isinstance(value, Mapping):
         out: dict[str, Any] = {}
         for key, item in value.items():  # pyright: ignore[reportUnknownVariableType]
-            name = str(key)  # pyright: ignore[reportUnknownArgumentType]
+            name = number_text(key) if isinstance(key, int) else str(key)  # pyright: ignore[reportUnknownArgumentType]
             out[name] = REDACTED if names and SENSITIVE_NAME.search(name) else _clean(item, seen, names=names)
         return out
     if isinstance(value, list | tuple | set | frozenset):
@@ -106,7 +110,7 @@ def _clean(value: Any, seen: frozenset[int] = frozenset(), *, names: bool = True
 
 def redact(inputs: Mapping[str, Any]) -> dict[str, Any]:
     """A JSON-safe copy of an action's inputs with sensitive values replaced by `"[redacted]"`."""
-    return _clean(inputs)
+    return storable(_clean(inputs))
 
 
 async def _write(
@@ -179,7 +183,7 @@ async def record(
         action=action,
         via=via,
         record_id=record_id,
-        inputs=redact_personal(redact(inputs), privacy),
+        inputs=storable(redact_personal(_clean(inputs), privacy)),
         outcome=outcome,
         error=error,
         credential=credential,
@@ -201,7 +205,7 @@ class DatabaseAuditSink:
             action=entry.action,
             via=entry.via,
             record_id=entry.record_id,
-            inputs=_clean(entry.inputs, names=False),
+            inputs=storable(_clean(entry.inputs, names=False)),
             outcome=entry.outcome,
             error=entry.error,
             credential=entry.credential,

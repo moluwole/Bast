@@ -361,10 +361,10 @@ each reads as an attribute. [Load them for a whole list](relations.md#load-them-
 - the related rows belong to an organization and the model does not, as from `User` to `Membership`. Query them instead, with
   a filter on `organization_id`.
 
-One answer differs from [`related()`](#modelrelated). From a model that belongs to an organization, `with_related()` never
-loads another organization's `Membership`, `Invitation` or other record tied to one: it gives `None`, or leaves the record
-out of the list. `related()` does not check that. So the two differ when a record that belongs to no organization, but names one as a
-`Membership` does, also links to a record of another organization.
+One answer differs from [`related()`](#modelrelated). A `Membership` belongs to no organization, but names one. When such a
+record and a record of an organization are linked, in either direction, and the two name different organizations,
+`with_related()` on the organization's model does not load it: it gives `None`, or leaves the record out of the list.
+`related()` does not check that, and gives it.
 
 Name the relations in your own code. A name taken from a client lets it choose how much each request loads.
 

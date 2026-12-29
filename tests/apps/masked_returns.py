@@ -18,6 +18,7 @@ from pydantic import AfterValidator, BeforeValidator, Field, PlainSerializer, St
 
 from bast import Action, Context, HasMany, Model, OffsetPage, Page, field
 from bast.cache import Cached
+from bast.types import AsString, Id, Int32
 
 T = TypeVar("T")
 LEAK: Any = "LEAK"
@@ -304,8 +305,12 @@ LIMITED: dict[str, tuple[Any, Any, Any]] = {
     "uuid4": (pydantic.UUID4, UUID(int=1), str(UUID(int=1))),
     "uuid7": (pydantic.UUID7, UUID(int=1), str(UUID(int=1))),
     "finite": (pydantic.FiniteFloat, 1.5, 1.5),
+    "id": (Id, "7", "7"),
+    "int32": (Annotated[int, Int32], 7, 7),
+    "decimal_as_string": (Annotated[Decimal, AsString], Decimal("1.5"), "1.5"),
 }
-"""Pydantic's types that only limit what comes in, each written as the plain type it limits."""
+"""Types of Pydantic's that only limit what comes in, and of Bast's that say how a door describes the value, each written as
+the plain type in it."""
 
 
 class Envelope(pydantic.BaseModel, Generic[T]):

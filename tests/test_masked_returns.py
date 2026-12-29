@@ -57,7 +57,7 @@ from bast.masked_results import app_serializer, guarded_schema
 from bast.mcp.tools import tool_definitions
 from bast.serialization import JsonRenderer, ResultMismatch, TemplateRenderer, dumps, renderer_for, template_renderer_of, to_jsonable
 from bast.testing import TestClient, Via
-from bast.types import BigInt
+from bast.types import ApiMarker, AsString, BigInt, Id, Int32, Int32Spec
 from tests.testing.conftest import built_app
 
 T = TypeVar("T")
@@ -1321,6 +1321,25 @@ def test_no_other_type_that_pydantic_offers_may_stand_beside_a_serializer() -> N
     ids=str,
 )  # fmt: skip
 def test_a_limit_stands_only_beside_the_type_it_belongs_to(tp: Any) -> None:
+    with pytest.raises(ConfigurationError, match="beside a serializer"):
+        renderer_for(tuple[Masked, tp])
+
+
+class OwnMarker(ApiMarker):
+    """One of the app's own."""
+
+
+@pytest.mark.parametrize(
+    "tp",
+    [
+        Annotated[int, *typing.get_args(Id)[1:]], Annotated[str, Int32], Annotated[str, AsString], Annotated[bool, Int32],
+        Annotated[int, AsString], Annotated[int | None, Int32], Annotated[Any, *typing.get_args(Id)[1:]], BigInt,
+        Annotated[int, ApiMarker("bigint")], Annotated[int, ApiMarker("int32")], Annotated[int, Int32Spec("bigint")],
+        Annotated[str, OwnMarker("id")], Annotated[Decimal, OwnMarker("string")],
+    ],
+    ids=str,
+)  # fmt: skip
+def test_a_mark_of_basts_stands_only_beside_its_own_type(tp: Any) -> None:
     with pytest.raises(ConfigurationError, match="beside a serializer"):
         renderer_for(tuple[Masked, tp])
 

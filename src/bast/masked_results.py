@@ -377,7 +377,7 @@ class _Check:
     - a Bast model;
     - a Pydantic model, a dataclass and a `TypedDict`, whose every field that is written is of a type on the list;
     - `Annotated` with one `PlainSerializer` or `WrapSerializer`, a `Field`, limits (`_LIMITS`, and `_LIMITS_OF` beside the
-      type they belong to), and a validator that runs before or after;
+      type they belong to), a validator that runs before or after, and Bast's `Id`, `Int32` and `AsString` (not `BigInt`);
     - a type alias and a `NewType` of a type on the list.
 
     One serializer writes each value: a second one is refused."""
@@ -550,6 +550,12 @@ class _Check:
 
 
 def _limits(mark: object, inner: Any) -> bool:
+    """Whether `mark` is one that may stand beside the plain type `inner`: it leaves how a value is written as it is."""
+    from bast.types import AsString, Id, Int32  # on use: the kernel takes no feature module at import
+
+    own: list[tuple[object, type]] = [(typing.get_args(Id)[1], str), (Int32, int), (AsString, Decimal)]
+    if any(type(mark) is type(known) and mark == known and inner is tp for known, tp in own):
+        return True
     if type(mark) is _GENERAL and not vars(mark).keys() <= {"max_digits", "decimal_places"}:
         return False  # Pydantic keeps any setting of a field in this one
     return any(inner is tp for tp in _LIMITS_OF.get(type(mark), ()))

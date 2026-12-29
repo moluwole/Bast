@@ -528,6 +528,7 @@ declare is written by its type, and any other object is refused.
 - a Pydantic model, a dataclass and a `TypedDict`, if the type of every field that is sent is on the list;
 - `Annotated` with one `PlainSerializer` or `WrapSerializer`, a `Field(...)`, a limit (`annotated_types`, `Strict`,
   `StringConstraints`), an `AfterValidator` or a `BeforeValidator`;
+- Bast's `Id`, `Int32` and `AsString`, on the type each belongs to (`Id`, `Annotated[int, Int32]`, `Annotated[Decimal, AsString]`);
 - Pydantic's `conint`, `confloat`, `condecimal`, `condate`, `FiniteFloat` and `UUID4` (and its other versions), which only limit
   a number, a date or a `UUID`;
 - a `type` alias and a `NewType` of a type on the list.

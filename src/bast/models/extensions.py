@@ -1,7 +1,10 @@
-"""Extensions: an app's abstract models whose fields join a built-in model's own table.
+"""Extensions: an app's abstract models whose fields join a built-in model's own table, and whose methods and properties
+work on it.
 
     class AccountFields(Model, abstract=True):
         is_test: bool = False
+
+        def greeting(self) -> str: ...
 
     registry.configure(features=..., extensions={User: (AccountFields,)})
 
@@ -15,21 +18,24 @@ one organization (a tenant model, or a global one with an `organization_id`), on
 
 Bast inserts these models' rows itself, without knowing the app's fields, so an extension field must be
 nullable or have a default. An extension adds new names only: never one the target, or another extension
-of it, already has. It adds nothing else, so whatever would be dropped is refused: one of Bast's own abstract models
-(`ChangeLogged`, `SoftDelete`, ...), a method or a property, a `_bast_` name, a `field(...)` with no annotation
-(`_refuse_mixin`, `_refuse_dropped`). This module knows nothing of `bast.auth` or `bast.organizations`: the targets are
+of it, already has.
+
+While the app is configured, its extensions are base classes of the target, after the target's own bases (`attach`): a
+method, a property or a constant works, `super()` and `isinstance` included. None may replace what Bast relies on, which
+two checks keep: by name, before anything is attached (`_refuse_member`), and by result, after (`_refuse_changes`).
+Refused as well is what would be lost: one of Bast's own abstract models (`ChangeLogged`, `SoftDelete`, ...), a
+`field(...)` with no annotation, a metaclass (`_refuse_mixin`, `_members`, `_refuse_base`). This module knows nothing of `bast.auth` or `bast.organizations`: the targets are
 whatever models `configure` is given.
 """
 
 import enum
 import math
 import re
+import types
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
-from functools import cached_property, partial, partialmethod
-from types import FunctionType, MethodDescriptorType, MethodType, WrapperDescriptorType
-from typing import Any, Final, cast
+from typing import Any, Final, Generic
 
 from bast._naming import snake_case
 from bast.errors import ConfigurationError
@@ -45,9 +51,9 @@ type Extensions = Mapping[type[Model], tuple[type[Model], ...]]
 ALLOWED_META: Final = frozenset({"indexes", "checks"})
 """The `Meta` options an extension may set: table-level schema that adds up after the target's own."""
 
-_ADDS_ONLY: Final = "it adds fields to {target} and nothing else, so "
+_ADDS_ONLY: Final = "it adds to {target} and never changes how it works, so "
 MIXIN_REFUSALS: Final[Mapping[str, str]] = {
-    "AppendOnly": "it adds fields to {target}, whose rows Bast changes and deletes; inherit Model instead",
+    "AppendOnly": "it adds to {target}, whose rows Bast changes and deletes; inherit Model instead",
     "ChangeLogged": _ADDS_ONLY + "changes to {target} would not be recorded; inherit Model instead, and call "
     "record_event() (the audit feature) where your code changes one; what Bast's own actions change is still not recorded",
     "CreatedBy": _ADDS_ONLY + "nothing would fill created_by; inherit Model instead, declare "
@@ -93,7 +99,8 @@ def parse_extension(
     """The fields, relations, schema and database defaults `extensions` add to `target`, checked.
 
     Raises `ConfigurationError` for an extension that inherits one of Bast's own abstract models (`ChangeLogged`,
-    `SoftDelete`, ...), or holds a method, a property, a `_bast_` name or a `field(...)` that is no column; naming
+    `SoftDelete`, ...) or a base that cannot join the target's (`_refuse_base`), or holds a member the target or another
+    extension already has, a special method, a `_bast_` name or a `field(...)` that is no column; naming
     `Target.attr (from Owner)` for a
     name the target or an earlier extension already has, for a field that is NOT NULL with no default, for a belongs-to with
     `on_delete="cascade"`, and for a reserved name; and `Owner.Meta.<option>` for any `Meta` option but
@@ -110,14 +117,24 @@ def parse_extension(
     own = ("id", "created_at", "updated_at", *info.declared_fields, *([public_id] if public_id else []))
     builtin_columns = {column.lower(): column for column in own}
     owner_names: dict[str, str] = {}
+    reserved = frozenset(builtin_columns.values()) | taken
+    members: dict[str, _Member] = {}
     for extension in extensions:
         _refuse_mixin(target, extension)
+        _refuse_base(target, extension)
         found = entries(extension)
         options = _extension_options(target, extension)
         own_fields, own_relations, _, _ = _parse(target, found, meta, extension=True)
         owners = {entry.attr: entry.owner for entry in found}
         in_table = [entry for entry in found if entry.attr in own_fields or entry.attr in own_relations]
-        _refuse_dropped(target, extension, in_table, taken)
+        for name, member in _members(target, extension, in_table, reserved).items():
+            earlier = members.setdefault(name, member)
+            if earlier.owner is not member.owner:
+                raise ConfigurationError(
+                    f"{member.where}: {earlier.extension} already gives {target.__name__} {name}, and the order of the "
+                    "extensions would decide which one it has; "
+                    + ("keep it in one of them" if name in ALLOWED_SPECIAL else "use another name")
+                )
 
         def where(name: str, spec: FieldSpec | None = None) -> str:
             # A belongs-to's `<name>_id` column comes from whoever declares the belongs-to.
@@ -162,6 +179,10 @@ def parse_extension(
             check_names.add(check.name)
         indexes.extend(schema.indexes)
         checks.extend(schema.checks)
+    for name in sorted(members.keys() & (fields.keys() | relations.keys())):
+        raise ConfigurationError(
+            f"{members[name].where}: {owner_names[name]} already gives {target.__name__} a field {name}; use another name"
+        )
     server_defaults = {
         name: default for name, spec in fields.items() if (default := server_default(spec)) is not None
     }
@@ -181,89 +202,217 @@ def _refuse_mixin(target: type[Model], extension: type[Model]) -> None:
         )
 
 
-_NOT_WRITTEN: Final = frozenset(
-    {"__bast__", "__bast_abstract__", "__dict__", "__weakref__", "__annotate__", "__annotate_func__"}
+ALLOWED_SPECIAL: Final = frozenset({"__str__", "__repr__"})
+"""The special methods an extension may define: how a record looks as text. Bast never calls them itself."""
+
+_KEPT_BY_PYTHON: Final = frozenset(
+    {
+        "__annotate__", "__annotate_func__", "__annotations__", "__annotations_cache__", "__conditional_annotations__", "__doc__",
+        "__final__", "__firstlineno__", "__module__", "__no_type_check__", "__slots__", "__static_attributes__",
+    }
 )
-"""What Bast writes on every abstract model, and the descriptors and functions Python puts on a class by itself."""
+"""What Python itself writes on a class (3.12 to 3.14), the marks of `typing.final` and `typing.no_type_check`, and
+`__slots__` (`_refuse_base`)."""
+_NOTES: Final = _KEPT_BY_PYTHON | {"__bast__", "__bast_abstract__"}
+"""Those, and what Bast writes on every abstract model."""
+
+_READ_BY_BAST: Final = frozenset({"organization_id", "is_deleted"})
+"""Names Bast gives some of its models and reads off a record: on one that has none, a member would be taken for it."""
 
 
-def _written(extension: type[Model]) -> Iterator[tuple[str, str, object]]:
-    """`(where, name, value)` for everything the app wrote on `extension` and the classes it inherits, where naming the
-    class it comes from. The defaults of its fields are not there: they left the class when it was declared. Nor is what
-    `typing` writes on a class that inherits a `Protocol`."""
+@dataclass(frozen=True)
+class _Member:
+    """A method, a property, a constant or another value `extension` gives its target, as written on `owner`; `where` names
+    it in an error."""
+
+    extension: str
+    owner: type
+    where: str
+
+
+def _refuse_base(target: type[Model], extension: type[Model]) -> None:
+    """Refuse a base that cannot become one of `target`'s, or would bring what the app did not write: a `Protocol` (its
+    `__init__`), a `Generic` (`__class_getitem__`), a metaclass, which `target` would not get, and slots."""
+    name, model = extension.__name__, target.__name__
+    protocol = next((klass for klass in extension.__mro__ if vars(klass).get("_is_protocol") is True), None)
+    if protocol is not None:
+        raise ConfigurationError(
+            f"{name}: an extension cannot inherit a Protocol ({protocol.__name__}), because {model} would get its __init__; "
+            f"leave it out: a {model} fits a Protocol when it has its members"
+        )
+    if Generic in extension.__mro__:
+        raise ConfigurationError(
+            f"{name}: an extension cannot be generic, because {model} is not; write the type itself in place of the type "
+            "parameter"
+        )
+    if type(extension) is not type(target):
+        raise ConfigurationError(
+            f"{name}: an extension cannot inherit abc.ABC or have a metaclass ({type(extension).__name__}), because {model} "
+            "keeps its own; leave it out: the methods work without it"
+        )
     for klass in extension.__mro__:
-        if klass in (Model, object) or klass.__module__ == "typing":  # Generic, Protocol
-            continue
-        came = "" if klass is extension else f" (from {klass.__name__})"
-        for name, value in vars(klass).items():
-            if name not in _NOT_WRITTEN and getattr(value, "__module__", None) != "typing":
-                yield f"{extension.__name__}.{name}{came}", name, value
-
-
-def _refuse_dropped(target: type[Model], extension: type[Model], found: list[Entry], taken: set[str]) -> None:
-    """Refuse what an extension holds that would never reach `target`:
-
-    - a name of Bast's own (a hook, a private setting);
-    - a `field(...)` that is no column;
-    - a method, a property or any other descriptor, unless it is the default of one of `found`, the extension's fields and
-      relations;
-    - a value that reads as an override: under a name `target` has (`taken`, or an attribute of the class), or a new
-      default for one of `found`.
-
-    Any other constant, and a nested class, is read where it is written."""
-    defaults = [
-        _function(entry.value.default if isinstance(entry.value, FieldOptions) else entry.value) for entry in found
-    ]
-    declared = {entry.attr: entry.owner for entry in found}
-    for where, name, value in _written(extension):
-        if name.startswith(("_bast_", "__bast_")):
+        if klass not in (Model, object) and vars(klass).get("__slots__"):
             raise ConfigurationError(
-                f"{where}: names that start with _bast_ or __bast_ belong to Bast, and an extension's never reach "
-                f"{target.__name__}; remove it"
+                f"{_where_written(extension, klass, '__slots__')}: Python cannot add slots to {model}; leave __slots__ out"
             )
+
+
+def _where_written(extension: type, owner: type, name: str) -> str:
+    return f"{extension.__name__}.{name}" + ("" if owner is extension else f" (from {owner.__name__})")
+
+
+def _written(extension: type[Model]) -> Iterator[tuple[type, str, object]]:
+    """`(owner, name, value)` for everything the app wrote on `extension` and the classes it inherits, nearest first. The
+    defaults of its fields are not there: they left the class when it was declared."""
+    for klass in extension.__mro__:
+        if klass not in (Model, object):
+            for name, value in vars(klass).items():
+                if name not in _NOTES and name != "Meta" and not _is_slot_of_python(name, value):
+                    yield klass, name, value
+
+
+def _is_slot_of_python(name: str, value: object) -> bool:
+    """Whether this is the `__dict__` or `__weakref__` that Python gives each class with no such base, not one the app wrote."""
+    return name in ("__dict__", "__weakref__") and isinstance(value, types.GetSetDescriptorType)
+
+
+def _members(
+    target: type[Model], extension: type[Model], found: list[Entry], reserved: frozenset[str]
+) -> dict[str, _Member]:
+    """The members `extension` gives `target`, by name, each checked by its name (`_refuse_member`). Refuses as well a
+    `field(...)` that is no column, and a new default for one of `found`, the extension's fields and relations."""
+    declared = {entry.attr: entry.owner for entry in found}
+    members: dict[str, _Member] = {}
+    for owner, name, value in _written(extension):
+        where = _where_written(extension, owner, name)
         if isinstance(value, FieldOptions):
             raise ConfigurationError(
                 f"{where}: this field(...) would not become a column of {target.__name__}: give it a type annotation, "
                 "such as `nickname: str | None = field(...)`, and a name with no leading underscore"
             )
-        if _is_behaviour(name, value) and not any(_function(value) is default for default in defaults):
+        if name in declared and hasattr(type(value), "__get__"):
             raise ConfigurationError(
-                f"{where}: an extension adds fields to {target.__name__} and nothing else, so this {_kind(value)} would "
-                f"never run for a {target.__name__}; write a function that takes the {target.__name__} instead"
+                f"{where}: {name} is a field that {declared[name].__name__} declares; give the method or property another name"
             )
         if name in declared:
             raise ConfigurationError(
                 f"{where}: this would not change the default of {name}; set the default where "
                 f"{declared[name].__name__} declares the field"
             )
-        if name != "Meta" and not name.startswith("__") and (name in taken or hasattr(target, name)):
+        if callable(value) and (hasattr(value, "__sa_reconstructor__") or hasattr(value, "__sa_validators__")):
+            # The mapper looks for these marks on every base, whatever the method's name is.
             raise ConfigurationError(
-                f"{where}: {target.__name__} already has {name}, and an extension cannot change it; use another name"
+                f"{where}: SQLAlchemy would run it by itself whenever a {target.__name__} is loaded or changed (@reconstructor, "
+                "@validates, or an object that answers every name); write a plain method and call it, or use Meta.checks for a "
+                "rule on your own fields"
             )
+        _refuse_member(target, where, name, reserved)
+        members.setdefault(name, _Member(extension.__name__, owner, where))
+    return members
 
 
-def _is_behaviour(name: str, value: object) -> bool:
-    """Whether `value` is a method, a property or another descriptor. A function of Python's own, such as `str.lower`, is
-    a constant under any name but a special one."""
-    if isinstance(value, MethodDescriptorType | WrapperDescriptorType) and not name.startswith("__"):
-        return False
-    return any(hasattr(type(value), special) for special in ("__get__", "__set__", "__delete__"))
+def _refuse_member(target: type[Model], where: str, name: str, reserved: frozenset[str]) -> None:
+    """The check by name: refuse a member called like anything `target` has (`reserved`, its columns and relations with every
+    feature on, or an attribute of the class), a name Bast or SQLAlchemy reads off a record, and every special method but
+    `ALLOWED_SPECIAL`."""
+    if name.startswith(("_bast_", "__bast_")):
+        raise ConfigurationError(f"{where}: names that start with _bast_ or __bast_ belong to Bast; use another name")
+    if name.startswith("_sa_"):
+        raise ConfigurationError(f"{where}: names that start with _sa_ belong to the database layer; use another name")
+    if _is_special(name):
+        if name not in ALLOWED_SPECIAL:
+            raise ConfigurationError(f"{where}: {_not_this_special(target)}")
+        return
+    if name in reserved or hasattr(target, name):
+        raise ConfigurationError(
+            f"{where}: {target.__name__} already has {name}, and an extension cannot change it; use another name"
+        )
+    if name in _READ_BY_BAST:
+        raise ConfigurationError(f"{where}: Bast reads {name} on its own models, and {target.__name__} has none; use another name")
 
 
-def _function(value: Any) -> object:
-    """The function behind a default or what a class holds: `Base.make` and the static or class method `make` in the
-    body of `Base` are one function, and so is a `partial` of it."""
-    while isinstance(value, partial | classmethod | staticmethod | MethodType):
-        value = cast(Any, value).func if isinstance(value, partial) else cast(Any, value).__func__
-    return value
+def _is_special(name: str) -> bool:
+    return name.startswith("__") and name.endswith("__")
 
 
-def _kind(value: object) -> str:
-    """What to call the descriptor `value` in an error."""
-    if isinstance(value, property | cached_property):
-        return "property"
-    known = isinstance(value, FunctionType | classmethod | staticmethod | partialmethod)
-    return "method" if known else "descriptor"
+def _not_this_special(target: type[Model]) -> str:
+    return (
+        "of the special methods, an extension may define only __str__ and __repr__, because the others change how Python "
+        f"treats every {target.__name__}; write a method with a name of its own, or leave out the base or the "
+        "decorator that brings it"
+    )
+
+
+def attach(target: type[Model], extensions: tuple[type[Model], ...]) -> None:
+    """Make `extensions` base classes of `target`, after its own, then check the result (`_refuse_changes`). The caller notes
+    the bases `target` had and puts them back, after an error here too (`registry._take_out_extensions`)."""
+    bases = target.__bases__
+    classes = _with_subclasses(target)
+    before = {klass: _definitions(klass) for klass in (*classes, *{type(klass) for klass in classes})}
+    try:
+        # `Model` itself comes with the extensions: listed before them, it would be found before them too.
+        target.__bases__ = (*(base for base in bases if base is not Model), *extensions)
+    except TypeError as error:
+        names = ", ".join(extension.__name__ for extension in extensions)
+        raise ConfigurationError(
+            f"{names}: Python cannot make this a base of {target.__name__} ({' '.join(str(error).split())}); inherit only "
+            "Model and plain classes, and list only the last one of a chain: it brings its bases"
+        ) from error
+    for klass, names in before.items():
+        _refuse_changes(target, klass, names)
+
+
+def _refuse_changes(target: type[Model], klass: type, before: dict[str, tuple[object, ...]]) -> None:
+    """The check by result, for `target`, a class below it or a metaclass of theirs: every name of `klass` still has the
+    same definitions along its bases, special methods included, and no special method is new. All of them and not only the
+    first, because Bast's own methods call `super()` (`Membership.save`), which would find an extension's. It knows no name
+    of Bast's, so what Bast adds to a model later is covered."""
+    after, mro = _definitions(klass), klass.__mro__
+    allowed = frozenset[str]() if issubclass(klass, type) else ALLOWED_SPECIAL
+
+    def written_on(name: str) -> str:
+        known = {id(value) for value in before.get(name, ())}
+        new = (each.__name__ for each in mro if name in vars(each) and id(vars(each)[name]) not in known)
+        return next(new, klass.__name__)
+
+    for name, values in before.items():
+        if name not in allowed and not _same(values, after.get(name, ()), first=name in _NOTES or name == "Meta"):
+            raise ConfigurationError(
+                f"{written_on(name)}.{name}: it would change {name} of {klass.__name__}, which Bast relies on; use another name"
+            )
+    for name in after.keys() - before.keys() - allowed - _NOTES:
+        if _is_special(name):
+            raise ConfigurationError(f"{written_on(name)}.{name}: {_not_this_special(target)}")
+
+
+def _with_subclasses(target: type) -> list[type]:
+    """`target` and every class below it."""
+    found: list[type] = []
+    waiting = [target]
+    while waiting:
+        klass = waiting.pop()
+        if klass not in found:
+            found.append(klass)
+            waiting.extend(type.__subclasses__(klass))
+    return found
+
+
+def _definitions(klass: type) -> dict[str, tuple[object, ...]]:
+    """Every definition of each name along the bases of `klass`, nearest first, as written, with nothing called. Without
+    Python's own `__dict__` and `__weakref__`, of which each plain base brings one, all alike."""
+    found: dict[str, list[object]] = {}
+    for base in klass.__mro__:
+        for name, value in vars(base).items():
+            if not _is_slot_of_python(name, value):
+                found.setdefault(name, []).append(value)
+    return {name: tuple(values) for name, values in found.items()}
+
+
+def _same(before: tuple[object, ...], after: tuple[object, ...], *, first: bool) -> bool:
+    """Whether both hold the same objects; with `first`, whether they start with the same one (a note every class has)."""
+    if first:
+        before, after = before[:1], after[:1]
+    return len(before) == len(after) and all(one is other for one, other in zip(before, after, strict=True))
 
 
 _QUOTED: Final = (

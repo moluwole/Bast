@@ -20,6 +20,7 @@ from bast import _json
 from bast._action_chain import PASSED, ActionCall, ActionMiddleware, CallNext
 from bast._client import address_bucket
 from bast._context import Actor, shielded
+from bast._lazy import is_model_instance
 from bast.actions import ActionSpec
 from bast.errors import RateLimited, RateLimitUnavailable
 from bast.hooks import audit_record, get_hooks
@@ -76,18 +77,26 @@ def _canonical_credential(header: str, value: str) -> str:
     return f"{header}:{scheme.lower()} {rest[0].strip() if rest else ''}"
 
 
+def _text(value: object) -> str:
+    """A value JSON has no form for: a record as its model's name and id (none before it is saved, so those count as one),
+    never as its own text, which an app's extension may set; anything else as its `str`."""
+    return f"{type(value).__name__}:{getattr(value, 'id', None)}" if is_model_instance(value) else str(value)
+
+
 def _encode(value: object) -> str:
     """A stable text for a non-string input value: JSON with sorted keys, so key order does not matter, spelled
     as orjson spelled it (`_json.canonical`, so a counter keeps its key across versions). What that cannot write
     (an int beyond 64 bits, keys that would be written alike) goes through the stdlib `json`, and what neither
     can falls back to `repr`, so the value is still counted rather than turning the request
-    into a server error."""
+    into a server error. A record gives its model's name and id (`_text`), but not inside a set, a Pydantic model
+    or a dict with keys JSON has no form for, which are printed whole. Bast refuses a parameter declared with a record inside
+    another type, so only one declared `Any` and filled by the app's own code can hold such a value."""
     try:
-        return _json.dumps(_json.canonical(value, str, non_str_keys=True), sort_keys=True).decode()
+        return _json.dumps(_json.canonical(value, _text, non_str_keys=True), sort_keys=True).decode()
     except TypeError:
         pass
     try:
-        return json.dumps(value, sort_keys=True, default=str)
+        return json.dumps(value, sort_keys=True, default=_text)
     except (TypeError, ValueError):
         return f"repr:{value!r}"
 

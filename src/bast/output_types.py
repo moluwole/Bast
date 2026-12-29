@@ -604,7 +604,7 @@ def _as_list(kind: type, items: Any) -> _Schema:
 
     def listed(value: Any) -> list[Any]:
         if not isinstance(value, kind):
-            raise PydanticSerializationUnexpectedValue
+            raise PydanticSerializationUnexpectedValue("Expected a set")
         return list(cast(set[Any], value))
 
     return {"type": "function-plain", "function": listed, "return_schema": {"type": "list", "items_schema": items}}
@@ -643,7 +643,7 @@ def _by_instance(write: Callable[[Any], Any], value: Any) -> Any:
     """`value`, found where its type is loose, with each instance of a class in it written by `write`."""
     from pydantic import BaseModel
 
-    if value is None or isinstance(value, str | int | float) or is_model_class(cast(type, type(value))):
+    if value is None or isinstance(value, str | int | float) or is_model_class(type(cast(object, value))):
         return value
     if isinstance(value, BaseModel) or (is_dataclass(value) and not isinstance(value, type)):
         return write(value)
@@ -708,8 +708,8 @@ class _ChildCheck:
         """Why the instances of each class that was met are refused; None where they are not."""
 
     def __call__(self, value: Any, write: Callable[[Any], Any]) -> Any:
-        found = cast(type, type(value))
-        if found is not self.cls and (is_dataclass(found) or hasattr(found, "__pydantic_fields__")):
+        found: type = type(cast(object, value))
+        if found is not self.cls and (is_dataclass(cast(Any, found)) or hasattr(found, "__pydantic_fields__")):
             if found not in self.judged:
                 self.judged[found] = self.judge(found)
             why = self.judged[found]

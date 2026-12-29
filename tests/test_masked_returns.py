@@ -1003,7 +1003,7 @@ type Unread = list["Nowhere"]
 type Family = dict[str, "Family"] | int
 type Growing[X] = list[Growing[tuple[X, X]] | X]
 type Same[X] = X
-type Nested[X] = list[Nested[X] | X]
+type Nested[X] = tuple[X, Nested[X] | None]
 OldAlias = typing_extensions.TypeAliasType("OldAlias", Collection[T], type_params=(T,))  # pyright: ignore
 
 
@@ -1152,6 +1152,9 @@ def returns_masked(value: Any) -> Masked:
 
 NewMask = typing.NewType("NewMask", Masked)  # pyright: ignore
 NewQuotedMask = typing.NewType("NewQuotedMask", "Masked")  # pyright: ignore
+NamedMask = typing_extensions.TypeAliasType("NamedMask", Masked)
+MaskedList = typing_extensions.TypeAliasType("MaskedList", list[Masked])
+
 OFF_THE_LIST: dict[str, tuple[Any, str]] = {
     # a type that is not on the list, and where it is
     "any": (tuple[Masked, Any], r"Any, in item 2 of a tuple\b"),
@@ -1228,6 +1231,22 @@ OFF_THE_LIST: dict[str, tuple[Any, str]] = {
     "one that its function names": (Annotated[str, PlainSerializer(returns_masked)], "return"),
     "one as any in what it returns": (Annotated[Any, PlainSerializer(as_it_is, return_type=SerializeAsAny[Masked])], "return"),
     "a class that it returns": (Annotated[str, PlainSerializer(SecretStr)], "SecretStr, in what a serializer returns"),
+    # a union in which one member has a serializer of its own
+    "a mask or a number": (int | Masked, r"a serializer on one member of a union.*Declare a class with the masked value"),
+    "a number or a mask": (Masked | int, "on one member of a union"),
+    "a wrap": (Annotated[int, WrapSerializer(as_it_is)] | list[int], "on one member of a union"),
+    "a class and a mask": (Whole | Masked, "on one member of a union"),
+    "a masked class": (Annotated[Whole, PlainSerializer(str)] | int, "on one member of a union"),
+    "a mask or a number or none": (int | Masked | None, "on one member of a union"),
+    "a mask in a union in one": (Annotated[Masked | None, Field(description="d")] | int, "on one member of a union"),
+    "a mask by an alias": (NamedMask | int, "on one member of a union"),
+    "a mask by a new type": (NewMask | int, "on one member of a union"),
+    "a mask in a field": (Card[Masked | int], "on one member of a union"),
+    "two masks": (Masked | Annotated[int, PlainSerializer(str)], "on one member of a union"),
+    "a checked list": (Annotated[list[Masked], pydantic.AfterValidator(str)] | str, "a validator on one member of a union"),
+    "a list checked before": (Annotated[list[Masked], pydantic.BeforeValidator(str)] | str, "a validator on one member of a union"),
+    "a checked class": (Annotated[Card[Masked], pydantic.AfterValidator(str)] | str, "a validator on one member of a union"),
+    "a checked alias": (Annotated[MaskedList, pydantic.AfterValidator(str)] | str, "a validator on one member of a union"),
     # a union in which the value does not say which member it is
     "two texts": (str | Masked, "union"),
     "a literal and a text": (Literal["a"] | Masked, "union"),
@@ -1248,6 +1267,16 @@ def test_a_type_that_is_not_on_the_list_is_refused_beside_a_serializer(form: str
         with pytest.raises(ConfigurationError, match=says) as refused:
             ask(declared)
         assert "beside a serializer" in str(refused.value)
+
+
+@pytest.mark.parametrize("app", ["masked_kept_enum", "masked_checked"])
+async def test_an_app_does_not_start_where_a_changed_value_would_be_sent_by_another_member(
+    app: str, tmp_path: Path, settings: Settings, fresh_process: None
+) -> None:
+    says = r"show_envelope.*a serializer on one member of a union.*in Envelope\[.*\]\.either.*Declare a class with the masked value"
+    with pytest.raises(ConfigurationError, match=says):
+        async with built_app(f"tests.apps.{app}", ("database", "mcp", "realtime"), tmp_path, settings):
+            pass
 
 
 async def test_the_app_does_not_start_with_such_a_type(tmp_path: Path, settings: Settings, fresh_process: None) -> None:
@@ -1548,6 +1577,33 @@ class NotPydantics(ManyShapes[T]):
     """A child that is no Pydantic dataclass itself: Pydantic would write it by the fields of its parent."""
 
 
+class KeptValues(BaseModel, Generic[T]):
+    model_config = ConfigDict(use_enum_values=True)
+
+
+def _handled(value: Any, handler: Any) -> Any:
+    return handler(value)
+
+
+def _one(value: Any) -> int:
+    return 1
+
+
+def _same(value: Any) -> "ManyPlaces | None":
+    return value
+
+
+class ManyPlaces(BaseModel):
+    """Itself, bare, in a union, and under each kind of serializer."""
+
+    bare: "ManyPlaces | None" = None
+    wrapped: "Annotated[ManyPlaces | None, WrapSerializer(_handled)]" = None
+    either: "ManyPlaces | int" = 0
+    either_wrapped: "Annotated[ManyPlaces | int, WrapSerializer(_handled)]" = 0
+    written: "Annotated[ManyPlaces | int, PlainSerializer(_one)]" = 0
+    returned: "Annotated[ManyPlaces | None, PlainSerializer(_same)]" = None
+
+
 class Hooked(Enum):
     ONE = "one"
 
@@ -1573,7 +1629,6 @@ def _named(tp: Any, times: int) -> Any:
     return tp
 
 
-NamedMask = typing_extensions.TypeAliasType("NamedMask", Masked)
 QuotedRow = typing_extensions.TypeAliasType("QuotedRow", "MaskedRow")
 CheckedMask = Annotated[Masked, pydantic.AfterValidator(lambda value: value)]
 
@@ -1583,7 +1638,7 @@ CheckedMask = Annotated[Masked, pydantic.AfterValidator(lambda value: value)]
     [
         (Page[LooseRow | None], "holds Any, in LooseRow.other"),
         (pydantic.SerializeAsAny[MaskedRow], "holds SerializeAsAny"),
-        (_named(str, 10) | Masked, "a union whose value does not say"),
+        (_named(list[str], 10) | list[Masked], "a union whose value does not say"),
         (tuple[MaskedField, pydantic.SerializeAsAny[MaskedRow]], "holds SerializeAsAny"),
         (tuple[Masked, OneRow | OtherRow], "a union whose value does not say"),
         (HookedEnvelope[Masked], "which sets its own Pydantic schema"),
@@ -1592,7 +1647,7 @@ CheckedMask = Annotated[Masked, pydantic.AfterValidator(lambda value: value)]
         (tuple[Masked, Hooked], "holds Hooked"),
         (tuple[Masked, OpenRow], "which takes extra fields"),
     ],
-    ids=["loose_row", "as_any", "as_any_beside_a_class", "deep_alias", "two_rows", "own_schema", "labelled_union", "no_member", "own_schema_enum", "open_row"],
+    ids=["loose_row", "as_any", "deep_alias", "as_any_beside_a_class", "two_rows", "own_schema", "labelled_union", "no_member", "own_schema_enum", "open_row"],
 )
 def test_the_refusal_names_the_reason(tp: Any, reason: str) -> None:
     with pytest.raises(ConfigurationError, match=reason):
@@ -1609,14 +1664,13 @@ def test_the_refusal_names_the_reason(tp: Any, reason: str) -> None:
         (_named(Masked, 10) | None, "LEAK", "***"),
         (_named(Masked, 10) | None, None, None),
         (LimitedEnvelope[Masked], LimitedEnvelope[Masked](item="LEAK"), {"item": "***", "code": "a"}),
-        (int | CheckedMask, "LEAK", "***"),
-        (CheckedMask | int, 5, 5),
-        (tuple[NamedMask | int, NamedMask], (5, "LEAK"), [5, "***"]),
+        (CheckedMask | None, "LEAK", "***"),
+        (tuple[NamedMask | None, NamedMask], (None, "LEAK"), [None, "***"]),
         (int | list[Annotated[Any, PlainSerializer(_stars)]], ["LEAK"], ["***"]),
     ],
     ids=[
         "mark_on_a_class_that_writes_itself", "mark_on_a_class", "quoted_row", "new_type_of_a_row", "deep_alias", "deep_alias_none", "limited_field",
-        "checked_member", "checked_member_first", "one_alias_in_two_places", "loose_items_under_a_serializer",
+        "checked_or_none", "one_alias_in_two_places", "loose_items_under_a_serializer",
     ],
 )  # fmt: skip
 def test_a_type_that_only_looks_like_a_refused_one_starts(tp: Any, value: Any, sent: Any) -> None:
@@ -1636,31 +1690,6 @@ def test_a_child_that_is_written_by_the_fields_of_its_parent_is_refused(tp: Any,
         renderer_for(tp)(value)
 
 
-@dataclass
-class Shown:
-    value: int
-    hidden: Annotated[str, Field(exclude=True)] = "LEAK"
-
-
-def _as_text(value: Any) -> str:
-    return repr(value)
-
-
-AsText = Annotated[str, PlainSerializer(_as_text)]
-NamedText = typing_extensions.TypeAliasType("NamedText", AsText)
-
-
-@pytest.mark.parametrize(
-    "tp",
-    [Annotated[AsText | None, Field(description="d")] | Shown, tuple[NamedText | Shown, NamedText]],
-    ids=["in_a_marked_union", "one_alias_in_two_places"],
-)
-def test_the_serializer_of_a_member_never_gets_the_value_of_another(tp: Any) -> None:
-    alone = typing.get_origin(tp) is not tuple
-    sent = json.loads(renderer_for(tp)(Shown(1) if alone else (Shown(1), "a")))
-    assert (sent if alone else sent[0]) == {"value": 1}
-
-
 @pytest.mark.parametrize("given", [Colour.RED, "red"])
 def test_a_class_that_keeps_the_values_of_an_enum_takes_a_member_and_its_value(given: Any) -> None:
     class Kept(BaseModel, Generic[T]):
@@ -1675,6 +1704,23 @@ def test_a_class_that_keeps_the_values_of_an_enum_takes_a_member_and_its_value(g
     for other in ("blue", 1, True):
         with pytest.raises(ResultMismatch):
             renderer_for(Kept[Masked])(Kept[Masked].model_construct(item="LEAK", colour=other))
+
+
+@pytest.mark.parametrize("checked", [False, True])
+@pytest.mark.parametrize("own", [PlainSerializer(SecretStr, return_type=Any), PlainSerializer(_stars)], ids=["pydantics", "the_apps"])
+def test_a_serializer_on_a_kept_enum_value_applies_whoever_wrote_its_function(own: Any, checked: bool) -> None:
+    class Secret(Enum):
+        ONE = "LEAK"
+
+    marks = (pydantic.AfterValidator(lambda value: value), own) if checked else (own,)
+    create: Any = pydantic.create_model
+    kept = create("Kept", __base__=(KeptValues[T], Generic[T]), item=(T, ...), secret=(Annotated[Secret, *marks], ...))[Masked]
+    sent = renderer_for(kept)(kept(item="LEAK", secret=Secret.ONE))
+    assert b"LEAK" not in sent and b'"secret":"***' in sent
+
+
+def test_a_class_in_many_kinds_of_places_in_itself_is_not_one_that_grows() -> None:
+    renderer_for(tuple[Masked, ManyPlaces])
 
 
 def test_an_object_that_says_it_is_a_record_is_refused() -> None:
@@ -1711,66 +1757,16 @@ def test_a_message_never_shows_what_a_mark_is_given() -> None:
         assert "_with_key" in message and "API-KEY" not in message
 
 
-@pytest.mark.parametrize("own", [PlainSerializer(str), WrapSerializer(lambda value, handler: str(value))], ids=["plain", "wrap"])
-@pytest.mark.parametrize("first", [True, False], ids=["first", "last"])
-def test_the_serializer_of_one_member_of_a_union_never_gets_a_value_of_another(own: Any, first: bool) -> None:
-    @dataclass
-    class Parent:
-        token: str
-
-    @dataclass
-    class Hides(Parent):
-        token: Annotated[str, Field(exclude=True)]
-
-    marked: Any = Annotated[int, own]
-    render = renderer_for(marked | Parent if first else Parent | marked)
-    assert render(Parent("seen")) == b'{"token":"seen"}'
-    assert render(5) == b'"5"'
-    for wrong in (Hides("LEAK"), "LEAK", ["LEAK"]):
-        with pytest.raises(ResultMismatch) as refused:
-            render(wrong)
-        assert "LEAK" not in str(refused.value)
-
-
-def test_a_class_that_writes_itself_is_written_once_in_a_union() -> None:
-    written: list[int] = []
-
-    @dataclass
-    class Loose:
-        value: Any
-
-        @model_serializer
-        def write(self) -> dict[str, int]:
-            written.append(1)
-            return {"value": 1}
-
-    assert renderer_for(Annotated[int, PlainSerializer(str)] | Loose)(Loose("LEAK")) == b'{"value":1}'
-    assert written == [1]
-
-
-def test_a_serializer_in_a_union_still_gets_what_it_declares() -> None:
-    marked: Any = Annotated[int, PlainSerializer(lambda value, info: f"{value}{info.mode}")]
-    assert renderer_for(Same[marked] | list[int])(5) == b'"5python"'
-    assert renderer_for(Annotated[SecretStr, PlainSerializer(str)] | None)(SecretStr("LEAK")) == b'"**********"'
-    unless: Any = Annotated[int | None, PlainSerializer(str, when_used="unless-none")]
-    assert renderer_for(unless | list[int])(None) == b"null"
-
-
-def test_a_type_that_is_not_on_the_list_is_refused_in_a_union_under_a_serializer_too() -> None:
-    with pytest.raises(ConfigurationError, match="holds SecretStr"):
-        renderer_for(Annotated[SecretStr, PlainSerializer(str)] | list[int])
-
-
 @pytest.mark.parametrize(
     ("declared", "value", "sent"),
     [
         (BoundRow[Masked], {"item": "LEAK"}, b'{"item":"***"}'),
         (list[BoundRow[Masked]], [{"item": "LEAK"}], b'[{"item":"***"}]'),
-        (Nested[Masked], ["LEAK", ["LEAK"]], b'["***",["***"]]'),
+        (Nested[Masked], ("LEAK", ("LEAK", None)), b'["***",["***",null]]'),
         (Same[Same[list[Same[Masked]]]], ["LEAK"], b'["***"]'),
         (Annotated[list[Masked], WrapSerializer(lambda value, handler: handler(value))], ["LEAK"], b'["***"]'),
         (Annotated[WithAny[int], PlainSerializer(lambda value: value.item)], WithAny[int](item=1), b"1"),
-        (Annotated[int, PlainSerializer(str)] | str, 5, b'"5"'),
+        (Annotated[int, PlainSerializer(str)] | None, 5, b'"5"'),
         (Branch[Masked], Branch("LEAK", [Branch("LEAK")]), b'{"item":"***","below":[{"item":"***","below":[]}]}'),
         (
             Page[ModelBranch[Masked] | None], Page([ModelBranch[Masked](item="LEAK", below=[ModelBranch[Masked](item="LEAK")])], None),
@@ -1779,7 +1775,7 @@ def test_a_type_that_is_not_on_the_list_is_refused_in_a_union_under_a_serializer
         (Started[Masked], Started("LEAK"), b'{"item":"***"}'),
         (Later[Masked] | None, Later[Masked](item="LEAK", row=LaterRow()), b'{"item":"***","row":{"value":1}}'),
     ],
-    ids=["a filled row", "a list of them", "an alias of itself", "aliases", "a list in a wrap", "any in a plain", "a union", "a tree", "a tree of models",
+    ids=["a filled row", "a list of them", "an alias of itself", "aliases", "a list in a wrap", "any in a plain", "a union with none", "a tree", "a tree of models",
          "a value that is not a field", "a class named before it is there"],
 )
 def test_a_type_that_loses_nothing_starts(declared: Any, value: Any, sent: bytes) -> None:

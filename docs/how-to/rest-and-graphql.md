@@ -516,7 +516,7 @@ A serializer of yours anywhere in the return type applies on every door, in a pa
 value, a Bast model or a page, inside a `list` or another container, or in a generic class that you fill in
 (`Box[Annotated[str, PlainSerializer(mask)]]`). Such a result is written by its declared type, so it must match it: a value of
 the wrong type is `internal_error`, and a mutation saves nothing. The value that a `PlainSerializer` is given is not
-checked: your function gets it as it is. In a union it is: the function gets a value of its own member only.
+checked: your function gets it as it is.
 
 **The app starts only if every type beside the serializer is on this list.** Bast can be sure of these: the value that you
 declare is written by its type, and any other object is refused.
@@ -555,12 +555,14 @@ its place:
 | A `NamedTuple`, or a tuple with an unpacked one in it: `tuple[int, *tuple[Masked, ...]]` | A dataclass, or a tuple with each item written out |
 | `BigInt` | `Annotated[BigInt, PlainSerializer(str)]` |
 | `AwareDatetime`, `NaiveDatetime`, `PastDate` or `FutureDate` | `datetime` or `date` |
-| A `SecretStr`, a URL, a path, an IP address, a `Flag` or another type with its own way of being written | `str`, or the type with a `PlainSerializer(str)` on it (not in a union) |
+| A `SecretStr`, a URL, a path, an IP address, a `Flag` or another type with its own way of being written | `str`, or the type with a `PlainSerializer(str)` on it |
 | A type variable, also one bound to `Masked`, and a generic class used bare beside a mask | `list[Masked]`, `Box[Masked]` |
 | `SerializeAsAny[...]`, a `Tag`, a `Discriminator` or a mark of your own that sets the schema | The type without it, or a `PlainSerializer` |
 | A class that sets its own Pydantic schema, a `RootModel`, or a class with `extra="allow"` | A class that declares its fields |
 | A class or a list in a `set` or in the key of a `dict` | `list[...]` |
-| A union in which two members take the same value and one is masked: `int \| Masked` is fine, `str \| Masked` is not | A class for each |
+| A serializer on one member of a union: `int \| Masked`, `Annotated[Note, PlainSerializer(public)] \| str`. Only `Masked \| None` is fine | A class with the masked field: `int \| Card` |
+| A validator on a member that holds a mask: `Annotated[list[Masked], AfterValidator(check)] \| str` | The same |
+| A union in which two members take the same value and one holds a mask: `list[str] \| list[Masked]` | A class for each |
 | Two serializers for one value, one around the other | One serializer that does both |
 | A serializer inside a type that a `PlainSerializer` writes, where it never runs | A `WrapSerializer` around it |
 | A serializer with `when_used="json"` or `"json-unless-none"` | `when_used="always"` |
@@ -593,6 +595,10 @@ child that hides nothing is refused too, also in a list, in a page, inside anoth
 object of any other class, and one where a record or a `Literal` is declared. The one exception is a child of a class with
 `polymorphic_serialization=True`: Pydantic writes it by its own class. A generator or another iterator is `internal_error`:
 return a `list`.
+
+A union sends the value by the first member that can write it. So a masked value whose type had changed on the way, in a
+validator or by `use_enum_values=True`, would be sent by another member, without the mask. This is why no member may have a
+serializer of its own there. `Card | Note`, `Card | str` and `Box[Masked] | int` start.
 
 Two things are not covered. A `model_dump()` that you override is not called, so a field it leaves out is sent. And a
 generic class whose type variable has a mask as its default (`class Box[T = Masked]`), used bare (`-> Box`), counts as an

@@ -164,7 +164,6 @@ RETURNS: dict[str, tuple[Any, Any, Any]] = {
     "any_tuple": (tuple[Masked, ...], (LEAK,), [STARS]),
     "in_a_set": (set[Masked], {LEAK}, [STARS]),
     "in_a_mapping": (Mapping[str, Masked], {"a": LEAK}, {"a": STARS}),
-    "in_a_union": (Masked | int, LEAK, STARS),
     "alias": (MaskedAlias, LEAK, STARS),
     "alias_listed": (list[MaskedAlias], [LEAK], [STARS]),
     "generic_alias": (MarkedAs[str], LEAK, STARS),
@@ -391,21 +390,26 @@ MISPLACED: dict[str, tuple[Any, Any]] = {
 }
 """An object where another type is declared, beside a masked value: always refused."""
 
-# In a union, a serializer is given a value of its own member only: as text, `Whole` shows what it hides.
-Texted = Annotated[int, PlainSerializer(str)]
-WrapTexted = Annotated[int, WrapSerializer(lambda value, handler: str(value))]
+class OwnMask(pydantic.BaseModel):
+    token: Masked
+
+
 UNIONS: dict[str, tuple[Any, Any, Any]] = {
-    "union_of_the_other": (Texted | Whole, Whole(1), {"value": 1}),
-    "union_of_the_first": (Whole | Texted, Whole(1), {"value": 1}),
-    "union_of_its_own": (Texted | Whole, 5, "5"),
-    "union_with_a_wrap": (WrapTexted | Whole, Whole(1), {"value": 1}),
-    "union_with_none": (Texted | Whole | None, Whole(1), {"value": 1}),
-    "union_with_a_list": (Texted | list[Whole], [Whole(1)], [{"value": 1}]),
-    "union_with_a_mask": (Masked | int, 5, 5),
+    "union_of_classes": (OwnMask | Whole, OwnMask(token=LEAK), {"token": STARS}),
+    "union_of_the_other_class": (OwnMask | Whole, Whole(1), {"value": 1}),
+    "union_of_a_class_and_text": (tuple[Masked, OwnMask | str], (LEAK, OwnMask(token=LEAK)), [STARS, {"token": STARS}]),
+    "union_of_the_text": (tuple[Masked, OwnMask | str], (LEAK, "a"), [STARS, "a"]),
+    "union_of_a_record": (tuple[Masked, Memo | OwnMask], (LEAK, OwnMask(token=LEAK)), [STARS, {"token": STARS}]),
+    "union_of_a_filled_class": (Box[Masked] | int, Box(LEAK), {"item": STARS}),
+    "union_of_a_number": (Box[Masked] | int, 5, 5),
+    "union_of_a_masked_list": (list[Masked] | str, [LEAK], [STARS]),
+    "union_with_none": (Box[Masked | None], Box(LEAK), {"item": STARS}),
+    "union_with_none_of_a_field": (Box[Masked | None], Box(None), {"item": None}),
+    "union_under_a_serializer": (Annotated[int | str, PlainSerializer(stars)], LEAK, STARS),
 }
 MISPLACED.update({
-    "for_a_union": (Texted | Memo, Whole(1)),
-    "for_a_wrap_union": (WrapTexted | Memo, Whole(1)),
+    "for_a_class_or_text": (tuple[Masked, OwnMask | str], (LEAK, Whole(1))),
+    "for_a_filled_class_or_a_number": (Box[Masked] | int, Whole(1)),
 })  # fmt: skip
 RETURNS.update(UNIONS)
 
@@ -497,9 +501,9 @@ class SheetInFolder(Generic[T]):
 
 RELATED: dict[str, tuple[Any, Callable[[Any, Any], Any]]] = {
     "beside": (tuple[Masked, Sheet], lambda sheet, folder: (LEAK, sheet)),
-    "boxed": (Box[Masked | Sheet], lambda sheet, folder: Box(sheet)),
+    "boxed": (Box[tuple[Masked, Sheet]], lambda sheet, folder: Box((LEAK, sheet))),
     "wrapped": (tuple[Masked, Annotated[Sheet, WrapSerializer(written)]], lambda sheet, folder: (LEAK, sheet)),
-    "paged": (Page[Masked | Sheet], lambda sheet, folder: _page(sheet)),
+    "paged": (Page[tuple[Masked, Sheet]], lambda sheet, folder: _page((LEAK, sheet))),
     "many": (tuple[Masked, Folder], lambda sheet, folder: (LEAK, folder)),
     "declared": (SheetInFolder[Masked], lambda sheet, folder: SheetInFolder(LEAK, sheet, sheet.folder, list(folder.sheets))),
 }

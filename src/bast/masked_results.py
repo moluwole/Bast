@@ -67,6 +67,7 @@ _UNIONS: Final = (typing.Union, types.UnionType)
 _ANYTHING: Final = (Any, object, list, tuple, set, frozenset, dict)
 _KNOWN: Final = (list, tuple, set, frozenset, dict, Mapping)
 _LIMITS: Final = (Strict, StringConstraints, AfterValidator, BeforeValidator)
+_CHANGES: Final = (AfterValidator, BeforeValidator)
 _GENERAL: Final = type(pydantic_general_metadata())  # the limits of a `Field` or a `condecimal`, such as `max_digits`
 _LIMITS_OF: Final[dict[type, tuple[type, ...]]] = {
     type(None): (int, float, Decimal, date),  # a limit that a `conint`, a `confloat`, a `condecimal` or a `condate` leaves out
@@ -75,6 +76,7 @@ _LIMITS_OF: Final[dict[type, tuple[type, ...]]] = {
     _GENERAL: (Decimal,),
 }
 """The limits that may stand beside these plain types only."""
+_GENERATES: Final = "pydantic._internal._generate_schema"  # where the functions are that Pydantic itself sets for a type
 _AS_ANY: Final = cast(type, SerializeAsAny)
 _DEPTH: Final = 8
 """How often one alias or class may be filled in anew inside itself: past it, the type grows for ever."""
@@ -361,7 +363,8 @@ class _Place:
     returned: bool = False
     """In what a serializer returns: what has no type there is written as where no type is declared (`guarded_schema`)."""
     member: bool = False
-    """A member of a union, whose serializer may be given a value of its own type only."""
+    """One of two or more members of a union. Pydantic sends a value by the first member that can write it, so one that is no
+    longer of its declared type would go to another member, and lose the mask of its own."""
 
     def inside(self, where: str, *, hashed: bool = False) -> "_Place":
         return replace(self, where=f"{where}{self.where and ' in '}{self.where}", writer=None, hashed=hashed, member=False)
@@ -421,8 +424,7 @@ class _Check:
         if at.writer == "plain":  # it is given the value as it is, so what the value is made of need not be on the list
             if _Search().holds(tp):
                 self.refuse_unrun(at)
-            if not at.member:
-                return None
+            return None
         if tp is None or any(tp is known for known in PLAIN_TYPES) or (named is Literal and args) or _is_plain_enum(tp):
             return None
         if at.returned and any(tp is known for known in _ANYTHING):
@@ -464,6 +466,8 @@ class _Check:
             if type(mark) is PlainSerializer or type(mark) is WrapSerializer:
                 if at.writer:
                     self.refuse_second(tp, at)
+                if at.member:
+                    self.refuse_member("a serializer", tp, at)
                 self.returns(mark.func, mark.return_type, at)
                 at = replace(at, writer="plain" if type(mark) is PlainSerializer else "wrap")
             elif not is_note(mark) and type(mark) not in _LIMITS and not _limits(mark, inner):
@@ -473,7 +477,15 @@ class _Check:
                     self.refuse("BigInt", at, "Write Annotated[BigInt, PlainSerializer(str)]")
                 name = type_label(mark) if isinstance(mark, type) else type(mark).__name__
                 self.refuse(f"{name} on {type_label(inner)}", at, "Leave it out, or put a PlainSerializer in its place")
+            elif at.member and type(mark) in _CHANGES and _Search().holds(inner):
+                self.refuse_member("a validator", tp, at)
         self.check(inner, at)
+
+    def refuse_member(self, what: str, tp: Any, at: _Place) -> NoReturn:
+        self.refuse(
+            f"{what} on one member of a union ({type_label(tp)})", at,
+            "Declare a class with the masked value as its field, and put the class in the union",
+        )  # fmt: skip
 
     def returns(self, function: Any, declared: Any, at: _Place) -> None:
         """Checks what the serializer `function` says that it returns: Pydantic writes the returned value by it."""
@@ -543,7 +555,7 @@ class _Check:
         if any(named is item[0] and (args, place) == item[1:] for item in self.seen):
             return False
         self.seen.append((named, args, place))
-        if sum(item[0] is named for item in self.entered) > _DEPTH:
+        if sum(item[0] is named and item[1] != args for item in self.entered) > _DEPTH:
             self.refuse(f"{getattr(named, '__name__', named)}, which grows each time it is filled in", at, "Declare a class")
         self.entered.append((named, args, at))
         return True
@@ -638,8 +650,6 @@ _HOLDERS: Final[dict[str, tuple[str, ...]]] = {
     "computed-field": ("return_schema",),
 }
 """The kinds of core schema that the types on the list are made of, and the keys that hold more schemas."""
-_SAME_VALUE: Final = ("nullable", "default", "function-before", "function-after", "function-wrap")
-"""Those whose schema inside is given the same value."""
 
 
 def guarded_schema(schema: Any, write: Callable[[Any], Any]) -> Any:
@@ -649,33 +659,33 @@ def guarded_schema(schema: Any, write: Callable[[Any], Any]) -> Any:
     loose: _Schema = {"type": "any", "serialization": {"type": "function-plain", "function": partial(_loosely, write)}}
 
     known: dict[str, _Schema] = {}
-    made_of: dict[tuple[str, bool, bool], _Schema | None] = {}
+    made_of: dict[tuple[str, bool], _Schema | None] = {}
 
-    def defined(ref: str, returned: bool, member: bool) -> str:
+    def defined(ref: str, returned: bool) -> str:
         """The name of a definition that a place refers to, copied the first time: one that is not written is left out."""
-        name, key = f"{ref}{returned and ':returned' or ''}{member and ':member' or ''}", (ref, returned, member)
+        name, key = f"{ref}{returned and ':returned' or ''}", (ref, returned)
         if key not in made_of:
             made_of[key] = None
             bare = {name: item for name, item in known[ref].items() if name != "ref"}
-            made_of[key] = {**copied(bare, returned, member), "ref": name}
+            made_of[key] = {**copied(bare, returned), "ref": name}
         return name
 
-    def inside(value: Any, returned: bool, member: bool = False) -> Any:
+    def inside(value: Any, returned: bool) -> Any:
         if isinstance(value, list):
-            return [inside(item, returned, member) for item in cast(list[Any], value)]
+            return [inside(item, returned) for item in cast(list[Any], value)]
         if isinstance(value, tuple):  # a member of a union, and its label
             item, label = cast(tuple[Any, Any], value)
-            return (copied(item, returned, member), label)
+            return (copied(item, returned), label)
         node = cast(_Schema, value)
         if "type" in node and isinstance(node["type"], str):
-            return copied(node, returned, member)
+            return copied(node, returned)
         return {name: copied(item, returned) for name, item in node.items()}  # the fields of a class
 
-    def copied(node: _Schema, returned: bool, member: bool = False) -> _Schema:
+    def copied(node: _Schema, returned: bool) -> _Schema:
         kind, writer = node["type"], cast(_Schema | None, node.get("serialization"))
         if kind == "definitions":
             known.update({item["ref"]: item for item in node["definitions"]})
-            return copied(node["schema"], returned, member)
+            return copied(node["schema"], returned)
         if node.get("serialization_exclude") is True or node.get("init_only") is True:
             return {**node, "schema": {"type": "any"}}  # it is not written
         named: _Schema = {key: node[key] for key in ("ref",) if key in node}
@@ -683,14 +693,11 @@ def guarded_schema(schema: Any, write: Callable[[Any], Any]) -> Any:
             return {**named, "type": "any", "serialization": _only(partial(_is_one_of, members))}
         if writer is not None and writer["type"] in ("function-plain", "function-wrap") and not is_record(node):
             made = {**writer, "return_schema": inside(writer.get("return_schema", {"type": "any"}), True)}
-            wraps, own = writer["type"] == "function-wrap", _is_own(node, writer)
-            if wraps or (member and not own):  # what its handler writes: the same place, with no serializer
+            if writer["type"] == "function-wrap":  # what its handler writes: the same place, with no serializer
                 bare = {key: item for key, item in node.items() if key not in ("serialization", "ref")}
                 made["schema"] = inside(writer.get("schema") or bare, returned)
-            if member and not own:
-                made |= {"type": "function-wrap", "function": _of_its_member(writer["function"], wraps)}
             written: _Schema = {"type": "any", "serialization": made}
-            return {**named, **(_only_class(node["cls"], written) if own else written)}
+            return {**named, **(_only_class(node["cls"], written) if _is_own(node, writer) else written)}
         if returned and kind == "any" and writer is None:
             return {**named, **loose}
         containers = ("list", "tuple", "set", "frozenset", "dict")
@@ -704,11 +711,11 @@ def guarded_schema(schema: Any, write: Callable[[Any], Any]) -> Any:
                 "another type there"
             )
         if kind == "definition-ref":
-            return {**node, "schema_ref": defined(node["schema_ref"], returned, member)}
+            return {**node, "schema_ref": defined(node["schema_ref"], returned)}
         if kind == "literal":
             return {**node, "serialization": _only(partial(_is_one_of, tuple(node["expected"])))}
-        parts, member = _HOLDERS.get(kind, ()), kind == "union" or (member and kind in _SAME_VALUE)
-        made = {key: inside(item, returned, member) if key in parts else item for key, item in node.items() if key != "ref"}
+        parts = _HOLDERS.get(kind, ())
+        made = {key: inside(item, returned) if key in parts else item for key, item in node.items() if key != "ref"}
         return {**named, **(_only_class(node["cls"], made) if kind in ("model", "dataclass") else made)}
 
     written = copied(schema, False)
@@ -718,20 +725,11 @@ def guarded_schema(schema: Any, write: Callable[[Any], Any]) -> Any:
 def _kept_values(node: _Schema, writer: _Schema | None) -> tuple[Any, ...] | None:
     """The members of an enum that a class keeps the values of (`use_enum_values`): Pydantic writes what is there as it is."""
     held = node.get("schema") if node["type"] == "function-after" else None
-    if writer is None or held is None or held["type"] != "enum" or not _is_library(writer.get("function", BaseModel)):
+    if writer is None or held is None or held["type"] != "enum":
         return None
+    if getattr(writer.get("function"), "__module__", _GENERATES) != _GENERATES:
+        return None  # a serializer on the field, which gets the value as another one does
     return tuple(held["members"])
-
-
-def _of_its_member(function: Callable[..., Any], wraps: bool) -> Callable[..., Any]:
-    """The serializer `function` of one member of a union, given a value only if the type of that member can write it.
-    Pydantic hands it whatever the union is given, so it could write what the class of another member hides."""
-
-    def written(value: Any, write: Callable[[Any], Any], *info: Any) -> Any:
-        write(value)  # raises for any other value, and Pydantic goes on to the next member
-        return function(value, write, *info) if wraps else function(value, *info)
-
-    return written
 
 
 def _loosely(write: Callable[[Any], Any], value: Any) -> Any:

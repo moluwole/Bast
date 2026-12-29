@@ -352,6 +352,25 @@ async def test_an_external_backend_reads_only_the_organizations_entries(
     assert read and set(read) <= theirs
 
 
+async def test_an_external_backend_is_not_asked_without_an_organization(
+    external: Town, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def unexpected(*args: Any) -> list[Candidate]:
+        raise AssertionError("the backend was asked")
+
+    monkeypatch.setattr(runtime().driver, "query", unexpected)
+    async with context(actor=SYSTEM, org=None):
+        assert (await module().Depot.search("depot")).hits == []
+        with pytest.raises(AssertionError, match="was asked"):
+            await module().Depot.search("depot", across_organizations=True)
+
+
+async def test_an_external_backend_asked_for_another_organization_finds_nothing(external: Town) -> None:
+    async with context(actor=SYSTEM, org=external.mine.id):
+        page = await module().Depot.search("depot", home=external.theirs.id)
+    assert (page.hits, page.next_cursor) == ([], None)
+
+
 async def test_an_external_backend_follows_a_row_to_its_new_organization(external: Town) -> None:
     async with context(actor=SYSTEM, org=None):
         crane = module().Crane(title="crane", organization_id=external.mine.id)

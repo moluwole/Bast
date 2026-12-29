@@ -6,12 +6,14 @@ sees only its own. This isolation is what keeps organizations apart.
 
 import asyncio
 import logging
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Generator, Iterable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Generator, Iterable, Mapping
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from itertools import count
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
+
+from anyio import CancelScope
 
 from bast.errors import ConfigurationError, MissingContextError, Unauthenticated
 from bast.events import deliveries, dispatch
@@ -44,14 +46,17 @@ if TYPE_CHECKING:
     from bast.search.drivers import Entry, EntryKey
 
 _logger = logging.getLogger("bast.cache")
-_finishing: "set[asyncio.Future[None]]" = set()
-"""Invalidations left to finish in the background after their caller's deadline passed (kept referenced)."""
+_finishing: "dict[asyncio.Future[Any], str]" = {}
+"""Work left to finish in the background once its caller was cancelled, and what it is (kept referenced)."""
 
 
-def _finished(future: "asyncio.Future[None]") -> None:
-    _finishing.discard(future)
-    if not future.cancelled() and future.exception() is not None:
-        _logger.error("Invalidating the cache after a commit failed; the commit stands", exc_info=future.exception())
+def _finished(future: "asyncio.Future[Any]") -> None:
+    what = _finishing.pop(future)
+    if future.cancelled():
+        _logger.error("%s was cut off: the process stopped before it finished", what)
+    elif (error := future.exception()) is not None:
+        _logger.error("%s failed in the background, after its call was cancelled", what, exc_info=error)
+
 
 ActorType = Literal["user", "api_key", "agent", "system", "anonymous"]
 Via = Literal["rest", "graphql", "tool", "websocket", "internal", "job", "page"]
@@ -159,6 +164,11 @@ class Context:
     # Framework-internal state, set by the jobs runtime's chunked loop (see `bast.jobs.chunks`).
     chunks_committed: int | None = field(default=None, repr=False)
     """Committed chunks of the running job's `chunks` loop; None if it never started one."""
+    # Framework-internal state of a cancellation that arrived once the commit had started (17tnw2bwgrd).
+    interrupted: "Held | None" = field(default=None, repr=False)
+    """The cancellation held back while committed work is finished: whoever opened the context raises it after."""
+    commit_unknown: bool = field(default=False, repr=False)
+    """The database did not answer a commit in time: saved or not, nobody knows, and the session is given up."""
     missing_organization: "MissingOrganization | None" = field(default=None, repr=False)
     """The mark of a door's call that names no organization (`bast._missing_organization`); None for every other
     context."""
@@ -337,6 +347,150 @@ def take_span(exc: BaseException, here: SpanIds | None) -> SpanIds | None:
     return here
 
 
+AFTER_COMMIT_GRACE: Final[float] = 5.0
+"""Seconds a cancelled call waits, once its change is saved, for its audit entry and its event handlers together."""
+
+
+class Held:
+    """Framework-internal: a cancellation held back while what follows a commit is finished (`finish`), for
+    `AFTER_COMMIT_GRACE` seconds at most. `error` is the cancellation itself: raise that one, for an anyio scope takes
+    back only its own. The time goes with it: held again further out, it gets no more."""
+
+    __slots__ = ("error",)
+
+    def __init__(self, error: asyncio.CancelledError) -> None:
+        self.error = error.with_traceback(None)
+        if not hasattr(error, "bast_until"):
+            self.until = asyncio.get_running_loop().time() + AFTER_COMMIT_GRACE
+
+    @property
+    def until(self) -> float:
+        return cast(Any, self.error).bast_until
+
+    @until.setter
+    def until(self, when: float) -> None:
+        cast(Any, self.error).bast_until = when
+
+    def committed(self) -> "Held":
+        """The wait for the commit is over: the time for what follows starts now, unless a second one came."""
+        if self.until:
+            self.until = asyncio.get_running_loop().time() + AFTER_COMMIT_GRACE
+        return self
+
+    def again(self, error: asyncio.CancelledError) -> None:
+        """Another cancellation came: no more waiting."""
+        if error.args and not self.error.args:  # an anyio scope's, which knows it by its message
+            self.error = error.with_traceback(None)
+        self.until = 0.0
+
+
+async def finish(work: Awaitable[object], held: Held | None = None, *, what: str) -> Held | None:
+    """Framework-internal: run `work`, which follows a commit, to its end though the caller is cancelled. Returns the
+    cancellation held back (`held`, or one that came meanwhile), which the caller raises once all is finished.
+
+    Past the time a held cancellation waits, or at a second one, `work` is left to finish on its own. An error of
+    `work` is raised, unless a cancellation is held: it is then logged, naming `what`, since the cancellation always
+    propagates. The wait is shielded from the scope that cancelled: anyio's cancels again on every turn of the loop."""
+    task = asyncio.ensure_future(work)
+    if held is None:
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError as error:
+            held = Held(error)
+    if held is not None:
+        await _wait_held(task, held)
+        if not task.done():
+            keep_until_done(task, what)
+            return held
+    try:
+        task.result()
+    except Exception:
+        if held is None:
+            raise
+        _logger.exception("%s failed after a commit, while the call was being cancelled; the commit stands", what)
+    return held
+
+
+async def _wait_held(task: "asyncio.Future[Any]", held: Held) -> None:
+    loop = asyncio.get_running_loop()
+    while not task.done() and (left := held.until - loop.time()) > 0:
+        try:
+            with CancelScope(shield=True):
+                await asyncio.wait({task}, timeout=left)
+        except asyncio.CancelledError as error:
+            held.again(error)
+
+
+def keep_until_done(task: "asyncio.Future[Any]", what: str) -> None:
+    """Framework-internal: hold a reference to work nobody waits for any more, so it is not collected half way, and log
+    its error. An app that stops waits for it (`finish_left_behind`)."""
+    _finishing[task] = what
+    task.add_done_callback(_finished)
+
+
+async def shielded[T](work: Awaitable[T], *, what: str) -> T:
+    """Framework-internal: `asyncio.shield`, for an audit entry above all: a cancellation goes on at once, and `work` is
+    left to finish on its own (`keep_until_done`)."""
+    task = asyncio.ensure_future(work)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        if not task.done():
+            keep_until_done(task, what)
+        raise
+
+
+async def write_entry(work: Awaitable[object], error: BaseException | None, *, unknown: bool = False, what: str) -> None:
+    """Framework-internal: write the audit entry of a call `error` ended (`shielded`). A cancelled call waits for it only as
+    long as it has left (`Held`), and one whose commit nobody answered (`unknown`) for `AFTER_COMMIT_GRACE` seconds: the
+    database may not answer this either. The entry is then left to finish on its own. An error of `work` is raised."""
+    if not unknown and not isinstance(error, asyncio.CancelledError):
+        await shielded(work, what=what)
+        return
+    task = asyncio.ensure_future(work)
+    if isinstance(error, asyncio.CancelledError):
+        await _wait_held(task, Held(error))
+    else:
+        try:
+            await asyncio.wait({task}, timeout=AFTER_COMMIT_GRACE)
+        except asyncio.CancelledError:
+            keep_until_done(task, what)
+            raise
+    if task.done():
+        task.result()
+    else:
+        keep_until_done(task, what)
+
+
+SHUTDOWN_WAIT: Final[float] = 10.0
+"""Seconds an app that stops waits for the work cancelled calls left behind, before it closes what that work uses."""
+
+
+async def finish_left_behind(timeout: float = SHUTDOWN_WAIT) -> None:
+    """Framework-internal: wait for the audit entries, event handlers and the rest that cancelled calls left to finish on
+    their own, for `timeout` seconds at most. What is still running then is named in the log: it may be lost."""
+    loop = asyncio.get_running_loop()
+    end = loop.time() + timeout
+    while running := [task for task in _finishing if task.get_loop() is loop and not task.done()]:
+        if (left := end - loop.time()) <= 0:
+            for task in running:
+                _logger.error("%s was still running %s s after the app began to stop: it may be lost", _finishing[task], timeout)
+            return
+        await asyncio.wait(running, timeout=left)
+
+
+def cancelling() -> int:
+    """Framework-internal: how many cancellations of the current task are pending."""
+    task = asyncio.current_task()
+    return 0 if task is None else task.cancelling()
+
+
+def held_from_outside(ctx: Context, before: int) -> Held | None:
+    """Framework-internal: the cancellation held back in `ctx`, unless it was the time limit its opener put on it.
+    `asyncio.timeout` takes its own back as it exits; `before` is the task's `cancelling()` count before it."""
+    return ctx.interrupted if ctx.interrupted is not None and cancelling() > before else None
+
+
 _job_context: ContextVar[Context | None] = ContextVar("bast_job_context", default=None)
 
 
@@ -418,6 +572,7 @@ async def open_context(
     join_request: RequestJoin | None = None,
     statement_timeout: float | None = None,
     missing_organization: "MissingOrganization | None" = None,
+    hold_cancel: bool = False,
 ) -> AsyncGenerator[Context]:
     """Framework-internal: `context()` with the switches the pipeline needs.
 
@@ -440,6 +595,10 @@ async def open_context(
     a context that joins a request's transaction (`join_request`) cannot have one (ConfigurationError).
 
     `missing_organization` marks a door's call that names no organization (`bast._missing_organization`).
+
+    A cancellation that arrives once the commit has started waits for the context's work to finish (its commit, its
+    audit entry, its events) and is raised at the end. With `hold_cancel` it is not raised: `ctx.interrupted` says it
+    came, and the caller, which has more to finish, raises it.
     """
     from bast.hooks import get_hooks  # bast.hooks imports this module
 
@@ -470,11 +629,13 @@ async def open_context(
     finally:
         _current.reset(token)
     if hooks.search is not None and ctx.search_changes:  # else nothing to apply
-        await apply_search_changes(ctx)
+        ctx.interrupted = await finish(apply_search_changes(ctx), ctx.interrupted, what="A search index update")
     if hooks.cache is not None and (ctx.invalidates or ctx.declared_invalidates):  # else nothing to invalidate
-        await invalidate_committed(ctx)
+        ctx.interrupted = await invalidate_committed(ctx, ctx.interrupted)
     if not defer_events and ctx.pending_events:
-        await dispatch(ctx.pending_events)
+        ctx.interrupted = await finish(dispatch(ctx.pending_events), ctx.interrupted, what="Dispatching events")
+    if ctx.interrupted is not None and not hold_cancel:
+        raise ctx.interrupted.error
 
 
 async def apply_search_changes(ctx: Context) -> None:
@@ -494,34 +655,34 @@ async def apply_search_changes(ctx: Context) -> None:
     await apply_committed(ctx)
 
 
-async def invalidate_committed(ctx: Context) -> bool:
+async def invalidate_committed(ctx: Context, held: Held | None = None) -> Held | None:
     """Invalidate the cache tags `ctx`'s committed writes touched and its action declares (feature `cache`), and
     forget the written ones: called once the context commits, and by a job's `chunks` loop as each chunk
     commits, so a later chunk that fails does not leave a committed chunk's entries to live until their TTL.
 
     Committed: whoever wrote reads their own write once this returns. Nothing the cache does may fail what
     already committed, nor keep its events from going out: an error is logged, and a deadline or cancellation
-    arriving meanwhile (a slow store) is absorbed while the invalidation finishes in the background. True when
-    one was absorbed: the end of a context lets it go (re-raising it would report a committed action as failed,
-    and a job would run it again), a chunk re-raises it once the chunk is counted, or the job's time limit and
-    a worker's shutdown would be lost for the chunks after it."""
+    arriving meanwhile (a slow store) is absorbed while the invalidation finishes in the background. That
+    one is returned: the end of a context raises it once its events are out (`Context.interrupted`), a chunk once the
+    chunk is counted. With one `held` already, the invalidation is waited for as the rest is (`finish`)."""
     from bast.hooks import get_hooks  # bast.hooks imports this module
 
     cache = get_hooks().cache
     if cache is None or not (ctx.invalidates or ctx.declared_invalidates):
-        return False
+        return held
     written, ctx.invalidates = ctx.invalidates | ctx.declared_invalidates, set()
     invalidating = asyncio.ensure_future(cache.invalidate_written(written))
+    if held is not None:
+        return await finish(invalidating, held, what="Invalidating the cache")
     try:
         await asyncio.shield(invalidating)
-    except asyncio.CancelledError:
-        _finishing.add(invalidating)
-        invalidating.add_done_callback(_finished)
+    except asyncio.CancelledError as error:
+        keep_until_done(invalidating, "Invalidating the cache")
         _logger.warning("The cache was still being invalidated when the caller's deadline passed; the commit stands")
-        return True
+        return Held(error)
     except Exception:
         _logger.exception("Invalidating the cache after a commit failed; the commit stands")
-    return False
+    return None
 
 
 @asynccontextmanager
@@ -595,7 +756,8 @@ def context(
 
     If anything was written, one audit entry is recorded once the transaction has ended: action
     `label`, the context's actor and organization, outcome "succeeded" (committed) or "failed" with
-    the error's class name (rolled back). A context that only reads records nothing.
+    the error's class name (rolled back), or "unknown" (cancelled while committing, with no answer from the
+    database). A context that only reads records nothing.
 
     Events emitted inside are dispatched after the commit. With `defer_events=True` they are not:
     they stay in `ctx.pending_events` for the caller to dispatch.

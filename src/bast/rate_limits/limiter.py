@@ -6,7 +6,6 @@ the log names what a limit counts by, never the value, so neither Redis nor the 
 or secrets beyond the client address the log is meant to show.
 """
 
-import asyncio
 import hashlib
 import json
 import logging
@@ -20,7 +19,7 @@ from typing import Any, Final, cast
 from bast import _json
 from bast._action_chain import PASSED, ActionCall, ActionMiddleware, CallNext
 from bast._client import address_bucket
-from bast._context import Actor
+from bast._context import Actor, shielded
 from bast._lazy import is_model_instance
 from bast.actions import ActionSpec
 from bast.errors import RateLimited, RateLimitUnavailable
@@ -339,7 +338,8 @@ class Limiter:
                 error="RateLimited",
                 client_address=call.client_address,
             )
-            await asyncio.shield(sink.record(entry))  # cancelling the request must not lose the entry
+            # Cancelling the request must not lose the entry.
+            await shielded(sink.record(entry), what=f"The audit entry of a rate-limit refusal of {call.action}")
         except Exception:
             logger.warning("Could not audit a rate-limit refusal of %s", call.action, exc_info=True)
 

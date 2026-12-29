@@ -248,7 +248,7 @@ delivered:
 6. **The transaction commits**, or rolls back if anything raised.
 7. **The call is audited**, if the `audit` feature is on and the action changes data (or sets
    `audit_reads`). One entry records whether it succeeded, was denied (steps 1 and 4) or failed
-   (step 5). Calls refused at step 2 or 3 are not audited, because nothing was attempted. See
+   (step 5), or is `unknown` (cancelled in step 6, with no answer from the database). Calls refused at step 2 or 3 are not audited, because nothing was attempted. See
    [When access is refused](policies.md#when-access-is-refused).
 8. **Events are delivered** to their handlers, only after a successful commit.
 

@@ -1,4 +1,4 @@
-"""The audit log: every mutating action leaves exactly one entry, whether it succeeded, was denied or failed.
+"""The audit log: every mutating action leaves exactly one entry, whether it succeeded, was denied, failed or is unknown.
 
 `record()` writes in its own transaction and commits at once, so a denied or failed entry survives
 the rollback of the action it describes. Inside a REST request that transaction is on the
@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from bast.organizations.models import Organization  # only with the `organizations` feature
 
 _ERROR_CLASS: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
-_OUTCOMES: Final = ("succeeded", "denied", "failed")
+_OUTCOMES: Final = ("succeeded", "denied", "failed", "unknown")
 ERROR_LENGTH: Final = 200
 """The `error` column's length; a longer exception class name is cut to it."""
 CREDENTIAL_LENGTH: Final = 200
@@ -55,7 +55,7 @@ class AuditEntry(Model):
     via: str
     record_id: int | None
     inputs: dict[str, Any]
-    outcome: Literal["succeeded", "denied", "failed"]
+    outcome: Literal["succeeded", "denied", "failed", "unknown"]
     error: str | None = field(max_length=ERROR_LENGTH)
     credential: str | None = field(max_length=CREDENTIAL_LENGTH)
     """The credential a call came through when it is not the actor itself: a personal MCP token's name."""

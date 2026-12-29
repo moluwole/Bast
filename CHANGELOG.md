@@ -626,6 +626,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
+- **Breaking: `JOB_VISIBILITY_MARGIN` must be at least 20** (17tnw2bwgrd), where it was 10. The default stays 30. A job
+  past its time limit may now wait 5 seconds for its commit, and 5 more for its audit entry and event handlers. See the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
+- **The audit log has a fourth outcome, `unknown`** (17tnw2bwgrd): the call was cancelled while it was being committed, and
+  the database did not say within 5 seconds whether it saved the change. `AuditEntry.outcome` and
+  `assert_audited(outcome=...)` take it. A job is retried after it, so make jobs safe to run twice. See
+  [cancelled during the commit](https://bast.readthedocs.io/en/latest/features/database/#cancelled-during-the-commit).
 - **Breaking: the organization of a generated row is set from the call** (17tnw2bwxpk), for a global model whose rows belong
   to an organization too. Its organization column is no longer an input of the generated `create` and `update`, nor of
   `Model.input_model()`, and a `create` that names no organization answers `organization_required`. Tenant models do not
@@ -803,6 +810,12 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **A call cancelled while it was being committed is recorded as it ended** (17tnw2bwgrd). Its change could be saved, yet
+  the call was audited `failed` and its events were dropped, and a job was run again. Bast now waits up to 5 seconds for
+  the database's answer: saved is audited `succeeded` and the events go out, and a job that was ending is not run again. A cancellation
+  just after the commit no longer drops the events either. The caller still gets the cancellation, after 5 more seconds
+  at most for the audit entry and the event handlers. What takes longer finishes on its own, and an app or a worker that
+  stops waits up to 10 seconds for it.
 - **The audit log and the change log store every value a caller can send** (17tnw2bwj4f). PostgreSQL's JSON refuses a NUL
   character; it, MySQL and MariaDB refuse a lone surrogate, a NaN and an infinity; MySQL refuses a whole number of over 308
   digits. An audited action or a `record_event` holding one answered `internal_error`. Each is now stored as text (a NUL as

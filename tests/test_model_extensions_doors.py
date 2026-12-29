@@ -698,14 +698,17 @@ async def test_a_link_to_a_row_of_no_organization_is_refused(client: TestClient)
         assert [row.template_id for row in await app.XaTemplateUse.query().get()] == [ours.id]
 
 
-async def test_a_global_row_link_is_not_checked(client: TestClient) -> None:
-    """A global row belongs to no organization, so its link to any organization's invitation is saved as given."""
+async def test_a_global_row_links_to_the_contexts_organization(client: TestClient) -> None:
+    """A global row that belongs to no organization links to an invitation of the context's only (17tnw2bwgmt)."""
     app = _app()
     acme = await client.orgs.create("Acme")
     other = await client.orgs.create("Other")
     eve = await client.users.create(email="eve@example.test", org=other, role="owner")
     theirs = await _invitation_in(client, eve, "theirs@example.test")
     async with context(actor=SYSTEM, org=acme.id):
+        with pytest.raises(InvalidInput):
+            await app.XaInvitationLog(invitation_id=theirs.id).save()
+    async with context(actor=SYSTEM, org=other.id):
         log = app.XaInvitationLog(invitation_id=theirs.id)
         await log.save()
     async with context(actor=SYSTEM, org=None):

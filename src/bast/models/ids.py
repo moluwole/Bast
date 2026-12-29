@@ -618,11 +618,13 @@ def public_references_of(model: "type[Model]") -> "dict[str, type[Model]]":
     return out
 
 
-async def _reference_pk(target: "type[Model]", value: Any) -> int | None:
-    """The primary key of the `target` record a public id names, in the current scope (None: none)."""
+async def _reference_pk(target: "type[Model]", value: Any, *, held: bool = False) -> int | None:
+    """The primary key of the `target` record a public id names, in the current scope (None: none), and with `held` in
+    the context's organization, as the save then checks it."""
     public = public_id_of(target)
     assert public is not None
-    record = await target.where(**{public: value})._only()  # pyright: ignore[reportPrivateUsage]
+    query = target.where(**{public: value})
+    record = await (_held(query, target) if held else query)._only()  # pyright: ignore[reportPrivateUsage]
     return None if record is None else record.id
 
 
@@ -641,7 +643,7 @@ async def resolve_references(model: "type[Model]", values: dict[str, Any]) -> di
             continue
         if not _is_public_value(value):
             continue
-        pk = await _reference_pk(target, value)
+        pk = await _reference_pk(target, value, held=True)
         if pk is None:
             raise InvalidInput(f"{column}: no {target.__name__} with this id", details={column: FieldError(code="not_found", message=f"No {target.__name__} with this id")})
         resolved[column] = pk

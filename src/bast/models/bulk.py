@@ -28,7 +28,8 @@ A global model whose rows belong to an organization through a column (`organizat
 `Organization`, as `Membership` and `Invitation` do: `extensions.organization_column`) gets no organization filter,
 for a read as for an update. So `update()` on one is refused (ConfigurationError naming the model and the column)
 unless the query itself filters that column, with `=` or `in` outside any OR, in every context, a system job's
-too. Its value is never set either: a row does not move to another organization.
+too. Its value is never set either: a row does not move to another organization. A link it sets must be of the
+organization of every row it writes, as for a save (`_owners_of`).
 
 Pending changes in the session are flushed first, through the flush's checks. Records of the model already loaded in
 the session read the new values afterwards (`synchronize_session="fetch"`), and a link it changed forgets the record it
@@ -39,7 +40,7 @@ clash) is InvalidInput, as for a save. The count is the rows the WHERE matched: 
 
 from typing import TYPE_CHECKING, Any, Final, cast
 
-from sqlalchemy import BinaryExpression, BooleanClauseList, CursorResult, update
+from sqlalchemy import BinaryExpression, BooleanClauseList, CursorResult, select, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.sql import operators
 
@@ -54,6 +55,7 @@ from bast.models.relations import Condition, ConditionGroup
 from bast.models.values import value_rules
 
 if TYPE_CHECKING:
+    from bast._context import Context
     from bast.models.base import Model
     from bast.models.query import Query
 
@@ -66,7 +68,7 @@ NOT_UPDATED: Final[frozenset[str]] = frozenset({"id", "created_at", "updated_at"
 
 async def update_rows(query: "Query[Any]", values: dict[str, Any]) -> int:
     """`query.update(**values)`: see the module docstring."""
-    from bast.models.persistence import check_reference, stamp_user_id
+    from bast.models.persistence import check_reference, is_held, stamp_user_id
     from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]
 
     model = query.model
@@ -82,16 +84,26 @@ async def update_rows(query: "Query[Any]", values: dict[str, Any]) -> int:
         raise InvalidInput("update() needs at least one value")
     owned_by = _organization_column(model)
     written = {name: _value(model, name, value, owned_by) for name, value in values.items()}
-    for name, value in written.items():
-        spec = info.fields[name]
-        if spec.relation is not None and value is not None:
-            await check_reference(ctx, model, name, info.relations[spec.relation], value)
+    conditions = query._scoped_conditions(ctx, derived=dialect_name(ctx.session) in MYSQL_FAMILY)  # pyright: ignore[reportPrivateUsage]
+    linked = {
+        name: (relation, value)
+        for name, value in written.items()
+        if value is not None and (relation := info.relations.get(info.fields[name].relation or "")) and is_held(relation)
+    }
+    if linked:
+        owners = await _owners_of(query, ctx)
+        if info.owned_by is not None and not owners:
+            return 0  # no row to write
+        for name, (relation, value) in linked.items():
+            await check_reference(ctx, model, name, relation, value, owners)
+        if info.owned_by is not None:  # a row that joins the query meanwhile was not checked
+            conditions.append(model.__table__.c[info.owned_by].in_(owners))
     stamp = info.relations.get("updated_by") if "updated_by" in info.stamps else None
     if stamp is not None and stamp.column is not None and stamp.column not in written:
         written[stamp.column] = stamp_user_id(ctx)
     statement = (
         update(model)
-        .where(*query._scoped_conditions(ctx, derived=dialect_name(ctx.session) in MYSQL_FAMILY))  # pyright: ignore[reportPrivateUsage]
+        .where(*conditions)
         .values(**written)
         .execution_options(synchronize_session="fetch", **{SEARCH_SAFE: True})
     )
@@ -107,6 +119,19 @@ async def update_rows(query: "Query[Any]", values: dict[str, Any]) -> int:
         return result.rowcount
     # Raised outside the `except`: no __cause__ or __context__ (the error holds the values written).
     raise refused_input(f"This update of {model.__name__} conflicts with existing data or is missing a required value", refused)
+
+
+async def _owners_of(query: "Query[Any]", ctx: "Context") -> list[int]:
+    """The organizations of the rows `query` finds, when they are of a global model whose rows belong to one: a link is
+    checked against each (`persistence.check_reference`). Empty for any other model."""
+    from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]
+
+    owned_by = query.model.__bast__.owned_by
+    if owned_by is None:
+        return []
+    column = query.model.__table__.c[owned_by]
+    found = await _execute(ctx.session, select(column).where(*query._scoped_conditions(ctx)).distinct())  # pyright: ignore[reportPrivateUsage]
+    return list(found.scalars())
 
 
 def _refuse_model(query: "Query[Any]", values: dict[str, Any]) -> None:

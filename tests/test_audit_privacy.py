@@ -161,7 +161,7 @@ def test_hash_is_the_same_in_both_logs(value: object) -> None:
     assert redact_personal(bast.audit.redact({"tax_id": value}), policy) == {"tax_id": digest}
 
 
-@pytest.mark.parametrize("value", [{1: "a"}, [{1.5: "a"}], {None: 1}, {"t": {2: ("a", float("nan"))}}], ids=repr)
+@pytest.mark.parametrize("value", [{1: "a"}, [{1.5: "a"}], {None: 1}, {10**5000: 1}, {"t": {2: ("a", float("nan"))}}], ids=["int", "float", "none", "too-long", "nested"])
 def test_hash_takes_keys_that_are_not_text(value: object) -> None:
     """Only an app's own `audit_record` call can send them: a door's and a job's inputs are JSON already."""
     assert redact_personal({"tax_id": value}, _policy(tax_id="hash"))["tax_id"].startswith("hmac:")

@@ -135,7 +135,8 @@ database:
 
 Dictionary keys are stored the same way. If two keys become the same text, the later one gets a number
 (`a\u0000 (2)`), so neither is lost. A caller who types the six characters `\u0000` leaves the same entry as one who
-sends a NUL, so the entry alone does not tell you which it was.
+sends a NUL, so the entry alone does not tell you which it was. If your own serializer
+turns a dictionary into text, or shortens its keys, a key with half of a surrogate pair may be stored altered.
 
 ### Redacted from the stored inputs
 

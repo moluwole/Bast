@@ -8,13 +8,13 @@ import sys
 from collections import deque
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from enum import Enum
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, TypedDict
 
 import pytest
-from pydantic import BaseModel, ConfigDict, PlainSerializer, RootModel, SecretStr, computed_field, field_serializer
+from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, RootModel, SecretStr, computed_field, field_serializer
 
 from bast import Settings, record_event
 from bast._context import context, system
@@ -437,3 +437,32 @@ async def test_numbers_at_the_top_of_the_float_range_are_stored(client: TestClie
     *numbers, text = [entry.metadata["n"] for entry in await _changes()]
     assert [float(number) for number in numbers] == [sign * sys.float_info.max] * 3
     assert text == str(sign * past)
+
+
+class Kind(str, Enum):
+    ONE = "one"
+
+
+def test_an_untyped_nan_is_named_under_a_key_of_any_type() -> None:
+    class Sent(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+
+        kinds: dict[Kind, Any]
+        flags: dict[bool, Any]
+        days: dict[datetime, Any]
+        renamed: Any = Field(serialization_alias="Renamed")
+
+    nan = {"v": float("inf")}
+    sent = Sent(kinds={Kind.ONE: nan}, flags={True: nan}, days={datetime(2026, 1, 2): nan}, renamed=nan)
+    assert dump_inputs(sent) == {"kinds": {"one": nan}, "flags": {"true": nan}, "days": {"2026-01-02T00:00:00": nan}, "Renamed": nan}
+
+
+def test_a_serializer_that_cuts_a_key_does_not_fail_the_dump() -> None:
+    """Whatever it keeps of the key, the entry is written."""
+
+    class Cut(BaseModel):
+        data: Annotated[dict[str, Any], PlainSerializer(lambda data: [f"{key[:size]}..." for key in data for size in range(20)])]
+
+    kept = dump_inputs(Cut(data={SURROGATE + "c" * 20: 1}))["data"]
+    assert len(kept) == 20
+    assert kept[1] == "a..."

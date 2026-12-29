@@ -532,11 +532,13 @@ def storable(value: Any) -> Any:
         except OverflowError:  # a whole number no float can hold
             return number_text(value)
     if isinstance(value, dict):
-        out: dict[str, Any] = {}
+        out: dict[Any, Any] = {}
         copies: dict[str, int] = {}
-        for key, item in cast("dict[str, Any]", value).items():
-            # A key that is no text (only an app's own `audit_record` call has one) is `json`'s to write.
-            name = _unused(_storable_text(key), out, copies) if isinstance(key, str) else key  # pyright: ignore[reportUnnecessaryIsInstance]
+        for key, item in cast("dict[Any, Any]", value).items():
+            # Only an app's own `audit_record` call has a key that is no text: `json` writes those left.
+            name = number_text(key) if type(key) is int else key
+            if isinstance(name, str):
+                name = _unused(_storable_text(name), out, copies)
             out[name] = storable(item)
         return out
     if isinstance(value, list | tuple):
@@ -567,11 +569,11 @@ def dump_inputs(validated: BaseModel) -> dict[str, Any]:
     untyped value as null: named in the dump afterwards. So every value keeps its type and its key its name, and the
     app's own serializers (which may mask a value) work as they do without them. A field that cannot be dumped at all
     is `UNREADABLE`, and the others are kept."""
-    keys = _Keys()
+    keys = _Swapped()
     given = keys.swap(validated)
     dumped = keys.put_back(_dump(given))
     if keys.found_number:  # which nulls stand for a number: those a finite number would not leave null
-        dumped = _name_numbers(given, dumped, keys.put_back(_dump(_Keys(finite=True).swap(given))), keys)
+        dumped = _name_numbers(given, dumped, keys.put_back(_dump(_Swapped(finite=True).swap(given))), keys)
     return dumped
 
 
@@ -593,10 +595,10 @@ _CARRIED: Final = frozenset({str, int, bool, type(None)})
 """The types whose values pydantic's JSON dump carries as they are: skipped inline, since a caller can send many."""
 
 
-class _Keys:
-    """Lone surrogates in the keys of one dump, each written as a mark no caller can guess and one more character, all
+class _Swapped:
+    """What one dump goes through with: its lone surrogates in keys, each written as a mark no caller can guess and one more character, all
     of them private-use ones: like a surrogate, no letter or digit, so a key's name reads the same beside them.
-    With `finite`, it swaps numbers that are not finite for one that is instead."""
+    With `finite`, it swaps numbers that are not finite for a finite one instead (which one does not matter)."""
 
     def __init__(self, *, finite: bool = False) -> None:
         self.found_number = False
@@ -676,10 +678,11 @@ class _Keys:
     def text(self, text: str) -> str:
         if not self._mark or self._mark not in text:
             return text
-        return re.sub(f"{self._mark}(.)", lambda found: chr(ord(found[1]) - 0x10F000 + 0xD800), text)
+        # Only what `_key` wrote: a serializer may have cut the key after the mark.
+        return re.sub(f"{self._mark}([\U0010F000-\U0010F7FF])", lambda found: chr(ord(found[1]) - 0x10F000 + 0xD800), text)
 
 
-def _name_numbers(given: Any, dumped: Any, finite: Any, keys: _Keys) -> Any:
+def _name_numbers(given: Any, dumped: Any, finite: Any, keys: _Swapped) -> Any:
     """`dumped`, the dump of `given`, with a NaN or an infinity in place of the null pydantic wrote for it. `finite` is
     the dump with finite numbers instead: a null there too is the app's own serializer's, and stays."""
     if dumped is None:
@@ -698,10 +701,14 @@ def _name_numbers(given: Any, dumped: Any, finite: Any, keys: _Keys) -> Any:
             held = {each.name: getattr(given, each.name, None) for each in fields(given)}
         else:
             return out
-        for key, item in held.items():
+        # A name the dump does not have (an alias, an enum, a date) is the one at its place, when nothing else changed.
+        names = list(out) if len(out) == len(held) else None
+        for place, (key, item) in enumerate(held.items()):
             if type(item) in _CARRIED:
                 continue
             name = keys.text(_key_text(key))
+            if name not in out and names is not None:
+                name = names[place]
             if name in out and name in probe:
                 out[name] = _name_numbers(item, out[name], probe[name], keys)
         return out

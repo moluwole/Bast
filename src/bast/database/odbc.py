@@ -30,6 +30,8 @@ _ASK_AGAIN: Final = 0.05
 arrives before the statement has reached the server does nothing."""
 
 _NOT_STATEMENTS: Final = frozenset({"close", "commit", "rollback", "cancel"})
+_IN_MEMORY: Final = frozenset({"add_output_converter", "clear_output_converters"})
+"""Calls that never reach the server. SQLAlchemy does not wait for them, and may go on to a setting at once."""
 _CLEAN_UP: Final = frozenset({"close", "rollback"})
 
 
@@ -134,6 +136,7 @@ class _Call(Future[Any]):
         name, owner = getattr(function, "__name__", ""), getattr(function, "__self__", None)
         self.cleans_up = name in _CLEAN_UP
         self.closes = name == "close" and isinstance(owner, OdbcConnection)
+        self.in_memory = name in _IN_MEMORY
         self.cursor = owner if name not in _NOT_STATEMENTS and hasattr(owner, "cancel") else None
         """The cursor whose statement this is; None for a call that must not be stopped."""
         self.waits = waits()
@@ -163,6 +166,7 @@ class _Calls(Executor):
     def __init__(self, threads: OdbcThreads, loop: asyncio.AbstractEventLoop) -> None:
         self.driver: Any = None
         """pyodbc's connection, once made."""
+        self.closed = False
         self.closing = False
         """Its close was asked for."""
         self.lost = False
@@ -196,11 +200,17 @@ class _Calls(Executor):
             if self._limit is not None and not self._waiting and not call.cleans_up:
                 self._limit.cancel()  # the cancelled statement has ended, and the connection is used again
                 self._limit = None
+            if call.in_memory and not self._waiting:  # here and now: nothing else runs, nor starts under this lock
+                try:
+                    call.answer(call.work())
+                except Exception as error:
+                    call.answer(None, error)
+                return call
             if call.closes:
                 self.closing = True
             self._waiting.append(call)
             if self._thread is None:
-                self._leaving = False
+                self._leaving = self.closed  # a late call of a closed connection: its thread ends right after
                 # A daemon: a statement the server never ends must not keep the process from ending.
                 thread = threading.Thread(target=self._work, name="bast-odbc", daemon=True)
                 try:
@@ -277,7 +287,7 @@ class _Calls(Executor):
         finally:
             del driver
             self._kept.clear()
-            self._leaving = True
+            self.closed = self._leaving = True
             self._threads.ended(self)
 
     def unwanted(self, call: _Call) -> None:

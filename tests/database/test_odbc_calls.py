@@ -77,6 +77,10 @@ class OdbcConnection:
     def cursor(self) -> "OdbcCursor":
         return OdbcCursor(self)
 
+    def add_output_converter(self, kind: int, function: Callable[..., Any]) -> None:
+        time.sleep(0.05)  # long enough to be caught in the middle of
+        self.run("converter")
+
     def commit(self) -> None:
         self.run("commit")
 
@@ -266,6 +270,25 @@ async def test_a_setting_is_refused_while_a_statement_runs(server: Odbc, threads
     with pytest.raises(Odbc.ProgrammingError, match="still running"):
         setattr(connection._conn, setting, 0)
     assert server.overlaps == [] and getattr(connection._conn, setting) == 1
+
+
+async def test_a_setting_after_a_converter_nobody_waited_for(server: Odbc, threads: OdbcThreads) -> None:
+    """SQLAlchemy adds its converter to each new connection without waiting, and may set `autocommit` right after."""
+    connection = await threads.connect(dsn="x")
+    connection.execute(connection._conn.add_output_converter, -155, str)
+    connection._conn.autocommit = True
+    assert server.calls == ["converter", "autocommit"] and server.overlaps == []
+
+
+async def test_a_converter_waits_for_a_statement_that_runs(server: Odbc, threads: OdbcThreads) -> None:
+    connection = await threads.connect(dsn="x")
+    cursor = await connection.execute(connection._conn.cursor)
+    statement = connection.execute(cursor.execute, "wait")
+    await until(server.started.is_set)
+    adding = connection.execute(connection._conn.add_output_converter, -155, str)
+    server.release.set()
+    await asyncio.gather(statement, adding)
+    assert server.calls == ["wait", "converter"] and server.overlaps == []
 
 
 async def test_a_request_to_stop_that_came_too_early_is_sent_again(server: Odbc, threads: OdbcThreads) -> None:
@@ -489,6 +512,16 @@ def test_a_process_ends_with_a_connection_still_open(hangs: bool) -> None:
     """
     done = subprocess.run([sys.executable, "-c", textwrap.dedent(code).replace("HANGS", str(hangs))], capture_output=True, text=True, timeout=30)
     assert (done.returncode, done.stdout, done.stderr) == (0, "ended\n", "")
+
+
+async def test_a_call_after_the_close_leaves_no_thread_behind(server: Odbc, threads: OdbcThreads) -> None:
+    """A cancelled cursor's own clean-up can come after its connection was closed."""
+    connection = await threads.connect(dsn="x")
+    cursor = await connection.execute(connection._conn.cursor)
+    await connection.close()
+    await until(lambda: not names())
+    await connection.execute(cursor.close)
+    await until(lambda: not names())
 
 
 async def test_threads_end_with_their_engine_and_come_back_on_use(server: Odbc, threads: OdbcThreads) -> None:

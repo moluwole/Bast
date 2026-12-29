@@ -155,11 +155,11 @@ notes = await Note.query().where(Q(priority=0) | Q(priority=3)).where(pinned=Tru
 ### `Query.order_by()`
 
 ```python title="Signature"
-def order_by(*fields: str) -> Query
+def order_by(*fields: str | Related) -> Query
 ```
 
 Sorts by these fields. `-` before a name puts the largest first. Records with no value come last. It replaces an earlier
-`order_by()`. Without it, the order is by `id`.
+`order_by()`. Without it, the order is by `id`. [`Related`](#related) sorts by another model.
 
 ```python title="Query"
 notes = await Note.query().order_by("-priority").get()
@@ -231,6 +231,80 @@ await note.save()
 
 ```python title="Response"
 Note(id=1, title="Groceries", pinned=True, priority=2)
+```
+
+## Sorting by another model
+
+```python title="Model"
+from bast import HasMany, Model, field
+
+
+class Notebook(Model):
+    name: str = field(max_length=100)
+    notes: HasMany["Note"]
+
+
+class Note(Model):
+    notebook: Notebook
+    title: str = field(max_length=200)
+```
+
+Rows in `Notebook`:
+
+| id | name |
+|---|---|
+| 1 | Work |
+| 2 | Home |
+
+Rows in `Note`:
+
+| id | notebook_id | title |
+|---|---|---|
+| 1 | 1 | Plan the week |
+| 2 | 2 | Groceries |
+| 3 | 2 | Call the bank |
+
+### `Related`
+
+```python title="Signature"
+def Related(relation: str, value: str | Measure, query: Query | None = None)
+```
+
+What [`order_by()`](#queryorder_by) sorts by when it is not a field of the model itself. Put `-` in front to sort
+descending. [Sort by something related](queries.md#sort-by-something-related) shows each kind.
+
+- `relation`: the name of a relation. For a total, dots lead through more than one `HasMany`:
+  `"variants.stock_levels"`.
+- `value`: for a link to a parent, the name of one of its fields. For a `HasMany`, `Count()`, `Sum(...)`, `Min(...)` or
+  `Max(...)`.
+- `query`: which records the total counts, as a query of the last model with filters only. All of them when left out.
+
+A record with nothing to sort by comes last in both directions. `Count` and `Sum` of no records are 0. It adds no statement,
+but every page reads all the related records the caller can see.
+
+`ConfigurationError` when:
+
+- the field is `hidden`, or the total is an `Avg`;
+- `Sum` is given a field that is not a number, or `Min` or `Max` a `bool`, a `UUID` or JSON;
+- the query is locked with `for_update()`;
+- `paginate()` is asked to sort by the `Sum` of a `float` field;
+- the related rows belong to an organization and the model you sort does not, as from `User` to `Membership`. For a total,
+  pass a `query` that filters `organization_id`. A field sort, or such a model in the middle of a path, takes no query and
+  is always refused.
+
+A `Sum` of an `int` field must fit in 64 bits, as the field itself does.
+
+```python title="Query"
+from bast import Related
+from bast.models.aggregate import Count
+
+notes = await Note.query().order_by(Related("notebook", "name"), "title").get()
+notebooks = await Notebook.query().order_by(-Related("notes", Count())).get()
+result = ([note.title for note in notes], [notebook.name for notebook in notebooks])
+```
+
+```python title="Response"
+(["Call the bank", "Groceries", "Plan the week"], ["Home", "Work"])
 ```
 
 ## Running a query
@@ -327,8 +401,8 @@ total = await Note.where(pinned=True).count()
 async def paginate(first: int | None = None, after: str | None = None) -> Page
 ```
 
-At most `first` records (25 when left out, 100 at most), starting after the cursor `after`. One statement. See
-[Long lists](long-lists.md).
+At most `first` records (25 when left out, 100 at most), starting after the cursor `after`. One statement. It does not
+sort by a `hidden` field, whose value the cursor would show. See [Long lists](long-lists.md).
 
 ```python title="Query"
 page = await Note.query().paginate(first=2)

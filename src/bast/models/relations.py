@@ -17,6 +17,8 @@ A related model that is global but whose rows belong to an organization (`Member
 the context's organization. Reached from a global model, the related query must filter the organization itself, as
 `update()` and `for_update()` need, unless the link is that organization.
 
+`bast.models.related_sort` reads the related rows of a sort through the same functions.
+
 Framework-internal: apps pass a query to `where()` or `bast.Q`.
 """
 
@@ -57,16 +59,22 @@ class RelatedFilter:
 
 def related_filter(model: "type[Model]", relation: "Relation", query: "Query[Any]") -> RelatedFilter:
     """The filter of `model` by `query` through `relation`; `ConfigurationError` for a query it cannot take."""
+    check_related(model, relation, query)
+    return RelatedFilter(model, relation, query)
+
+
+def check_related(model: "type[Model]", relation: "Relation", query: "Query[Any]") -> None:
+    """`ConfigurationError` unless `query` can say which records of `relation` are meant: one of the related model, of
+    filters only, naming no hidden field, and held to one organization where nothing else holds it."""
     where = f"{model.__name__}.{relation.name}"
-    target = _target(relation)
+    target = target_of(relation)
     if query.model is not target:
         raise ConfigurationError(f"{where} is a {target.__name__}: pass a query of {target.__name__}, not of {query.model.__name__}")
     extra = query._beyond_filters()  # pyright: ignore[reportPrivateUsage]
     if extra is not None:
         raise ConfigurationError(f"{where}: a related query takes filters only, not {extra}()")
     _refuse_hidden(query)
-    _refuse_unheld(where, model, relation, query)
-    return RelatedFilter(model, relation, query)
+    refuse_unheld(where, model, relation, query)
 
 
 def group_of(operator: Literal["and", "or"], parts: Sequence[Condition]) -> Condition:
@@ -100,13 +108,8 @@ def reaches_related(condition: Condition) -> bool:
 def _keys(condition: RelatedFilter, ctx: "Context") -> tuple[Column[Any], Select[Any]]:
     """The column of the filtered model, and the SELECT of the values it may have."""
     relation = condition.relation
-    target = _target(relation)
-    table = target.__table__
-    scoped = condition.query._scoped_conditions(ctx)  # pyright: ignore[reportPrivateUsage]
-    owned_by = _owned_by(target)
-    if owned_by is not None and condition.model.__bast__.tenant:
-        org = ctx.organization_id
-        scoped.append(false() if org is None else table.c[owned_by] == org)
+    table = target_of(relation).__table__
+    scoped = scoped_rows(condition.model, condition.query, ctx)
     if relation.kind == "belongs_to":
         assert relation.column is not None
         return condition.model.__table__.c[relation.column], select(table.c.id).where(*scoped).correlate(None)
@@ -117,7 +120,17 @@ def _keys(condition: RelatedFilter, ctx: "Context") -> tuple[Column[Any], Select
     return condition.model.__table__.c.id, select(link).where(*scoped).correlate(None)
 
 
-def _target(relation: "Relation") -> "type[Model]":
+def scoped_rows(model: "type[Model]", query: "Query[Any]", ctx: "Context") -> list[ColumnElement[bool]]:
+    """Everything a row of `query` must meet to be read through a relation of `model`, as SQL."""
+    scoped = query._scoped_conditions(ctx)  # pyright: ignore[reportPrivateUsage]
+    owned_by = _owned_by(query.model)
+    if owned_by is not None and model.__bast__.tenant:
+        org = ctx.organization_id
+        scoped.append(false() if org is None else query.model.__table__.c[owned_by] == org)
+    return scoped
+
+
+def target_of(relation: "Relation") -> "type[Model]":
     assert relation.target is not None  # set by registry.configure(), without which there is no table to query
     return relation.target
 
@@ -155,7 +168,11 @@ def _sql_parts(conditions: Sequence[Condition]) -> Iterator[ColumnElement[bool]]
             yield condition
 
 
-def _refuse_unheld(where: str, model: "type[Model]", relation: "Relation", query: "Query[Any]") -> None:
+def refuse_unheld(
+    where: str, model: "type[Model]", relation: "Relation", query: "Query[Any]", said: str | None = None
+) -> None:
+    """`ConfigurationError` when nothing holds the rows `query` reads to one organization. `said`: what `where` cannot
+    do, when the app has no query to filter."""
     from bast.models.bulk import holds_to_one_organization
 
     owned_by = _owned_by(query.model)
@@ -164,5 +181,5 @@ def _refuse_unheld(where: str, model: "type[Model]", relation: "Relation", query
     if not holds_to_one_organization(query, owned_by):
         raise ConfigurationError(
             f"{query.model.__name__} rows belong to an organization through {owned_by}, and a global model gets no "
-            f"organization filter: {where} needs the related query to filter {owned_by}"
+            f"organization filter: {where} {said or f'needs the related query to filter {owned_by}'}"
         )

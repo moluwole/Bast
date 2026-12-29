@@ -44,6 +44,7 @@ from bast.models.changes import (
 )
 from bast.models.fields import field
 from bast.models.query import Page, Q, Query
+from bast.models.related_sort import Related
 from bast.models.table_schema import Index
 
 TABLE: Final = "bast_changes"
@@ -195,9 +196,9 @@ class _RecordEntries(Query[ChangeEntry]):
     def _unbounded(self) -> "_RecordEntries":
         return self._like(super()._unbounded())
 
-    def order_by(self, *fields: str) -> "_RecordEntries":
+    def order_by(self, *fields: str | Related) -> "_RecordEntries":
         for name in fields:
-            if name.removeprefix("-") in _HIDDEN:
+            if isinstance(name, Related) or name.removeprefix("-") in _HIDDEN:
                 raise _refusal(f"order_by({name!r})")
         return self._like(super().order_by(*fields))
 

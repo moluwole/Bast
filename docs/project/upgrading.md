@@ -31,6 +31,19 @@ for where the notes are.
 
 These changes are on `main` after 2.0.0a1.
 
+### `paginate()` refuses to sort by a hidden field
+
+**Likelihood of impact: low.** Only for a query with `order_by()` on a `field(hidden=True)`, or on `is_deleted`, that ends in
+`paginate()`.
+
+It raises `ConfigurationError`, because a cursor holds the values the page is sorted by. Sort by another field, or use
+`page()`, which has no cursor:
+
+```python
+page = await User.query().order_by("internal_score").paginate(after=cursor)  # before
+page = await User.query().order_by("internal_score").page(number)  # after
+```
+
 ### A `float` field is 64 bits on MySQL and MariaDB: run a migration
 
 **Likelihood of impact: high** for an app on MySQL or MariaDB whose models have a `float` field. No other database is affected.

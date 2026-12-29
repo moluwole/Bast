@@ -750,7 +750,12 @@ fields = list(Note.input_model().model_fields)
 and [encrypted](../features/jobs.md#secret-inputs) when a job takes it, which needs `APP_KEY`. Your code can read and
 write it.
 
-- Do not sort a page you send to clients by a hidden field: the [cursor](long-lists.md) holds the value.
+- `paginate()` does not sort by a hidden field, because the [cursor](long-lists.md) would show the value: it raises
+  `ConfigurationError`. `get()`, `first()` and `page()` still do.
+- A field that is not hidden, but that your action leaves out of its own result, is still in the cursor when you sort by
+  it.
+- A [filter](queries.md#filter-by-a-relation) or a [sort](queries.md#sort-by-something-related) through a relation refuses a
+  hidden field of the other model.
 - For a value the client sends and must never read back, such as a PIN, use `hidden=True, read_only=False`. Then everyone
   who may update the record may replace the value.
 - When the model exposes `create`, a hidden field needs a default or `| None`, because the client cannot send one. The app

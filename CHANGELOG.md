@@ -28,6 +28,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   apply at every step, so a filter tells nobody about a row they may not see. It refuses a hidden field, `order_by()`,
   `limit()`, `offset()` and `for_update()`; a policy scope cannot filter through a relation. See
   [Filter by a relation](https://bast.readthedocs.io/en/latest/orm/queries/#filter-by-a-relation).
+- **Sort by a related record, or by a total of them** (17tnw2bvq8w). `order_by()` takes `bast.Related`:
+  `Related("notebook", "name")` for a field of the parent, `-Related("tasks", Count(), Task.where(done=False))` for a
+  `Count`, `Sum`, `Min` or `Max` of the records it has, and `Related("variants.stock_levels", Sum("quantity"))` for one
+  further away. It works with `get()`, `first()`, `page()` and `paginate()`, adds no statement, and changes no answer but the
+  order. A record the caller may not read never counts, at any step, and hidden fields are refused. Every page reads all the
+  related records the caller can see. See
+  [Sort by something related](https://bast.readthedocs.io/en/latest/orm/queries/#sort-by-something-related).
 - **Error reporting: `SENTRY_DSN` sends the app's errors to Sentry** (17tnw2bu8h6), with the new `sentry` extra. Every
   door, middleware, job, schedule and realtime path sends one event per failure, and a line that keeps failing sends one
   a minute, with a count. An event holds the exception's class and frames and where it happened, and never a local
@@ -603,6 +610,9 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
+- **Breaking: `paginate()` refuses to sort by a `hidden` field** (17tnw2bwhac), `is_deleted` included, with
+  `ConfigurationError`: a cursor holds the values a page is sorted by. `get()`, `first()` and `page()` still sort by one. See
+  the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **Breaking: `InvitationDraft.resend_of` is now `invitation_id`** (17tnw2bwm45). It names the invitation being resent or, new,
   edited. See the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **Breaking: a call that needs an organization and names none is refused** (17tnw2bwj59). With `organizations` on, a
@@ -773,6 +783,10 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **A cursor never shows the id of a model with a public id** (17tnw2bvq8w), also when `paginate()` sorts by a link to one,
+  as `order_by("vault_id")` does. Such a cursor is now sealed; one handed out before is refused once with `invalid_cursor`.
+- **The second page of a list sorted by a `bool` field** (17tnw2bvq8w) answers, where `paginate()` raised SQLAlchemy's
+  `ArgumentError`.
 - **A `float` field keeps its exact value on MySQL and MariaDB** (17tnw2bwwgh). Its column was a 32-bit `FLOAT`, so `0.1` was
   stored as another number: `where(score=0.1)` found nothing, and paging a list sorted by a `float` repeated or skipped
   records. It is now a `DOUBLE`, 64 bits as on the other databases, and holds values past 3.4e38. Existing tables need a

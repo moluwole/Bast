@@ -249,7 +249,8 @@ InvalidInput: Your organization already has two notebooks
 
 **Always lock in the same order.** If one action locks A then B, and another locks B then A, each can wait for the
 other forever. This is a **deadlock**, and the database ends it by failing one of them, which the client sees as a
-`500`. Lock the parent before its children, and several records of one table with `order_by("id")`.
+`500`. Lock the parent before its children, and several records of one table with `order_by("id")`. A locked query cannot
+[sort by something related](queries.md#sort-by-something-related), which would lock the related records too.
 
 On MySQL and MariaDB the action above can also deadlock when two organizations add their first notebook at the same
 moment. Nothing is written for the one that fails, so the client can send it again.

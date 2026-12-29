@@ -98,8 +98,9 @@ page = await User.query().order_by("internal_score").page(number)  # after
 ### A result whose annotation cannot be read is refused
 
 **Likelihood of impact: low.** Only for an action whose return type is or holds a `NamedTuple`, a `TypedDict` or a dataclass
-with an annotation that names something Python cannot find when the app runs: usually a class imported under
-`if TYPE_CHECKING:`. Any annotation of the class or of a class it extends counts, a `ClassVar` or an `InitVar` too. A method,
+with a field whose type names something Python cannot find when the app runs: usually a class imported under
+`if TYPE_CHECKING:`. A field of a class it extends counts too, and so does an `InitVar` of a dataclass. A `ClassVar` of a
+dataclass does not count; one of a class that extends a `NamedTuple` does, because Pydantic cannot build that class. A method,
 a property or a constant of the class with the same name does not stand in for the missing type.
 
 The app used to start, though Bast could not know what the result holds. Now it does not start, and the error names the

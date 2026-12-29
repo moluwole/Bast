@@ -28,6 +28,7 @@ from uuid import UUID
 # our own that finds less than Pydantic, would send a value that a serializer masks.
 from pydantic._internal._decorators import DecoratorInfos
 
+from bast._annotations import own_annotations
 from bast._lazy import is_model_class, offset_page_class, page_class
 from bast.errors import ConfigurationError
 
@@ -242,15 +243,9 @@ def _own_hints(cls: type, annotations: dict[str, Any]) -> dict[str, Any]:
     body = {cls.__name__: cls, **{name: value for name, value in vars(cls).items() if _names_a_type(value)}}
     names = {name: value for name, value in body.items() if name not in module}
     names |= {param.__name__: param for param in getattr(cls, "__type_params__", ())}
-
-    def read(annotations: dict[str, Any]) -> dict[str, Any]:
-        # A stand-in class, so that `get_type_hints` reads these annotations alone.
-        holder = type(cls.__name__, (), {"__annotations__": annotations, "__module__": cls.__module__})
-        return typing.get_type_hints(holder, None, names, include_extras=True)
-
-    hints = read(annotations)
-    # `get_type_hints` does not look inside an `InitVar`.
-    return _only_types(hints | read({name: cast(Any, hint).type for name, hint in hints.items() if isinstance(hint, InitVar)}))
+    # A stand-in class, so that `get_type_hints` reads these annotations alone.
+    holder = type(cls.__name__, (), {"__annotations__": annotations, "__module__": cls.__module__})
+    return _only_types(typing.get_type_hints(holder, None, names, include_extras=True))
 
 
 def _names_a_type(value: Any) -> bool:
@@ -295,9 +290,7 @@ def refuse_unreadable(tp: Any) -> None:
         a_dataclass = bool(is_dataclass(named)) and is_object_output(named)  # not a page
         if a_dataclass or _is_named_tuple(named) or is_typeddict(named):
             try:
-                hints = _resolved_hints(named)
-                if a_dataclass:  # as Pydantic reads its fields, and no other annotation
-                    hints = _dataclass_types(cast(type, named))
+                hints = _dataclass_types(cast(type, named)) if a_dataclass else _resolved_hints(named)
             except Exception as exc:  # whatever evaluating an annotation raises
                 raise ConfigurationError(
                     f"the annotations of {named.__qualname__} cannot be read ({exc}). Import what they name normally, not "
@@ -427,27 +420,36 @@ def _is_type(value: Any) -> bool:
 
 
 def _dataclass_types(cls: type) -> dict[str, Any]:
-    """The type of each field of the dataclass `cls`, as Pydantic reads it: the one its field holds, in the names of the
-    nearest dataclass that annotates it. `get_type_hints(cls)` gives the nearest annotation, which may be of a class that
-    adds no field (a mix-in or a child with no decorator) or of a field that another parent replaced."""
-    left = {item.name: item.type for item in fields(cast(Any, cls))}
+    """The type of each field and `InitVar` of the dataclass `cls`, as Pydantic reads it: the one its field holds, in the names
+    of the nearest dataclass that annotates it. `get_type_hints(cls)` gives the nearest annotation, which may be of a class that
+    adds no field (a mix-in or a child with no decorator) or of a field that another parent replaced. And it reads a `ClassVar`,
+    whose type may exist for type checking alone: it is no part of the result."""
+    declared = cast(dict[str, Any], cast(Any, cls).__dataclass_fields__)
+    left = {name: _in_init_var(item.type) for name, item in declared.items() if item._field_type.name != "_FIELD_CLASSVAR"}
     found: dict[str, Any] = {}
     for base in cls.__mro__:
         if not is_dataclass(cast(Any, base)):
             continue
-        own = {name: left.pop(name) for name in inspect.get_annotations(base) if name in left}
+        own = {name: left.pop(name) for name in own_annotations(base) if name in left}
         if own:
-            # A stand-in class, so that `get_type_hints` reads these types and not the annotations of `base`.
-            holder = type(base.__name__, (), {"__annotations__": own, "__module__": base.__module__})
             names = {**vars(base), **{param.__name__: param for param in getattr(base, "__type_params__", ())}}
             module = getattr(sys.modules.get(base.__module__), "__dict__", {})
             # The names of the class body win, as for Pydantic, but not a field's default that is no type: a field may be
             # named as its type (`date: "date | None" = None`).
             defaults = {item.name for item in fields(base)}
             body = {name: value for name, value in names.items() if name not in defaults or _is_type(value)}
-            # A class made in a function may name itself, as for Pydantic.
-            found |= typing.get_type_hints(holder, {base.__name__: base}, {**module, **body}, include_extras=True)
+            for _ in range(2):  # again for what an `InitVar` in quotes holds: `get_type_hints` does not look inside it
+                # A stand-in class, so that `get_type_hints` reads these types and not the annotations of `base`.
+                holder = type(base.__name__, (), {"__annotations__": own, "__module__": base.__module__})
+                # A class made in a function may name itself, as for Pydantic.
+                hints = typing.get_type_hints(holder, {base.__name__: base}, {**module, **body}, include_extras=True)
+                own = {name: _in_init_var(hint) for name, hint in hints.items()}
+            found |= own
     return _only_types({**left, **found})
+
+
+def _in_init_var(tp: Any) -> Any:
+    return cast(Any, tp).type if isinstance(tp, InitVar) else tp
 
 
 def object_fields(cls: Any) -> list[ObjectField] | None:

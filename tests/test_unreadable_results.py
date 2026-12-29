@@ -314,22 +314,58 @@ def test_a_default_is_not_taken_for_a_missing_type(monkeypatch: pytest.MonkeyPat
         renderer_for(module.Loc)
 
 
+NAMES = "from dataclasses import InitVar\nfrom typing import ClassVar\n"
+
+
 @pytest.mark.parametrize("spelling", SPELLINGS)
 @pytest.mark.parametrize(
     "source",
     [
-        "@dataclass\nclass Bad:\n    row: Row\n    rate: «ClassVar[Money]»\n",
         "@dataclass\nclass Bad:\n    row: Row\n    rate: «InitVar[Money]»\n",
         "@dataclass\nclass Bad:\n    row: Row\n    rate: InitVar[«Money»]\n",
-        "@dataclass\nclass Top:\n    row: Row\nclass Bad(Top):\n    rate: «Money»\n",
+        "@dataclass\nclass Top:\n    row: Row\n    rate: «InitVar[Money]»\n@dataclass\nclass Bad(Top):\n    label: str\n",
         "class Top(NamedTuple):\n    row: Row\nclass Bad(Top):\n    rate: «ClassVar[Money]»\n",
     ],
-    ids=["ClassVar", "InitVar", "quotes inside InitVar", "child with no decorator", "ClassVar of a named tuple"],
+    ids=["InitVar", "quotes inside InitVar", "InitVar of a parent", "ClassVar of a named tuple"],
 )
-def test_an_annotation_that_is_no_field_counts(monkeypatch: pytest.MonkeyPatch, spelling: str, source: str) -> None:
-    module = run(monkeypatch, spelling, "from dataclasses import InitVar\nfrom typing import ClassVar\n" + source)
+def test_an_annotation_that_pydantic_needs_is_refused(monkeypatch: pytest.MonkeyPatch, spelling: str, source: str) -> None:
+    """None of them is part of the result, but Pydantic cannot build a class with one."""
+    module = run(monkeypatch, spelling, NAMES + source)
     with pytest.raises(ConfigurationError, match="the annotations of Bad cannot be read .name 'Money' is not defined"):
         renderer_for(module.Bad)
+
+
+@pytest.mark.parametrize("spelling", SPELLINGS)
+@pytest.mark.parametrize("held", [False, True], ids=["returned directly", "in a named tuple"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        "@dataclass\nclass Good:\n    row: Row\n    rates: «ClassVar[Money]»\n",
+        "@dataclass\nclass Good:\n    row: Row\n    rates: ClassVar[«Money»]\n",
+        "@dataclass\nclass Top:\n    rates: «ClassVar[Money]»\n@dataclass\nclass Good(Top):\n    row: Row\n",
+        "class Mixin:\n    rates: «ClassVar[Money]»\n@dataclass\nclass Good(Mixin):\n    row: Row\n",
+        "@dataclass\nclass Top:\n    row: Row\nclass Good(Top):\n    rates: «Money»\n",
+    ],
+    ids=["ClassVar", "quotes inside ClassVar", "ClassVar of a parent", "ClassVar of a mix-in", "child with no decorator"],
+)
+def test_an_annotation_of_a_dataclass_that_is_no_field_does_not_count(
+    monkeypatch: pytest.MonkeyPatch, spelling: str, held: bool, source: str
+) -> None:
+    module = run(monkeypatch, spelling, NAMES + source + "class Holder(NamedTuple):\n    good: Good\n")
+    good = module.Good(row={"label": "a", "token": "LEAK"})
+    if held:
+        assert renderer_for(module.Holder)(module.Holder(good)) == b'[{"row":{"label":"a"}}]'
+    else:
+        assert renderer_for(module.Good)(good) == b'{"row":{"label":"a"}}'
+
+
+@pytest.mark.parametrize("spelling", SPELLINGS)
+def test_the_app_starts_with_a_class_var_whose_type_cannot_be_found(
+    monkeypatch: pytest.MonkeyPatch, spelling: str, settings: Settings, fresh_process: None
+) -> None:
+    source = NAMES + "@dataclass\nclass Good:\n    row: Row\n    rates: «ClassVar[Money]»\n"
+    action("ShowGood", run(monkeypatch, spelling, source).Good)
+    Bast(features=[], settings=settings)
 
 
 @pytest.mark.parametrize("spelling", SPELLINGS)

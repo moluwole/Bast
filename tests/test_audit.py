@@ -226,3 +226,5 @@ def test_a_record_with_no_id_is_named_never_printed(monkeypatch: pytest.MonkeyPa
     assert redact({"user": user, "users": [user]}) == {"user": "unsaved User", "users": ["unsaved User"]}
     cast(Any, user).id = 5
     assert redact({"user": user}) == {"user": 5}
+    cast(Any, user).id = 0
+    assert redact({"user": user}) == {"user": 0}

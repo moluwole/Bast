@@ -31,6 +31,7 @@ whatever models `configure` is given.
 import enum
 import math
 import re
+import types
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
@@ -131,7 +132,8 @@ def parse_extension(
             if earlier.owner is not member.owner:
                 raise ConfigurationError(
                     f"{member.where}: {earlier.extension} already gives {target.__name__} {name}, and the order of the "
-                    "extensions would decide which one it has; use another name"
+                    "extensions would decide which one it has; "
+                    + ("keep it in one of them" if name in ALLOWED_SPECIAL else "use another name")
                 )
 
         def where(name: str, spec: FieldSpec | None = None) -> str:
@@ -205,11 +207,12 @@ ALLOWED_SPECIAL: Final = frozenset({"__str__", "__repr__"})
 
 _KEPT_BY_PYTHON: Final = frozenset(
     {
-        "__annotate__", "__annotate_func__", "__annotations__", "__annotations_cache__", "__conditional_annotations__", "__dict__",
-        "__doc__", "__firstlineno__", "__module__", "__slots__", "__static_attributes__", "__weakref__",
+        "__annotate__", "__annotate_func__", "__annotations__", "__annotations_cache__", "__conditional_annotations__", "__doc__",
+        "__final__", "__firstlineno__", "__module__", "__no_type_check__", "__slots__", "__static_attributes__",
     }
 )
-"""What Python itself writes on a class (3.12 to 3.14), and `__slots__` (`_refuse_base`)."""
+"""What Python itself writes on a class (3.12 to 3.14), the marks of `typing.final` and `typing.no_type_check`, and
+`__slots__` (`_refuse_base`)."""
 _NOTES: Final = _KEPT_BY_PYTHON | {"__bast__", "__bast_abstract__"}
 """Those, and what Bast writes on every abstract model."""
 
@@ -264,8 +267,13 @@ def _written(extension: type[Model]) -> Iterator[tuple[type, str, object]]:
     for klass in extension.__mro__:
         if klass not in (Model, object):
             for name, value in vars(klass).items():
-                if name not in _NOTES and name != "Meta":
+                if name not in _NOTES and name != "Meta" and not _is_slot_of_python(name, value):
                     yield klass, name, value
+
+
+def _is_slot_of_python(name: str, value: object) -> bool:
+    """Whether this is the `__dict__` or `__weakref__` that Python gives each class with no such base, not one the app wrote."""
+    return name in ("__dict__", "__weakref__") and isinstance(value, types.GetSetDescriptorType)
 
 
 def _members(
@@ -282,10 +290,21 @@ def _members(
                 f"{where}: this field(...) would not become a column of {target.__name__}: give it a type annotation, "
                 "such as `nickname: str | None = field(...)`, and a name with no leading underscore"
             )
+        if name in declared and hasattr(type(value), "__get__"):
+            raise ConfigurationError(
+                f"{where}: {name} is a field that {declared[name].__name__} declares; give the method or property another name"
+            )
         if name in declared:
             raise ConfigurationError(
                 f"{where}: this would not change the default of {name}; set the default where "
                 f"{declared[name].__name__} declares the field"
+            )
+        if callable(value) and (hasattr(value, "__sa_reconstructor__") or hasattr(value, "__sa_validators__")):
+            # The mapper looks for these marks on every base, whatever the method's name is.
+            raise ConfigurationError(
+                f"{where}: SQLAlchemy would run it by itself whenever a {target.__name__} is loaded or changed (@reconstructor, "
+                "@validates, or an object that answers every name); write a plain method and call it, or use Meta.checks for a "
+                "rule on your own fields"
             )
         _refuse_member(target, where, name, reserved)
         members.setdefault(name, _Member(extension.__name__, owner, where))
@@ -323,9 +342,9 @@ def _not_this_special(target: type[Model]) -> str:
     )
 
 
-def attach(target: type[Model], extensions: tuple[type[Model], ...]) -> tuple[type, ...]:
-    """Make `extensions` base classes of `target`, after its own, and return the bases it had, which the caller puts back
-    when the registry starts over. Then the check by result: a refused extension leaves `target` as it was."""
+def attach(target: type[Model], extensions: tuple[type[Model], ...]) -> None:
+    """Make `extensions` base classes of `target`, after its own, then check the result (`_refuse_changes`). The caller notes
+    the bases `target` had and puts them back, after an error here too (`registry._take_out_extensions`)."""
     bases = target.__bases__
     classes = _with_subclasses(target)
     before = {klass: _definitions(klass) for klass in (*classes, *{type(klass) for klass in classes})}
@@ -338,20 +357,15 @@ def attach(target: type[Model], extensions: tuple[type[Model], ...]) -> tuple[ty
             f"{names}: Python cannot make this a base of {target.__name__} ({' '.join(str(error).split())}); inherit only "
             "Model and plain classes, and list only the last one of a chain: it brings its bases"
         ) from error
-    try:
-        for klass, names in before.items():
-            _refuse_changes(target, klass, names)
-    except ConfigurationError:
-        target.__bases__ = bases
-        raise
-    return bases
+    for klass, names in before.items():
+        _refuse_changes(target, klass, names)
 
 
 def _refuse_changes(target: type[Model], klass: type, before: dict[str, tuple[object, ...]]) -> None:
     """The check by result, for `target`, a class below it or a metaclass of theirs: every name of `klass` still has the
     same definitions along its bases, special methods included, and no special method is new. All of them and not only the
-    first, because Bast's own methods call `super()` (`Membership.save`), which would find an extension's. It knows no name of Bast's, so what Bast adds to a
-    model later is covered."""
+    first, because Bast's own methods call `super()` (`Membership.save`), which would find an extension's. It knows no name
+    of Bast's, so what Bast adds to a model later is covered."""
     after, mro = _definitions(klass), klass.__mro__
     allowed = frozenset[str]() if issubclass(klass, type) else ALLOWED_SPECIAL
 
@@ -384,11 +398,11 @@ def _with_subclasses(target: type) -> list[type]:
 
 def _definitions(klass: type) -> dict[str, tuple[object, ...]]:
     """Every definition of each name along the bases of `klass`, nearest first, as written, with nothing called. Without
-    `__dict__` and `__weakref__`, of which each plain base brings its own, all alike."""
+    Python's own `__dict__` and `__weakref__`, of which each plain base brings one, all alike."""
     found: dict[str, list[object]] = {}
     for base in klass.__mro__:
         for name, value in vars(base).items():
-            if name not in ("__dict__", "__weakref__"):
+            if not _is_slot_of_python(name, value):
                 found.setdefault(name, []).append(value)
     return {name: tuple(values) for name, values in found.items()}
 

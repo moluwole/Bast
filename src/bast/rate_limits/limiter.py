@@ -89,8 +89,9 @@ def _encode(value: object) -> str:
     as orjson spelled it (`_json.canonical`, so a counter keeps its key across versions). What that cannot write
     (an int beyond 64 bits, keys that would be written alike) goes through the stdlib `json`, and what neither
     can falls back to `repr`, so the value is still counted rather than turning the request
-    into a server error. A record gives its model's name and id (`_text`), but not inside a set or as a dict key, which are
-    printed whole: no parameter can declare such a shape, only an `Any` one filled by the app's own code holds it."""
+    into a server error. A record gives its model's name and id (`_text`), but not inside a set, a Pydantic model
+    or a dict with keys JSON has no form for, which are printed whole. Bast refuses a parameter declared with a record inside
+    another type, so only one declared `Any` and filled by the app's own code can hold such a value."""
     try:
         return _json.dumps(_json.canonical(value, _text, non_str_keys=True), sort_keys=True).decode()
     except TypeError:

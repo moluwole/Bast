@@ -11,10 +11,13 @@ import asyncio
 import enum
 import functools
 import types
+import typing
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast
 
 import pytest
+from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.orm import reconstructor, validates
 
 from bast import Model, field
 from bast.auth.models import User
@@ -298,6 +301,23 @@ def test_one_member_in_two_extensions_is_refused(value: Any, order: int) -> None
     )
 
 
+@pytest.mark.parametrize("name", ["__str__", "__repr__"])
+def test_the_text_of_a_record_in_two_extensions_is_refused(name: str) -> None:
+    pair = [_abstract("First", {name: _member}), _abstract("Second", {name: _returns("x")})]
+    assert _refusal(User, *pair) == (
+        f"Second.{name}: First already gives User {name}, and the order of the extensions would decide which one it has; "
+        "keep it in one of them"
+    )
+
+
+@pytest.mark.parametrize("value", [_member, property(_member), classmethod(_member), functools.partialmethod(_member)])
+def test_a_method_named_like_a_field_of_its_own_extension_says_rename(value: Any) -> None:
+    extension = _abstract("Child", {}, type("Holder", (), {"given": value}), Base)
+    assert _refusal(User, extension) == (
+        "Child.given (from Holder): given is a field that Base declares; give the method or property another name"
+    )
+
+
 @pytest.mark.parametrize("order", [1, -1])
 def test_a_member_named_like_a_field_of_another_extension_is_refused(order: int) -> None:
     pair = [_abstract("Holder", {"given": _member}), Base][::order]
@@ -342,6 +362,56 @@ def test_an_own_special_method_says_which_two_are_allowed() -> None:
         "Holder.__len__: of the special methods, an extension may define only __str__ and __repr__, because the others "
         "change how Python treats every User; write a method with a name of its own instead"
     )
+
+
+@pytest.mark.parametrize("how", ["own", "from a plain base"])
+@pytest.mark.parametrize("name", ["__dict__", "__weakref__"])
+def test_what_python_writes_itself_is_refused_when_the_app_writes_it(name: str, how: str) -> None:
+    """Python's own `__dict__` is on every plain base; a property of that name would take the record's fields away."""
+    holder = types.new_class("Holder", (), {}, lambda body: body.update({name: property(_member)}))
+    extension = _abstract("Child", {name: property(_member)}) if how == "own" else _abstract("Child", {}, holder, Model)
+    assert _refusal(User, extension).startswith(f"Child.{name}")
+    assert User(email="ada@example.com").__dict__["email"] == "ada@example.com"
+
+
+def test_the_marks_of_typing_on_a_class_are_fine() -> None:
+    @typing.final
+    class Marked(Model, abstract=True):
+        def hi(self) -> int:
+            return 1
+
+    _attach(User, typing.no_type_check(Marked))
+    assert cast(Any, User(email="ada@example.com")).hi() == 1
+
+
+def _reads_everything() -> object:
+    class Lazy:
+        """A stand-in that answers every name, as lazy imports and mocks do."""
+
+        def __call__(self) -> None: ...
+
+        def __getattr__(self, name: str) -> object:
+            return self
+
+    return Lazy()
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("name", ["check", "__str__"])
+@pytest.mark.parametrize(
+    "value", [validates("id")(_returns(1)), reconstructor(_returns(1)), _reads_everything()],
+    ids=["validates", "reconstructor", "answers every name"],
+)
+def test_a_method_the_database_layer_would_run_is_refused(target: type[Model], name: str, value: object) -> None:
+    """SQLAlchemy looks for these on every base of a model. A validator decides what a field of Bast's own holds: one on
+    `is_active` that answers True would let a disabled user sign in."""
+    holder = type("Holder", (), {name: value})
+    assert _refusal(target, _abstract("Child", {}, holder, Model)) == (
+        f"Child.{name} (from Holder): SQLAlchemy would run it by itself whenever a {target.__name__} is loaded or changed "
+        "(@reconstructor, @validates, or an object that answers every name); write a plain method and call it, or use "
+        "Meta.checks for a rule on your own fields"
+    )
+    assert not sa_inspect(target).validators
 
 
 def test_an_equality_method_is_refused_by_its_own_name() -> None:
@@ -584,6 +654,22 @@ def test_a_failure_while_the_tables_are_built_puts_everything_back(monkeypatch: 
     assert _state() == before
 
 
+@pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
+def test_an_error_of_any_kind_while_attaching_leaves_no_extension(
+    monkeypatch: pytest.MonkeyPatch, error: type[BaseException]
+) -> None:
+    def broken(*_: object) -> None:
+        raise error("while attaching")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(model_extensions, "_refuse_changes", broken)
+        with pytest.raises(error, match="while attaching"):
+            _attach(User, Members)
+    registry.configure(features=ALL)
+    assert User.__bases__ == OWN_BASES[User]
+    assert not hasattr(User, "shout")
+
+
 def test_the_first_configure_refused_leaves_plain_models() -> None:
     registry._start_over()  # pyright: ignore[reportPrivateUsage]
     with pytest.raises(ConfigurationError):
@@ -596,6 +682,7 @@ def test_the_first_configure_refused_leaves_plain_models() -> None:
 
 
 def test_when_the_earlier_app_cannot_come_back_the_first_error_leads() -> None:
+    _attach(User, Members)
     with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
 
         class XmOrphan(Model):  # declared since: refused with any configuration
@@ -607,7 +694,11 @@ def test_when_the_earlier_app_cannot_come_back_the_first_error_leads() -> None:
         assert message.startswith("Bad.save: User already has save")
         assert "The app configured before could not be put back either" in message
         assert message.index("Bad.save") < message.index("NoSuchModel")
-        assert User.__bases__ == OWN_BASES[User]
+        for target in TARGETS:  # not even the earlier app's extension is left half attached
+            assert target.__bases__ == OWN_BASES[target]
+            assert not target.__bast__.mapped
+            assert not target.__bast__.extension_fields
+        assert not registry.metadata.tables
         assert XmOrphan.__name__ == "XmOrphan"
 
 

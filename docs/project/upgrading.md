@@ -46,7 +46,11 @@ An extension only ever added its fields, relations, indexes and checks to `User`
   ([an example](https://bast.readthedocs.io/en/latest/orm/extending/#add-a-method-or-a-property-to-user)). Rename one that has the name of
   something the model has, such as `save` or `is_active`: it never replaced that, and now stops the app from starting. So does
   a special method other than `__str__` and `__repr__`.
-- **It inherits `abc.ABC`, a `Protocol` or a generic class:** leave that base out. The methods work without it.
+- **It inherits `abc.ABC`, a `Protocol` or a generic class, or has a metaclass or `__slots__`:** leave that out. The methods work
+  without it.
+- **It has something named `organization_id` or `is_deleted`:** rename it. Bast reads these names on its own models.
+- **Two extensions of one model have a method, a property or a constant of the same name:** rename one, or move it to a base that
+  both inherit.
 - **It has a `field(...)` with no type annotation:** add the type, then run `panther migration:create` and
   `panther migration:run`. There was no column.
 - **It gives a field of its own base a new default with no annotation:** set the default where the field is declared. It changed

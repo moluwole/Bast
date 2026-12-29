@@ -263,7 +263,8 @@ def _build(
 
     parsed = {model: parse_extension(model, attached[model], public_ids) for model in pending if model in attached}
     for model in parsed:
-        _own_bases[model] = attach(model, attached[model])
+        _own_bases[model] = model.__bases__  # noted first, so that they come back after any error
+        attach(model, attached[model])
     for model in pending:
         _set_extensions(model, parsed.get(model))
         model.__bast__.apply_features(features, public_ids)

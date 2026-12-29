@@ -289,10 +289,13 @@ There is no `config/app.py` setting for this, because that file is read before y
 - Of the special methods, only `__str__` and `__repr__` are allowed. Bast itself prints no record, not even in its logs. A Pydantic error
   quotes a record's `__repr__`, and reaches a log if you turn on `LOG_EXCEPTION_MESSAGES` or use a formatter of your own, so
   keep private data out of it.
+- SQLAlchemy's `@validates` and `@reconstructor` are refused, because they could change a field of Bast's own. For a rule on your own
+  fields, use `Meta.checks`.
 - An extension cannot inherit `abc.ABC`, a `Protocol` or a generic class, or have a metaclass or `__slots__`.
 - A `field(...)` with no type annotation is refused, because it would not become a column.
 - Building an app changes the built-in classes while it runs, so set up one app at a time in one process. When an extension is
-  refused, the models are as they were, and an app built before keeps working.
+  refused, the models are as they were, and an app built before keeps working. If that app cannot be set up again either, for example
+  because a model declared since is broken, no model is ready, and the error says so.
 - A `created_by` you declare yourself is an ordinary link, not a stamp. `Organization.input_model()` takes `created_by_id`, so
   leave it out of what a client may send.
 - A plain `<name>_id: int` is a number with no foreign key, so nothing keeps it pointing at a row.

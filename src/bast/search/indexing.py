@@ -45,7 +45,6 @@ from bast._dialects import MYSQL_FAMILY
 from bast._lazy import is_model_class
 from bast.database.dialect import dialect_name, for_update
 from bast.hooks import get_hooks
-from bast.models.extensions import organization_column
 from bast.models.soft_delete import is_soft_delete
 from bast.search.declaration import SearchSpec
 from bast.search.drivers import Entry, EntryKey
@@ -152,11 +151,8 @@ def _indexed_values(model: "type[Model]", spec: SearchSpec) -> set[str]:
     to an organization, the column that names it, which a search in one organization filters on
     (`bast.search.database`)."""
     columns = {*spec.filters, *spec.facets}
-    if not model.__bast__.tenant and "organizations" in get_hooks().features:
-        owner = organization_column(model)
-        if owner is not None:
-            columns.add(owner)
-    return columns
+    owner = model.__bast__.owned_by
+    return columns if owner is None else {*columns, owner}
 
 
 def _changed(obj: object, spec: SearchSpec, external: bool) -> bool:

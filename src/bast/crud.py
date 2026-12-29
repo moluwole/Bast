@@ -26,7 +26,8 @@ from pydantic import Field
 
 from bast.actions import Action, ActionSpec, CrudOp, registry, spec_for
 from bast._context import Context
-from bast.errors import ConfigurationError
+from bast._missing_organization import refuse
+from bast.errors import ConfigurationError, PolicyDenied
 from bast.types import AsString
 from bast._naming import snake_case
 from bast.models.base import Model
@@ -55,7 +56,7 @@ def generate_crud(model: type[Model]) -> list[ActionSpec]:
         unset = [
             spec.name
             for spec in model.__bast__.fields.values()
-            if spec.read_only and not spec.has_default and not spec.nullable
+            if spec.read_only and not spec.has_default and not spec.nullable and spec.name != model.__bast__.owned_by
         ]
         if unset:
             raise ConfigurationError(
@@ -202,9 +203,13 @@ def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[...,
                 default = None
             params.append(_param(spec.name, input_type(spec, model), default))
         returns = model
+        owned_by = model.__bast__.owned_by
 
         async def create_handle(self: Action, ctx: Context, **kwargs: Any) -> Any:
-            record = model(**await resolve_references(model, kwargs))
+            values = await resolve_references(model, kwargs)
+            if owned_by is not None:  # a tenant model's row gets its organization at the flush
+                values = {**values, owned_by: _organization_of(ctx, model)}
+            record = model(**values)
             await record.save()
             return record
 
@@ -247,6 +252,15 @@ def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[...,
     handle.__annotations__ = {p.name: p.annotation for p in base[1:] + params} | {"return": returns}
     handle.__qualname__ = handle.__name__ = f"{op}_{singular}"
     return handle
+
+
+def _organization_of(ctx: Context, model: type[Model]) -> int:
+    """The call's organization, which a new row of the global `model` belongs to; refused as a tenant model's is when
+    the call has none."""
+    if ctx.organization_id is None:
+        refuse(ctx)
+        raise PolicyDenied(f"A {model.__name__} belongs to an organization, and this context has none")
+    return ctx.organization_id
 
 
 def _new_unset() -> Any:

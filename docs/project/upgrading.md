@@ -64,6 +64,37 @@ page = await Listing.search("bicycle", across_organizations=True)  # after
 
 Your own queries (`Listing.where(...)`) have not changed: filter them by `ctx.organization_id`.
 
+### The organization of a global model's row is no longer an input
+
+**Likelihood of impact: low.** Only for a model with `Meta.global_model = True` and an `organization_id` or a belongs-to
+`Organization`: in an app with `organizations` that exposes its `create` or `update`, and in any app that calls its
+`input_model()`.
+
+The organization of such a row is now the call's, as it always was for a tenant model. It is no longer an input:
+
+- **Clients stop sending it.** It is gone from the create and update inputs of REST, GraphQL and MCP. A client that still
+  sends it is refused, as for any unknown field. Results and list filters keep it.
+- **A `create` that names no organization** answers `organization_required`, or `401` when nobody is signed in. A script that
+  runs the generated `create` in no organization gets `PolicyDenied`.
+- **`Model.input_model()` leaves it out too.** An action of yours that uses it sets the organization itself, and declares
+  `needs_organization = True`, so that a request that names no organization is refused:
+
+```python
+depot = Depot(**Depot.input_model().model_validate(values).model_dump())  # before
+depot = Depot(organization_id=ctx.organization_id, **Depot.input_model().model_validate(values).model_dump())  # after
+```
+
+An input class built while your modules load leaves the column out in an app without `organizations` too: build it after
+`Bast(...)`, or rename the field, to keep it.
+
+An app that must create a row for another organization, or one that belongs to none, writes an action of its own and
+checks there who may do it. Check that the rows you already have are in the organization you expect.
+
+If your field named `organization_id` holds something else, rename it. If the first belongs-to `Organization` your model
+declares is not the row's owner (a `supplier`, say), the generated `create` now sets it too: write an action of your own for
+it, or declare the owner as `organization_id`. See
+[Records that belong to an organization](../actions.md#records-that-belong-to-an-organization).
+
 ### An extension of a built-in model that would lose something is refused
 
 **Likelihood of impact: low.** Only for an app whose `model_extensions` holds more than fields.

@@ -38,7 +38,8 @@ class MissingOrganization:
         if spec.needs_organization:
             return True
         if spec.crud_op is not None and spec.resource is not None:
-            if spec.resource.__bast__.tenant or (spec.crud_op == "list" and _belongs(spec.resource)):
+            info = spec.resource.__bast__
+            if info.tenant or (spec.crud_op in ("list", "create") and info.owned_by is not None):
                 return True
         return any(
             name not in spec.across_organizations and getattr(validated, f"{name}_id") is not None and _belongs(model)

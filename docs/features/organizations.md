@@ -106,7 +106,7 @@ authenticates" on the WebSocket, and "Choose an organization first" on a [page](
 
 **What needs an organization.** Bast works it out per call. A signed-in call is refused when it:
 
-- runs a generated action of a tenant model (`list`, `get`, `create`, `update`, `delete`), or lists or searches a
+- runs a generated action of a tenant model (`list`, `get`, `create`, `update`, `delete`), or lists, creates or searches a row of a
   [global model whose rows belong to an organization](../actions.md#records-that-belong-to-an-organization);
 - is given a record that belongs to an organization, unless the parameter is in
   [`across_organizations`](../actions.md#records-that-belong-to-an-organization);
@@ -1220,7 +1220,8 @@ the backfill refuses if other organizations already hold rows. The step-by-step 
 - **Global models.** `class Meta: global_model = True` makes a model shared by everyone (a list of
   countries, say). It has no `organization_id` and no scoping. If its rows do belong to an organization, as
   `Membership`'s do, the generated `list`, a search and an action's record parameter are still
-  [held to the caller's organization](../actions.md#records-that-belong-to-an-organization), but your queries are not.
+  [held to the caller's organization](../actions.md#records-that-belong-to-an-organization), and the generated `create`
+  puts a new row in it, but your queries are not filtered.
 - **Unique fields.** A unique field on a tenant model is unique *per organization*. Its `max_length`
   is capped at 766 (see [A unique or indexed string needs `max_length`](database.md#a-unique-or-indexed-string-needs-max_length)).
 - **Scripts and seeds** pass the organization to `bast.context(actor=..., org=ID)`; without

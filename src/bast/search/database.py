@@ -32,7 +32,6 @@ from bast._missing_organization import refuse
 from bast.database.dialect import dialect_name
 from bast.errors import ConfigurationError, FieldError, InvalidInput
 from bast.hooks import get_hooks
-from bast.models.extensions import organization_column
 from bast.models.ids import in_organization
 from bast.search.declaration import SearchSpec
 from bast.search.drivers import RankedEntry
@@ -313,7 +312,7 @@ async def rank_model[M: "Model"](
     by_column = {column: str(value) for column, value in given.values()}
     every = model.query()
     query = every if across_organizations else in_organization(every, model)
-    owner = organization_column(model) if query is not every else None  # set: the search holds to one organization
+    owner = model.__bast__.owned_by if query is not every else None  # set: the search holds to one organization
     by_key = await _resolved(model, given)
     facet_columns = _facets(model, spec, facets)
     if by_key is None:  # a belongs-to filter names no record the caller can see: nothing matches

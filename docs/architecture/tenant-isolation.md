@@ -123,7 +123,7 @@ at a foreign notebook. The check refuses it.
 
 ## Global models
 
-A model with `Meta.global_model = True` has no `organization_id` and is shared by every organization.
+A model with `Meta.global_model = True` gets no automatic `organization_id` and is shared by every organization.
 The filter and the flush check do not apply. Use it for data that is the same for everyone, such as
 the built-in `User` (an account belongs to no single organization). What such a model returns is
 limited only by its scopes and the policies of the actions that expose it.
@@ -132,12 +132,16 @@ Some global models still have an owner per row: they declare an `organization_id
 `Organization`, as `Membership` and `Invitation` do. Queries on them in your own code are not filtered. **The generated
 `list` and a search are** (`in_organization` in `bast.models.ids`): they hold the rows of the context's organization, never a
 row of none. A call that names no organization is refused, and a script with none finds nothing. A search takes
-`across_organizations=True` to find every organization's rows. **A record a client names is held too:** `load_record` (`bast.models.ids`) adds the organization to the same one
-query, so another organization's row, a row of none, and any row in a call with no organization are the
+`across_organizations=True` to find every organization's rows. **A record a client names is held too:**
+`load_record` (`bast.models.ids`) adds the organization to the same one query, so another organization's row, a row of none, and any row in a call with no organization are the
 `NotFound` of an unknown id. It loads every record parameter (on each door, at a job's dispatch and at its run) and
 checks a subscription to one record; `find_by_key` does the same when realtime re-reads a changed record for a
 subscriber. An action opts a parameter out with
 [`across_organizations`](../actions.md#records-that-belong-to-an-organization).
+
+The generated `create` sets that column from the context, and refuses a call with no organization, as for a tenant model.
+Neither it nor the generated `update` takes the column as an input (`ModelInfo.never_inputs`, `is_input` in
+`bast.models.schema`). A `save()` in your own code may still write any organization.
 
 ## Files
 

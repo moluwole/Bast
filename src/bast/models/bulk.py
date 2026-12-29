@@ -88,7 +88,7 @@ async def update_rows(query: "Query[Any]", values: dict[str, Any]) -> int:
     linked = {
         name: (relation, value)
         for name, value in written.items()
-        if value is not None and (relation := info.relations.get(info.fields[name].relation or "")) and is_held(relation)
+        if value is not None and (relation := info.relations.get(info.fields[name].relation or "")) and is_held(relation.target)
     }
     if linked:
         owners = await _owners_of(query, ctx)

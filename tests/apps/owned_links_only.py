@@ -1,5 +1,5 @@
-"""An app whose only models of its own are global (17tnw2bwgmt): with `organizations` their links are checked though it has no
-tenant model; without, `organization_id` is only a number. It declares its models itself (`fresh_process`)."""
+"""An app with no tenant model of its own (17tnw2bwgmt): with `organizations` its links are checked; without,
+`organization_id` is only a number. It declares its models itself (`fresh_process`)."""
 
 from bast import Model, field
 

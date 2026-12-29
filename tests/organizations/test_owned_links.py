@@ -11,13 +11,14 @@ from typing import Any, cast
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import insert, update
 
-from bast import Settings
+from bast import Q, Settings
 from bast._context import ANONYMOUS, context, current_context, system
 from bast.database.dialect import dialect_name
-from bast.errors import InvalidInput, PolicyDenied
+from bast.errors import ConfigurationError, InvalidInput, PolicyDenied
 from bast.mcp import tokens as _tokens  # noqa: F401  # pyright: ignore[reportUnusedImport]  # registered once, outside any `fresh_process`
+from bast.models import persistence
 from bast.organizations.models import Organization
 from bast.testing import ALL_DOORS, TestClient, Via
 from tests.testing.conftest import built_app
@@ -170,6 +171,14 @@ async def test_a_call_with_no_organization_is_refused_whatever_it_names(port: Po
     (await getattr(port, who).call("create_sign", {"title": "new"}, via=via)).ok()
 
 
+@OWNED
+async def test_code_with_no_organization_is_told_so_whatever_it_names(port: Port, name: str) -> None:
+    known = named(name, await stored(name, port.mine))
+    for given in (known, unknown(name)):
+        refused = await port.nowhere.call("create_sign", {"title": "new", f"{name}_id": given}, via="internal")
+        assert refused.message == f"Sign.{name}_id: a reference to a {name.title()} requires an organization context"
+
+
 # --- the app's own code --------------------------------------------------------------------------------
 
 
@@ -264,8 +273,11 @@ async def test_a_held_record_not_yet_saved_is_checked(port: Port) -> None:
     await crane(port.mine, dock=model("dock")(title="new", home_id=port.mine))
     with pytest.raises(InvalidInput):
         await crane(port.mine, dock=model("dock")(title="new", home_id=port.theirs))
-    with pytest.raises(InvalidInput):
+    with pytest.raises(InvalidInput, match="pier_id: no Pier with this id"):
         await crane(port.mine, pier=model("pier")(title="new"))
+    async with context(actor=SYSTEM, org=None):  # a record that is not stored has no id to name
+        with pytest.raises(InvalidInput, match="dock_id: no Dock with this id"):
+            await model("crane")(title="new", organization_id=port.mine, dock=model("dock")(title="new", home_id=port.theirs)).save()
 
 
 async def test_rows_of_an_organization_saved_with_them(port: Port) -> None:
@@ -359,6 +371,137 @@ async def test_a_link_loaded_with_the_row_is_checked_when_it_changes(port: Port)
             await row.save()
 
 
+async def test_a_row_is_moved_with_a_new_record(port: Port) -> None:
+    ours, foreign = await stored("dock", port.mine), await stored("dock", port.theirs)
+    kept = await crane(port.mine, dock_id=ours.id)
+    async with context(actor=SYSTEM, org=None):
+        row, dock = await model("crane").find_or_fail(kept.id), await model("dock").find_or_fail(foreign.id)
+        row.organization_id = port.theirs
+        row.dock = dock
+        await row.save()
+        assert row.dock_id == foreign.id
+
+
+async def test_a_row_linked_to_itself_can_move(port: Port) -> None:
+    kept = await crane(port.mine)
+    async with context(actor=SYSTEM, org=None):
+        row = await model("crane").find_or_fail(kept.id)
+        row.twin_id = row.id
+        await row.save()
+        row.organization_id = port.theirs
+        await row.save()
+
+
+async def test_a_moved_row_whose_new_record_is_not_written_is_refused(port: Port) -> None:
+    """SQLAlchemy writes no record that left the session, so the old link would stay."""
+    ours, foreign = await stored("dock", port.mine), await stored("dock", port.theirs)
+    kept = await crane(port.mine, dock_id=ours.id)
+    async with context(actor=SYSTEM, org=None) as ctx:
+        row, dock = await model("crane").find_or_fail(kept.id), await model("dock").find_or_fail(foreign.id)
+        row.organization_id = port.theirs
+        row.dock = dock
+        ctx.session.expunge(dock)
+        with pytest.raises(InvalidInput, match=f"no Dock with id {ours.id}"):
+            await ctx.session.flush()
+        ctx.session.expunge(row)  # else the context saves it again as it ends
+
+
+# --- a row owned through a relation -----------------------------------------------------------------------
+
+
+def boat(**values: Any) -> Any:
+    return model("boat")(title="new", **values)
+
+
+@pytest.mark.parametrize("given", ["owner", "owner_id", "both"])
+async def test_a_row_owned_through_a_relation_links_to_its_organization(port: Port, given: str) -> None:
+    ours, foreign = await stored("dock", port.mine), await stored("dock", port.theirs)
+    async with context(actor=SYSTEM, org=port.mine):
+        theirs = await Organization.find_or_fail(port.theirs)
+        owner: dict[str, Any] = {"owner": theirs, "owner_id": theirs.id}
+        sent = owner if given == "both" else {given: owner[given]}
+        row = boat(**sent, dock_id=foreign.id)
+        await row.save()
+        assert row.owner_id == port.theirs
+        with pytest.raises(InvalidInput):
+            await boat(**sent, dock_id=ours.id).save()
+
+
+@pytest.mark.parametrize("how", ["owner", "owner_id"])
+async def test_a_row_owned_through_a_relation_moves_without_its_links(port: Port, how: str) -> None:
+    ours, foreign = await stored("dock", port.mine), await stored("dock", port.theirs)
+    async with context(actor=SYSTEM, org=None):
+        kept = boat(owner_id=port.mine, dock_id=ours.id)
+        await kept.save()
+    for link in (None, foreign.id):
+        async with context(actor=SYSTEM, org=None):
+            theirs = await Organization.find_or_fail(port.theirs)
+            row = await model("boat").where(id=kept.id).with_related("owner").first()
+            assert row.owner.id == port.mine
+            if link is not None:
+                row.dock_id = link
+            setattr(row, how, theirs if how == "owner" else theirs.id)
+            if link is None:
+                with pytest.raises(InvalidInput, match="dock_id"):
+                    await row.save()
+            else:
+                await row.save()
+                assert (row.owner_id, row.dock_id) == (port.theirs, foreign.id)
+
+
+async def test_a_row_of_a_new_organization_links_to_no_stored_row(port: Port) -> None:
+    ours = await stored("dock", port.mine)
+    async with context(actor=SYSTEM, org=port.mine):
+        with pytest.raises(InvalidInput, match="dock_id: no Dock with"):
+            await boat(owner=Organization(name="New", slug="new"), dock_id=ours.id).save()
+
+
+async def test_an_owner_given_twice_that_disagrees_is_refused(port: Port) -> None:
+    """SQLAlchemy writes the relation, None included, over the id."""
+    ours, foreign = await stored("dock", port.mine), await stored("dock", port.theirs)
+    async with context(actor=SYSTEM, org=port.mine):
+        theirs = await Organization.find_or_fail(port.theirs)
+        for owner in (None, theirs):
+            for dock in (ours, foreign):
+                with pytest.raises(InvalidInput, match="more than one organization"):
+                    await boat(owner=owner, owner_id=port.mine, dock_id=dock.id).save()
+        kept = boat(owner_id=port.mine, dock_id=ours.id)
+        await kept.save()
+    async with context(actor=SYSTEM, org=port.mine):
+        row = await model("boat").where(id=kept.id).with_related("owner").first()
+        row.owner = None
+        row.owner_id = port.theirs
+        row.dock_id = foreign.id
+        with pytest.raises(InvalidInput, match="more than one organization"):
+            await row.save()
+
+
+async def test_a_row_that_leaves_its_organization_follows_the_contexts(port: Port) -> None:
+    ours = await stored("dock", port.mine)
+    for org, refusal in ((None, PolicyDenied), (port.theirs, InvalidInput), (port.mine, None)):
+        async with context(actor=SYSTEM, org=None):
+            kept = boat(owner_id=port.mine, dock_id=ours.id)
+            await kept.save()
+        async with context(actor=SYSTEM, org=org):
+            row = await model("boat").where(id=kept.id).with_related("owner").first()
+            row.owner = None
+            if refusal is None:
+                await row.save()
+                assert row.owner_id is None
+            else:
+                with pytest.raises(refusal):
+                    await row.save()
+
+
+async def test_update_of_many_rows_owned_through_a_relation(port: Port) -> None:
+    ours, foreign = await stored("dock", port.mine), await stored("dock", port.theirs)
+    async with context(actor=SYSTEM, org=None):
+        await boat(owner_id=port.mine).save()
+        assert await model("boat").where(owner_id=port.mine).update(dock_id=ours.id) == 1
+        with pytest.raises(InvalidInput):
+            await model("boat").where(owner_id=port.mine).update(dock_id=foreign.id)
+
+
 # --- Query.update() -------------------------------------------------------------------------------------
 
 
@@ -381,6 +524,52 @@ async def test_update_of_many_rows_links_to_their_organization(port: Port, name:
             with pytest.raises(InvalidInput, match=column):
                 await Crane.where(organization_id__in=[port.mine, port.theirs]).update(**{column: ours.id})
             assert await Crane.where(organization_id__in=[port.mine, port.theirs]).update(**{column: None}) == 2
+
+
+async def test_update_says_that_the_rows_are_of_several_organizations(port: Port) -> None:
+    ours = await stored("dock", port.mine)
+    await crane(port.mine)
+    await crane(port.theirs)
+    async with context(actor=SYSTEM, org=None):
+        with pytest.raises(InvalidInput, match="dock_id: .* more than one organization"):
+            await model("crane").where(organization_id__in=[port.mine, port.theirs]).update(dock_id=ours.id)
+
+
+async def test_update_that_finds_no_row_writes_none(port: Port) -> None:
+    ours = await stored("dock", port.mine)
+    async with context(actor=SYSTEM, org=None):
+        assert await model("crane").where(organization_id=port.mine).update(dock_id=ours.id) == 0
+
+
+async def test_update_never_reaches_a_row_of_no_organization(port: Port) -> None:
+    ours = await stored("dock", port.mine)
+    await crane(None)
+    await crane(port.mine)
+    Crane = model("crane")
+    async with context(actor=SYSTEM, org=port.mine):
+        for unheld in (Crane.where(organization_id=None), Crane.where(Q(organization_id=None) | Q(organization_id=port.mine))):
+            with pytest.raises(ConfigurationError, match="needs the query to filter organization_id"):
+                await unheld.update(dock_id=ours.id)
+        assert await Crane.where(organization_id__in=[None]).update(dock_id=ours.id) == 0
+        assert await Crane.where(organization_id__in=[port.mine, None]).update(dock_id=ours.id) == 1
+        assert await Crane.where(organization_id=None, dock_id=None).count() == 1
+
+
+async def test_update_leaves_a_row_that_joins_after_the_check(port: Port, monkeypatch: pytest.MonkeyPatch) -> None:
+    ours = await stored("dock", port.mine)
+    await crane(port.mine)
+    real = persistence.check_reference
+
+    async def joined(ctx: Any, *args: Any) -> None:
+        await real(ctx, *args)
+        table = model("crane").__table__
+        await ctx.session.execute(insert(table).values(title="late", organization_id=port.theirs))
+
+    monkeypatch.setattr(persistence, "check_reference", joined)
+    async with context(actor=SYSTEM, org=None):
+        rows = model("crane").where(organization_id__in=[port.mine, port.theirs])
+        assert await rows.update(dock_id=ours.id) == 1
+    assert await linked("crane", "dock_id", title="late") == [None]
 
 
 async def test_update_of_many_rows_links_to_a_tenant_row_of_both(port: Port) -> None:

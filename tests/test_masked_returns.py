@@ -1296,6 +1296,7 @@ def test_no_other_type_that_pydantic_offers_may_stand_beside_a_serializer() -> N
                     pass  # no type: a tuple cannot be of it
     assert allowed == {
         "Decimal", "UUID", "date", "datetime", "time", "timedelta", "NoneType", "Text", "bytes_", "int_",
+        "UUID1", "UUID3", "UUID4", "UUID5", "UUID6", "UUID7", "UUID8", "FiniteFloat",
         "PositiveInt", "NegativeInt", "NonNegativeInt", "NonPositiveInt",
         "PositiveFloat", "NegativeFloat", "NonNegativeFloat", "NonPositiveFloat",
         "StrictBool", "StrictBytes", "StrictFloat", "StrictInt", "StrictStr",
@@ -1306,6 +1307,77 @@ def test_no_other_type_that_pydantic_offers_may_stand_beside_a_serializer() -> N
         # tuples of numbers
         "ColorTuple", "ColorType", "HslColorTuple",
     }  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "tp",
+    [
+        Annotated[str, None], Annotated[bool, None], Annotated[datetime, None], Annotated[UUID, None], Annotated[list[int], None],
+        Annotated[str, pydantic.types.UuidVersion(4)], Annotated[int, pydantic.AllowInfNan(False)], Annotated[Decimal, pydantic.types.UuidVersion(4)],
+        Annotated[Any, None], Annotated[BigInt, None],
+    ],
+    ids=str,
+)  # fmt: skip
+def test_a_limit_stands_only_beside_the_type_it_belongs_to(tp: Any) -> None:
+    with pytest.raises(ConfigurationError, match="beside a serializer"):
+        renderer_for(tuple[Masked, tp])
+
+
+class MaskedField(BaseModel):
+    value: Masked
+
+
+def _envelope(tp: Any) -> Any:
+    fields: Any = {"item": (T, ...), "extra": (tp | None, None)}
+    create: Any = pydantic.create_model
+    return create("Envelope", __base__=(BaseModel, Generic[T]), **fields)
+
+
+class OpenEnvelope(BaseModel, Generic[T]):
+    model_config = ConfigDict(extra="allow")
+    item: T
+
+
+class SerializedEnvelope(BaseModel, Generic[T]):
+    item: T
+
+    @field_serializer("item")
+    def write(self, value: Any) -> Any:
+        return value
+
+
+@dataclass
+class DataEnvelope(Generic[T]):
+    item: T
+    meta: Any = None
+
+
+FIELDS: dict[str, Any] = {
+    "a URL": pydantic.HttpUrl, "a secret": SecretStr, "a path": Path, "a big number": BigInt, "any": Any,
+    "a dict of any": dict[str, Any], "a sequence": Sequence[int], "json": pydantic.JsonValue, "a zoned time": pydantic.AwareDatetime,
+}
+ENVELOPES: dict[str, Any] = {
+    **{name: _envelope(tp) for name, tp in FIELDS.items()},
+    "extra fields": OpenEnvelope, "a serializer on the field": SerializedEnvelope, "a dataclass": DataEnvelope,
+}
+
+
+@pytest.mark.parametrize("form", ENVELOPES)
+def test_the_refusal_of_a_filled_class_says_to_fill_it_with_a_class_which_starts(form: str) -> None:
+    envelope = ENVELOPES[form]
+    with pytest.raises(ConfigurationError, match=rf"class with the masked value as its field, and write {envelope.__name__}\[Card\]"):
+        renderer_for(Page[envelope[Masked]])
+    made: Any = envelope[MaskedField]
+    item = MaskedField(value="LEAK")
+    value = DataEnvelope(item) if form == "a dataclass" else made(item=item)
+    sent = renderer_for(Page[made])(Page([value], None))
+    assert b'"value":"***"' in sent and b"LEAK" not in sent
+
+
+def test_a_refusal_where_the_mask_fills_no_class_does_not_say_so() -> None:
+    with pytest.raises(ConfigurationError) as refused:
+        renderer_for(tuple[Masked, DataEnvelope[int]])
+    assert "[Card]" not in str(refused.value)
 
 
 def test_a_schema_of_a_kind_that_is_not_known_is_refused() -> None:

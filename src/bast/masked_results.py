@@ -21,9 +21,11 @@ from decimal import Decimal
 from enum import Enum, Flag
 from functools import partial
 from typing import Annotated, Any, Final, Literal, NoReturn, cast
+from uuid import UUID
 
 from pydantic import (
     AfterValidator,
+    AllowInfNan,
     BaseModel,
     BeforeValidator,
     ConfigDict,
@@ -35,7 +37,9 @@ from pydantic import (
     WrapSerializer,
 )
 from pydantic._internal._decorators import get_callable_return_type
+from pydantic._internal._fields import pydantic_general_metadata
 from pydantic._internal._forward_ref import PydanticRecursiveRef
+from pydantic.types import UuidVersion
 from pydantic_core import PydanticSerializationError, PydanticSerializationUnexpectedValue, PydanticUndefined
 
 from bast._lazy import is_model_class
@@ -63,6 +67,14 @@ _UNIONS: Final = (typing.Union, types.UnionType)
 _ANYTHING: Final = (Any, object, list, tuple, set, frozenset, dict)
 _KNOWN: Final = (list, tuple, set, frozenset, dict, Mapping)
 _LIMITS: Final = (Strict, StringConstraints, AfterValidator, BeforeValidator)
+_GENERAL: Final = type(pydantic_general_metadata())  # the limits of a `Field` or a `condecimal`, such as `max_digits`
+_LIMITS_OF: Final[dict[type, tuple[type, ...]]] = {
+    type(None): (int, float, Decimal, date),  # a limit that a `conint`, a `confloat`, a `condecimal` or a `condate` leaves out
+    AllowInfNan: (float, Decimal),
+    UuidVersion: (UUID,),
+    _GENERAL: (Decimal,),
+}
+"""The limits that may stand beside these plain types only."""
 _AS_ANY: Final = cast(type, SerializeAsAny)
 _DEPTH: Final = 8
 """How often one alias or class may be filled in anew inside itself: past it, the type grows for ever."""
@@ -144,7 +156,7 @@ def _fields(named: Any, args: tuple[Any, ...]) -> list[ObjectField] | None:
 
 
 def _marked(annotation: Any, info: Any) -> Any:
-    marks = [mark for mark in getattr(info, "metadata", ()) if type(mark).__name__ != "_PydanticGeneralMetadata"]  # limits
+    marks = [mark for mark in getattr(info, "metadata", ()) if type(mark) is not _GENERAL]
     if getattr(info, "discriminator", None) is not None:
         marks.append(info)
     return Annotated[(annotation, *marks)] if marks else annotation
@@ -364,8 +376,8 @@ class _Check:
     - `list`, `dict`, `Mapping`, `tuple`, `set` and `frozenset`, filled in; unions; `Page` and `OffsetPage`;
     - a Bast model;
     - a Pydantic model, a dataclass and a `TypedDict`, whose every field that is written is of a type on the list;
-    - `Annotated` with one `PlainSerializer` or `WrapSerializer`, a `Field`, limits, and a validator that
-      runs before or after;
+    - `Annotated` with one `PlainSerializer` or `WrapSerializer`, a `Field`, limits (`_LIMITS`, and `_LIMITS_OF` beside the
+      type they belong to), and a validator that runs before or after;
     - a type alias and a `NewType` of a type on the list.
 
     One serializer writes each value: a second one is refused."""
@@ -376,6 +388,10 @@ class _Check:
 
     def refuse(self, what: str, at: _Place, advice: str) -> NoReturn:
         place = f", in {at.where}," if at.where else ""
+        filled = [named for named, args, _ in self.entered if is_object_output(named) and any(map(_Search().holds, args))]
+        if filled:  # an ordinary class masks its own fields, so the list does not apply to what holds it
+            name = _origin(filled[-1]).__name__
+            advice += f". Or declare a class with the masked value as its field, and write {name}[Card] for a class Card"
         raise ConfigurationError(
             f"The return type {type_label(self.declared)} holds {what}{place} beside a serializer. A value there could be sent "
             f"without its mask. {advice}"
@@ -449,7 +465,7 @@ class _Check:
                     self.refuse_second(tp, at)
                 self.returns(mark.func, mark.return_type, at)
                 at = replace(at, writer="plain" if type(mark) is PlainSerializer else "wrap")
-            elif not is_note(mark) and type(mark) not in _LIMITS:
+            elif not is_note(mark) and type(mark) not in _LIMITS and not _limits(mark, inner):
                 if is_bigint_marker(mark):
                     if any(type(later) is PlainSerializer for later in marks[number:]):
                         continue  # which writes the number in its place
@@ -530,6 +546,10 @@ class _Check:
             self.refuse(f"{getattr(named, '__name__', named)}, which grows each time it is filled in", at, "Declare a class")
         self.entered.append((named, args, at))
         return True
+
+
+def _limits(mark: object, inner: Any) -> bool:
+    return any(inner is tp for tp in _LIMITS_OF.get(type(mark), ()))
 
 
 def _is_plain_enum(tp: Any) -> bool:

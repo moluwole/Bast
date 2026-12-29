@@ -528,11 +528,24 @@ declare is written by its type, and any other object is refused.
 - a Pydantic model, a dataclass and a `TypedDict`, if the type of every field that is sent is on the list;
 - `Annotated` with one `PlainSerializer` or `WrapSerializer`, a `Field(...)`, a limit (`annotated_types`, `Strict`,
   `StringConstraints`), an `AfterValidator` or a `BeforeValidator`;
+- Pydantic's `conint`, `confloat`, `condecimal`, `condate`, `FiniteFloat` and `UUID4` (and its other versions), which only limit
+  a number, a date or a `UUID`;
 - a `type` alias and a `NewType` of a type on the list.
 
-The list also counts inside the generic class that you fill in: the app does not start with `Box[Masked]` if `Box` has a
-field typed `Any`. For any other type, the error names the return type, the type that is not on the list, where it is, and
-what to write in its place:
+**An ordinary class with a masked field is not affected.** `-> Card`, `Page[Card]`, `Sequence[Card]` and `Envelope[Card]` start
+whatever the types of the other fields are, because `Card` masks its own field wherever it is written. So where a type is
+refused in a generic class that you fill in with a mask, such as `Envelope[Masked]` with a field typed `HttpUrl`, put the
+masked value in a class:
+
+```python
+class Card(BaseModel):
+    token: Masked
+
+async def handle(self, ctx: Context) -> Envelope[Card]: ...
+```
+
+For any type that is not on the list, the error names the return type, the refused type, where it is, and what to write in
+its place:
 
 | Refused | Write instead |
 |---|---|
@@ -540,6 +553,7 @@ what to write in its place:
 | `Sequence`, `Iterable`, a `deque`, `Collection` or another container | `list[Masked]` |
 | A `NamedTuple`, or a tuple with an unpacked one in it: `tuple[int, *tuple[Masked, ...]]` | A dataclass, or a tuple with each item written out |
 | `BigInt` | `Annotated[BigInt, PlainSerializer(str)]` |
+| `AwareDatetime`, `NaiveDatetime`, `PastDate` or `FutureDate` | `datetime` or `date` |
 | A `SecretStr`, a URL, a path, an IP address, a `Flag` or another type with its own way of being written | `str`, or the type with a `PlainSerializer(str)` on it (not in a union) |
 | A type variable, also one bound to `Masked`, and a generic class used bare | `list[Masked]`, `Box[Masked]` |
 | `SerializeAsAny[...]`, a `Tag`, a `Discriminator` or a mark of your own that sets the schema | The type without it, or a `PlainSerializer` |

@@ -292,7 +292,35 @@ class Everything(Generic[T]):
     unlisted: Annotated[Any, Field(exclude=True)] = None
 
 
+LIMITED: dict[str, tuple[Any, Any, Any]] = {
+    "conint": (pydantic.conint(strict=True, gt=0, multiple_of=1), 1, 1),
+    "conint_bare": (pydantic.conint(), 1, 1),
+    "confloat": (pydantic.confloat(strict=True, gt=0, multiple_of=0.5, allow_inf_nan=False), 1.5, 1.5),
+    "confloat_bare": (pydantic.confloat(), 1.5, 1.5),
+    "condecimal": (pydantic.condecimal(strict=True, max_digits=3, decimal_places=1, allow_inf_nan=False), Decimal("1.5"), "1.5"),
+    "condecimal_bare": (pydantic.condecimal(), Decimal("1.5"), "1.5"),
+    "condate": (pydantic.condate(strict=True, gt=date(2020, 1, 1)), date(2026, 1, 2), "2026-01-02"),
+    "condate_bare": (pydantic.condate(), date(2026, 1, 2), "2026-01-02"),
+    "uuid4": (pydantic.UUID4, UUID(int=1), str(UUID(int=1))),
+    "uuid7": (pydantic.UUID7, UUID(int=1), str(UUID(int=1))),
+    "finite": (pydantic.FiniteFloat, 1.5, 1.5),
+}
+"""Pydantic's types that only limit what comes in, each written as the plain type it limits."""
+
+
+class Envelope(pydantic.BaseModel, Generic[T]):
+    item: T
+
+
+def _constructed(tp: Any, value: Any) -> tuple[Any, Any]:
+    """A generic model with a field of the type `tp`, filled with a mask, and an instance that skipped validation."""
+    create: Any = pydantic.create_model
+    model = create("Limited", __base__=(Envelope[T], Generic[T]), limited=(tp, ...))
+    return model[Masked], model[Masked].model_construct(item=LEAK, limited=value)
+
+
 ALLOWED: dict[str, tuple[Any, Any, Any]] = {
+    **LIMITED,
     "str": (str, "a", "a"),
     "int": (int, 1, 1),
     "float": (float, 1.5, 1.5),
@@ -376,6 +404,8 @@ BESIDE = {"beside_a_memo": (BoxWithMemo[Masked], BoxWithMemo(LEAK, _memo("seen")
           "class_with_a_memo": (tuple[Masked, TextWithMemo], (LEAK, TextWithMemo(_memo("seen"), "seen")), None)}  # fmt: skip
 """A record beside a masked value: a page template gets the record's visible fields."""
 
+FILLED.update({f"constructed_{name}": (*_constructed(tp, value), {"item": STARS, "limited": sent}) for name, (tp, value, sent) in LIMITED.items()})
+MISPLACED.update({f"for_constructed_{name}": _constructed(tp, Whole(1)) for name, (tp, _, _) in LIMITED.items()})
 REFUSED = {form: (declared, value, None) for form, (declared, value) in {**CHILDREN, **MISPLACED}.items()}
 ANSWERS = {**RETURNS, **FILLED, **REFUSED, **BESIDE, "card": (Card, CARD, None), "around_card": (MaskedCard, CARD, None)}
 

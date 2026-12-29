@@ -129,8 +129,10 @@ the built-in `User` (an account belongs to no single organization). What a globa
 limited only by its scopes and the policies of the actions that expose it.
 
 Some global models still have an owner per row: they declare an `organization_id` or a belongs-to
-`Organization`, as `Membership` and `Invitation` do. Queries on them, the generated `list` included, are not
-filtered. **A record a client names is:** `load_record` (`bast.models.ids`) adds the organization to the same one
+`Organization`, as `Membership` and `Invitation` do. Queries on them in your own code are not filtered. **The generated
+`list` and a search are** (`in_organization` in `bast.models.ids`): they hold the rows of the context's organization, never a
+row of none. A call that names no organization is refused, and a script with none finds nothing. A search takes
+`across_organizations=True` to find every organization's rows. **A record a client names is held too:** `load_record` (`bast.models.ids`) adds the organization to the same one
 query, so another organization's row, a row of none, and any row in a call with no organization are the
 `NotFound` of an unknown id. It loads every record parameter (on each door, at a job's dispatch and at its run) and
 checks a subscription to one record; `find_by_key` does the same when realtime re-reads a changed record for a

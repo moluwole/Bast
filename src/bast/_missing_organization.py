@@ -37,8 +37,9 @@ class MissingOrganization:
         one on an organization's model, or was given a record that belongs to one."""
         if spec.needs_organization:
             return True
-        if spec.crud_op is not None and spec.resource is not None and spec.resource.__bast__.tenant:
-            return True
+        if spec.crud_op is not None and spec.resource is not None:
+            if spec.resource.__bast__.tenant or (spec.crud_op == "list" and _belongs(spec.resource)):
+                return True
         return any(
             name not in spec.across_organizations and getattr(validated, f"{name}_id") is not None and _belongs(model)
             for name, model in spec.record_params.items()

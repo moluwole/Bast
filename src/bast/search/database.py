@@ -32,6 +32,7 @@ from bast._missing_organization import refuse
 from bast.database.dialect import dialect_name
 from bast.errors import ConfigurationError, FieldError, InvalidInput
 from bast.hooks import get_hooks
+from bast.models.ids import in_organization
 from bast.search.declaration import SearchSpec
 from bast.search.drivers import RankedEntry
 from bast.search.results import (
@@ -197,10 +198,9 @@ def _filters(model: "type[Model]", spec: SearchSpec, filters: Mapping[str, Any])
     return out
 
 
-def _filtered[M: "Model"](model: type[M], filters: Mapping[str, tuple[str, Any]]) -> "Query[M]":
-    """The model's query with `filters`, each value coerced as `list` coerces it; a value that is not one
+def _filtered[M: "Model"](query: "Query[M]", filters: Mapping[str, tuple[str, Any]]) -> "Query[M]":
+    """`query` with `filters`, each value coerced as `list` coerces it; a value that is not one
     is `InvalidInput` naming the key the caller gave."""
-    query = model.query()
     for key, (column, value) in filters.items():
         try:
             query = query.where(**{column: value})
@@ -270,11 +270,14 @@ async def search_model[M: "Model"](
     first: int | None,
     after: str | None,
     facets: "bool | Sequence[str]",
+    across_organizations: bool,
     filters: Mapping[str, Any],
 ) -> SearchPage[M]:
     """`Model.search`: see there. Runs on the installed backend's driver: in the database, joined to the scoped
     query, or on an external index whose candidates are re-loaded through it (`bast.search.reload`)."""
-    page = await rank_model(model, q, first=first, after=after, facets=facets, filters=filters)
+    page = await rank_model(
+        model, q, first=first, after=after, facets=facets, across_organizations=across_organizations, filters=filters
+    )
     return SearchPage(hits=await finish(page, page.hits), facets=page.facets, next_cursor=page.next_cursor)
 
 
@@ -285,10 +288,15 @@ async def rank_model[M: "Model"](
     first: int | None,
     after: str | None = None,
     facets: "bool | Sequence[str]" = False,
+    across_organizations: bool = False,
     filters: Mapping[str, Any] | None = None,
 ) -> RankedPage[M]:
     """The ranked page `Model.search` returns, before its records are loaded (on the database backend) and its
-    snippets cut: `finish` does both, for the hits kept (`search()` across models keeps only the merged ones)."""
+    snippets cut: `finish` does both, for the hits kept (`search()` across models keeps only the merged ones).
+
+    A global model whose rows belong to an organization is held to the context's, as its generated list is
+    (`bast.models.ids.in_organization`), unless `across_organizations`. That changes nothing for any other model: a
+    tenant model's own filter always applies."""
     spec = model.__bast__.search
     if spec is None:
         raise ConfigurationError(f"{model.__name__} is not searchable: declare what it searches in Meta.search")
@@ -297,15 +305,18 @@ async def rank_model[M: "Model"](
     # The cursor's key is built from the values as the caller gave them: a primary key resolved from a public id
     # would be recoverable from it (a database cursor is not sealed, and its key is a short hash).
     by_column = {column: str(value) for column, value in given.values()}
+    every = model.query()
+    query = every if across_organizations else in_organization(every, model)
+    one_organization = query is not every
     by_key = await _resolved(model, given)
     facet_columns = _facets(model, spec, facets)
     if by_key is None:  # a belongs-to filter names no record the caller can see: nothing matches
         return RankedPage(
-            query=model.query(), terms=terms, hits=[], facets={output: {} for output in facet_columns}, next_cursor=None
+            query=query, terms=terms, hits=[], facets={output: {} for output in facet_columns}, next_cursor=None
         )
     size = _page_size(first)
-    query = _filtered(model, by_key)
-    key = cursor_key(model.__bast__.name, terms, by_column, sorted(facet_columns))
+    query = _filtered(query, by_key)
+    key = cursor_key(model.__bast__.name, terms, by_column, sorted(facet_columns), across=across_organizations)
     runtime = get_hooks().search
     if runtime is None:
         raise ConfigurationError("the search feature is off: add 'search' to features in config/app.py")
@@ -317,7 +328,7 @@ async def rank_model[M: "Model"](
     size = min(size, MAX_DEPTH - offset)
     ctx = current_context()
     if driver.kind == "external":
-        page = await _rank_external(driver, model, query, ctx, terms, by_key, facet_columns, offset, size, key)
+        page = await _rank_external(driver, model, query, ctx, terms, by_key, facet_columns, offset, size, key, one_organization)
         return replace(page, facets=await _shown_facets(model, facet_columns, page.facets))
     ranked = await driver.search(query, ctx, terms, offset=offset, limit=size + 1)
     more = len(ranked) > size and offset + size < MAX_DEPTH
@@ -395,11 +406,14 @@ async def _rank_external[M: "Model"](
     offset: int,
     size: int,
     key: str,
+    one_organization: bool,
 ) -> RankedPage[M]:
     """A search on an external driver: the organization and the filters run in the driver, and every candidate is
     re-loaded through `query`, so the caller's policy scopes decide what becomes a hit. The driver counts the
-    facets, only for a model with no policy scope (refused at startup, and here for a scope registered since). A tenant model searched with no
-    organization is an empty page, and the driver is not called."""
+    facets, only for a model with no policy scope (refused at startup, and here for a scope registered since).
+    `one_organization`: `query` holds a global model to the context's organization, which the driver's index does not
+    know, so only the re-load applies it, and facets are refused. A model held to an organization, searched with none,
+    is an empty page, and the driver is not called."""
     from bast.policies import has_scopes
     from bast.search.reload import reload_scoped
 
@@ -410,7 +424,13 @@ async def _rank_external[M: "Model"](
             f"{model.__name__} has a policy scope: the search backend counts facets in its own index, which would "
             "reveal records the scope hides. Search it without facets, or use the database backend"
         )
-    if info.tenant and ctx.organization_id is None:
+    if facet_columns and one_organization:
+        raise ConfigurationError(
+            f"{model.__name__} rows belong to an organization, and the model is global: the search backend counts facets "
+            "in its own index, over every organization's rows. Search it without facets, pass "
+            "across_organizations=True to count them all, or use the database backend"
+        )
+    if (info.tenant or one_organization) and ctx.organization_id is None:
         refuse(ctx)
         # No organization sees no tenant record, as on the database backend. The driver is not asked: `None` means
         # "the global model's" to it, and a driver that read it as "no filter" would count every organization.

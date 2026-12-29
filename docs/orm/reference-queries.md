@@ -1376,12 +1376,17 @@ Rows in `Note`:
 ### `Model.search()`
 
 ```python title="Signature"
-async def search(q: str, *, first: int | None = None, after: str | None = None, facets=False, **filters) -> SearchPage
+async def search(
+    q: str, *, first: int | None = None, after: str | None = None, facets=False, across_organizations=False, **filters
+) -> SearchPage
 ```
 
 Finds records by words, best match first. Each hit in `page.hits` has the `record` and a `snippet` of the text around the
 match. On SQL Server, a change is found a moment after it is saved, not at once: a test
 [waits for the index](../features/search.md#testing) first.
+
+A global model whose rows belong to an organization is searched in the caller's organization, unless you pass
+`across_organizations=True`. See [Scoping](../features/search.md#scoping).
 
 ```python title="Query"
 page = await Note.search("bank")

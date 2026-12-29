@@ -68,9 +68,11 @@ class SearchPage[M: "Model"]:
     next_cursor: str | None
 
 
-def cursor_key(model: str, terms: Terms, filters: Mapping[str, Any], facets: Sequence[str]) -> str:
+def cursor_key(
+    model: str, terms: Terms, filters: Mapping[str, Any], facets: Sequence[str], *, across: bool = False
+) -> str:
     """The key a cursor carries: the first 16 hex digits of the SHA-256 of the model's registry name, the terms,
-    the filters (sorted by name) and the facets asked for (in any order)."""
+    the filters (sorted by name), the facets asked for (in any order) and whether it searches across organizations."""
     canonical = json.dumps(
         {
             "model": model,
@@ -78,6 +80,7 @@ def cursor_key(model: str, terms: Terms, filters: Mapping[str, Any], facets: Seq
             "phrases": terms.phrases,
             "filters": sorted(filters.items()),
             "facets": sorted(facets),
+            **({"across": True} if across else {}),
         },
         separators=(",", ":"),
         default=str,

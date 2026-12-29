@@ -261,7 +261,9 @@ For such a model, all of these are the same `404 not_found` as an id that does n
 - a row whose organization is `NULL`;
 - any row, when the call acts in no organization.
 
-The generated `get`, `update` and `delete` follow the same rule, and so does subscribing to one record.
+The generated `get`, `update` and `delete` follow the same rule, and so does subscribing to one record. The generated
+`list` holds the rows of the caller's organization only, and a call that names no organization is refused with
+`organization_required`. [Search](features/search.md#scoping) follows the list.
 
 An action that must reach other organizations' records, such as a support tool, names those parameters in
 `across_organizations`:
@@ -300,9 +302,52 @@ What this rule does not cover:
 - **`User` and `Organization` belong to no organization**, so a parameter typed as either loads any row. Check in the
   policy or in `handle` that the caller may act on it. To act in an organization the client names, use
   [`organization_argument`](features/organizations.md) instead.
-- **Queries in your code and the generated `list`** get no organization filter on a global model. Filter by
-  `ctx.organization_id` yourself, and give an exposed `list` a [scope](policies.md#scopes).
+- **Queries in your code** get no organization filter on a global model. Filter by `ctx.organization_id` yourself.
 - **A model with two belongs-to `Organization`** is held through the first one declared.
+
+#### A list that every organization shares
+
+A public catalogue shows rows of every organization. Write that list as an action: the query in it is yours, so it is not
+filtered, and you choose what it shows and who may call it. Leave `list` out of the model's `expose`. This is a whole app:
+
+```python title="app.py"
+from typing import Any
+
+from bast import Action, Actor, Bast, Context, Model, Page, field, policy
+
+
+class Listing(Model):
+    title: str = field(max_length=100)
+    published: bool = False
+    organization_id: int
+
+    class Meta:
+        global_model = True
+
+
+class BrowseListings(Action):
+    """List the published listings of every organization."""
+
+    policy = "listings.browse"
+    mutates = False
+    needs_organization = False
+    path = "/listings/browse"
+
+    async def handle(self, ctx: Context, first: int | None = None, after: str | None = None) -> Page[Listing]:
+        return await Listing.where(published=True).paginate(first=first, after=after)
+
+
+@policy("listings.browse")
+def signed_in(actor: Actor, record: Any | None) -> bool:
+    return actor.type == "user"
+
+
+app = Bast(modules=[__name__], features=["database", "auth", "organizations"])
+```
+
+It needs `APP_KEY` and `DATABASE_URL`, and `APP_ENV=local` on your own machine. Clients call `POST /api/listings/browse`, or
+`browseListings` in GraphQL. The answer has every field of `Listing` that is not hidden, `organization_id` too: return a
+class of your own to show less.
 
 ## What an action returns
 

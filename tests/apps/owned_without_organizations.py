@@ -1,11 +1,12 @@
 """A global model with a plain `organization_id` in an app without `organizations`, for
-tests/organizations/test_owned_records.py (17tnw2bvq8r): the column is only a number there.
+tests/organizations/test_owned_records.py (17tnw2bvq8r) and test_owned_lists.py (17tnw2bwgk3): the column is only a number there.
 
 It declares its models itself, so it is built with the `fresh_process` fixture."""
 
 from typing import Any
 
-from bast import Action, Context, Model, field
+from bast import Action, Context, Model, field, policy
+from bast._context import Actor
 
 
 class Parcel(Model):
@@ -14,6 +15,7 @@ class Parcel(Model):
 
     class Meta:
         global_model = True
+        expose = ["list"]
 
 
 class OpenParcel(Action):
@@ -35,3 +37,8 @@ class OpenAnyParcel(Action):
 
     async def handle(self, ctx: Context, parcel: Parcel) -> dict[str, Any]:
         return {"id": parcel.id}
+
+
+@policy("parcels.list")
+def _anyone(actor: Actor, record: Any | None) -> bool:
+    return True

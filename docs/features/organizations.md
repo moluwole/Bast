@@ -116,7 +116,8 @@ authenticates" on the WebSocket, and "Choose an organization first" on a [page](
   an organization, so the missing organization is the likelier reason. A policy that raises its own error or message
   keeps it.
 
-An action that touches only global models (users, organizations, `my_organizations`) runs without one. In GraphQL each
+An action that touches only global models (users, organizations, `my_organizations`) runs without one, unless it lists or
+searches one whose rows belong to an organization. In GraphQL each
 field is judged on its own: a global field in the same query still answers, and a relation to a tenant model is an
 error on that relation.
 
@@ -130,7 +131,7 @@ such a record reaches it before its policy is asked. For any other action the po
 |---|---|
 | `None` (default) | Bast works it out, as above |
 | `True` | Always refused. For code Bast cannot see into, such as raw SQL or a `handle` that only reads `ctx.organization_id`. Not allowed with a `"public"` policy |
-| `False` | Never refused. Queries on tenant models find nothing, and the policy's own answer is kept |
+| `False` | Never refused. Queries on tenant models, and a search of a global model whose rows belong to an organization, find nothing, and the policy's own answer is kept |
 
 ```python title="app/actions.py"
 from bast import Action, Context
@@ -151,7 +152,7 @@ would not help them. A generated action has nowhere to set it: for a global mode
 raise a message of its own.
 
 **Not affected:** public actions, jobs, scripts, `bast.context(...)` and system actors. With no organization, a query on
-a tenant model there still finds nothing. Three answers also stay as they are: `job_status` is `404` for a job queued in
+a tenant model there still finds nothing, and so does a search of a global model whose rows belong to an organization. Three answers also stay as they are: `job_status` is `404` for a job queued in
 an organization when the call names none, and a [realtime](realtime.md) channel or a GraphQL subscription to a JSON event
 gives its policy's own refusal.
 

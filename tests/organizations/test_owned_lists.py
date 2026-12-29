@@ -8,14 +8,17 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
 from bast import Settings
 from bast._context import context, system
 from bast.database.dialect import dialect_name
-from bast.errors import ConfigurationError
+from bast.errors import ConfigurationError, InvalidInput
 from bast.mcp import tokens as _tokens  # noqa: F401  # pyright: ignore[reportUnusedImport]  # registered once, outside any `fresh_process`
+from bast.search import runtime, search
+from bast.search.drivers import Candidate
 from bast.search.tables import create_search_tables, drop_search_tables
 from bast.testing import ALL_DOORS, TestClient, Via
 from bast.testing.database import full_text_installed
@@ -167,6 +170,17 @@ async def test_the_refusal_comes_before_the_policy(town: Town, via: Via) -> None
     assert module().ASKED == ["depots.list"]
 
 
+@DOORS_OUTSIDE
+@pytest.mark.parametrize("name", ["depots", "trucks"])
+async def test_a_filter_by_a_known_or_an_unknown_id_is_refused_alike(town: Town, via: Via, name: str) -> None:
+    async with context(actor=SYSTEM, org=None):
+        permit = await module().Permit.where(title="theirs 1").first()
+    answers = [
+        await town.client.anonymous().call(f"list_{name}", {"permit_id": str(uid)}, via=via) for uid in (permit.uid, uuid4())
+    ]
+    assert [answer.error for answer in answers] == ["unauthenticated"] * 2
+
+
 async def test_a_script_with_no_organization_lists_nothing(town: Town) -> None:
     from bast import run_action
     from bast.actions import registry
@@ -259,6 +273,28 @@ async def test_a_script_with_no_organization_finds_nothing(
         assert (page.hits, page.next_cursor) == ([], None)
 
 
+async def test_a_signed_out_search_asks_to_sign_in(town: Town) -> None:
+    assert (await town.client.anonymous().call("find_depots", {})).error == "unauthenticated"
+
+
+@EVERY_DOOR
+async def test_a_public_search_finds_nothing_unless_it_reaches_across(town: Town, via: Via) -> None:
+    """A public action runs in no organization, whoever calls it."""
+    assert (await town.ann.call("public_find", {}, via=via)).ok() == {"titles": []}
+    found_across = (await town.ann.call("public_find", {"across": True}, via=via)).ok()
+    assert found_across == {"titles": ours("depots") + ours("depots", "theirs", 3)}
+
+
+@pytest.mark.parametrize("value", ["false", 1, None])
+async def test_the_reach_of_a_search_is_true_or_false(town: Town, value: Any) -> None:
+    """A value that is not a bool is refused, not read as true."""
+    async with context(actor=SYSTEM, org=town.mine.id):
+        with pytest.raises(InvalidInput, match="across_organizations must be True or False"):
+            await module().Depot.search("depot", across_organizations=value)
+        with pytest.raises(InvalidInput, match="across_organizations must be True or False"):
+            await search("depot", in_=[module().Memo], across_organizations=value)
+
+
 async def test_a_search_across_organizations_says_so(town: Town) -> None:
     everything = ours("depots") + ours("depots", "theirs", 3)
     page = await found(town.ann, across=True, facets=True)
@@ -292,3 +328,40 @@ async def test_an_external_backend_counts_no_facets_of_one_organization(external
             await module().Depot.search("depot", facets=True)
         page = await module().Depot.search("depot", facets=["size"], across_organizations=True)
     assert page.facets == {"size": {"1": 2, "2": 2, "3": 1}}
+
+
+async def test_an_external_backend_reads_only_the_organizations_entries(
+    external: Town, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No candidate of another organization is read, so none can shorten a page."""
+    driver, read = runtime().driver, list[int]()
+    query = getattr(driver, "query")
+
+    async def spied(*args: Any) -> list[Candidate]:
+        candidates: list[Candidate] = await query(*args)
+        read.extend(candidate.record_id for candidate in candidates)
+        return candidates
+
+    monkeypatch.setattr(driver, "query", spied)
+    monkeypatch.setattr("bast.search.reload.CANDIDATE_BUDGET", 2)
+    async with context(actor=SYSTEM, org=external.theirs.id):
+        page = await module().Depot.search("depot", first=1)
+        theirs = {depot.id for depot in await module().Depot.where(home_id=external.theirs.id).get()}
+    assert [hit.record.title for hit in page.hits] == ["depot theirs 1"]
+    assert page.next_cursor is not None
+    assert read and set(read) <= theirs
+
+
+async def test_an_external_backend_follows_a_row_to_its_new_organization(external: Town) -> None:
+    async with context(actor=SYSTEM, org=None):
+        crane = module().Crane(title="crane", organization_id=external.mine.id)
+        await crane.save()
+    for owner, other in ((external.mine, external.theirs), (external.theirs, external.mine)):
+        async with context(actor=SYSTEM, org=other.id):
+            assert (await module().Crane.search("crane")).hits == []
+        async with context(actor=SYSTEM, org=owner.id):
+            assert len((await module().Crane.search("crane")).hits) == 1
+        async with context(actor=SYSTEM, org=None):
+            moved = await module().Crane.find(crane.id)
+            moved.organization_id = other.id
+            await moved.save()

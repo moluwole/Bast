@@ -28,8 +28,10 @@ The generated `list` of such a model, `Model.search` and `search()` now find the
 for a tenant model. The totals, the next pages and the facets follow. Before, they covered every organization's rows.
 
 - **A row whose organization is `NULL` is left out.**
-- **A call that names no organization** answers `organization_required`, or `401` when nobody is signed in. A script in no
+- **A call that names no organization** answers `organization_required`, or `401` when nobody is signed in. A script or a job in no
   organization finds nothing: run it in one.
+- **A `public` action finds nothing, with no error,** whoever calls it: it runs in no organization. A public search passes
+  `across_organizations=True`. So does an action with `needs_organization = False`.
 - **A list that every organization shares** becomes an action of yours: take `list` out of `expose` and copy
   [the example](docs/actions.md#a-list-that-every-organization-shares).
 - **A search of every organization** passes `across_organizations=True`:
@@ -39,8 +41,8 @@ page = await Listing.search("bicycle")  # before
 page = await Listing.search("bicycle", across_organizations=True)  # after
 ```
 
-- **On a search backend other than `database`,** asking for the facets of such a model raises `ConfigurationError`, unless you
-  pass `across_organizations=True`.
+- **On a search backend other than `database`,** run `panther search:reindex` for such a model as you deploy: until then its
+  searches find nothing. Asking for its facets raises `ConfigurationError`, unless you pass `across_organizations=True`.
 - **A search filter or facet named `across_organizations`** stops the app at start: rename the field.
 - **Any field named `organization_id` counts,** whatever it holds. If yours holds something else, rename it.
 

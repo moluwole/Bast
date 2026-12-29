@@ -32,6 +32,7 @@ from bast._missing_organization import refuse
 from bast.database.dialect import dialect_name
 from bast.errors import ConfigurationError, FieldError, InvalidInput
 from bast.hooks import get_hooks
+from bast.models.extensions import organization_column
 from bast.models.ids import in_organization
 from bast.search.declaration import SearchSpec
 from bast.search.drivers import RankedEntry
@@ -300,6 +301,11 @@ async def rank_model[M: "Model"](
     spec = model.__bast__.search
     if spec is None:
         raise ConfigurationError(f"{model.__name__} is not searchable: declare what it searches in Meta.search")
+    if not isinstance(across_organizations, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise InvalidInput(
+            "across_organizations must be True or False",
+            details={"across_organizations": FieldError(code="invalid_value", message="Must be True or False")},
+        )
     terms = parse_terms(q)
     given = _filters(model, spec, filters or {})
     # The cursor's key is built from the values as the caller gave them: a primary key resolved from a public id
@@ -307,7 +313,7 @@ async def rank_model[M: "Model"](
     by_column = {column: str(value) for column, value in given.values()}
     every = model.query()
     query = every if across_organizations else in_organization(every, model)
-    one_organization = query is not every
+    owner = organization_column(model) if query is not every else None  # set: the search holds to one organization
     by_key = await _resolved(model, given)
     facet_columns = _facets(model, spec, facets)
     if by_key is None:  # a belongs-to filter names no record the caller can see: nothing matches
@@ -328,7 +334,7 @@ async def rank_model[M: "Model"](
     size = min(size, MAX_DEPTH - offset)
     ctx = current_context()
     if driver.kind == "external":
-        page = await _rank_external(driver, model, query, ctx, terms, by_key, facet_columns, offset, size, key, one_organization)
+        page = await _rank_external(driver, model, query, ctx, terms, by_key, facet_columns, offset, size, key, owner)
         return replace(page, facets=await _shown_facets(model, facet_columns, page.facets))
     ranked = await driver.search(query, ctx, terms, offset=offset, limit=size + 1)
     more = len(ranked) > size and offset + size < MAX_DEPTH
@@ -406,14 +412,14 @@ async def _rank_external[M: "Model"](
     offset: int,
     size: int,
     key: str,
-    one_organization: bool,
+    owner: str | None,
 ) -> RankedPage[M]:
     """A search on an external driver: the organization and the filters run in the driver, and every candidate is
     re-loaded through `query`, so the caller's policy scopes decide what becomes a hit. The driver counts the
     facets, only for a model with no policy scope (refused at startup, and here for a scope registered since).
-    `one_organization`: `query` holds a global model to the context's organization, which the driver's index does not
-    know, so only the re-load applies it, and facets are refused. A model held to an organization, searched with none,
-    is an empty page, and the driver is not called."""
+    `owner`: the column `query` holds a global model to the context's organization by. The driver keeps such a model
+    in one partition, so it is given that column as one more filter, and reads no other organization's entry; facets
+    are refused. A model held to an organization, searched with none, is an empty page, and the driver is not called."""
     from bast.policies import has_scopes
     from bast.search.reload import reload_scoped
 
@@ -424,19 +430,23 @@ async def _rank_external[M: "Model"](
             f"{model.__name__} has a policy scope: the search backend counts facets in its own index, which would "
             "reveal records the scope hides. Search it without facets, or use the database backend"
         )
-    if facet_columns and one_organization:
+    if facet_columns and owner is not None:
         raise ConfigurationError(
-            f"{model.__name__} rows belong to an organization, and the model is global: the search backend counts facets "
-            "in its own index, over every organization's rows. Search it without facets, pass "
-            "across_organizations=True to count them all, or use the database backend"
+            f"{model.__name__} rows belong to an organization, and the model is global: an external search backend counts "
+            "no facets of one organization. Search it without facets, pass across_organizations=True to count every "
+            "organization's, or use the database backend"
         )
-    if (info.tenant or one_organization) and ctx.organization_id is None:
+    if (info.tenant or owner is not None) and ctx.organization_id is None:
         refuse(ctx)
         # No organization sees no tenant record, as on the database backend. The driver is not asked: `None` means
         # "the global model's" to it, and a driver that read it as "no filter" would count every organization.
         return RankedPage(query=query, terms=terms, hits=[], facets={output: {} for output in facet_columns}, next_cursor=None)
     organization = ctx.organization_id if info.tenant else None
     values = {column: query.filter_value(column, value) for column, value in by_key.values()}
+    if owner is not None:
+        own = query.filter_value(owner, ctx.organization_id)
+        if values.setdefault(owner, own) != own:  # a filter names another organization
+            return RankedPage(query=query, terms=terms, hits=[], facets={}, next_cursor=None)
 
     async def fetch(limit: int, at: int) -> "list[Candidate]":
         return await driver.query(name, terms, organization, values, limit, at)

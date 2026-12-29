@@ -125,7 +125,7 @@ at a foreign notebook. The check refuses it.
 
 A model with `Meta.global_model = True` has no `organization_id` and is shared by every organization.
 The filter and the flush check do not apply. Use it for data that is the same for everyone, such as
-the built-in `User` (an account belongs to no single organization). What a global model returns is
+the built-in `User` (an account belongs to no single organization). What such a model returns is
 limited only by its scopes and the policies of the actions that expose it.
 
 Some global models still have an owner per row: they declare an `organization_id` or a belongs-to
@@ -171,7 +171,7 @@ bypasses that API.
 | Run an `update()` or `delete()` statement on `ctx.session` yourself, instead of the query API's [`update()`](../orm/bulk-and-locks.md#change-every-match) | The flush check sees ORM objects in the session, not these statements |
 | Use a system actor with a context that names the wrong organization | The filter applies faithfully to that organization. System actors have every role |
 | Take an organization id from request input to open a context or a disk view | You have replaced the header's membership check with whatever you read. Never do it: declare `organization_argument` instead, which the pipeline checks as it checks the header |
-| Declare a model global when it holds customer data | Every organization can read it, subject only to scopes and policies |
+| Declare a model global when it holds customer data | Your own queries on it read every organization's rows, subject only to scopes. With no `organization_id` or belongs-to `Organization`, so do its generated actions |
 | Use `disk(unscoped=True)` with a path from client input | The whole disk is open to that path |
 | Queue a job from a request that has no organization, then use paths from client input in it | The job runs without an organization: its disk is unscoped |
 | Write a policy that ignores the record | The record was found under the filter, so the record is in the caller's organization. The policy only decides on top of that |

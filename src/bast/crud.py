@@ -160,11 +160,12 @@ def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[...,
             number = kwargs.pop("page")
             size = kwargs.pop("page_size")
             number = 1 if number is None else number
+            held = in_organization(model.query(), model)  # first: a refusal must not depend on what a filter names
             exact = await resolve_filters(model, {key: value for key, value in kwargs.items() if value is not None})
             if exact is None:  # a belongs-to filter names no record this caller can see: no rows, same checks
                 number, size = page_bounds(number, size)
                 return OffsetPage[Any](items=[], total_count=0, page=number, page_size=size, has_next_page=False)
-            return await in_organization(model.where(**exact), model).page(number=number, size=size)
+            return await held.where(**exact).page(number=number, size=size)
 
         handle = offset_list_handle
     elif op == "list":
@@ -175,10 +176,11 @@ def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[...,
 
         async def list_handle(self: Action, ctx: Context, **kwargs: Any) -> Any:
             page_args = {key: kwargs.pop(key) for key in ("first", "after")}
+            held = in_organization(model.query(), model)  # first: a refusal must not depend on what a filter names
             exact = await resolve_filters(model, {key: value for key, value in kwargs.items() if value is not None})
             if exact is None:  # a belongs-to filter names no record this caller can see
                 return Page[Any](items=[], next_cursor=None)
-            return await in_organization(model.where(**exact), model).paginate(**page_args)
+            return await held.where(**exact).paginate(**page_args)
 
         handle = list_handle
     elif op == "get":

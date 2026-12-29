@@ -218,7 +218,9 @@ list. A system actor skips the policy scopes, as it does for `list`; it never sk
 
 **A [global model whose rows belong to an organization](../actions.md#records-that-belong-to-an-organization)** is searched in
 the caller's organization too, as its generated `list` is. Rows of no organization are left out, and a call that names no
-organization is refused with `organization_required`. To search every organization's rows, say so:
+organization is refused with `organization_required`. Where nothing is refused, the search finds nothing: in a `public`
+action, which runs in no organization whoever calls it, in an action with `needs_organization = False`, and in a job or a
+script with no organization. To search every organization's rows, say so:
 
 <!-- skip: next "needs a built app with the search feature on" -->
 ```python
@@ -227,6 +229,10 @@ page = await Listing.search("bicycle", published=True, across_organizations=True
 
 Your action then decides who may call it. The policy scopes still apply, and a tenant model stays in its own organization
 whatever you pass.
+
+!!! warning "Name each filter yourself"
+    Never pass a client's dictionary on as `**filters`: a client could add `across_organizations` to it. Take each filter
+    as an input of your action, and pass it by name.
 
 On the `database` backend this is one statement: the scoped query joined to the search entries. A backend other
 than `database` keeps its own index: what it finds is loaded again through the scoped query, and a hit the caller
@@ -238,15 +244,15 @@ records hold can come back short, or empty, though visible records hold it too.
 **On such a backend, the shape of a page can reveal hidden records.** A caller who knows a visible record holds a
 word, and sees a page come back short or empty without it, learns that more than 500 records they cannot see hold
 the word too and rank above it. A caller who knows many visible records that hold the word, and rank below the
-hidden ones (their own notes, say), learns more: a short page holds the visible ones that fit in the 500 candidates,
-so its hit count gives the exact number of hidden records, for any number between 500 minus `first` and 500. With
+hidden ones (their own notes, say), learns more: hidden candidates use up the 500 a page reads and the 1,000 a search
+reads in all, so the number of hits, on one page or on all of them, can give the exact number of hidden records. With
 100 such notes and `first=100`, 420 hidden records give 80 hits, 450 give 50 and 470 give 30. The budget does not
 depend on `first` up to 499, but raising `MAX_PAGE_SIZE` past 499 lets `first` move it again (a page reads
 `first + 1` candidates when that is more). How long the search takes is a second, rougher signal of how many hidden
-records it read. For a tenant model this stays inside the caller's organization (the driver reads only its partition). For a
-global model whose rows belong to an organization it does not: the index does not know whose they are, so the hidden records
-are other organizations'. It never happens on the `database` backend, which filters in the database. Weigh it before you
-put either kind of model on an external backend.
+records it read. This stays inside the caller's organization: the driver reads only its partition or, for a global model
+whose rows belong to an organization, only the entries of the caller's.
+The `database` backend filters in the database, so its pages never come back short this way. Weigh it before you put a
+scoped model on an external backend.
 
 Such a backend's cursor counts the candidates the scopes hid as well as the hits, so it is **sealed** with a key
 derived from `APP_KEY` (AES-GCM, with the `cryptography` package): it reads as nothing, and a changed one is refused.
@@ -254,7 +260,7 @@ So such a backend needs `APP_KEY` (at least 32 bytes) and the `cryptography` pac
 without them. Such a backend counts facets in its own index, which holds every record, so a model
 that declares both `facets` and a policy scope stops startup on it, and a search asking for its facets is refused
 if a scope is registered after startup. A search of a global model whose rows belong to an organization is refused its facets
-there too, unless it passes `across_organizations=True`: the counts would be every organization's.
+there too, unless it passes `across_organizations=True` to count every organization's.
 
 A search does work in proportion to what it matches: every matching entry in the caller's scope is ranked before the
 page is cut, and each facet asked for runs the match again. Put a [rate limit](rate-limiting.md) on an action that

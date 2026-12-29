@@ -45,6 +45,7 @@ from bast._dialects import MYSQL_FAMILY
 from bast._lazy import is_model_class
 from bast.database.dialect import dialect_name, for_update
 from bast.hooks import get_hooks
+from bast.models.extensions import organization_column
 from bast.models.soft_delete import is_soft_delete
 from bast.search.declaration import SearchSpec
 from bast.search.drivers import Entry, EntryKey
@@ -142,16 +143,28 @@ def external_entry(record: "Model", spec: SearchSpec) -> Entry | None:
         record_id=record.id,
         organization_id=cast("int | None", values["organization_id"]),
         texts=tuple(cast("str | None", values[name]) for name in TEXT_COLUMNS),
-        values={column: getattr(record, column) for column in (*spec.filters, *spec.facets)},
+        values={column: getattr(record, column) for column in _indexed_values(type(record), spec)},
     )
 
 
+def _indexed_values(model: "type[Model]", spec: SearchSpec) -> set[str]:
+    """The columns an external entry holds as values: the filters, the facets and, for a global model whose rows belong
+    to an organization, the column that names it, which a search in one organization filters on
+    (`bast.search.database`)."""
+    columns = {*spec.filters, *spec.facets}
+    if not model.__bast__.tenant and "organizations" in get_hooks().features:
+        owner = organization_column(model)
+        if owner is not None:
+            columns.add(owner)
+    return columns
+
+
 def _changed(obj: object, spec: SearchSpec, external: bool) -> bool:
-    """A field the entry holds changed: a searched one, or (external backends) a filter or facet."""
+    """A field the entry holds changed: a searched one, or (external backends) a value it is filtered or counted by."""
     state = attributes.instance_state(obj)
     names = [name for name, _ in spec.text]
     if external:
-        names += [*spec.filters, *spec.facets]
+        names += _indexed_values(type(cast("Model", obj)), spec)
     return any(state.attrs[name].history.has_changes() for name in names)
 
 

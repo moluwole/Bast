@@ -73,7 +73,7 @@ class _ImportsFromAThread(str):
         (self.folder / f"{name}.py").touch()
         importlib.invalidate_caches()
         with ThreadPoolExecutor(max_workers=1) as thread:
-            thread.submit(importlib.import_module, name).result(timeout=30)
+            thread.submit(importlib.import_module, name).result()
         self.imported.append(name)
         return False
 

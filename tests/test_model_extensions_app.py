@@ -13,7 +13,7 @@ from alembic import command
 from alembic.config import Config
 
 from bast._context import context, system
-from bast import Bast, Model, Settings, field
+from bast import Bast, ChangeLogged, Model, Settings, field
 from bast.auth.models import ApiKey, User
 from bast.database import engine as bast_db
 from bast.errors import ConfigurationError
@@ -118,6 +118,29 @@ def test_refusals(
         _app(settings, features, model_extensions=extensions)
     assert message in str(raised.value)
     assert "is_test" not in User.__table__.c  # pyright: ignore[reportAttributeAccessIssue]
+
+
+class Recorded(ChangeLogged, abstract=True):
+    recorded_note: str | None = None
+
+
+class WithMethod(Model, abstract=True):
+    given_name: str | None = None
+
+    def shout(self) -> str:
+        return (self.given_name or "").upper()
+
+
+@pytest.mark.parametrize("extension", [Recorded, WithMethod])
+@pytest.mark.parametrize("target", [User, Organization, Membership, Invitation])
+def test_an_app_does_not_start_with_behaviour_it_would_lose(
+    target: type[Model], extension: type[Model], settings: Settings, fresh_process: None
+) -> None:
+    """17tnw2bwvdj: refused when the app is built, and the next app starts with plain tables."""
+    with pytest.raises(ConfigurationError, match=f"^{extension.__name__}.*{target.__name__}"):
+        _app(settings, model_extensions={target: extension})
+    _app(settings)
+    assert not {"recorded_note", "given_name"} & set(target.__table__.c.keys())
 
 
 def test_app_without_extensions_after_one_with(settings: Settings, fresh_process: None) -> None:

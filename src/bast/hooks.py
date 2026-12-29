@@ -372,7 +372,7 @@ def audit_record(
     an entry of your own with it too, so it follows the same policy, then hand it to your sink. Pass `inputs` as plain
     JSON (dicts, lists, strings, numbers, booleans, None): the policy reads mappings and lists, so a model or a
     dataclass inside them is not looked into (`model_dump()` it first). The database sink limits the size of each input,
-    not how many there are: for keys a caller chooses, use `bast.audit.record()`, which limits them all together."""
+    not how many there are: pass a mapping whose keys a caller chooses under one name (`inputs={"payload": data}`)."""
     privacy = get_hooks().audit_privacy
     return AuditRecord(
         actor=actor,

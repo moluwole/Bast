@@ -292,6 +292,18 @@ async def test_an_entry_the_app_records_is_cut(client: TestClient) -> None:
     assert inputs["[more]"].endswith(" more keys") and _size(inputs) <= KEPT
 
 
+async def test_a_callers_keys_under_one_name_share_one_limit(client: TestClient) -> None:
+    """What the docs tell an app that builds an entry of its own to do."""
+    sink = get_hooks().audit
+    assert sink is not None
+    many = {f"k{number}": number for number in range(20_000)} | {"k" * N: 1}
+    await sink.record(
+        audit_record(actor=SYSTEM, organization_id=None, action="a", via="internal", outcome="succeeded", inputs={"payload": many})
+    )
+    [inputs] = await _inputs()
+    assert inputs["payload"]["[more]"].endswith(" more keys") and _size(inputs["payload"]) <= KEPT
+
+
 async def test_an_audit_sink_of_the_apps_own_gets_the_whole_input(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[Any] = []
     sink = get_hooks().audit

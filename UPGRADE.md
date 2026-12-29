@@ -21,9 +21,9 @@ These changes are on `main` after 2.0.0a1.
 
 ### The change log cuts a large value instead of keeping only its length
 
-**Likelihood of impact: low.** Only for code that reads the mark of a value over 10,000 characters in the change log, or that
-passes more than 10,000 characters to one argument of `record_event()`, that reads audit `inputs` that large, or that records
-values nested more than 20 levels deep.
+**Likelihood of impact: low.** Only for code that does one of these: reads the mark of a value over 10,000 characters in the
+change log, reads audit `inputs` that large, passes more than 10,000 characters to one argument of `record_event()`, or
+records values nested more than 20 levels deep.
 
 - **A value over 10,000 characters** was stored as its length alone, `"[12,345 characters]"`. A text now keeps its first
   1,000 characters before the mark, and a list or a dictionary keeps what fits in 10,000 characters:
@@ -33,7 +33,7 @@ values nested more than 20 levels deep.
   "Dear Ada, ... [12,345 characters]"  after
   ```
 
-  Code that looked for that mark now needs three checks: a cut text ends with ` characters]`, a cut list has a last item
+  Code that looked for that mark now needs three checks, at any depth of the value: a cut text ends with ` characters]`, a cut list has a last item
   such as `"[4,295 more items]"`, and a cut dictionary has a key `"[more]"`.
 - **`record_event()`** had that limit for each key of `metadata`, `before` and `after`. Each of the three now has it as a
   whole, so three texts of 9,000 characters in one `metadata` are each cut to their first 1,000. Store a large value in a

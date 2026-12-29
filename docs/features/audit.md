@@ -140,7 +140,7 @@ turns a dictionary into text, or shortens its keys, a key with half of a surroga
 
 ### Large values
 
-An entry stays small whatever a caller sends. **An input of up to 10,000 characters is kept whole.** Of a larger one the
+What an entry keeps of each input is limited. **An input of up to 10,000 characters is kept whole.** Of a larger one the
 entry keeps at most 10,000 characters, and says what it cut:
 
 | In an input over 10,000 characters | Kept | The mark |
@@ -155,15 +155,14 @@ input of any size: a list or dictionary deeper than that is `"[nested too deep]"
 - The limits are fixed: there is no setting for them.
 - Each input of an action has its own limit, so a large one takes no room from the others. Inside one input, what comes
   first is kept.
-- The size is counted in characters, not bytes, and includes the brackets, commas, colons and quotes of JSON (not the quotes
-  of a text that is the whole input). A value [stored as text](#values-json-cannot-hold) counts as that text: a NUL is the
-  six of `\u0000`. What the database's own JSON adds is not counted: a quote takes two characters there, a control character
-  six, and on some databases an emoji twelve. So the stored JSON of 10,000 such characters is up to twelve times as long.
+- The size is counted in characters of the input, not in what JSON escaping adds. So an input full of quotes, control
+  characters, accented letters or emoji can take up to twelve times as many characters in the database.
+- The brackets, commas, colons and quotes around the values of a list or dictionary count. A value
+  [stored as text](#values-json-cannot-hold) counts as that text: a NUL is the six characters of `\u0000`.
 - Values are redacted, masked and hashed before they are cut, so a cut never leaves part of a digest or of a masked value.
 - A mark is plain text, so a caller can send one that looks the same.
-- `bast.audit.record()` counts its `inputs` as one input, so any number of keys is bounded: use it for an entry whose keys
-  come from a caller. An entry you build with `bast.hooks.audit_record()` and hand to the database sink has each input limited, but not how
-  many there are, nor their names.
+- In an entry you build yourself with `bast.hooks.audit_record()`, each input is limited, but not how many there are, nor
+  their names. If a caller chooses the keys, pass them under one name, `inputs={"payload": data}`, so they share one limit.
 - An audit sink [of your own](#custom-audit-sinks) gets the inputs whole. Only Bast's table is limited.
 
 The [change log](../how-to/change-log.md) follows the same rule. If you need the whole of a large value later, store it

@@ -723,7 +723,7 @@ do when a migration fails half-way.
 | `Unregistered policies: notes.get, ...` | Register a policy for every exposed operation |
 | `Tag.label: a unique or indexed str field needs a length: add max_length` | Give the field `max_length=` |
 | `MissingContextError: No active Bast context` | Wrap the code in `async with bast.context(...)` |
-| `RelationNotLoaded` | Load the relation with `await obj.related("name")` first |
+| `RelationNotLoaded` | Load the relation with `await obj.related("name")` first, or with `.with_related("name")` on the query |
 | `on_delete='set_null' needs an optional belongs-to` | Annotate the relation `Target \| None` |
 | `This X is still referenced by other records` | Rows still point at the record. Delete or move them first, or give their relation an [`on_delete`](#when-the-target-is-deleted-on_delete) |
 | `unsupported field type` | Use a supported type from [Field types](#field-types) |

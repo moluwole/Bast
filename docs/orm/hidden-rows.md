@@ -11,7 +11,7 @@ look here first:
 | A [scope](#records-a-user-may-not-see) hides it from this user | users, not the system | nothing: they may not see it |
 | It is [soft-deleted](#deleted-records) | everyone, the system too | `with_deleted()` |
 
-Each of these also applies to `count()`, `update()`, `for_update()`, `related()` and to your API. `find()` returns
+Each of these also applies to `count()`, `update()`, `for_update()`, `related()`, `with_related()` and to your API. `find()` returns
 `None` for such a record and `find_or_fail()` raises `NotFound`, the same as for a record that never existed.
 
 ## Another organization's records

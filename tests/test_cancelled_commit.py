@@ -12,17 +12,19 @@ from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import replace
 from typing import Any, cast
 
+import anyio
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bast import Action, Context
 from bast._after_actions import AfterAction, Finished
+from bast import _context as context_module
 from bast._context import context, system
 from bast.actions import spec_for
 from bast.audit import AuditEntry
 from bast.database import Database
 from bast.database import session as session_module
-from bast.errors import FollowUp, PolicyDenied
+from bast.errors import FollowUp, PolicyDenied, TransactionRolledBack
 from bast.events import on
 from bast.hooks import AuditRecord, get_hooks, install
 from bast.pipeline import run_action
@@ -62,6 +64,7 @@ def heard() -> list[str]:
 def patience(monkeypatch: pytest.MonkeyPatch) -> None:
     """A slow machine never runs out of the real 5 seconds."""
     monkeypatch.setattr(session_module, "COMMIT_GRACE", 60.0)
+    monkeypatch.setattr(context_module, "AFTER_COMMIT_GRACE", 60.0)
 
 
 @pytest.fixture
@@ -519,3 +522,198 @@ async def test_a_context_cancelled_as_the_cache_is_invalidated_sends_its_events_
     assert heard == ["Ada"]
     assert await audited("import") == [("succeeded", None)]
     assert task.cancelled()
+
+
+# --- a cancellation that is repeated -------------------------------------------------------------------------
+# An anyio scope (Starlette's and the MCP SDK's) cancels its task again on every turn of the event loop.
+
+
+async def in_a_scope(work: Callable[[], Awaitable[object]], scopes: "list[anyio.CancelScope]") -> bool:
+    """`work()` run in an anyio scope, which is in `scopes` before it starts. Whether the scope cancelled it."""
+    with anyio.CancelScope() as scope:
+        scopes.append(scope)
+        await work()
+    return scope.cancelled_caught
+
+
+@pytest.fixture
+def waits(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """One item for each `asyncio.wait` begun."""
+    begun: list[int] = []
+    real = asyncio.wait
+
+    def counted(*args: Any, **options: Any) -> Any:
+        begun.append(1)
+        return real(*args, **options)
+
+    monkeypatch.setattr(asyncio, "wait", counted)
+    return begun
+
+
+async def turns(count: int = 200) -> None:
+    for _ in range(count):
+        await asyncio.sleep(0)
+
+
+async def test_a_repeated_cancel_does_not_stop_the_wait_from_ending(
+    database: Database, save_and_tell: type[Action], no_patience: None
+) -> None:
+    org = await make_org()
+    scopes: list[anyio.CancelScope] = []
+
+    async def silence(commit: Callable[[], None]) -> None:
+        scopes[0].cancel()
+        await asyncio.Event().wait()
+
+    with commit_gate(database, silence):
+        assert await asyncio.wait_for(in_a_scope(act(save_and_tell, org), scopes), 30)
+
+    async def entries() -> list[tuple[str, str | None]]:
+        while not (found := await audited(spec_for(save_and_tell).name)):
+            await asyncio.sleep(0.01)  # a repeated cancel leaves the entry of a call that failed to finish on its own
+        return found
+
+    assert await asyncio.wait_for(entries(), 30) == [("unknown", "CancelledError")]
+
+
+async def test_a_repeated_cancel_is_held_without_spinning(
+    database: Database, save_and_tell: type[Action], heard: list[str], waits: list[int]
+) -> None:
+    org = await make_org()
+    scopes: list[anyio.CancelScope] = []
+
+    async def at_commit(commit: Callable[[], None]) -> None:
+        scopes[0].cancel()
+        await turns()
+        commit()
+
+    @on("customer.saved")
+    async def slow(name: str) -> None:  # pyright: ignore[reportUnusedFunction]
+        await turns()
+        heard.append("slow")
+
+    with commit_gate(database, at_commit):
+        assert await in_a_scope(act(save_and_tell, org), scopes)
+
+    assert len(waits) < 40  # one a turn would be over 400
+    assert await audited(spec_for(save_and_tell).name) == [("succeeded", None)]
+    assert heard == ["Ada", "slow"]
+
+
+# --- what follows the commit hangs, or fails -----------------------------------------------------------------
+
+
+async def test_a_time_limit_stops_the_wait_for_a_handler_that_hangs(
+    database: Database, save_and_tell: type[Action], monkeypatch: pytest.MonkeyPatch, end_limit: Any
+) -> None:
+    monkeypatch.setattr(context_module, "AFTER_COMMIT_GRACE", 0.05)
+    org = await make_org()
+    tasks: list[asyncio.Task[Any]] = []
+    release, finished = asyncio.Event(), asyncio.Event()
+
+    @on("customer.saved")
+    async def hang(name: str) -> None:  # pyright: ignore[reportUnusedFunction]
+        end_limit(tasks[0])
+        await release.wait()
+        finished.set()
+
+    async def limited() -> None:
+        async with asyncio.timeout(60):
+            await act(save_and_tell, org)()
+
+    task = await ended(limited, tasks)
+
+    assert isinstance(task.exception(), TimeoutError)
+    assert await audited(spec_for(save_and_tell).name) == [("succeeded", None)]
+    release.set()
+    await asyncio.wait_for(finished.wait(), 30)
+
+
+async def test_events_go_out_though_the_audit_entry_hangs(
+    database: Database, save_and_tell: type[Action], heard: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(context_module, "AFTER_COMMIT_GRACE", 0.05)
+    org = await make_org()
+    tasks: list[asyncio.Task[Any]] = []
+    release, written = asyncio.Event(), asyncio.Event()
+    previous = get_hooks()
+    sink = previous.audit
+    assert sink is not None
+
+    class Hanging:
+        async def record(self, entry: AuditRecord) -> None:
+            tasks[0].cancel()
+            await release.wait()
+            await sink.record(entry)
+            written.set()
+
+    install(replace(previous, audit=Hanging()))
+    try:
+        task = await ended(act(save_and_tell, org), tasks)
+    finally:
+        install(previous)
+    await turns()
+
+    assert task.cancelled()
+    assert heard == ["Ada"]
+    release.set()
+    await asyncio.wait_for(written.wait(), 30)
+    assert await audited(spec_for(save_and_tell).name) == [("succeeded", None)]
+
+
+async def test_an_audit_entry_that_fails_while_a_cancel_is_held_is_named_in_the_log(
+    database: Database, save_and_tell: type[Action], caplog: pytest.LogCaptureFixture
+) -> None:
+    org = await make_org()
+    tasks: list[asyncio.Task[Any]] = []
+    previous = get_hooks()
+
+    class Failing:
+        async def record(self, entry: AuditRecord) -> None:
+            tasks[0].cancel()
+            await seen_by(tasks[0])
+            raise RuntimeError("no room")
+
+    install(replace(previous, audit=Failing()))
+    try:
+        task = await ended(act(save_and_tell, org), tasks)
+    finally:
+        install(previous)
+
+    assert task.cancelled()
+    assert f"The audit entry of save_and_tell (organization {org}, record " in caplog.text
+
+
+async def test_a_context_whose_commit_nobody_answers_cannot_be_used_again(
+    database: Database, no_patience: None
+) -> None:
+    org = await make_org()
+    tasks: list[asyncio.Task[Any]] = []
+    errors: list[Exception] = []
+
+    async def silence(commit: Callable[[], None]) -> None:
+        tasks[0].cancel()
+        await asyncio.Event().wait()
+
+    async def write() -> None:
+        async with context(actor=SYSTEM, org=org, label="import") as ctx:
+            await Customer(name="Ada", email="ada@example.com").save()
+            provider = get_hooks().session
+            assert provider is not None
+            try:
+                await provider.commit(ctx)
+            except asyncio.CancelledError:
+                await asyncio.wait(session_module._given_up)  # pyright: ignore[reportPrivateUsage]  # its connection is closed: a new one would be taken
+                try:
+                    await Customer(name="Bob", email="bob@example.com").save()
+                except TransactionRolledBack as error:
+                    errors.append(error)
+                raise
+
+    with commit_gate(database, silence):
+        task = await ended(write, tasks)
+
+    assert task.cancelled()
+    assert len(errors) == 1
+    assert "Bob" not in await saved(org)
+    assert await audited("import") == [("unknown", "CancelledError")]

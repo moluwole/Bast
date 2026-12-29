@@ -15,3 +15,4 @@ class SaveUser(Job):
 
     async def handle(self, ctx: Context) -> None:
         await User(email="saved@example.com", password_hash="x", name="Saved").save()
+        ctx.emit("user.saved", None)

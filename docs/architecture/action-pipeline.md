@@ -146,7 +146,8 @@ feature, nothing is written.
 | `unknown` | The call was cancelled while its transaction was being committed, and the database did not say in time whether it was saved. |
 
 A cancellation that arrives once the `COMMIT` is sent is held back until the database answers, 5 seconds at most. A commit
-that succeeds is audited `succeeded` and its events are dispatched; then the cancellation propagates. See
+that succeeds is audited `succeeded` and its events are dispatched, for 5 more seconds at most before they are left to
+finish on their own; then the cancellation propagates. See
 [cancelled during the commit](../features/database.md#cancelled-during-the-commit).
 
 An action is audited when it mutates (the default) or sets `audit_reads`. Two cases differ. A
@@ -225,7 +226,7 @@ work that must happen.
 | Commit rejected | Rollback; a data error becomes `InvalidInput` | `failed` |
 | Time limit (jobs only) | Cancelled, rollback, `TimeoutError` | `failed` |
 | Cancellation | Rollback, `CancelledError` propagates | `failed`, shielded |
-| Cancellation during the commit | `CancelledError` propagates; the change [may be stored](../features/database.md#cancelled-statements) | `failed`, shielded |
+| Cancellation during the commit | Waits for the database's answer, then `CancelledError` propagates ([details](../features/database.md#cancelled-during-the-commit)) | `succeeded`, `failed` or `unknown` |
 
 In every failure after validation, the request session is released after the audit step, whatever
 the audit write did. The "Audited" column applies when the action mutates or sets `audit_reads`.

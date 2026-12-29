@@ -562,8 +562,9 @@ sends one event, when it is parked as `failed`; an attempt that will be retried 
 
 Delivery is at least once, so write jobs that can safely run twice. In particular, when a job
 reaches its time limit while its transaction is committing, and the database does not say within 5 seconds how the commit
-ended, the attempt is audited as `unknown` and the job is retried. The retry may repeat work that was saved. A commit the
-database does confirm counts: the job succeeded and is not run again. See
+ended, the attempt is audited as `unknown` and the job is retried. The retry may repeat work that was saved. When
+the database confirms the commit that ends the job, the job succeeded and is not run again. A limit that ends during a
+chunk's commit still ends the attempt: the chunk is counted, and the retry goes on after it. See
 [cancelled during the commit](database.md#cancelled-during-the-commit).
 
 To fail a job at once instead of retrying (a file that will never be there, a format you cannot

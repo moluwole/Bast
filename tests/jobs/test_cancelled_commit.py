@@ -11,6 +11,7 @@ import pytest
 from bast._context import context
 from bast.auth import User
 from bast.database.engine import get_database
+from bast.events import on
 from bast.jobs import run_pending
 from bast.jobs.envelope import JobStatus
 from bast.jobs.runtime import runtime
@@ -39,6 +40,7 @@ async def outcomes() -> list[tuple[str, str | None]]:
 def patience(monkeypatch: pytest.MonkeyPatch) -> None:
     """A slow machine never runs out of the real 5 seconds."""
     monkeypatch.setattr("bast.database.session.COMMIT_GRACE", 60.0)
+    monkeypatch.setattr("bast._context.AFTER_COMMIT_GRACE", 60.0)
 
 
 @pytest.fixture
@@ -93,6 +95,31 @@ async def test_a_job_stopped_from_outside_as_it_commits_is_settled_first(build: 
     assert (await status_of(job_id)).state == "succeeded"
     assert await queued() == []
     assert await outcomes() == [("succeeded", None)]
+
+
+@both_drivers
+async def test_a_job_stopped_twice_in_its_events_is_settled_first(build: Build) -> None:
+    await build(modules=[SAVING])
+    tasks: list[asyncio.Task[Any]] = []
+    release, finished = asyncio.Event(), asyncio.Event()
+
+    @on("user.saved")
+    async def slow(_: None) -> None:  # pyright: ignore[reportUnusedFunction]
+        tasks[0].cancel()
+        await seen_by(tasks[0])
+        tasks[0].cancel()
+        await release.wait()
+        finished.set()
+
+    job_id = await sys.modules[SAVING].SaveUser.dispatch(actor=SYSTEM)
+    tasks.append(asyncio.ensure_future(run_pending()))
+    await asyncio.wait({tasks[0]}, timeout=120)
+
+    assert tasks[0].cancelled() and not finished.is_set()
+    assert (await status_of(job_id)).state == "succeeded"
+    assert await queued() == []
+    release.set()
+    await asyncio.wait_for(finished.wait(), 30)
 
 
 async def test_a_job_whose_commit_nobody_answers_is_unknown_and_tried_again(

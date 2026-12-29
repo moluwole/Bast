@@ -55,7 +55,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Final, cast
 
-from bast._context import Actor, Context, Via, cancelled_from_outside, cancelling, finish, open_context
+from bast._context import Actor, Context, Via, cancelling, finish, held_from_outside, open_context
 from bast.errors import AUDITED_NAME_LENGTH, ConfigurationError
 from bast.hooks import AuditOutcome, audit_record, get_hooks
 
@@ -251,13 +251,15 @@ async def run_after_actions(
             logger.exception("After-action hook %r failed after %r; the action's answer stands", hook.name, finished.action)
             continue
         emitted.extend(own.pending_events)
-        interrupted = cancelled_from_outside(own, pending)
+        held = held_from_outside(own, pending)
         if own.wrote:
-            interrupted = await finish(
-                _audit(hook, finished, "succeeded", None, credential, client_address), interrupted=interrupted
+            held = await finish(
+                _audit(hook, finished, "succeeded", None, credential, client_address),
+                held,
+                what=f"The audit entry of {hook.name!r} (organization {finished.organization_id})",
             )
-        if interrupted:
-            raise asyncio.CancelledError
+        if held is not None:
+            raise held.error
 
 
 async def _audit(

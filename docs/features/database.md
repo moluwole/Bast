@@ -221,10 +221,14 @@ Once the `COMMIT` has been sent, only the database knows how it ends. Bast holds
 
 - **`unknown` means the change may or may not be saved.** Look at the data before you repeat the work, or make it safe to
   run twice.
-- **A time limit** that ends during a commit counts as met when the change is saved: the call or the job succeeds. Your own
+- **A time limit** that ends during a commit counts as met when the change is saved: the job
+  succeeds. This is so for the commit that ends the job. A limit that ends during the commit of a
+  [chunk](jobs.md#chunked-commits), or of a context the job opened, still ends the attempt. Your own
   `asyncio.timeout` around the call still raises `TimeoutError`, though the change is saved.
-- **A cancellation just after the commit** is held back in the same way until the audit entry is written and the event
-  handlers have run. A second cancellation stops the wait for the handlers, which then finish on their own.
+- **After the commit**, the cancellation also waits for the audit entry and the event handlers, 5 seconds at most for both
+  together. Past that, or at a second cancellation, it goes on to the caller, and they finish on their own.
+- **A context whose commit was `unknown`** cannot be used again: a later use raises
+  [`TransactionRolledBack`](../reference/errors.md#after-a-refusal-the-context-is-finished).
 - [After-action hooks](../actions.md#after-action-hooks) do not run for a call that was cancelled.
 
 On SQLite, Bast opens its own kind of connection, which releases the database's lock as it closes. An engine you

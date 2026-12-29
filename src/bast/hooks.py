@@ -62,7 +62,7 @@ if TYPE_CHECKING:
     from starlette.routing import BaseRoute
 
     from bast._after_actions import AfterAction
-    from bast._context import Context
+    from bast._context import Context, Held
     from bast.actions import ActionSpec
     from bast.actors import ActorRef
     from bast.ai.state import AiRuntime
@@ -290,12 +290,12 @@ class SessionProvider(Protocol):
         shields it). A failure to close is logged, not raised."""
         ...
 
-    async def commit(self, ctx: "Context") -> bool:
+    async def commit(self, ctx: "Context") -> "Held | None":
         """Commit `ctx`'s transaction now (on its own session or the joined request session alike);
         its next statement begins the next transaction, which the context's exit commits or rolls
         back as before. What this committed stays committed if the context later fails. A job's
-        chunked loop commits each chunk with it. True when a cancellation arrived once the commit had started: it was
-        held back until the database answered, and the caller raises it once what follows the commit is done."""
+        chunked loop commits each chunk with it. Returns the cancellation that arrived once the commit had started, if any:
+        it was held back until the database answered, and the caller raises it once what follows the commit is done."""
         ...
 
     async def cancel_safely[T](self, work: Callable[[], Awaitable[T]], *, deadline: float | None = None) -> T:

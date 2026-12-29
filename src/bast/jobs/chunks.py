@@ -53,7 +53,6 @@ that context, not the one the loop commits, and a retry would skip them); and a 
 attempt (a checkpoint is one offset into one sequence of rows).
 """
 
-import asyncio
 import hashlib
 import hmac
 import json
@@ -65,6 +64,7 @@ from typing import Final, Protocol, runtime_checkable
 
 from bast._context import (
     Context,
+    Held,
     apply_search_changes,
     current_context,
     finish,
@@ -279,16 +279,17 @@ class _Loop[T]:
         """Commit the batch the job handled, dispatch its events, count it, and record the checkpoint."""
         ctx = self._ctx
         provider = get_hooks().session
-        interrupted = False
+        held: Held | None = None
         if provider is not None and ctx.has_session:
-            interrupted = await provider.commit(ctx)
+            held = await provider.commit(ctx)
         # Counted as soon as it is committed: a time limit while its events are dispatched still counts it.
         ctx.chunks_committed = (ctx.chunks_committed or 0) + 1
         # Never fails: the chunk is committed whatever the search backend does.
-        interrupted = await finish(apply_search_changes(ctx), interrupted=interrupted)
+        held = await finish(apply_search_changes(ctx), held, what="A search index update")
         # Never raises: the chunk is committed whatever the cache does. A time limit or a shutdown arriving
         # meanwhile is held until the chunk's events and checkpoint are out, then raised (see the end).
-        interrupted = await invalidate_committed(ctx) or interrupted
+        absorbed = await invalidate_committed(ctx)
+        held = held or absorbed
         events = list(ctx.pending_events)
         with outside_context():  # as after the job's own commit: a handler never runs in the job's context
             await dispatch(events)
@@ -319,6 +320,6 @@ class _Loop[T]:
                     f"job {self._envelope.name} (id {self._envelope.job_id}) is now run by another worker"
                 )
             running.status = written
-        if interrupted:  # the job's time limit (asyncio.timeout makes it its TimeoutError) or a shutdown
-            raise asyncio.CancelledError
+        if held is not None:  # the job's time limit (asyncio.timeout makes it its TimeoutError) or a shutdown
+            raise held.error
 

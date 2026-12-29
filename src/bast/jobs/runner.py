@@ -58,7 +58,7 @@ from typing import Any, Final, Literal
 
 from pydantic import ValidationError
 
-from bast._context import Actor, finish, system
+from bast._context import Actor, Held, finish, system
 from bast.actions import ActionSpec, registry, runs_with
 from bast.actors import resolve_actor
 from bast.errors import (
@@ -179,7 +179,7 @@ async def run_one(
     # of the delivery writes it, so it is not read back.
     succeeded = replace(job.status, state="succeeded", finished_at=clock())
     if stopped is not None:
-        await finish(_succeed(driver, spec, envelope, succeeded), interrupted=True)
+        await finish(_succeed(driver, spec, envelope, succeeded), Held(stopped), what=f"Settling job {envelope.job_id}")
         raise stopped
     return succeeded if await _succeed(driver, spec, envelope, succeeded) else None
 

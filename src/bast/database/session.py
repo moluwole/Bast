@@ -57,6 +57,7 @@ from dataclasses import dataclass, field
 from typing import Any, Final, cast
 from weakref import WeakKeyDictionary
 
+from anyio import CancelScope
 from sqlalchemy import event
 from sqlalchemy.engine import Connection, Engine, ExceptionContext, RootTransaction
 from sqlalchemy.engine.default import DefaultExecutionContext
@@ -66,7 +67,7 @@ from sqlalchemy.orm import Session, SessionTransaction, UOWTransaction
 from sqlalchemy.pool import ConnectionPoolEntry, Pool
 from sqlalchemy.sql.elements import ReleaseSavepointClause, RollbackToSavepointClause, SavepointClause
 
-from bast._context import SESSION_CONTEXT_KEY, Context, RequestJoin, finish
+from bast._context import SESSION_CONTEXT_KEY, Context, Held, RequestJoin, finish
 from bast._dialects import MYSQL_FAMILY
 from bast.database._writes import is_write_sql
 from bast.database.cancel_safe import cancel_safely
@@ -78,7 +79,15 @@ from bast.database.dialect import (
 )
 from bast.database.engine import BastSession, get_database
 from bast.database.refusal import is_refused_value, refused_input, refused_pending_change, refused_write, refusal_of
-from bast.database.rolled_back import forget_ended, make_bast_transaction, note_refusal, refuse_failed, root_has_failed
+from bast.database.rolled_back import (
+    GIVEN_UP,
+    forget_ended,
+    make_bast_transaction,
+    note_refusal,
+    refuse_failed,
+    refuse_given_up,
+    root_has_failed,
+)
 from bast.errors import BastError, Busy
 from bast.hooks import audit_record, get_hooks
 
@@ -117,9 +126,6 @@ nobody knows whether the change was saved: the call is audited "unknown". `JOB_V
 
 _COMMIT_SENT: Final = "bast_commit_sent"
 """`session.info` key: the COMMIT of the transaction `_commit` ends has been handed to the driver."""
-
-_GIVEN_UP: Final = "bast_given_up"
-"""`session.info` key: the session is still in a commit nobody waits for (`_give_up`): nothing else may touch it."""
 
 _given_up: "set[asyncio.Task[None]]" = set()
 """The sessions of commits nobody waits for any more, each until its connection is closed (`_give_up`)."""
@@ -282,7 +288,9 @@ class DatabaseSessions:
                     if not _is_given_up(session):
                         await session.__aexit__(None, None, None)
                     raise
-                ctx.interrupted = await finish(session.close(), interrupted=ctx.interrupted)  # committed
+                ctx.interrupted = await finish(  # committed
+                    session.close(), ctx.interrupted, what="Closing a session"
+                )
         except BaseException as exc:
             if audit_writes and ctx.wrote:
                 try:
@@ -301,7 +309,7 @@ class DatabaseSessions:
         if audit_writes and ctx.wrote:
             await _audit_exit(ctx, None)
 
-    async def commit(self, ctx: Context) -> bool:
+    async def commit(self, ctx: Context) -> Held | None:
         """Commit `ctx`'s transaction now; see `SessionProvider.commit`."""
         return await _commit(ctx, ctx.session)
 
@@ -416,8 +424,8 @@ async def _checked(write: Callable[[], Awaitable[None]]) -> None:
     raise refused
 
 
-async def _commit(ctx: Context, session: AsyncSession, state: _RequestSession | None = None) -> bool:
-    """Commit `session`'s transaction for `ctx`. True when a cancellation was held back for it (`ctx.interrupted` too).
+async def _commit(ctx: Context, session: AsyncSession, state: _RequestSession | None = None) -> Held | None:
+    """Commit `session`'s transaction for `ctx`. Returns the cancellation held back for it (`ctx.interrupted` too).
 
     Until the COMMIT is sent a cancellation stops it, and the transaction is rolled back. Once sent, only the
     database knows how it ends, so a cancellation waits for its answer, `COMMIT_GRACE` seconds at most: saved, the
@@ -426,43 +434,50 @@ async def _commit(ctx: Context, session: AsyncSession, state: _RequestSession | 
 
     It runs in a task of its own, the one way to keep a cancellation out of the driver: nothing more is sent to the
     database. A read-only context saves nothing, and a session with no transaction sends nothing: neither has one."""
-    if ctx.commit_unknown:  # the call caught the cancellation of an earlier commit (a chunk's): nothing can go on
-        raise asyncio.CancelledError
+    refuse_given_up(session.sync_session)  # the call caught the cancellation of an earlier commit (a chunk's)
     if ctx.read_only or not session.in_transaction():
         await _checked(session.commit)
-        return False
+        return None
     session.info.pop(_COMMIT_SENT, None)
     task = asyncio.ensure_future(_checked(session.commit))
-    loop = asyncio.get_running_loop()
-    end: float | None = None  # set by the first cancellation
-    stopped = False  # cancelled before the COMMIT was sent
-    while not task.done():
-        try:
-            await asyncio.wait({task}, timeout=None if end is None else max(end - loop.time(), 0))
-        except asyncio.CancelledError:
-            if stopped or not session.info.get(_COMMIT_SENT):
-                stopped = True
-                task.cancel()
-            elif end is None:
-                end = loop.time() + COMMIT_GRACE
-            continue
-        if end is not None and not task.done() and loop.time() >= end:
-            ctx.commit_unknown = True
-            _give_up(task, session, state)
-            raise asyncio.CancelledError
+    try:
+        await asyncio.wait({task})
+    except asyncio.CancelledError as error:
+        cancelled = error
+    else:
+        task.result()
+        return None
+    held = Held(cancelled)
+    end = asyncio.get_running_loop().time() + COMMIT_GRACE
+    stopped = not session.info.get(_COMMIT_SENT)
+    if stopped:
+        task.cancel()
+    await _wait_for_answer(task, held, None if stopped else end)
+    if not task.done():
+        ctx.commit_unknown = True
+        _give_up(task, session, state)
+        raise held.error
     if task.cancelled():  # before the COMMIT was sent, or the event loop is closing and cancelled the commit itself
         ctx.commit_unknown = bool(session.info.get(_COMMIT_SENT))
-        raise asyncio.CancelledError
-    if end is None and not stopped:
-        task.result()
-        return False
+        raise held.error
     if (error := task.exception()) is not None:
         # The connection lost as it committed is no answer either.
-        ctx.commit_unknown = end is not None and isinstance(error, DBAPIError) and error.connection_invalidated
+        ctx.commit_unknown = not stopped and isinstance(error, DBAPIError) and error.connection_invalidated
         logger.warning("The commit of a cancelled call failed: %s", type(error).__name__)
-        raise asyncio.CancelledError
-    ctx.interrupted = True
-    return True
+        raise held.error
+    ctx.interrupted = Held(held.error)
+    return ctx.interrupted
+
+
+async def _wait_for_answer(task: "asyncio.Task[None]", held: Held, end: float | None) -> None:
+    """Wait for a commit whose call is cancelled, until `end` whatever other cancellations come."""
+    loop = asyncio.get_running_loop()
+    while not task.done() and (end is None or loop.time() < end):
+        try:
+            with CancelScope(shield=True):  # anyio's scope cancels again on every turn of the loop
+                await asyncio.wait({task}, timeout=None if end is None else end - loop.time())
+        except asyncio.CancelledError as error:
+            held.again(error)
 
 
 def _on_commit(conn: Connection) -> None:
@@ -473,13 +488,13 @@ def _on_commit(conn: Connection) -> None:
 
 
 def _is_given_up(session: AsyncSession) -> bool:
-    return bool(session.info.get(_GIVEN_UP))
+    return bool(session.info.get(GIVEN_UP))
 
 
 def _give_up(task: "asyncio.Task[None]", session: AsyncSession, state: _RequestSession | None) -> None:
     """Leave a commit the database does not answer: its connection is closed, never used again, once the driver lets
     go of it. Nobody waits for that. A request goes on without them: what follows takes a connection of its own."""
-    session.info[_GIVEN_UP] = True
+    session.info[GIVEN_UP] = True
     connection = None
     if state is not None:
         connection, state.session, state.connection = state.connection, None, None
@@ -591,7 +606,8 @@ async def _audit_exit(ctx: Context, error: str | None) -> None:
         error=error,
     )
     if error is None:  # committed: the context's events still have to go out
-        ctx.interrupted = await finish(sink.record(entry), interrupted=ctx.interrupted)
+        what = f"The audit entry of {ctx.label!r} (organization {ctx.organization_id})"
+        ctx.interrupted = await finish(sink.record(entry), ctx.interrupted, what=what)
     else:
         await asyncio.shield(sink.record(entry))  # cancelling the caller must not lose the entry
 

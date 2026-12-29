@@ -365,7 +365,13 @@ async def test_an_external_backend_is_not_asked_without_an_organization(
             await module().Depot.search("depot", across_organizations=True)
 
 
-async def test_an_external_backend_asked_for_another_organization_finds_nothing(external: Town) -> None:
+async def test_an_external_backend_asked_for_another_organization_finds_nothing(
+    external: Town, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def unexpected(*args: Any) -> list[Candidate]:
+        raise AssertionError("the backend was asked")
+
+    monkeypatch.setattr(runtime().driver, "query", unexpected)
     async with context(actor=SYSTEM, org=external.mine.id):
         page = await module().Depot.search("depot", home=external.theirs.id)
     assert (page.hits, page.next_cursor) == ([], None)

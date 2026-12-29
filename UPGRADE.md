@@ -44,7 +44,8 @@ page = await Listing.search("bicycle", across_organizations=True)  # after
 - **A cached list** (`Meta.cached`) in a store that outlives the deploy, such as Redis, may still hold the old answer until its
   `ttl` ends. Change `CACHE_PREFIX` as you deploy to start empty.
 - **On a search backend other than `database`,** run `panther search:reindex` for such a model once every web process and
-  worker runs the new release: until then its searches find nothing. Asking for its facets raises `ConfigurationError`, unless you pass `across_organizations=True`.
+  worker runs the new release: until then a search in one organization finds nothing.
+  A backend of your own must filter by any column of `Entry.values`, one that `Meta.search` does not name included. Asking for its facets raises `ConfigurationError`, unless you pass `across_organizations=True`.
 - **A search filter or facet named `across_organizations`** stops the app at start: rename the field.
 - **Any field named `organization_id` counts,** whatever it holds. If yours holds something else, rename it.
 

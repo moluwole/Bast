@@ -40,13 +40,13 @@ records values nested more than 20 levels deep.
 - **A value over 10,000 characters** was stored as its length alone, `"[12,345 characters]"`. A text now keeps its first
   1,000 characters before the mark, and a list or a dictionary keeps what fits in 10,000 characters:
 
-  ```text
-  "[12,345 characters]"                before
-  "Dear Ada, ... [12,345 characters]"  after
-  ```
+    ```text
+    "[12,345 characters]"                before
+    "Dear Ada, ... [12,345 characters]"  after
+    ```
 
-  Code that looked for that mark now needs three checks, at any depth of the value: a cut text ends with ` characters]`, a cut list has a last item
-  such as `"[4,295 more items]"`, and a cut dictionary has a key `"[more]"`.
+    Code that looked for that mark now needs three checks, at any depth of the value: a cut text ends with ` characters]`, a cut list has a last item
+    such as `"[4,295 more items]"`, and a cut dictionary has a key `"[more]"`.
 - **`record_event()`** had that limit for each key of `metadata`, `before` and `after`. Each of the three now has it as a
   whole, so three texts of 9,000 characters in one `metadata` are each cut to their first 1,000. Store a large value in a
   record or a file, and put its id in the event.

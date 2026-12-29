@@ -41,7 +41,7 @@ records values nested more than 20 levels deep.
 - **Nesting** stops at 20 levels in both logs, in a value of any size: what is deeper is `"[nested too deep]"`.
 
 The audit log had no limit, and now has the same one. Entries already stored are not rewritten. See
-[Large values](https://bast.readthedocs.io/en/latest/features/audit/#large-values).
+[Large values](docs/features/audit.md#large-values).
 
 ### The organization of a global model's row is no longer an input
 

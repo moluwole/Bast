@@ -1006,6 +1006,12 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   hidden. On every door, the value of a hidden field is no longer checked against its type, and the value of a field
   shown again is. Treat a value that was sent as seen. See the [upgrade
   guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
+- **Breaking: a global model's links stay inside one organization** (17tnw2bwgmt), as a tenant model's do. A belongs-to a tenant
+  model, or a global model whose rows belong to an organization, must name a row of the organization of the row that holds it, or
+  of the call's when that row belongs to none; else the save is `InvalidInput` naming the field. It is checked on create, when
+  the link changes, when the row moves to another organization, and in `Query.update()`. A script in no organization that saves
+  such a link on a row of none gets `PolicyDenied`. Stored links stay until they change. See the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md), which has a query that finds them.
 - **Breaking: the generated `list` and the search of a global model whose rows belong to an organization hold the caller's
   organization only** (17tnw2bwgk3), as for a tenant model, with their totals, next pages and facets. Rows of no organization
   are left out, and a call that names no organization answers `organization_required`; a `public` action, which runs in no

@@ -624,7 +624,7 @@ async def _reference_pk(target: "type[Model]", value: Any, *, held: bool = False
     public = public_id_of(target)
     assert public is not None
     query = target.where(**{public: value})
-    record = await (_held(query, target) if held else query)._only()  # pyright: ignore[reportPrivateUsage]
+    record = await (in_organization(query, target) if held else query)._only()  # pyright: ignore[reportPrivateUsage]
     return None if record is None else record.id
 
 

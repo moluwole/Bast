@@ -21,7 +21,7 @@ from bast.search import runtime, search
 from bast.search.drivers import Candidate
 from bast.search.tables import create_search_tables, drop_search_tables
 from bast.testing import ALL_DOORS, TestClient, Via
-from bast.testing.database import full_text_installed
+from bast.testing.database import full_text_installed, wait_for_full_text
 from tests.testing.conftest import built_app
 
 MODULE = "tests.apps.owned_lists"
@@ -86,6 +86,9 @@ async def opened(tmp_path: Path, settings: Settings, backend: str) -> AsyncGener
                 bob = client.as_user(await client.users.create(org=theirs, role="owner"), org=theirs)
                 token = {key: value for key, value in (await ann._headers()).items() if key.lower() == "authorization"}  # pyright: ignore[reportPrivateUsage]
                 await _rows(mine.id, theirs.id)
+                if backend == "database":
+                    async with engine.connect() as conn:
+                        await wait_for_full_text(conn)  # SQL Server indexes in the background
                 yield Town(client, ann, bob, client.with_headers(token), mine, theirs)
         finally:
             if backend == "database":

@@ -187,8 +187,10 @@ class ModelInfo:
     declared global, in an app with the `organizations` feature."""
     owned_by: str | None = None
     """The column tying each row of a global model to an organization (`organization_column`), in an app with the
-    `organizations` feature; else None. Never an input a client sends: the generated `create` sets it from the call.
-    Before `apply_features`, as if the feature were on: an app may build an input class while its modules load."""
+    `organizations` feature; else None. The generated `create` sets it from the call. Set by `registry.configure()`."""
+    never_inputs: tuple[str, ...] = ()
+    """The columns left out of what a client sends because they are `owned_by`; before `registry.configure()`, each one
+    that could turn out to be: an app may build an input class while its modules load."""
     mapped: bool = False
     schemas: dict[str, type[BaseModel]] = dataclass_field(default_factory=lambda: {})
     adapters: dict[str, "TypeAdapter[Any]"] = dataclass_field(default_factory=lambda: {})
@@ -208,7 +210,18 @@ class ModelInfo:
     def __post_init__(self) -> None:
         self.fields = dict(self.declared_fields)
         self.relations = dict(self.declared_relations)
-        self.owned_by = self.organization_column if self.global_model else None
+        self.never_inputs = self._possible_owners() if self.global_model else ()
+
+    def _possible_owners(self) -> tuple[str, ...]:
+        """The organization columns up to the first one that every app with organizations has."""
+        found: list[str] = []
+        for column in self.organization_columns:
+            found.append(column)
+            spec = self.declared_fields[column]
+            kept = spec.relation is not None and self.declared_relations[spec.relation].keeps_column
+            if kept or spec.requires in (None, "organizations"):
+                break
+        return tuple(found)
 
     @property
     def organization_columns(self) -> tuple[str, ...]:
@@ -265,6 +278,7 @@ class ModelInfo:
         }
         self.tenant = not self.global_model and "organizations" in features
         self.owned_by = self.organization_column if self.global_model and "organizations" in features else None
+        self.never_inputs = () if self.owned_by is None else (self.owned_by,)
         self.public_id = None
         self.public_references = {}
         name = self.declared_public_id or public_ids

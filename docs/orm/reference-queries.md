@@ -1352,7 +1352,7 @@ record's organization is left out too, on a global model as well: set it from `c
 A class built while your modules load, before Bast knows the app's features, leaves it out in every app. In an app without
 organizations, build the class after `Bast(...)`, or rename the field, to keep it.
 
-With `partial=True`, the class for an update, where every field may be left out. Then use `model_dump(exclude_unset=True)`: without it, the fields
+With `partial=True`, it is the class for an update, where every field may be left out. Then use `model_dump(exclude_unset=True)`: without it, the fields
 the client left out come back as `None`, and saving them would clear what is stored.
 
 ```python title="Query"

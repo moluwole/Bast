@@ -110,9 +110,9 @@ def input_type(spec: FieldSpec, model: "type[Model] | None" = None) -> Any:
 def is_input(model: type["Model"], spec: FieldSpec) -> bool:
     """Whether a client may send `spec` to `model`'s generated inputs: not when it is read-only (ruling R16), nor when
     it is a stamp's `<name>_id` (`ModelInfo.stamps`, set at the flush from the acting user, `bast.auth.stamps`), nor
-    when it is the row's organization (`ModelInfo.owned_by`, which the call decides)."""
+    when it is the row's organization (`ModelInfo.never_inputs`, which the call decides)."""
     info = model.__bast__
-    return not spec.read_only and spec.name != info.owned_by and (spec.relation is None or spec.relation not in info.stamps)
+    return not spec.read_only and spec.name not in info.never_inputs and (spec.relation is None or spec.relation not in info.stamps)
 
 
 def _output_type(spec: FieldSpec) -> Any:

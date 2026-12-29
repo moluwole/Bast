@@ -245,10 +245,17 @@ async def saved(name: str) -> list[Any]:
         return await getattr(sys.modules[AT_IMPORT], name).query().order_by("id").get()
 
 
-async def test_an_input_model_built_while_the_app_is_imported_leaves_the_column_out(early: Town) -> None:
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize(
+    ("name", "inputs"),
+    [("Crate", ["title"]), ("Dock", ["title"]), ("Quay", ["title", "operator_id"]), ("Berth", ["title", "operator_id"])],
+)
+async def test_an_input_model_built_while_the_app_is_imported_leaves_the_column_out(
+    early: Town, name: str, inputs: list[str], partial: bool
+) -> None:
     module = sys.modules[AT_IMPORT]
-    assert list(module.CrateInput.model_fields) == ["title"]
-    assert list(module.CratePatch.model_fields) == ["title"]
+    assert list(module.EARLY[name, partial].model_fields) == inputs
+    assert list(getattr(module, name).input_model(partial=partial).model_fields) == inputs
 
 
 @EVERY_DOOR

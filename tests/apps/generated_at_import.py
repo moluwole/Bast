@@ -4,6 +4,8 @@ because one is off, in tests/organizations/test_generated_organization.py (17tnw
 - `Crate`'s input classes are built while this module is imported, and `StoreCrate` takes one;
 - `Bay`, `Dock` and `Pier` have a belongs-to `Organization` (`home`) that needs a feature the tests leave off: `Bay` has no
   other, `Dock` a second one, and `Pier` annotates `home_id`, which then stays as a plain column;
+- `Quay` and `Berth` have a second one too, after a `home` whose column is there in this app whatever is off;
+- `EARLY` holds the input classes of those with one or two, built while this module is imported;
 - `Vault`'s policy refuses in its own words, as does that of `Chest`, a tenant model to compare with.
 
 It declares its models itself, so it is built with the `fresh_process` fixture."""
@@ -25,7 +27,6 @@ class Crate(Model):
 
 
 CrateInput: Any = Crate.input_model()
-CratePatch: Any = Crate.input_model(partial=True)
 
 
 class StoreCrate(Action):
@@ -68,6 +69,32 @@ class Pier(Model):
     class Meta:
         global_model = True
         expose = ["create"]
+
+
+class Quay(Model):
+    title: str = field(max_length=40)
+    home: Organization = field(requires="jobs")
+    home_id: int
+    operator: Organization
+    operator_id: int
+
+    class Meta:
+        global_model = True
+
+
+class Berth(Model):
+    title: str = field(max_length=40)
+    home: Organization = field(requires="organizations")
+    operator: Organization
+    operator_id: int
+
+    class Meta:
+        global_model = True
+
+
+EARLY: Any = {
+    (each.__name__, partial): each.input_model(partial=partial) for each in (Crate, Dock, Quay, Berth) for partial in (False, True)
+}
 
 
 class Vault(Model):

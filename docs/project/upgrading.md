@@ -33,8 +33,9 @@ These changes are on `main` after 2.0.0a1.
 
 ### The organization of a global model's row is no longer an input
 
-**Likelihood of impact: low.** Only for an app with `organizations` that exposes `create` or `update` on a model with
-`Meta.global_model = True` and an `organization_id` or a belongs-to `Organization`.
+**Likelihood of impact: low.** Only for a model with `Meta.global_model = True` and an `organization_id` or a belongs-to
+`Organization`: in an app with `organizations` that exposes its `create` or `update`, and in any app that calls its
+`input_model()`.
 
 The organization of such a row is now the call's, as it always was for a tenant model. It is no longer an input:
 
@@ -43,22 +44,22 @@ The organization of such a row is now the call's, as it always was for a tenant 
 - **A `create` that names no organization** answers `organization_required`, or `401` when nobody is signed in. A script that
   runs the generated `create` in no organization gets `PolicyDenied`.
 - **`Model.input_model()` leaves it out too.** An action of yours that uses it sets the organization itself, and declares
-  `needs_organization = True`, so that a call in no organization is refused:
+  `needs_organization = True`, so that a request that names no organization is refused:
 
 ```python
 depot = Depot(**Depot.input_model().model_validate(values).model_dump())  # before
 depot = Depot(organization_id=ctx.organization_id, **Depot.input_model().model_validate(values).model_dump())  # after
 ```
 
-  An input class built while your modules load leaves the column out in an app without `organizations` too: build it after
-  `Bast(...)`, or rename the field, to keep it.
+An input class built while your modules load leaves the column out in an app without `organizations` too: build it after
+`Bast(...)`, or rename the field, to keep it.
 
 An app that must create a row for another organization, or one that belongs to none, writes an action of its own and
 checks there who may do it. Check that the rows you already have are in the organization you expect.
 
-If your field named `organization_id` holds something else, rename it. If your only belongs-to `Organization` is not the
-row's owner (a `supplier`, say), the generated `create` now sets it too: write an action of your own for it, or declare the
-owner as `organization_id`. See
+If your field named `organization_id` holds something else, rename it. If the first belongs-to `Organization` your model
+declares is not the row's owner (a `supplier`, say), the generated `create` now sets it too: write an action of your own for
+it, or declare the owner as `organization_id`. See
 [Records that belong to an organization](../actions.md#records-that-belong-to-an-organization).
 
 ### `paginate()` refuses to sort by a hidden field

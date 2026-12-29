@@ -264,7 +264,8 @@ For such a model, all of these are the same `404 not_found` as an id that does n
 The generated `get`, `update` and `delete` follow the same rule, and so does subscribing to one record. The generated
 `create` puts the new row in the caller's organization. A client cannot choose the organization of a row: it is not an input
 of `create` or `update`. With two belongs-to `Organization` and no `organization_id`, the first one declared is set from the
-call, and the second is still an input.
+call, and the second is still an input. Do not put the owner behind an optional feature (`field(requires=...)`): with
+that feature off, the column does not exist, and the rows belong to no organization.
 
 An action that must reach other organizations' records, such as a support tool, names those parameters in
 `across_organizations`:

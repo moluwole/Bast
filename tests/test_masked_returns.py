@@ -1491,6 +1491,35 @@ async def test_an_answer_cached_before_the_upgrade_is_never_sent(caching: TestCl
     assert (await caching.call("cached_text", {}, via=via)).ok() == "***"
 
 
+@EVERY_DOOR
+async def test_a_relation_loaded_beside_a_masked_value_is_sent_only_where_the_type_declares_it(client: TestClient, via: Via) -> None:
+    (await client.call("save_sheet", {})).ok()
+    for form, holds in {"beside": "SHEET", "boxed": "SHEET", "wrapped": "SHEET", "paged": "SHEET", "many": "FOLDER"}.items():
+        sent = repr((await client.call(f"related_{form}", {}, via=via)).ok())
+        assert holds in sent, form
+        assert ("FOLDER" if holds == "SHEET" else "SHEET") not in sent, form
+        assert "LEAK" not in sent, form
+    declared = (await client.call("related_declared", {}, via=via)).ok()
+    assert declared["item"] == "***"
+    assert (declared["folder"]["name"], declared["sheets"][0]["text"]) == ("FOLDER", "SHEET")
+    assert "FOLDER" not in repr(declared["sheet"]) and "LEAK" not in repr(declared)
+
+
+async def test_a_template_gets_no_relation_loaded_beside_a_masked_value(client: TestClient) -> None:
+    from tests.apps import masked_returns as app
+
+    (await client.call("save_sheet", {})).ok()
+    async with context(actor=system("test"), org=None):
+        sheet, folder = await app._related()
+    assert (sheet.folder.name, folder.sheets[0].text) == ("FOLDER", "SHEET")  # both are loaded
+    shown = {
+        form: repr(template_renderer_of(registry[f"related_{form}"])(made(sheet, folder))) for form, (_, made) in app.RELATED.items()
+    }
+    assert all("LEAK" not in item for item in shown.values())
+    assert all("FOLDER" not in shown[form] for form in ("beside", "boxed", "wrapped", "paged"))
+    assert "SHEET" not in shown["many"]
+
+
 @pytest.mark.parametrize("form", ["beside_a_memo", "tuple_with_a_memo", "class_with_a_memo"])
 async def test_a_template_shows_a_record_beside_a_masked_value_by_its_visible_fields(client: TestClient, form: str) -> None:
     from tests.apps.masked_returns import ANSWERS

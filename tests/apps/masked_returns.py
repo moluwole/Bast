@@ -4,7 +4,7 @@ Pydantic follows (tests/test_masked_returns.py, 17tnw2bwghq, 17tnw2bwk1a). Every
 It is built with the `fresh_process` fixture."""
 # pyright: reportIncompatibleVariableOverride=false, reportGeneralTypeIssues=false, reportUntypedFunctionDecorator=false, reportOperatorIssue=false
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
@@ -16,7 +16,7 @@ import pydantic
 import typing_extensions
 from pydantic import AfterValidator, BeforeValidator, Field, PlainSerializer, Strict, StringConstraints, WrapSerializer, field_serializer
 
-from bast import Action, Context, Model, OffsetPage, Page, field
+from bast import Action, Context, HasMany, Model, OffsetPage, Page, field
 from bast.cache import Cached
 
 T = TypeVar("T")
@@ -393,6 +393,77 @@ def _show(name: str, declared: Any, value: Any, prefix: str = "Show", **options:
 for _name, (_declared, _value, _written) in ANSWERS.items():
     _action = _show(_name, _declared, _value)
     globals()[_action.__name__] = _action
+
+
+class Folder(Model):
+    name: str
+    code: str = field(hidden=True)
+    sheets: HasMany["Sheet"]
+
+    class Meta:
+        global_model = True
+
+
+class Sheet(Model):
+    text: str
+    folder: Folder
+
+    class Meta:
+        global_model = True
+
+
+@dataclass
+class SheetInFolder(Generic[T]):
+    item: T
+    sheet: Sheet
+    folder: Folder
+    sheets: list[Sheet]
+
+
+RELATED: dict[str, tuple[Any, Callable[[Any, Any], Any]]] = {
+    "beside": (tuple[Masked, Sheet], lambda sheet, folder: (LEAK, sheet)),
+    "boxed": (Box[Masked | Sheet], lambda sheet, folder: Box(sheet)),
+    "wrapped": (tuple[Masked, Annotated[Sheet, WrapSerializer(written)]], lambda sheet, folder: (LEAK, sheet)),
+    "paged": (Page[Masked | Sheet], lambda sheet, folder: _page(sheet)),
+    "many": (tuple[Masked, Folder], lambda sheet, folder: (LEAK, folder)),
+    "declared": (SheetInFolder[Masked], lambda sheet, folder: SheetInFolder(LEAK, sheet, sheet.folder, list(folder.sheets))),
+}
+"""A record with a relation that `with_related` loaded: the return type, and the result made of it."""
+
+
+async def _related() -> tuple[Sheet, Folder]:
+    return (
+        await Sheet.query().with_related("folder").first_or_fail(),
+        await Folder.query().with_related("sheets").first_or_fail(),
+    )
+
+
+def _show_related(name: str, declared: Any, made: Any) -> type[Action]:
+    async def handle(self: Action, ctx: Context) -> Any:
+        return made(*await _related())
+
+    handle.__annotations__["return"] = declared
+    body = {"handle": handle, "policy": "public", "mutates": False, "tool": True, "__module__": __name__, "__doc__": name}
+    return type(f"Related{name.title()}", (Action,), body)
+
+
+for _name, (_declared, _made) in RELATED.items():
+    _action = _show_related(_name, _declared, _made)
+    globals()[_action.__name__] = _action
+
+
+class SaveSheet(Action):
+    """Saves a sheet in a folder."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context) -> int:
+        folder = Folder(name="FOLDER", code="LEAK")
+        await folder.save()
+        await Sheet(text="SHEET", folder=folder).save()
+        return 1
+
+
 CachedText = _show("text", Masked, LEAK, "Cached", cached=Cached(ttl=60, tags=()))
 CachedBox = _show("box", Box[Masked], Box(LEAK), "Cached", cached=Cached(ttl=60, tags=()))
 

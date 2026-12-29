@@ -131,16 +131,34 @@ class WithMethod(Model, abstract=True):
         return (self.given_name or "").upper()
 
 
-@pytest.mark.parametrize("extension", [Recorded, WithMethod])
+class Overrides(Model, abstract=True):
+    given_name: str | None = None
+
+    async def save(self) -> None:
+        """Never Bast's."""
+
+
+@pytest.mark.parametrize("extension", [Recorded, Overrides])
 @pytest.mark.parametrize("target", [User, Organization, Membership, Invitation])
-def test_an_app_does_not_start_with_behaviour_it_would_lose(
+def test_an_app_does_not_start_with_what_it_would_lose_or_replace(
     target: type[Model], extension: type[Model], settings: Settings, fresh_process: None
 ) -> None:
-    """17tnw2bwvdj: refused when the app is built, and the next app starts with plain tables."""
+    """Refused when the app is built, and the next app starts with plain tables (17tnw2bwvdj, 17tnw2bwxmu)."""
     with pytest.raises(ConfigurationError, match=f"^{extension.__name__}.*{target.__name__}"):
         _app(settings, model_extensions={target: extension})
     _app(settings)
     assert not {"recorded_note", "given_name"} & set(target.__table__.c.keys())
+
+
+@pytest.mark.parametrize("target", [User, Organization, Membership, Invitation])
+def test_a_method_works_in_an_app_and_is_gone_in_the_next(
+    target: type[Model], settings: Settings, fresh_process: None
+) -> None:
+    _app(settings, model_extensions={target: WithMethod})
+    record: Any = target(given_name="ada")
+    assert (record.shout(), isinstance(record, WithMethod)) == ("ADA", True)
+    _app(settings)
+    assert not hasattr(target, "shout")
 
 
 def test_app_without_extensions_after_one_with(settings: Settings, fresh_process: None) -> None:

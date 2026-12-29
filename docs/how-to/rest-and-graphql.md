@@ -561,6 +561,7 @@ its place:
 | A class that sets its own Pydantic schema, a `RootModel`, or a class with `extra="allow"` | A class that declares its fields |
 | A class or a list in a `set` or in the key of a `dict` | `list[...]` |
 | A serializer on one member of a union: `int \| Masked`, `Annotated[Note, PlainSerializer(public)] \| str`. Only `Masked \| None` is fine | A class with the masked field: `int \| Card` |
+| A class or a `TypedDict` with a `@model_serializer`, its own or inherited, as one member of a union: `Card \| str` where `Card` has one. Only `Card \| None` is fine | A class that masks by its field (`token: Masked`) |
 | A validator on a member that holds a mask: `Annotated[list[Masked], AfterValidator(check)] \| str` | The same |
 | A union in which two members take the same value and one holds a mask: `list[str] \| list[Masked]` | A class for each |
 | Two serializers for one value, one around the other | One serializer that does both |
@@ -597,8 +598,13 @@ object of any other class, and one where a record or a `Literal` is declared. Th
 return a `list`.
 
 A union sends the value by the first member that can write it. So a masked value whose type had changed on the way, in a
-validator or by `use_enum_values=True`, would be sent by another member, without the mask. This is why no member may have a
-serializer of its own there. `Card | Note`, `Card | str` and `Box[Masked] | int` start.
+validator or by `use_enum_values=True`, would be sent by another member, without the mask. And the `@model_serializer` of a
+`TypedDict` would be given the object of another member. This is why no member may have a serializer of its own there, on the
+type or in the class: `tuple[Masked, Card | str]` does not start if `Card` has a `@model_serializer`. These start:
+
+- `Card | None`, also where `Card` has one;
+- `Card | Note`, `Card | str` and `Box[Masked] | int`, where the classes mask by their fields;
+- `-> Card | str` where nothing else in the return type has a serializer.
 
 Two things are not covered. A `model_dump()` that you override is not called, so a field it leaves out is sent. And a
 generic class whose type variable has a mask as its default (`class Box[T = Masked]`), used bare (`-> Box`), counts as an

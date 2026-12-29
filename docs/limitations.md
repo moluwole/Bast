@@ -139,10 +139,11 @@ a generic dataclass.
   is sent raw.** This is the mark on a field, or the class of a field, with that method of its own. A mark that sets one in the
   return type itself is refused at start. Write a `@field_serializer`, a `@model_serializer` or a
   `PlainSerializer` instead.
-- **A validator that takes the value out of its class also takes it out of the mask.** With
-  `Annotated[Card, AfterValidator(lambda card: card.token)] | str`, the field holds text, and the text is sent as it is. Bast
-  refuses this at start only where [a serializer stands in the return
-  type](how-to/rest-and-graphql.md#a-serializer-in-the-return-type) and on the member itself or in what fills it in.
+- **A validator that takes the value out of its class also takes it out of the mask.** `Card` masks
+  its `token`, but where a validator returns `card.token`, the field holds text, and the text is sent as it is. The validator
+  can stand in four places: on one member of a union (`Annotated[Card, AfterValidator(token_of)] | str`), on the whole union,
+  on the field (`@field_validator`), or in the class itself (a `@model_validator(mode="wrap")`). Bast does not run your
+  validators at start, so it cannot see this. Return the class from the validator.
 - **Your own serializer writes what it likes.** With a `model_serializer`, or a serializer on a field that holds the
   class, leave the value out yourself.
 

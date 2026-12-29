@@ -6,6 +6,7 @@ import contextlib
 import functools
 import importlib
 import json
+import operator
 import re
 import sys
 import typing
@@ -1153,6 +1154,69 @@ def returns_masked(value: Any) -> Masked:
 NewMask = typing.NewType("NewMask", Masked)  # pyright: ignore
 NewQuotedMask = typing.NewType("NewQuotedMask", "Masked")  # pyright: ignore
 NamedMask = typing_extensions.TypeAliasType("NamedMask", Masked)
+class MaskedByField(BaseModel):
+    token: Masked
+
+
+class OwnWriter(BaseModel):
+    token: str
+
+    @model_serializer
+    def write(self) -> dict[str, str]:
+        return {"token": "***"}
+
+
+class OwnWriterChild(OwnWriter):
+    more: int = 1
+
+
+@dataclass
+class OwnWriterData:
+    token: str
+
+    @model_serializer(mode="wrap")
+    def write(self, handler: Any) -> dict[str, str]:
+        return {"token": "***"}
+
+
+@dataclass
+class OwnWriterDataChild(OwnWriterData):
+    more: int = 1
+
+
+class OwnWriterBox(BaseModel, Generic[T]):
+    item: T
+
+    @model_serializer
+    def write(self) -> dict[str, str]:
+        return {"item": "***"}
+
+
+class OwnWriterBoxChild(OwnWriterBox[T], Generic[T]):
+    more: int = 1
+
+
+class OwnWriterRow(TypedDict):
+    first: str
+
+    @model_serializer  # type: ignore[misc]
+    def write(self: Any) -> dict[str, Any]:
+        return dict(self)
+
+
+class OwnWriterRowChild(OwnWriterRow):
+    more: int
+
+
+class OwnWriterRowOf(TypedDict, Generic[T]):
+    first: T
+
+    @model_serializer  # type: ignore[misc]
+    def write(self: Any) -> dict[str, Any]:
+        return dict(self)
+
+
+OwnWriterAlias = typing_extensions.TypeAliasType("OwnWriterAlias", OwnWriter)
 MaskedList = typing_extensions.TypeAliasType("MaskedList", list[Masked])
 
 OFF_THE_LIST: dict[str, tuple[Any, str]] = {
@@ -1243,6 +1307,18 @@ OFF_THE_LIST: dict[str, tuple[Any, str]] = {
     "a mask by a new type": (NewMask | int, "on one member of a union"),
     "a mask in a field": (Card[Masked | int], "on one member of a union"),
     "two masks": (Masked | Annotated[int, PlainSerializer(str)], "on one member of a union"),
+    "a class that writes itself": (tuple[Masked, OwnWriter | str], r"a serializer on one member of a union \(OwnWriter\)"),
+    "a child of one": (tuple[Masked, OwnWriterChild | str], r"on one member of a union \(OwnWriterChild\)"),
+    "a dataclass that writes itself": (tuple[Masked, OwnWriterData | str], "on one member of a union"),
+    "a child of that": (tuple[Masked, int | OwnWriterDataChild], "on one member of a union"),
+    "a generic class that writes itself": (OwnWriterBox[int] | list[Masked], "on one member of a union"),
+    "a filled child of one": (tuple[Masked, OwnWriterBoxChild[int] | str], "on one member of a union"),
+    "a row that writes itself": (tuple[Masked, OwnWriterRow | MaskedByField], "on one member of a union"),
+    "a child of that row": (tuple[Masked, OwnWriterRowChild | MaskedByField], "on one member of a union"),
+    "a generic row that writes itself": (tuple[Masked, OwnWriterRowOf[int] | MaskedByField], "on one member of a union"),
+    "one or a class or none": (tuple[Masked, OwnWriter | MaskedByField | None], "on one member of a union"),
+    "one by an alias": (tuple[Masked, OwnWriterAlias | str], "on one member of a union"),
+    "one with a validator": (Card[Masked | None] | Annotated[OwnWriter, pydantic.AfterValidator(str)], "on one member of a union"),
     "a checked list": (Annotated[list[Masked], pydantic.AfterValidator(str)] | str, "a validator on one member of a union"),
     "a list checked before": (Annotated[list[Masked], pydantic.BeforeValidator(str)] | str, "a validator on one member of a union"),
     "a checked class": (Annotated[Card[Masked], pydantic.AfterValidator(str)] | str, "a validator on one member of a union"),
@@ -1269,7 +1345,7 @@ def test_a_type_that_is_not_on_the_list_is_refused_beside_a_serializer(form: str
         assert "beside a serializer" in str(refused.value)
 
 
-@pytest.mark.parametrize("app", ["masked_kept_enum", "masked_checked"])
+@pytest.mark.parametrize("app", ["masked_kept_enum", "masked_checked", "masked_own_writer", "masked_row_writer"])
 async def test_an_app_does_not_start_where_a_changed_value_would_be_sent_by_another_member(
     app: str, tmp_path: Path, settings: Settings, fresh_process: None
 ) -> None:
@@ -1577,6 +1653,15 @@ class NotPydantics(ManyShapes[T]):
     """A child that is no Pydantic dataclass itself: Pydantic would write it by the fields of its parent."""
 
 
+def _with_key(key: str, value: str) -> str:
+    return "***"
+
+
+class Stars:
+    def __call__(self, value: Any) -> str:
+        return "***"
+
+
 class KeptValues(BaseModel, Generic[T]):
     model_config = ConfigDict(use_enum_values=True)
 
@@ -1707,16 +1792,29 @@ def test_a_class_that_keeps_the_values_of_an_enum_takes_a_member_and_its_value(g
 
 
 @pytest.mark.parametrize("checked", [False, True])
-@pytest.mark.parametrize("own", [PlainSerializer(SecretStr, return_type=Any), PlainSerializer(_stars)], ids=["pydantics", "the_apps"])
-def test_a_serializer_on_a_kept_enum_value_applies_whoever_wrote_its_function(own: Any, checked: bool) -> None:
+@pytest.mark.parametrize(
+    ("own", "written"),
+    [
+        (PlainSerializer(SecretStr, return_type=Any), "**********"),
+        (PlainSerializer(_stars), "***"),
+        (PlainSerializer(lambda value: "***"), "***"),
+        (PlainSerializer(functools.partial(_with_key, "key")), "***"),
+        (PlainSerializer(Stars()), "***"),
+        (PlainSerializer(str.__len__, return_type=int), 4),  # a method of a built-in type names no module
+        (PlainSerializer(str.isdigit, return_type=bool), False),
+        (PlainSerializer(len, return_type=int), 4),
+        (PlainSerializer(operator.itemgetter(0), return_type=str), "L"),
+    ],
+    ids=["pydantics", "function", "lambda", "partial", "object", "builtin_method", "other_builtin_method", "builtin", "itemgetter"],
+)
+def test_a_serializer_on_a_kept_enum_value_applies_whoever_wrote_its_function(own: Any, written: Any, checked: bool) -> None:
     class Secret(Enum):
         ONE = "LEAK"
 
     marks = (pydantic.AfterValidator(lambda value: value), own) if checked else (own,)
     create: Any = pydantic.create_model
     kept = create("Kept", __base__=(KeptValues[T], Generic[T]), item=(T, ...), secret=(Annotated[Secret, *marks], ...))[Masked]
-    sent = renderer_for(kept)(kept(item="LEAK", secret=Secret.ONE))
-    assert b"LEAK" not in sent and b'"secret":"***' in sent
+    assert json.loads(renderer_for(kept)(kept(item="LEAK", secret=Secret.ONE))) == {"item": "***", "secret": written}
 
 
 def test_a_class_in_many_kinds_of_places_in_itself_is_not_one_that_grows() -> None:
@@ -1738,10 +1836,6 @@ def test_a_schema_of_a_kind_that_is_not_known_is_refused() -> None:
     for kind in ("any", "is-instance", "generator", "json", "custom-error", "of-tomorrow"):
         with pytest.raises(ConfigurationError, match=kind):
             guarded_schema({"type": "list", "items_schema": {"type": kind}}, to_jsonable)
-
-
-def _with_key(key: str, value: str) -> str:
-    return "***"
 
 
 def test_a_message_never_shows_what_a_mark_is_given() -> None:

@@ -419,7 +419,9 @@ class _Check:
             return None  # the class that this is in, being looked into
         if named in _UNIONS and args:
             return self.union(args, at)
-        if at.writer and is_object_output(named) and decorators_of(cast(type, named)).model_serializers:
+        if (at.writer or at.member) and is_object_output(named) and decorators_of(cast(type, named)).model_serializers:
+            if at.member:
+                self.refuse_member("a serializer", tp, at)
             self.refuse_second(tp, at)
         if at.writer == "plain":  # it is given the value as it is, so what the value is made of need not be on the list
             if _Search().holds(tp):
@@ -727,7 +729,8 @@ def _kept_values(node: _Schema, writer: _Schema | None) -> tuple[Any, ...] | Non
     held = node.get("schema") if node["type"] == "function-after" else None
     if writer is None or held is None or held["type"] != "enum":
         return None
-    if getattr(writer.get("function"), "__module__", _GENERATES) != _GENERATES:
+    function = writer.get("function")
+    if function is not None and getattr(function, "__module__", None) != _GENERATES:  # a method of `str` names no module
         return None  # a serializer on the field, which gets the value as another one does
     return tuple(held["members"])
 

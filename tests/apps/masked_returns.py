@@ -394,6 +394,18 @@ class OwnMask(pydantic.BaseModel):
     token: Masked
 
 
+class OwnWriter(pydantic.BaseModel):
+    token: str
+
+    @pydantic.model_serializer
+    def write(self) -> dict[str, str]:
+        return {"token": STARS}
+
+
+class OwnWriterChild(OwnWriter):
+    """It writes itself as its parent does."""
+
+
 UNIONS: dict[str, tuple[Any, Any, Any]] = {
     "union_of_classes": (OwnMask | Whole, OwnMask(token=LEAK), {"token": STARS}),
     "union_of_the_other_class": (OwnMask | Whole, Whole(1), {"value": 1}),
@@ -405,6 +417,9 @@ UNIONS: dict[str, tuple[Any, Any, Any]] = {
     "union_of_a_masked_list": (list[Masked] | str, [LEAK], [STARS]),
     "union_with_none": (Box[Masked | None], Box(LEAK), {"item": STARS}),
     "union_with_none_of_a_field": (Box[Masked | None], Box(None), {"item": None}),
+    "union_of_one_that_writes_itself": (tuple[Masked, OwnWriter | None], (LEAK, OwnWriter(token=LEAK)), [STARS, {"token": STARS}]),
+    "union_of_none_or_one": (tuple[Masked, None | OwnWriterChild], (LEAK, OwnWriterChild(token=LEAK)), [STARS, {"token": STARS}]),
+    "union_that_no_mask_is_beside": (OwnWriter | str, OwnWriter(token=LEAK), {"token": STARS}),
     "union_under_a_serializer": (Annotated[int | str, PlainSerializer(stars)], LEAK, STARS),
 }
 MISPLACED.update({

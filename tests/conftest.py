@@ -269,10 +269,10 @@ def fresh_process() -> Iterator[None]:
         return _is_framework(model.__module__)
 
     def test_apps() -> dict[str, ModuleType]:
-        return {name: module for name, module in sys.modules.items() if name.startswith(APP_PACKAGES)}
+        return {name: module for name, module in sys.modules.copy().items() if name.startswith(APP_PACKAGES)}
 
     def first_imported_inside(before: set[str]) -> list[str]:
-        return [name for name in sys.modules if name not in before and name.startswith(PROJECT_PACKAGES)]
+        return [name for name in tuple(sys.modules) if name not in before and name.startswith(PROJECT_PACKAGES)]
 
     saved = test_apps()
     stale_mappings = False

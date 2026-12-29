@@ -31,6 +31,32 @@ for where the notes are.
 
 These changes are on `main` after 2.0.0a1.
 
+### The built-in actions answer typed results: GraphQL clients select their fields
+
+**Likelihood of impact: high for a GraphQL client that signs in, registers, or calls another built-in action; low for the rest.**
+REST, MCP and the WebSocket send the same keys and values as before.
+
+- **GraphQL queries need a selection, and its keys are camelCase.** Every built-in auth, API key, invitation, member and MCP
+    token action, and `setAiLimit`, answered the `JSON` scalar with snake_case keys:
+
+    ```graphql
+    mutation { login(email: "ada@example.com", password: "...") }                                 # before
+    mutation { login(email: "ada@example.com", password: "...") { accessToken refreshToken } }   # after
+    ```
+
+    Without a selection the query is refused (`bad_request`, "must have a selection of subfields"). In the answer,
+    `access_token` is now `accessToken`, `organization_id` is `organizationId`, and so on. An action that only says it worked
+    is selected as `{ ok }`. A key REST leaves out is `null`, in the test client's `data` too (`client.call(..., via="graphql")`). The
+    [table of types](../how-to/rest-and-graphql.md#what-the-built-in-actions-answer) has every field.
+- **Ids are `Int`**, 32 bits, or `ID` with public ids. An id past 2,147,483,647 cannot be selected as an `Int`: turn on
+    [public ids](../models.md#public-ids) before a table gets there.
+- **A class of yours with the name of one of these types** (`AuthTokens`, `OkResult`, `MemberOut`, ...) in an action's result
+    stops the app from starting, with "GraphQL type name clash". Rename it with `@bast.graphql_name("...")`.
+- **A tool of yours that subclasses a built-in action** (`tool = True`) now declares an `outputSchema` and sends
+    `structuredContent`, if it answers one object. Its text is unchanged.
+- **A subclass that writes its own `handle` with `-> dict[str, Any]`** still works, and its result stays `JSON`. A type
+    checker may now report that the return type differs from the built-in's.
+
 ### The change log cuts a large value instead of keeping only its length
 
 **Likelihood of impact: low.** Only for code that does one of these: reads the mark of a value over 10,000 characters in the
@@ -1260,7 +1286,7 @@ See [Public ids](../models.md#public-ids).
 
 **Likelihood of impact: high for a GraphQL client that reads a built-in action or an action of yours that returns a Pydantic model, a dataclass or a `TypedDict`; low for REST and MCP clients.** A result class in an action's return annotation is now a named object type, not the `JSON` scalar. See [typed results](../how-to/rest-and-graphql.md#typed-results-payloads-value-objects-and-read-models).
 
-- **GraphQL queries need a sub-selection.** `{ jobStatus(jobId: "...") }` is now refused (`bad_request`, "must have a selection of subfields"). Select fields instead: `{ jobStatus(jobId: "...") { state done total } }`. The built-in actions that return a Pydantic model are `notifications`, `notificationsUnreadCount`, `markNotificationRead`, `markAllNotificationsRead` and `jobStatus`; they are the only ones in Bast, and your own actions that return a model, dataclass or `TypedDict` change the same way. Field names are camelCase (`nextBefore`, `createdAt`, `latestId`). An action that returns a `dict`, a report or a result GraphQL cannot follow (a custom serializer, a union of classes) stays `JSON` and takes no selection.
+- **GraphQL queries need a sub-selection.** `{ jobStatus(jobId: "...") }` is now refused (`bad_request`, "must have a selection of subfields"). Select fields instead: `{ jobStatus(jobId: "...") { state done total } }`. Bast's built-in actions change the same way: `notifications`, `notificationsUnreadCount`, `markNotificationRead`, `markAllNotificationsRead` and `jobStatus`, and [the auth, organization, MCP token and AI ones](#the-built-in-actions-answer-typed-results-graphql-clients-select-their-fields). Your own actions that return a model, dataclass or `TypedDict` change the same way. Field names are camelCase (`nextBefore`, `createdAt`, `latestId`). An action that returns a `dict`, a report or a result GraphQL cannot follow (a custom serializer, a union of classes) stays `JSON` and takes no selection.
 - **The body of a typed result carries the declared fields only.** REST, MCP and the WebSocket send what the annotation declares, in the spelling REST always used. A key a `TypedDict` does not declare, and a field a subclass adds, are no longer sent. A Bast model inside a result is always dumped through its output model, so a hidden field never leaves. MCP also declares an `outputSchema` for a tool that returns one object class and sends `structuredContent` with the result.
 - **A value that does not match its declared type is refused.** Where a model or dataclass is declared, the action must return an instance of it (a `dict` is refused, and so is a `str` where an `int` is declared, a value that is not one of a `Literal`'s, `None` in a field that is not optional, and a `TypedDict` without a required key). It fails as `internal_error` on every door, before the action commits: its writes roll back and it is audited "failed". The log names the action and the types, never the values. Before, REST sent whatever the value held. Return the model, or change the annotation.
 - **A naive `datetime` inside a typed result is sent as UTC, with `Z`, on every door.** It is spelled as in a plain `dict` result: `2026-01-01T00:00:00Z`. Before, a result that returned a Pydantic model or a dataclass sent it as Pydantic writes it, without an offset (`2026-01-01T00:00:00`). An aware datetime in UTC is written with `Z`, as before. GraphQL's `DateTime` fields and `JSON` leaves are spelled the same way.

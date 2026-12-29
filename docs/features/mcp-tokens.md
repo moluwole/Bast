@@ -44,7 +44,8 @@ organization (among all your own tokens with `organizations` off): a duplicate i
 `validation_error`. **The `token` is in this response only.** Bast stores a hash and
 the first eight characters (`prefix`), so a lost token cannot be shown again: revoke it and create another.
 Only a signed-in user can create tokens; an API key cannot (the policy is `mcp_tokens.manage`). The same
-action is a GraphQL mutation.
+action is a GraphQL mutation, `createMcpToken`, which
+[answers `CreateMcpTokenResult`](../how-to/rest-and-graphql.md#what-the-built-in-actions-answer).
 
 ### The cap on live tokens
 

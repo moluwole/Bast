@@ -1043,7 +1043,7 @@ class ShopLookup(LookupInvitation, override=True):
         return {"projects": len(rows)}
 ```
 
-Your fields are under `details`, so they never replace one of Bast's. Anyone who holds the link sees them, signed in or
+Your fields are under `details`, so they never replace one of Bast's; in GraphQL `details` is `JSON`, whole. Anyone who holds the link sees them, signed in or
 not: return only what you would put in the invitation mail.
 
 **What a hook may lock.** `created`, the delivery hooks, all three `AcceptInvitation` hooks, `CancelInvitation.check` and both `EditInvitation`

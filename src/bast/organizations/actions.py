@@ -41,6 +41,7 @@ from bast.auth import lockout
 from bast.auth.models import User, account_live
 from bast.auth.email_policy import check_async_rules
 from bast.auth.password_policy import check_new_password
+from bast.auth.results import OkResult
 from bast.auth.tokens import hash_token, new_opaque_token
 from bast.database.dialect import for_update
 from bast.database.refusal import name_refusal
@@ -72,6 +73,17 @@ from bast.organizations.models import (
     Organization,
     check_owner_free,
     owner_taken_answer,
+)
+from bast.organizations.results import (
+    AcceptInvitationResult,
+    DeliverInvitationResult,
+    EditInvitationResult,
+    InvitationOut,
+    InviteMemberResult,
+    MemberOut,
+    MemberStatusResult,
+    RemoveMemberResult,
+    ResendInvitationResult,
 )
 from bast.settings import get_settings
 
@@ -153,7 +165,7 @@ class InviteMember(Action):
         """Delivery hook: after the delivery is recorded (`queued`) and its mail handed over, in the same
         transaction. A refusal rolls everything back, the mail included."""
 
-    async def handle(self, ctx: Context, email: Email, role: Role) -> dict[str, Any]:
+    async def handle(self, ctx: Context, email: Email, role: Role) -> InviteMemberResult:
         organization_id = require_organization(ctx)
         await check_grantable(ctx, role)
         if role == "owner":  # with ORGANIZATION_OWNERS=one, such an invitation could never be accepted
@@ -482,7 +494,7 @@ class AcceptInvitation(Action):
 
     async def handle(
         self, ctx: Context, token: Token, password: Password | None = None, name: Name | None = None
-    ) -> dict[str, Any]:
+    ) -> AcceptInvitationResult:
         # `password` is the account's password: set for an account this creates (the password policy applies only
         # then), checked for an existing one (which may predate the minimum).
         #
@@ -633,7 +645,7 @@ class ResendInvitation(Action):
     requires = ("auth", "organizations", "mail")
     path = "/auth/invitations/resend"
 
-    async def handle(self, ctx: Context, invitation_id: InvitationId) -> dict[str, Any]:
+    async def handle(self, ctx: Context, invitation_id: InvitationId) -> ResendInvitationResult:
         organization_id = require_organization(ctx)
         organization = await _locked_organization(ctx, organization_id)
         invitation = await _locked_invitation(ctx, organization_id, invitation_id)
@@ -678,7 +690,7 @@ class CancelInvitation(Action):
         saved. It runs for an invitation already cancelled too (`invitation.cancelled_at` is set), never for an
         accepted one."""
 
-    async def handle(self, ctx: Context, invitation_id: InvitationId) -> dict[str, Any]:
+    async def handle(self, ctx: Context, invitation_id: InvitationId) -> OkResult:
         organization_id = require_organization(ctx)
         await _locked_organization(ctx, organization_id)
         invitation = await _locked_invitation(ctx, organization_id, invitation_id)
@@ -806,7 +818,7 @@ class EditInvitation(Action):
         the role it has now, `previous_role` the one it had. Change the app's own rows for the invitation here. A
         refusal rolls everything back."""
 
-    async def handle(self, ctx: Context, invitation_id: InvitationId, role: Role | None = None) -> dict[str, Any]:
+    async def handle(self, ctx: Context, invitation_id: InvitationId, role: Role | None = None) -> EditInvitationResult:
         organization_id = require_organization(ctx)
         await _locked_organization(ctx, organization_id)  # before `key_of`, a read with public ids
         invitation, wanted = await _editable(ctx, organization_id, await key_of(Invitation, invitation_id), role)
@@ -909,7 +921,7 @@ async def held_invitation_ids(organization_id: int, limit: int | None = None) ->
         return list(found.scalars().all())
 
 
-async def deliver_held(ctx: Context, invitation_id: int) -> dict[str, Any]:
+async def deliver_held(ctx: Context, invitation_id: int) -> DeliverInvitationResult:
     """Deliver the held invitation `invitation_id` of the context's organization, if it is still held, unaccepted
     and uncancelled (a second release, or a resend, may have delivered it): organization, then invitation, locked.
     One the override's `hold` still keeps back stays held. A `DeliveryRefused` from `before_delivery` leaves it held
@@ -946,7 +958,7 @@ class DeliverInvitation(Action):
     policy = "invitations.deliver"
     requires = ("auth", "organizations", "mail")
 
-    async def handle(self, ctx: Context, invitation_id: KeyId) -> dict[str, Any]:
+    async def handle(self, ctx: Context, invitation_id: KeyId) -> DeliverInvitationResult:
         return await deliver_held(ctx, invitation_id)
 
 
@@ -974,7 +986,7 @@ class ListInvitations(Action):
     mutates = False
     audit_reads = True
 
-    async def handle(self, ctx: Context) -> list[dict[str, Any]]:
+    async def handle(self, ctx: Context) -> list[InvitationOut]:
         organization_id = require_organization(ctx)
         table = Invitation.__table__
         found = await ctx.session.execute(
@@ -992,7 +1004,7 @@ class ListInvitations(Action):
         inviters: dict[int, Any] = {}
         for start in range(0, len(senders), REVOKE_BATCH):  # SQL Server takes at most 2100 parameters
             inviters |= await shown_keys(User, senders[start : start + REVOKE_BATCH])
-        listed: list[dict[str, Any]] = []
+        listed: list[InvitationOut] = []
         for row in rows:
             status, failure = row.delivery_status, row.delivery_failure
             open_row = row.accepted_at is None and row.cancelled_at is None
@@ -1080,7 +1092,7 @@ class ListMembers(Action):
     mutates = False
     audit_reads = True
 
-    async def handle(self, ctx: Context) -> list[dict[str, Any]]:
+    async def handle(self, ctx: Context) -> list[MemberOut]:
         organization_id = require_organization(ctx)
         memberships, users = Membership.__table__, User.__table__
         statement = (
@@ -1425,7 +1437,7 @@ class RemoveMember(Action):
     requires = ("auth", "organizations")
     path = "/auth/members/remove"
 
-    async def handle(self, ctx: Context, user_id: UserId) -> dict[str, Any]:
+    async def handle(self, ctx: Context, user_id: UserId) -> RemoveMemberResult:
         organization_id = require_organization(ctx)
         found = await key_of(User, user_id)
         if found is None:  # no such user: the answer of a user who is not a member
@@ -1474,7 +1486,7 @@ class RemoveMember(Action):
         return {"ok": True, "user_id": await shown_key(User, user_id)}
 
 
-async def _change_status(ctx: Context, user_id: int, status: str, event: str, *, suspending: bool) -> dict[str, Any]:
+async def _change_status(ctx: Context, user_id: int, status: str, event: str, *, suspending: bool) -> MemberStatusResult:
     """Set `user_id`'s membership in this organization to `status`, emitting `event` if it changed.
 
     Found as `RemoveMember` finds it (`_scoped_membership`: someone who is not a member here is "Member not found"),
@@ -1534,7 +1546,7 @@ class SuspendMember(Action):
     requires = ("auth", "organizations")
     path = "/auth/members/suspend"
 
-    async def handle(self, ctx: Context, user_id: UserId) -> dict[str, Any]:
+    async def handle(self, ctx: Context, user_id: UserId) -> MemberStatusResult:
         key = await _member_key(user_id)
         if user_id_of(ctx.actor) == key:
             raise InvalidInput("You cannot suspend yourself", details={"user_id": FieldError(code="cannot_suspend_self", message="You cannot suspend yourself")})
@@ -1552,7 +1564,7 @@ class ReinstateMember(Action):
     requires = ("auth", "organizations")
     path = "/auth/members/reinstate"
 
-    async def handle(self, ctx: Context, user_id: UserId) -> dict[str, Any]:
+    async def handle(self, ctx: Context, user_id: UserId) -> MemberStatusResult:
         key = await _member_key(user_id)
         return await _change_status(ctx, key, MembershipStatus.ACTIVE, "member.reinstated", suspending=False)
 

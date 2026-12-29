@@ -484,7 +484,7 @@ async def test_graphql_create_at_the_cap_is_refused(shop: Bast, world: World, mo
     await fill(shop, headers)
     async with client(shop) as http:
         response = await http.post(
-            "/graphql", json={"query": 'mutation { createMcpToken(name: "gql") }'}, headers=headers
+            "/graphql", json={"query": 'mutation { createMcpToken(name: "gql") { id } }'}, headers=headers
         )
     body = response.json()
     assert body["data"] is None or body["data"].get("createMcpToken") is None, body

@@ -129,7 +129,8 @@ async def test_register_fills_the_defaults(client: TestClient) -> None:
         email = f"reg-{via}@example.test"
         inputs = {"email": email, "password": PASSWORD, "name": "Reg", "organization_name": f"Org {via}"}
         data = (await client.anonymous().call("register", inputs, via=via)).ok()
-        assert set(data) == {"access_token", "refresh_token", "token_type", "organization_id"}, via
+        # GraphQL answers the keys that do not apply (`ok`, `verification`) as null; the other doors leave them out.
+        assert set(data) == {"access_token", "refresh_token", "token_type", "organization_id"} | ({"ok", "verification"} if via == "graphql" else set()), via
 
         user = await _stored_user(email)
         assert (user.is_test, user.nickname, user.secret_note) == (False, None, None), via
@@ -145,7 +146,8 @@ async def test_register_without_organizations_fills_the_defaults(plain_client: T
         email = f"plain-{via}@example.test"
         inputs = {"email": email, "password": PASSWORD, "name": "Plain"}
         data = (await plain_client.anonymous().call("register_without_organizations", inputs, via=via)).ok()
-        assert set(data) == {"access_token", "refresh_token", "token_type"}, via
+        # GraphQL answers the keys that do not apply (`ok`, `verification`) as null; the other doors leave them out.
+        assert set(data) == {"access_token", "refresh_token", "token_type"} | ({"ok", "verification"} if via == "graphql" else set()), via
         user = await _stored_user(email)
         assert (user.is_test, user.nickname) == (False, None), via
 

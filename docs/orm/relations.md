@@ -131,7 +131,7 @@ notebook = note.notebook
 ```
 
 ```text title="Response"
-RelationNotLoaded: Note.notebook is no longer loaded: its link was changed, or the record was saved in a later context. Load it again with `await obj.related("notebook")`, or for a whole list with `.with_related("notebook")` on the query
+RelationNotLoaded: Note.notebook is no longer loaded: its link was changed, or the record was used in a later context. Load it again with `await obj.related("notebook")`, or for a whole list with `.with_related("notebook")` on the query
 ```
 
 Set the relation to a record instead, and both agree after `save()`:

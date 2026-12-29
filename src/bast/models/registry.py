@@ -78,7 +78,7 @@ class _ExplicitOnlyLoader(_LazyLoader):  # pyright: ignore[reportUntypedBaseClas
         key: str = self.key  # pyright: ignore[reportUnknownMemberType]
         how = f"`await obj.related(\"{key}\")`, or for a whole list with `.with_related(\"{key}\")` on the query"
         if is_forgotten(state, key):
-            why = "its link was changed, or the record was saved in a later context"
+            why = "its link was changed, or the record was used in a later context"
             raise RelationNotLoaded(f"{owner}.{key} is no longer loaded: {why}. Load it again with {how}")
         raise RelationNotLoaded(f"{owner}.{key} is not loaded; relations load explicitly with {how}")
 

@@ -131,15 +131,18 @@ def _on_id(name: str) -> Callable[..., None]:
 
 
 def _on_record(name: str, column: str) -> Callable[..., None]:
-    def clear_the_id(record: Any, value: Any, _before: Any, _initiator: Any) -> None:
+    def assigned(record: Any, value: Any, _before: Any, _initiator: Any) -> None:
+        state: InstanceState[Any] = sa_inspect(record)
+        marks = state.info.get(_LOADED, {})
+        if name in marks and marks[name] is value:
+            del marks[name]  # what was loaded, or None, assigned by the app: its own from here on
         if value is not None or name not in record.__dict__:
             return
-        state: InstanceState[Any] = sa_inspect(record)
         loaded = state.committed_state.get(name, record.__dict__[name])
         if loaded is None and record.__dict__.get(column) is not None:  # else SQLAlchemy sees no change to write
             setattr(record, column, None)
 
-    return clear_the_id
+    return assigned
 
 
 def forget(state: "InstanceState[Any]", name: str) -> None:

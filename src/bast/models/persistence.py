@@ -680,7 +680,7 @@ def _drop_held(session: Session, state: InstanceState[Any], name: str, user_id: 
     if name not in state.dict:
         return
     held = state.dict[name]
-    if (None if held is None else held.__dict__.get("id")) == user_id:
+    if user_id is None if held is None else sa_inspect(held).identity == (user_id,):  # the id also of an expired one
         return
     if state.key is not None:
         session.expire(state.obj(), [name])

@@ -230,6 +230,45 @@ async def test_a_record_assigned_in_place_of_a_loaded_one_stays_once_saved(libra
         assert book.shelf.name == "new"  # assigned, not loaded
 
 
+@pytest.mark.parametrize("found", ["shelf", "None"])
+async def test_what_was_loaded_and_then_assigned_again_is_the_apps(library: _Library, found: str) -> None:
+    async with library.reading():
+        if found == "None":
+            await library.Book.query().update(shelf_id=None)
+        book = await library.one(library.Book, "shelf")
+        book.shelf = held = book.shelf
+        await book.save()
+    async with library.reading():
+        book.name = "later"
+        await book.save()
+        assert book.shelf is held
+        assert (held is None) == (found == "None")
+
+
+@pytest.mark.parametrize("change", ["name", "id"])
+async def test_a_record_assigned_after_one_was_forgotten_is_no_new_change(library: _Library, change: str) -> None:
+    async with library.reading():
+        first = (await library.one(library.Shelf)).id
+        second, third = library.Shelf(name="second"), library.Shelf(name="third")
+        await second.save()
+        await third.save()
+        book = await library.one(library.Book, "shelf")
+        book.shelf_id = second.id  # forgets the first
+        await book.save()
+        book.shelf = third
+        await book.save()
+    async with library.reading() as ctx:
+        ctx.session.add(book)
+        assert not ctx.session.is_modified(book)
+        if change == "id":
+            book.shelf_id = first
+        else:
+            book.name = "only the name"
+        await book.save()  # not refused: the shelf assigned before is no change of this save
+    async with library.reading():
+        assert (await library.one(library.Book)).shelf_id == (first if change == "id" else third.id)
+
+
 async def test_a_record_carried_to_another_organization_shows_nothing_of_the_first(library: _Library) -> None:
     async with library.reading():
         notice = await library.one(library.Notice, "shelf")

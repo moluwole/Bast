@@ -796,6 +796,11 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **The audit log and the change log store every value a caller can send** (17tnw2bwj4f). PostgreSQL's JSON refuses a NUL
+  character; it, MySQL and MariaDB refuse a lone surrogate, a NaN and an infinity; MySQL refuses a whole number of over 308
+  digits. An audited action or a `record_event` holding one answered `internal_error`. Each is now stored as text (a NUL as
+  `\u0000`, a NaN as `"nan"`), in keys too, and the caller gets the action's own answer. `audit_redaction`'s `hash` mode takes
+  a lone surrogate. See [Values JSON cannot hold](https://bast.readthedocs.io/en/latest/features/audit/#values-json-cannot-hold).
 - **A link to a soft-deleted record can be replaced by assigning the relation** (17tnw2bvq8w). `note.notebook = other`, or
   `= None`, was refused with "no Notebook with id", about the old notebook. The old id is no longer checked, only the new one.
 - **An extension of a built-in model never loses something without a word** (17tnw2bwvdj). An app that attached an abstract

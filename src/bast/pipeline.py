@@ -47,6 +47,7 @@ from bast import policies
 from bast._action_chain import take_passed
 from bast._json import JsonNumber
 from bast._lazy import is_model_instance
+from bast._redaction import dump_inputs
 from bast.actions import ActionSpec, ExtraInput, give_extra, runs_with
 from bast._context import ANONYMOUS, NOTHING, Actor, Context, Via, current_context_or_none, open_context, owned_by_job
 from bast.errors import BastError, ConfigurationError, FieldError, FollowUp, InvalidInput, NotFound, PolicyDenied, Unauthenticated, field_path, input_names, logged, validation_details
@@ -168,7 +169,7 @@ async def run_action(
     # until it is resolved, then as its metadata (`Upload.audit_form`): never a token or bytes.
     auditing = hooks.audit is not None
     inputs: dict[str, Any] = (
-        {} if not auditing else dict(audited_inputs) if audited_inputs is not None else validated.model_dump(mode="json")
+        {} if not auditing else dict(audited_inputs) if audited_inputs is not None else dump_inputs(validated)
     )
     record_fields = {f"{param}_id" for param in spec.record_params}
     values = {name: getattr(validated, name) for name in type(validated).model_fields if name not in record_fields}

@@ -14,7 +14,6 @@ administrator, so the runtime role gets INSERT and SELECT only and must not own 
 """
 
 import json
-import math
 import re
 from collections.abc import Mapping, Set
 from copy import deepcopy
@@ -27,7 +26,7 @@ from uuid import UUID
 from bast._context import USER_AGENT_LENGTH as _USER_AGENT_LENGTH
 from bast._context import Context, current_context
 from bast._missing_organization import refuse
-from bast._redaction import REDACTED, hidden_names_of_class, is_sensitive_name, redact_personal, stored_address, stored_user_agent
+from bast._redaction import REDACTED, hidden_names_of_class, is_sensitive_name, redact_personal, storable, stored_address, stored_user_agent
 from bast.audit import _clean  # pyright: ignore[reportPrivateUsage]  # the audit log's JSON cleaning, shared
 from bast.errors import ConfigurationError, InvalidInput, PolicyDenied
 from bast.hooks import get_hooks
@@ -283,7 +282,7 @@ def diff(
     plain_before = None if before is None else _plain(before)
     plain_after = None if after is None else _plain(after)
     if plain_before is not None and plain_after is not None:
-        keys = [key for key in {**plain_before, **plain_after} if plain_before.get(key) != plain_after.get(key)]
+        keys = [key for key in {**plain_before, **plain_after} if [plain_before.get(key)] != [plain_after.get(key)]]  # in a list, a NaN equals itself
         plain_before = {key: plain_before.get(key) for key in keys}
         plain_after = {key: plain_after.get(key) for key in keys}
     hidden = hidden_names_of_class(model) if model is not None else frozenset[str]()
@@ -307,27 +306,16 @@ def _json_like(value: Any) -> bool:
 
 
 def _plain(values: Mapping[str, Any]) -> dict[str, Any]:
-    """`values` as plain JSON, nothing masked yet: a NaN or an infinity becomes its name (`"nan"`, `"inf"`), which
-    every database's JSON takes."""
-    return {str(key): _finite(_clean(value, names=False)) for key, value in values.items()}
-
-
-def _finite(value: Any) -> Any:
-    if isinstance(value, float) and not math.isfinite(value):
-        return str(value)
-    if isinstance(value, dict):
-        return {key: _finite(item) for key, item in cast("dict[str, Any]", value).items()}
-    if isinstance(value, list):
-        return [_finite(item) for item in cast("list[Any]", value)]
-    return value
+    """`values` as plain JSON, nothing masked yet, nor made storable (`_masked` does both, once compared)."""
+    return _clean(values, names=False)
 
 
 def _masked(values: dict[str, Any], hidden: frozenset[str]) -> dict[str, Any]:
     """`values` with hidden fields and secret-named keys masked, then the app's personal-data keys
-    (`Hooks.audit_privacy`), then each value capped."""
+    (`Hooks.audit_privacy`), then what a database's JSON refuses made storable, then each value capped."""
     masked = {key: REDACTED if key in hidden else _mask_names(key, value) for key, value in values.items()}
     personal: dict[str, Any] = redact_personal(masked, get_hooks().audit_privacy)
-    return {key: _capped(value) for key, value in personal.items()}
+    return {key: _capped(value) for key, value in storable(personal).items()}
 
 
 def _capped(value: Any) -> Any:

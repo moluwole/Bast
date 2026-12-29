@@ -1,6 +1,8 @@
 """The audit logs' personal-data policy (17tnw2bvnj4): the transforms in `bast._redaction`, and the one marker
 (17tnw2bq0z6)."""
 
+from typing import Any
+
 import pytest
 
 import bast.audit
@@ -141,3 +143,30 @@ def test_none_stays_none(mode: str) -> None:
 def test_a_6to4_address_keeps_only_the_network_of_its_ipv4_address() -> None:
     # 2002:cb00:7107::/48 holds all of 203.0.113.7: truncating it to /48 would keep the whole client address.
     assert stored_address("2002:cb00:7107::1", "truncate") == "2002:cb00:7100::"
+
+
+def test_hash_takes_text_with_no_utf8_form() -> None:
+    policy = _policy(tax_id="hash")
+    digest = redact_personal({"tax_id": "a\ud800"}, policy)["tax_id"]
+    assert digest.startswith("hmac:")
+    assert digest != redact_personal({"tax_id": "a\ud801"}, policy)["tax_id"]
+
+
+@pytest.mark.parametrize("value", ["a\x00", "a\ud800", ["a\x00"], {"a\ud800": 1}, [float("nan")], 10**400, [10**5000]])
+def test_hash_is_the_same_in_both_logs(value: object) -> None:
+    """The audit log hashes the value as received, the change log one read back from the database (17tnw2bwj4f)."""
+    policy = _policy(tax_id="hash")
+    digest = redact_personal({"tax_id": value}, policy)["tax_id"]
+    assert digest.startswith("hmac:")
+    assert redact_personal(bast.audit.redact({"tax_id": value}), policy) == {"tax_id": digest}
+
+
+@pytest.mark.parametrize("value", [{1: "a"}, [{1.5: "a"}], {None: 1}, {10**5000: 1}, {"t": {2: ("a", float("nan"))}}], ids=["int", "float", "none", "too-long", "nested"])
+def test_hash_takes_keys_that_are_not_text(value: object) -> None:
+    """Only an app's own `audit_record` call can send them: a door's and a job's inputs are JSON already."""
+    assert redact_personal({"tax_id": value}, _policy(tax_id="hash"))["tax_id"].startswith("hmac:")
+
+
+def test_a_key_too_long_to_print_does_not_fail_the_redaction() -> None:
+    sent: dict[Any, Any] = {10**5000: "a"}
+    assert redact_personal(_redaction.redact_names(sent), _policy(tax_id="hash")) == sent

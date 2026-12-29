@@ -99,8 +99,9 @@ questions:
       secret-named keys masked, then the app's personal-data keys ([`audit_redaction`](../features/audit.md#personal-data)):
       `metadata={"email": email}` is stored as `a***@example.com` by default.
     - Their values are JSON: strings, numbers, booleans, `None`, lists and dicts with string keys. Dates, times,
-      decimals, UUIDs and enums are kept as text, and a NaN or an infinity as its name (`"nan"`, `"inf"`). Anything
-      else (bytes, a set, an object) is `InvalidInput`.
+      decimals, UUIDs and enums are kept as text, and so is what a database's JSON refuses, such as a NaN (`"nan"`) or a
+      NUL character (`\u0000`), as [in the audit log](../features/audit.md#values-json-cannot-hold). Anything else
+      (bytes, a set, an object) is `InvalidInput`.
     - The entry is recorded in the context's organization. Passing another `organization=` is `PolicyDenied`, and
       `organization=None` records none. A tenant target needs the context's organization and must belong to it.
     - A read-only context (an action with `mutates = False`) refuses it, as it refuses every write.

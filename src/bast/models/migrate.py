@@ -60,6 +60,7 @@ from bast.models.append_only import append_only_triggers
 from bast.models.ddl import schema_object, switched_off_indexes, table_schema_of, trigger_names
 from bast.models.table_schema import Trigger, statements
 from bast.models.fields import (
+    FLOAT_TYPE,
     ID_TYPE,
     MSSQL_EXACT_COLLATION,
     MYSQL_COLLATION,
@@ -152,6 +153,8 @@ def compare_type(
         return _datetime_verdict(inspected_type, _dialect_name(context))
     if isinstance(metadata_type, PortableUUID):
         return _uuid_verdict(inspected_type)
+    if isinstance(metadata_type, Float) and isinstance(inspected_type, Float) and _dialect_name(context) == "sqlite":
+        return False  # REAL, DOUBLE and FLOAT are one 64-bit storage there
     return None
 
 
@@ -2210,7 +2213,7 @@ def _bast_type(column: Column[Any], *, public_ids: str | None, dialect: str) -> 
     if isinstance(reflected, Date):
         return Date()
     if isinstance(reflected, Float):  # before Numeric, which it extends
-        return Float()
+        return FLOAT_TYPE
     if isinstance(reflected, Numeric) and not isinstance(reflected, Integer):
         return None if reflected.precision is None else Numeric(reflected.precision, reflected.scale, asdecimal=True)
     if isinstance(reflected, Integer):

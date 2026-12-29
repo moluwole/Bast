@@ -151,7 +151,7 @@ creates an organization, and invitations bring others in. [Read the full page](o
 
 ## `audit`
 
-One audit entry for every mutating action, whether it succeeded, was denied or failed, with the
+One audit entry for every mutating action, whether it succeeded, was denied, failed or is unknown, with the
 door, the actor and the record, and with secrets redacted from the stored inputs. It needs
 `database` and has no settings. [Read the full page](audit.md).
 

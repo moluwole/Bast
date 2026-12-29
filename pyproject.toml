@@ -50,6 +50,8 @@ dependencies = [
     "pydantic-settings>=2.16",
     "python-dotenv>=1.0",
     "click>=8.5",
+    # Already Starlette's: its scopes cancel again on every loop turn, and only anyio's own shield holds that back.
+    "anyio>=4.16",
 ]
 
 [project.optional-dependencies]

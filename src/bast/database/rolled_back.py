@@ -44,6 +44,19 @@ _FIRST: Final = "bast_first_refusal"
 """In `session.info`: the `DatabaseRefusal` that finished the transaction, named on every `TransactionRolledBack`."""
 
 
+GIVEN_UP: Final = "bast_given_up"
+"""In `session.info`: the database did not answer the session's COMMIT in time, and nobody waits for it any more
+(`bast.database.session`). Nothing else may use the session: it would begin a transaction that nobody ends."""
+
+
+def refuse_given_up(session: Session) -> None:
+    if GIVEN_UP in session.info:
+        raise TransactionRolledBack(
+            "The database did not say whether the commit of this context was saved, so the context is finished. "
+            "Let the cancellation leave it, or open a new one"
+        )
+
+
 def note_refusal(session: Session, connection: Connection, exception_context: ExceptionContext) -> None:
     """Mark the transaction of `session` in which the database just refused a statement on `connection`."""
     error = exception_context.sqlalchemy_exception
@@ -146,6 +159,7 @@ def guarded[F: Callable[..., Any]](method: F) -> F:
 
     @wraps(method)
     def run(self: Session, *args: Any, **kwargs: Any) -> Any:
+        refuse_given_up(self)
         _roll_back_marked(self)
         if self.get_transaction() is not None and not self.is_active:
             _raise_rolled_back(self)

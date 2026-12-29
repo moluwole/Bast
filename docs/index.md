@@ -19,7 +19,7 @@ door a request comes through.
     `pip install "Bast[sqlite,auth]==2.0.0a1"` ([Installation](get-started/installation.md)). Its API may
     change before 2.0.0 ([API stability](project/stability.md)). A plain `pip install Bast` still gets
     the old 1.x series, a different framework (see [Upgrading from 1.x](project/upgrading.md)). Bast 2
-    needs **Python 3.12 or newer**; CI tests 3.12 and 3.13.
+    needs **Python 3.12 or newer**; CI tests 3.12, 3.13 and 3.14.
 
 ## A first look
 

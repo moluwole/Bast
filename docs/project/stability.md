@@ -90,8 +90,8 @@ always in the upgrade guide.
 
 ## Supported Python versions
 
-Bast needs **Python 3.12 or newer** (`requires-python = ">=3.12"`). CI tests 3.12 and 3.13 on every
-change to `main`. A new Python version is added when the test suite passes on it. Support for a Python
+Bast needs **Python 3.12 or newer** (`requires-python = ">=3.12"`). CI tests 3.12, 3.13 and 3.14
+on every change to `main`: SQLite on all three, the other databases on the oldest and the newest. A new Python version is added when the test suite passes on it. Support for a Python
 version is dropped only in a minor release, never in a patch release, and not before CPython's own end of
 life for it.
 
@@ -103,7 +103,7 @@ life for it.
 | MySQL | 8.4 | 8.0.24 |
 | MariaDB | 11.4 | 10.6 |
 | SQL Server | 2022 | 2017 |
-| SQLite | the one bundled with Python 3.12 and 3.13 | 3.35 |
+| SQLite | the one bundled with Python 3.12, 3.13 and 3.14 | 3.35 |
 
 Other databases SQLAlchemy supports asynchronously (Oracle, for one) are best-effort: not tested, and
 not covered by this policy. [Database](../features/database.md) says why each oldest version is the

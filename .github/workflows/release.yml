@@ -130,7 +130,7 @@ jobs:
         run: |
           set -euo pipefail
           wheels=("$DIST"/*.whl)
-          for python in 3.12 3.13; do
+          for python in 3.12 3.13 3.14; do
             echo "::group::Python $python"
             VENV="$VENV_ROOT/smoke-venv-$python"
             uv venv --no-config --python "$python" "$VENV"

@@ -29,7 +29,7 @@ def _load() -> ModuleType:
 
 
 ci_plan = _load()
-BOTH = '["3.12","3.13"]'
+OLDEST_AND_NEWEST = '["3.12","3.14"]'
 
 
 @pytest.mark.parametrize(
@@ -118,7 +118,7 @@ def test_unknown_diff_is_full() -> None:
     result = ci_plan.plan("pull_request", None)
     assert result["full"] == "true"
     assert result["suites"] == "true"
-    assert result["mysql"] == BOTH
+    assert result["mysql"] == OLDEST_AND_NEWEST
 
 
 @pytest.mark.parametrize("event", ["push", "schedule", "workflow_dispatch"])
@@ -128,7 +128,7 @@ def test_other_events_are_full(event: str) -> None:
     assert result["suites"] == "true"
     assert result["postgres"] == "true"
     for key in ("mysql", "mariadb", "mssql"):
-        assert result[key] == BOTH
+        assert result[key] == OLDEST_AND_NEWEST
 
 
 def test_pr_lists_are_single_pr_python() -> None:
@@ -136,12 +136,12 @@ def test_pr_lists_are_single_pr_python() -> None:
     for key in ("mysql", "mariadb", "mssql"):
         assert result[key] == json.dumps([ci_plan.PR_PYTHON[key]], separators=(",", ":"))
     assert result["mysql"] == '["3.12"]'
-    assert result["mariadb"] == '["3.13"]'
+    assert result["mariadb"] == '["3.14"]'
 
 
-def test_pr_python_covers_both_versions() -> None:
-    assert set(ci_plan.PR_PYTHON.values()) == set(ci_plan.PYTHONS)
-    assert ci_plan.PYTHONS == ("3.12", "3.13")
+def test_pr_python_covers_the_oldest_and_the_newest() -> None:
+    assert set(ci_plan.PR_PYTHON.values()) == set(ci_plan.SERVER_PYTHONS) == {"3.12", "3.14"}
+    assert ci_plan.PYTHONS == ("3.12", "3.13", "3.14")
 
 
 def _run(event: str, stdin: str, *, diff_failed: bool = False) -> dict[str, str]:
@@ -157,7 +157,7 @@ def _run(event: str, stdin: str, *, diff_failed: bool = False) -> dict[str, str]
 
 def test_cli_docs_only_pr() -> None:
     out = _run("pull_request", "docs/a.md\n\n  README.md  \n")
-    assert out == {"full": "false", "suites": "false", "postgres": "false", "mysql": '["3.12"]', "mariadb": '["3.13"]', "mssql": '["3.12"]'}
+    assert out == {"full": "false", "suites": "false", "postgres": "false", "mysql": '["3.12"]', "mariadb": '["3.14"]', "mssql": '["3.12"]'}
 
 
 def test_cli_bench_only_pr() -> None:
@@ -178,13 +178,13 @@ def test_cli_empty_stdin_runs_suites() -> None:
 def test_cli_diff_failed_is_full() -> None:
     out = _run("pull_request", "docs/a.md\n", diff_failed=True)
     assert out["full"] == "true"
-    assert out["mysql"] == BOTH
+    assert out["mysql"] == OLDEST_AND_NEWEST
 
 
 def test_cli_push_is_full() -> None:
     out = _run("push", "docs/a.md\n")
     assert out["full"] == "true"
-    assert out["mssql"] == BOTH
+    assert out["mssql"] == OLDEST_AND_NEWEST
 
 
 def test_cli_missing_event_is_full() -> None:

@@ -144,7 +144,7 @@ Which versions:
 | MySQL | 8.4 | 8.0.24 | the timestamp default is an expression (`DEFAULT (UTC_TIMESTAMP(6))`), new in 8.0.13; 8.0.13 to 8.0.23 reject `CREATE INDEX` on a table with an expression default (error 1067) |
 | MariaDB | 11.4 | 10.6 | `RETURNING` on inserts (10.5) and expression defaults; 10.6 is the oldest long-term release |
 | SQL Server | 2022 | 2017 | `_SC` collations, filtered indexes and `DATETIME2` need 2012; 2017 is the oldest Microsoft still supports |
-| SQLite | the one bundled with Python 3.12 and 3.13 | 3.35 | `RETURNING` and `DROP COLUMN` |
+| SQLite | the one bundled with Python 3.12, 3.13 and 3.14 | 3.35 | `RETURNING` and `DROP COLUMN` |
 
 Every pull request and every change to `main` runs the suite on the "Tested on" versions. A weekly
 workflow (`oldest-databases.yml`) runs the full suite on each oldest supported version, SQLite 3.35.5

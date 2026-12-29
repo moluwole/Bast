@@ -11,6 +11,7 @@ import json
 import re
 import tomllib
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 from packaging.version import Version
@@ -64,26 +65,28 @@ def test_the_development_status_matches_the_version() -> None:
     assert statuses == [expected]
 
 
-def _ci_pythons() -> tuple[str, ...]:
-    """`PYTHONS` in scripts/ci_plan.py: the versions CI's full matrix runs (loaded by path: `scripts` is not a package)."""
+def _ci_plan() -> ModuleType:
+    """scripts/ci_plan.py, loaded by path: `scripts` is not a package."""
     spec = importlib.util.spec_from_file_location("ci_plan", ROOT / "scripts" / "ci_plan.py")
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return tuple(module.PYTHONS)
+    return module
 
 
 def test_python_classifiers_match_requires_python_and_ci() -> None:
-    """The classifiers name the Pythons CI tests: scripts/ci_plan.py's `PYTHONS`, which ci.yml's matrix fallbacks repeat."""
+    """The classifiers name the Pythons CI tests: scripts/ci_plan.py's `PYTHONS`. ci.yml's matrix
+    fallbacks repeat its `SERVER_PYTHONS`, the oldest and the newest of them."""
     project = _project()
     assert project["requires-python"] == ">=3.12"
     minors = sorted(c.rsplit(" ", 1)[1] for c in project["classifiers"] if re.fullmatch(r"Programming Language :: Python :: 3\.\d+", c))
-    pythons = _ci_pythons()
-    assert minors == sorted(pythons)
+    plan = _ci_plan()
+    assert minors == sorted(plan.PYTHONS)
+    assert plan.SERVER_PYTHONS == (plan.PYTHONS[0], plan.PYTHONS[-1])
     workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     fallbacks = re.findall(r"fromJSON\(needs\.plan\.outputs\.\w+ \|\| '(\[[^']*\])'\)", workflow)
     assert fallbacks, "ci.yml has no matrix fallback lists"
-    assert all(json.loads(fallback) == list(pythons) for fallback in fallbacks), fallbacks
+    assert all(json.loads(fallback) == list(plan.SERVER_PYTHONS) for fallback in fallbacks), fallbacks
     assert "Programming Language :: Python :: 3 :: Only" in project["classifiers"]
 
 

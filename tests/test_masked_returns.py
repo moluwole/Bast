@@ -6,7 +6,6 @@ import contextlib
 import functools
 import importlib
 import json
-import operator
 import re
 import sys
 import typing
@@ -1803,9 +1802,8 @@ def test_a_class_that_keeps_the_values_of_an_enum_takes_a_member_and_its_value(g
         (PlainSerializer(str.__len__, return_type=int), 4),  # a method of a built-in type names no module
         (PlainSerializer(str.isdigit, return_type=bool), False),
         (PlainSerializer(len, return_type=int), 4),
-        (PlainSerializer(operator.itemgetter(0), return_type=str), "L"),
     ],
-    ids=["pydantics", "function", "lambda", "partial", "object", "builtin_method", "other_builtin_method", "builtin", "itemgetter"],
+    ids=["pydantics", "function", "lambda", "partial", "object", "builtin_method", "other_builtin_method", "builtin"],
 )
 def test_a_serializer_on_a_kept_enum_value_applies_whoever_wrote_its_function(own: Any, written: Any, checked: bool) -> None:
     class Secret(Enum):

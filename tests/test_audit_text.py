@@ -435,7 +435,8 @@ async def test_numbers_at_the_top_of_the_float_range_are_stored(client: TestClie
         async with context(actor=SYSTEM, org=None):
             await record_event("memo.noted", metadata={"n": sign * value})
     *numbers, text = [entry.metadata["n"] for entry in await _changes()]
-    assert [float(number) for number in numbers] == [sign * sys.float_info.max] * 3
+    # MySQL keeps a whole number past 64 bits as a float, and may round its last digit.
+    assert [float(number) for number in numbers] == pytest.approx([sign * sys.float_info.max] * 3, rel=1e-15)
     assert text == str(sign * past)
 
 

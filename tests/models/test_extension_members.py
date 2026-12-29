@@ -476,9 +476,31 @@ def _state() -> dict[str, Any]:
             target.__bast__.mapped,
             sorted(registry.metadata.tables[target.__bast__.table_name].c.keys()) if target.__bast__.mapped else None,
             sorted(target.__bast__.schemas),
+            _listeners(target) if target.__bast__.mapped else None,
         )
         for target in TARGETS
     }
+
+
+def _listeners(target: type[Model]) -> dict[str, int]:
+    """How often `watch_links` listens to each attribute of `target` (17tnw2bvq8w): once for the id and the record of a
+    belongs-to, else a loaded record would not follow its id."""
+
+    def ours(listener: Any) -> bool:  # SQLAlchemy wraps it
+        inside = [cell.cell_contents for cell in listener.__closure__ or ()]
+        return any(getattr(each, "__module__", None) == "bast.models.related_load" for each in (listener, *inside))
+
+    counts = {
+        name: sum(ours(listener) for listener in getattr(target, name).dispatch.set)
+        for name in (*target.__bast__.fields, *target.__bast__.relations)
+    }
+    return {name: count for name, count in counts.items() if count}
+
+
+def _links(target: type[Model]) -> dict[str, int]:
+    """What `_listeners` has to give: one for each side of each belongs-to."""
+    links = [relation for relation in target.__bast__.relations.values() if relation.kind == "belongs_to"]
+    return {name: 1 for relation in links for name in (relation.name, cast(str, relation.column))}
 
 
 def _bad_relation() -> type[Model]:
@@ -512,6 +534,30 @@ def test_a_refusal_puts_everything_back(case: str, earlier: "Extensions | None")
     assert _state() == before
     assert registry.configured_extensions() == configured
     assert not hasattr(User, "shout")
+
+
+def test_each_link_is_listened_to_once_whatever_was_configured_before() -> None:
+    class Sponsored(Model, abstract=True):
+        sponsor: User | None = field(on_delete="set_null")
+
+        def label(self) -> str:
+            return "sponsored"
+
+    def check(sponsored: bool) -> None:
+        for target in TARGETS:
+            assert _listeners(target) == _links(target), target
+        assert ("sponsor_id" in _links(Organization)) is sponsored
+
+    assert _links(Membership)  # `user`, a link of Bast's own
+    for _ in range(2):
+        _attach(Organization, Sponsored)
+        check(sponsored=True)
+        _attach(Organization, Sponsored)  # the same again: nothing is mapped again
+        check(sponsored=True)
+        _refusal(User, _abstract("Bad", {"save": _member}))
+        check(sponsored=True)
+        registry.configure(features=ALL)
+        check(sponsored=False)
 
 
 def test_a_refusal_by_result_puts_everything_back(no_name_check: None) -> None:

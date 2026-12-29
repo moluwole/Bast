@@ -19,6 +19,7 @@ from bast import Model, Settings
 from bast._context import context, system
 from bast.audit import AuditEntry
 from bast.auth.models import User
+from bast.errors import RelationNotLoaded
 from bast.organizations.models import Invitation, Membership, Organization
 from bast.testing import TestClient
 from tests import test_model_extensions_doors as doors
@@ -129,6 +130,33 @@ async def test_members_work_on_stored_records(client: TestClient) -> None:
         for model in (Organization, Membership):
             record: Any = await cast(Any, model).query().first()
             assert record.label() == f"record {record.id}"
+
+
+async def test_a_loaded_link_follows_its_id_on_an_extended_model(client: TestClient) -> None:
+    """The extension's own link and one of Bast's: another id forgets the loaded record, None over one clears the id."""
+    app = doors._app()  # pyright: ignore[reportPrivateUsage]
+    created = await client.users.create(email="ada@example.test", org="Acme")
+    async with context(actor=SYSTEM, org=None):
+        north, south = app.XaRegion(name="North"), app.XaRegion(name="South")
+        await north.save()
+        await south.save()
+        membership: Any = await Membership.where(user_id=created.id).with_related("user").first_or_fail()
+        assert membership.user.email == "ada@example.test"
+        membership.region_id = north.id
+        await membership.save()
+
+        membership = await Membership.where(user_id=created.id).with_related("region").first_or_fail()
+        assert membership.region.name == "North"
+        membership.region_id = south.id
+        with pytest.raises(RelationNotLoaded):
+            membership.region  # noqa: B018
+        await membership.save()
+
+        membership = await Membership.where(user_id=created.id).with_related("region").first_or_fail()
+        assert membership.region.name == "South"
+        membership.region = None
+        await membership.save()
+        assert cast(Any, await Membership.find_or_fail(membership.id)).region_id is None
 
 
 async def test_what_bast_guards_still_runs(client: TestClient) -> None:

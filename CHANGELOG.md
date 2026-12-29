@@ -807,7 +807,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   model may also name a class declared further down with no quotes, as Python 3.14 allows: `notebook: Notebook | None`. A page,
   a queued event handler, an after-action, an action middleware or an override's hook may name a type that is imported only for
   type checking. A field or a method named after a type can hide that type on 3.14: see
-  [Common mistakes](https://bast.readthedocs.io/en/latest/orm/fields/#common-mistakes).
+  [Common mistakes](https://bast.readthedocs.io/en/latest/orm/fields/#common-mistakes). Use 3.14.5 or newer in production:
+  see [Supported Python versions](https://bast.readthedocs.io/en/latest/project/stability/#supported-python-versions).
 - **A result whose annotation cannot be read is refused at start-up** (17tnw2bwxrd). The app started when a `NamedTuple`,
   a `TypedDict` or a dataclass in an action's return type had a field whose type does not exist when the app runs, such as one
   imported under `TYPE_CHECKING`, though Bast could not know what the result holds. The error names the action, the class and

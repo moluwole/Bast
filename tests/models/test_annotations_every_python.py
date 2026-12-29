@@ -244,7 +244,10 @@ def test_an_annotation_that_raises_names_the_model(monkeypatch: pytest.MonkeyPat
 def test_an_unsupported_bare_annotation_is_shown_as_it_is_written(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ConfigurationError) as raised:
         declare(monkeypatch, "bare", "\nclass AepBad(Model):\n    a: AepLater | int\n")
-    assert str(raised.value) == "AepBad.a: unsupported field type 'AepLater | int'"
+    if sys.version_info >= (3, 14, 5):
+        assert str(raised.value) == "AepBad.a: unsupported field type 'AepLater | int'"
+    else:  # Python itself writes `int` as `__annotationlib_name_1__` there
+        assert str(raised.value).startswith("AepBad.a: unsupported field type 'AepLater | ")
 
 
 @pytest.mark.skipif(not LAZY, reason="a NameError before Python 3.14")

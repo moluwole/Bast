@@ -148,6 +148,9 @@ jobs:
   json-cost:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      # The runner has its own CPython 3.14.4, whose garbage collector (taken out in 3.14.5) puts the costs over their bounds.
+      UV_PYTHON_PREFERENCE: only-managed
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:

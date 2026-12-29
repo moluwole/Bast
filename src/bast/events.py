@@ -349,7 +349,7 @@ def on(
     order. A failing handler is logged and never affects the committed action or the
     other handlers. They run with no current context: a handler that needs the database
     must open its own `context(...)`. The payload may be a Model instance from a closed
-    session, so its relationships are not loaded.
+    session, so only the relationships its query loaded can be read.
 
     With `queued=True` the handler is `async def handler(ctx, payload)` and runs as its own
     job (named `event.<name>.<function name>`, or `job_name`) on `queue`, with `retries`,

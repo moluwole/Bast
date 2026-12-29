@@ -473,7 +473,7 @@ async def log_pin(note: Note) -> None:
 - A handler that raises is logged on the `bast.events` logger, and does not affect the caller.
 - A handler runs **after** the call's context has closed. To read or write the database, open one
   with `bast.context(...)`, as in [Contexts](orm/contexts.md). Relations on the
-  payload are not loaded.
+  payload are not loaded, except those the action's query named in `with_related()`.
 - Put handlers in a package listed in `Bast(modules=[...])`, such as `actions/`, or they are never
   registered.
 

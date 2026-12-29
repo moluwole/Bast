@@ -81,7 +81,8 @@ What follows from that:
   `bast.context()` is not open. A handler that needs the database opens its own (below), or is
   registered as a [durable handler](#durable-handlers), which is given a context.
 - **The payload is whatever you passed.** If it is a model instance, it comes from a closed session:
-  its fields are loaded, its relationships are not (reading one raises `RelationNotLoaded`). Emit
+  its fields are loaded, and of its relationships only those the action's query loaded with
+  [`with_related()`](../orm/relations.md#load-them-for-a-whole-list). Reading another raises `RelationNotLoaded`. Emit
   plain values or ids when a handler needs more.
 
 Handlers registered with `queued=True` take a different path after the commit: each one is queued as
@@ -341,7 +342,7 @@ handlers run for both:
 | a job parked `failed` with `ConfigurationError`, no audit entry, no attempts | the worker did not import the handler's module | list the module in `Bast(modules=[...])` for the worker |
 | a job parked `denied` | the user who raised the event was deactivated before the job ran | expected: the handler was not called |
 | `MissingContextError`: "No active Bast context; wrap the call in `async with context(...)`" | the handler queried or saved a record with no context open | open `bast.context(...)` in the handler |
-| `RelationNotLoaded`: "Relations are not loaded implicitly; use `await obj.related(name)`" | the handler read a relationship on a model payload | emit the values or ids the handler needs, or open a context and call `await obj.related(name)` |
+| `RelationNotLoaded`: "Relations are not loaded implicitly; use `await obj.related(name)`" | the handler read a relationship on a model payload | emit the values or ids the handler needs, load the relation with `with_related(name)` in the action's query, or open a context and call `await obj.related(name)` |
 
 ## Related
 

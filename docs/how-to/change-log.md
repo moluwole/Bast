@@ -195,7 +195,8 @@ The change log sees what goes through Bast's ORM flush, and nothing else:
   once](../orm/bulk-and-locks.md#change-every-match)).
 - **`on_delete` actions** are not captured: the rows an `ON DELETE CASCADE` or `SET NULL` changes, whether the database
   runs it or Bast emulates it, get no entry. The deleted parent does.
-- Bast's own `User`, `Organization` and `Membership` are not logged yet.
+- Bast's own `User`, `Organization`, `Membership` and `Invitation` are not logged yet. An
+  [extension](../models.md#adding-fields-to-basts-own-models) that inherits `ChangeLogged` is refused when the app starts.
 
 ## When an entry is refused
 

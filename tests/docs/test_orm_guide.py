@@ -126,7 +126,9 @@ def test_a_query_is_shown_as_the_bare_call(name: str) -> None:
     """The context is explained once, in the project's files, not wrapped round each query."""
     for example in parse((GUIDE / name).read_text(encoding="utf-8")).examples:
         for call in example.calls:
-            wrapped = "async with" in call.source and name != "contexts.md"  # that page is about opening a second one
+            contexts = call.source.count("async with")
+            allowed = name == "contexts.md" or (name == "relations.md" and contexts == 2)  # about a second context
+            wrapped = contexts > 0 and not allowed
             assert not wrapped and "print(" not in call.source, f"{name}:{call.line}"
 
 

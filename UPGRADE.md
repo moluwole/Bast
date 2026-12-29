@@ -52,6 +52,30 @@ page = await Listing.search("bicycle", across_organizations=True)  # after
 
 Your own queries (`Listing.where(...)`) have not changed: filter them by `ctx.organization_id`.
 
+### The change log cuts a large value instead of keeping only its length
+
+**Likelihood of impact: low.** Only for code that does one of these: reads the mark of a value over 10,000 characters in the
+change log, reads audit `inputs` that large, passes more than 10,000 characters to one argument of `record_event()`, or
+records values nested more than 20 levels deep.
+
+- **A value over 10,000 characters** was stored as its length alone, `"[12,345 characters]"`. A text now keeps its first
+  1,000 characters before the mark, and a list or a dictionary keeps what fits in 10,000 characters:
+
+  ```text
+  "[12,345 characters]"                before
+  "Dear Ada, ... [12,345 characters]"  after
+  ```
+
+  Code that looked for that mark now needs three checks, at any depth of the value: a cut text ends with ` characters]`, a cut list has a last item
+  such as `"[4,295 more items]"`, and a cut dictionary has a key `"[more]"`.
+- **`record_event()`** had that limit for each key of `metadata`, `before` and `after`. Each of the three now has it as a
+  whole, so three texts of 9,000 characters in one `metadata` are each cut to their first 1,000. Store a large value in a
+  record or a file, and put its id in the event.
+- **Nesting** stops at 20 levels in both logs, in a value of any size: what is deeper is `"[nested too deep]"`.
+
+The audit log had no limit, and now has the same one. Entries already stored are not rewritten. See
+[Large values](docs/features/audit.md#large-values).
+
 ### `JOB_VISIBILITY_MARGIN` must be at least 20
 
 **Likelihood of impact: low.** Only if you set `JOB_VISIBILITY_MARGIN` to a value from 10 to 19.
@@ -109,14 +133,22 @@ An extension only ever added its fields, relations, indexes and checks to `User`
   or stamped before, so nothing is lost. To keep the column a stamp added, declare it yourself:
   `created_by: User | None = field(on_delete="set_null")`. Unlike a stamp, `input_model()` then takes `created_by_id`: leave
   it out of what a client may send. `SoftDelete` was already refused on all but `Invitation`. An `is_deleted` column on `Invitation` goes with the next migration.
-- **It has a method or a property, its own or inherited:** move it to a function that takes the record, such as
-  `def full_name(user: User) -> str`. It never ran for the built-in model. If your own models share that base, move its
-  fields to a base with no methods, and let both the extension and the first base inherit it.
+- **It has a method, a property or a constant:** it now works on the built-in model
+  ([an example](https://bast.readthedocs.io/en/latest/orm/extending/#add-a-method-or-a-property-to-user)). Rename one that has the name of
+  something the model has, such as `save` or `is_active`: it never replaced that, and now stops the app from starting. So does
+  a special method other than `__str__` and `__repr__`.
+- **It inherits `abc.ABC`, a `Protocol` or a generic class, or has a metaclass or `__slots__`:** leave that out. The methods work
+  without it.
+- **It uses SQLAlchemy's `@validates` or `@reconstructor`:** remove it. Neither ran for the built-in model before. Use `Meta.checks`
+  for a rule on your own fields, or call a plain method.
+- **It has something named `organization_id` or `is_deleted`:** rename it. Bast reads these names on its own models.
+- **Two extensions of one model have a method, a property or a constant of the same name:** rename one, or move it to a base that
+  both inherit.
 - **It has a `field(...)` with no type annotation:** add the type, then run `panther migration:create` and
   `panther migration:run`. There was no column.
-- **It has a value under a name the model has, such as `is_active = False`, or a new default for a field of its own base:**
-  remove it, or set the default where the field is declared. It changed nothing.
-- **It has a name that starts with `_bast_`:** remove it.
+- **It gives a field of its own base a new default with no annotation:** set the default where the field is declared. It changed
+  nothing.
+- **It has a name that starts with `_bast_` or `_sa_`:** rename it.
 
 ### `paginate()` refuses to sort by a hidden field
 

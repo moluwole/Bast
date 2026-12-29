@@ -190,6 +190,65 @@ User(id=1, name="Ada", is_test=False, phone="555-0100")
   as that of `login`, do not have them.
 - Your type checker does not know the new fields. Write `cast(AccountFields, user).phone`.
 
+## Add a method or a property to `User`
+
+Write it in the same abstract model. It then works on every user:
+
+<!-- features: auth -->
+<!-- extend: User=AccountFields -->
+```python title="Model"
+from bast import Model, field
+from bast.auth.models import User
+
+
+class AccountFields(Model, abstract=True):
+    phone: str | None = field(default=None, max_length=32)
+
+    @property
+    def masked_phone(self) -> str:
+        return "no phone" if self.phone is None else f"...{self.phone[-4:]}"
+
+    async def forget_phone(self) -> None:
+        self.phone = None
+        await self.save()
+```
+
+Rows in `User`:
+
+| id | name | phone |
+|---|---|---|
+| 1 | Ada | 555-0100 |
+
+```python title="Query"
+user = await User.find_or_fail(1)
+user.masked_phone
+```
+
+```python title="Response"
+"...0100"
+```
+
+```python title="Query"
+user = await User.find_or_fail(1)
+await user.forget_phone()
+user.masked_phone
+```
+
+```python title="Response"
+"no phone"
+```
+
+- **It is not in any answer.** Bast sends fields only. To send a property, return it from your action.
+- **Your type checker needs a hint**, as for the fields: `cast(AccountFields, user).masked_phone`, or
+  `if isinstance(user, AccountFields):`. In a method, `cast(User, self).email` reads a field of Bast's own.
+- **You cannot replace what `User` has**, such as `save` or `email`. The app does not start, and the error names it. If a later
+  version of Bast adds a name that you use, you get the same error after the upgrade: rename yours.
+- **`__str__` and `__repr__` are the only special methods you can write.** Another one, such as `__eq__` or `__len__`, would
+  change how Python treats every user. Leave private data out of these two: an error message can quote a record, and it
+  can end in a log.
+- **Set up one app at a time in one process**, as in tests. Building an app changes the class `User` itself, so do not
+  build two in two threads.
+
 ## Add fields to an organization, a member or an invitation
 
 `Organization`, `Membership` and `Invitation` take fields the same way. A **membership** is one user in one
@@ -394,7 +453,9 @@ More rules for the fields you add to Bast's models:
 | Point at a model of one organization | See [the link above](#link-a-member-to-some-of-an-organizations-records) |
 | Use `on_delete="cascade"` | To delete one record would delete users or organizations |
 | Inherit `ChangeLogged`, `SoftDelete`, `CreatedBy`, `UserStamps` or `AppendOnly` | Only their fields would be added, not what they do |
-| Write a method or a property | It would never run for a `User`. Write a function that takes the user |
+| Give a method, a property or a constant a name the model has | It would change how Bast works |
+| Write a special method other than `__str__` and `__repr__` | It would change how Python treats every record |
+| Inherit `abc.ABC`, `Protocol` or a generic class | `User` cannot take what they add. Leave them out: the methods work without |
 | Leave out the type of a `field(...)` | It would not become a column |
 
 For example, this app would think that changes to its users are recorded:
@@ -411,11 +472,11 @@ class AccountFields(ChangeLogged, abstract=True):
 ```
 
 ```text title="Error"
-ConfigurationError: AccountFields: an extension cannot be ChangeLogged: it adds fields to User and nothing else, so changes to User would not be recorded; inherit Model instead, and call record_event() (the audit feature) where your code changes one; what Bast's own actions change is still not recorded
+ConfigurationError: AccountFields: an extension cannot be ChangeLogged: it adds to User and never changes how it works, so changes to User would not be recorded; inherit Model instead, and call record_event() (the audit feature) where your code changes one; what Bast's own actions change is still not recorded
 ```
 
-A constant or a nested class in the abstract model is fine, but it stays there: `AccountFields.MAX`, not `user.MAX`. It
-cannot have the name of something `User` has: `is_active = False` does not change that field.
+A constant or a nested class in the abstract model works on the user too: `user.MAX`. It cannot have the name of something
+`User` has: `is_active = False` would not change that field.
 
 ## Add a field to a table that has rows
 

@@ -20,7 +20,7 @@ from bast.errors import AUDITED_NAME_LENGTH
 from bast._context import Actor, current_context
 from bast._missing_organization import refuse
 from bast._redaction import REDACTED as REDACTED  # the one marker, defined in `bast._redaction`
-from bast._redaction import SENSITIVE_NAME, number_text, redact_personal, storable, stored_address
+from bast._redaction import SENSITIVE_NAME, kept, kept_each, number_text, redact_personal, storable, stored_address
 from bast.database.session import write_session
 from bast.hooks import AuditRecord, get_hooks
 from bast.models.base import Model
@@ -83,13 +83,13 @@ class AuditEntry(Model):
 
 def _clean(value: Any, seen: frozenset[int] = frozenset(), *, names: bool = True) -> Any:
     """`value` as plain JSON: sensitive keys redacted when `names`, everything else stringified or reduced to ids.
-    What a database's JSON refuses is still in it: `storable` is the last step before it is stored."""
+    What a database's JSON refuses is still in it: `kept` is the last step before it is stored."""
     if isinstance(value, float) and value != value:
         return math.nan  # one object, so that containers of it compare equal (`change_log.diff`)
     if value is None or isinstance(value, bool | int | float | str):
         return value
     if isinstance(value, Model):
-        return getattr(value, "id", None) or str(value)
+        return f"unsaved {type(value).__name__}" if getattr(value, "id", None) is None else value.id  # never its own text
     if isinstance(value, Decimal | UUID | enum.Enum):
         return str(value.value if isinstance(value, enum.Enum) else value)
     if isinstance(value, datetime | date):
@@ -174,7 +174,8 @@ async def record(
     redaction does not touch it. `chunks` is the number of chunks a job's `ctx.chunks` loop committed in
     the attempt, None for anything else. `client_address` is the caller's address after the trusted proxies
     (None for a job); a value longer than the column is cut. The app's policy applies (`Hooks.audit_privacy`): its
-    personal-data keys, then its address mode, as for every entry `bast.hooks.audit_record` builds.
+    personal-data keys, then its address mode, as for every entry `bast.hooks.audit_record` builds. The entry keeps
+    at most 10,000 characters of `inputs` as a whole (its keys may come from a caller), and says what it cut.
     """
     privacy = get_hooks().audit_privacy
     await _write(
@@ -183,7 +184,7 @@ async def record(
         action=action,
         via=via,
         record_id=record_id,
-        inputs=storable(redact_personal(_clean(inputs), privacy)),
+        inputs=kept(redact_personal(_clean(inputs), privacy)),
         outcome=outcome,
         error=error,
         credential=credential,
@@ -195,7 +196,8 @@ async def record(
 class DatabaseAuditSink:
     """The audit hook (`bast.hooks.AuditSink`) of the `audit` feature: entries in `bast_audit_entries`.
 
-    Every `AuditRecord` arrives already redacted (`audit_inputs`), so the sink only cleans to JSON.
+    Every `AuditRecord` arrives already redacted (`audit_inputs`), so the sink only cleans to JSON and bounds each
+    input (`kept_each`). A sink of the app's own gets them whole.
     """
 
     async def record(self, entry: AuditRecord) -> None:
@@ -205,7 +207,7 @@ class DatabaseAuditSink:
             action=entry.action,
             via=entry.via,
             record_id=entry.record_id,
-            inputs=storable(_clean(entry.inputs, names=False)),
+            inputs=kept_each(_clean(entry.inputs, names=False)),
             outcome=entry.outcome,
             error=entry.error,
             credential=entry.credential,

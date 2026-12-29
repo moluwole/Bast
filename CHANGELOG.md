@@ -14,6 +14,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **Methods and properties on `User`, `Organization`, `Membership` and `Invitation`** (17tnw2bwxmu). What you write on an extension
+  (`Bast(model_extensions={User: AccountFields})`) now works on the built-in model: methods, properties, class and static methods, constants,
+  `super()`, `__str__` and `__repr__`. `isinstance(user, AccountFields)` is true. An extension cannot replace anything Bast relies on: a name
+  the model has, or another special method, stops the app from starting, with an error that says what to write. An extension that is
+  refused leaves the models, and an app built before, as they were; if that app cannot be set up again, the error says so. A record given as an input
+  is named by its id in the audit log and by its model and id in a rate limit's key, not by its own text. See
+  [Add a method or a property to `User`](https://bast.readthedocs.io/en/latest/orm/extending/#add-a-method-or-a-property-to-user).
 - **Copy a stored file inside a disk: `disk().copy(source, target)`** (17tnw2bwru8). On S3 and Spaces the provider copies, so
   the bytes do not pass through the app. `info()` now returns a `FileInfo` with a `version`, and `read`, `stream` and
   `copy` take `version=`: an app gets the file it checked, or `FileChanged` if a client replaced it through an upload
@@ -288,7 +295,7 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   organization and a global row's none. `record_event()` records a business event in the caller's transaction, in
   the context's organization only; `ChangeEntry.for_record()` shows an organization only its own entries and those
   of none. Bast refuses to change or delete an entry, or to save one built by hand, and triggers refuse a raw
-  `UPDATE` or `DELETE` on every database. A value longer than 10,000 characters of JSON is kept as its length. Raw
+  `UPDATE` or `DELETE` on every database. A value longer than 10,000 characters is cut, and says so. Raw
   SQL, bulk statements and `on_delete` actions are not captured. See
   [Record changes in the change log](https://bast.readthedocs.io/en/latest/how-to/change-log/).
 - **`ctx.user_agent`** (17tnw2bu95x): the caller's `User-Agent` header on every door (REST, GraphQL, MCP, the
@@ -803,6 +810,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **An audit entry keeps a limited part of a large input** (17tnw2bwkqn). `inputs` was stored at any length and any depth. An
+  input of up to 10,000 characters is still whole; a larger one keeps 10,000, its texts and keys cut to their first 1,000,
+  and the entry says what was cut. Nesting stops at 20 levels, so MySQL and MariaDB no longer refuse a deeply nested
+  input. The change log follows the same rule: a large value keeps its start instead of only its length, and
+  `record_event()` counts `metadata`, `before` and `after` each as a whole
+  ([upgrade note](https://github.com/moluwole/Bast/blob/main/UPGRADE.md)). See
+  [Large values](https://bast.readthedocs.io/en/latest/features/audit/#large-values).
 - **A call cancelled while it was being committed is recorded as it ended** (17tnw2bwgrd). Its change could be saved, yet
   the call was audited `failed` and its events were dropped, and a job was run again. Bast now waits up to 5 seconds for
   the database's answer: saved is audited `succeeded` and the events go out, and a job that was ending is not run again. A cancellation
@@ -819,9 +833,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 - **An extension of a built-in model never loses something without a word** (17tnw2bwvdj). An app that attached an abstract
   model inheriting `ChangeLogged`, `CreatedBy` or `UserStamps` to `User`, `Organization`, `Membership` or `Invitation`, or
   `SoftDelete` to `Invitation`, started with no error, and nothing was recorded, stamped or soft-deleted. It is now refused at start-up, as
-  `AppendOnly` was, with an error that names the extension, the model and what to do instead. So are a method or a property, which never
-  ran for the built-in model, a value such as `is_active = False` that reads as an override, a `field(...)` with no type annotation and a name that
-  starts with `_bast_`. See
+  `AppendOnly` was, with an error that names the extension, the model and what to do instead. So are a value such as `is_active = False` that
+  reads as an override, a `field(...)` with no type annotation and a name that starts with `_bast_`. See
   [Rules for extension fields](https://bast.readthedocs.io/en/latest/models/#rules-for-extension-fields).
 - **A cursor never shows the id of a model with a public id** (17tnw2bvq8w), also when `paginate()` sorts by a link to one,
   as `order_by("vault_id")` does. Such a cursor is now sealed; one handed out before is refused once with `invalid_cursor`.

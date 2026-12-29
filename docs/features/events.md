@@ -182,7 +182,7 @@ A queued handler's payload is encoded when `ctx.emit` runs, inside the action:
   nothing nested more than 100 lists or dicts deep. A model inside a list or dict is refused too: emit its id.
 - **With `jobs` on, a JSON payload is capped** at `JOB_PAYLOAD_MAX_BYTES` (1 MiB by default), measured
   as the handler job's inputs in compact UTF-8 JSON (the [job size cap](jobs.md#the-size-cap-on-inputs)).
-  The queue and the audit log store it whole, on every attempt. A model payload is a name and an id, so
+  The queue stores it whole; the audit log keeps only [a limited part](audit.md#large-values) of a large one. A model payload is a name and an id, so
   it is always small. Without `jobs` nothing is stored, and nothing is capped.
 - **A payload that is refused** raises `ConfigurationError` from `ctx.emit`. That fails the action and
   rolls it back, so a bad payload is found in the action, not later. The message names the event and the

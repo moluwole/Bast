@@ -19,14 +19,19 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import re
+import secrets
 import weakref
+from collections import deque
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from copy import copy
+from dataclasses import dataclass, field, fields, is_dataclass
+from operator import is_
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, cast, get_args
 
-from pydantic import Secret, SecretBytes, SecretStr
+from pydantic import BaseModel, RootModel, Secret, SecretBytes, SecretStr
 
 from bast._lazy import is_model_class
 
@@ -350,7 +355,7 @@ def _strip_names(value: Any, seen: frozenset[int]) -> Any:
     seen = seen | {id(value)}  # pyright: ignore[reportUnknownArgumentType]
     if isinstance(value, Mapping):
         return {  # pyright: ignore[reportUnknownVariableType]
-            key: REDACTED if SENSITIVE_NAME.search(str(key)) else _strip_names(item, seen)  # pyright: ignore[reportUnknownArgumentType]
+            key: REDACTED if SENSITIVE_NAME.search(_key_text(key)) else _strip_names(item, seen)  # pyright: ignore[reportUnknownArgumentType]
             for key, item in value.items()  # pyright: ignore[reportUnknownVariableType]
         }
     return [_strip_names(item, seen) for item in value]  # pyright: ignore[reportUnknownVariableType]
@@ -422,7 +427,8 @@ def _hashed_value(value: Any, key: bytes | None) -> str:
         from bast.errors import ConfigurationError
 
         raise ConfigurationError("audit_redaction hashes a key, and there is no APP_KEY to hash it with")
-    text = value if isinstance(value, str) else json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+    kept = storable(value)  # what both logs store, whichever form of it they hold when it is hashed
+    text = kept if isinstance(kept, str) else json.dumps(kept, sort_keys=True, separators=(",", ":"), default=str)
     return "hmac:" + hmac.new(key, text.encode(), hashlib.sha256).hexdigest()[:32]
 
 
@@ -437,7 +443,7 @@ def _personal(value: Any, privacy: AuditPrivacy, seen: set[int]) -> Any:
         if isinstance(value, Mapping):
             out: dict[Any, Any] = {}
             for key, item in value.items():  # pyright: ignore[reportUnknownVariableType]
-                mode = privacy.keys.get(str(key).casefold())  # pyright: ignore[reportUnknownArgumentType]
+                mode = privacy.keys.get(_key_text(key).casefold())  # pyright: ignore[reportUnknownArgumentType]
                 if mode is None:
                     out[key] = _personal(item, privacy, seen)
                 elif item is None:
@@ -487,6 +493,230 @@ def stored_address(address: str | None, mode: AddressMode) -> str | None:
 def stored_user_agent(agent: str | None, mode: UserAgentMode) -> str | None:
     """What a change log entry keeps of the caller's `User-Agent`."""
     return None if mode == "drop" else agent
+
+
+# --- values a database's JSON refuses --------------------------------------------------------------
+
+
+_SURROGATE: Final = re.compile("[\ud800-\udfff]")
+_UNSTORABLE: Final = re.compile("[\x00\ud800-\udfff]")
+UNREADABLE: Final = "[not JSON]"
+"""The audited form of an input that cannot be written as JSON at all (bytes that are not UTF-8 text)."""
+
+
+def number_text(value: int | float) -> str:
+    """`value` as text: a whole number too long for Python to write in decimal (`sys.get_int_max_str_digits`) in
+    hexadecimal."""
+    try:
+        return str(value)
+    except ValueError:
+        return f"{value:#x}"
+
+
+def _key_text(key: Any) -> str:
+    return number_text(key) if isinstance(key, int) else str(key)
+
+
+def storable(value: Any) -> Any:
+    """`value`, plain JSON, as every database's JSON takes it. PostgreSQL refuses a NUL character; it, MySQL and
+    MariaDB refuse a lone surrogate, a NaN and an infinity; MySQL a whole number past the float range. The characters
+    are written out as their escapes (`\\u0000`, `\\ud800`), in keys too, and the numbers as text (`"nan"`, `"inf"`, the
+    digits). Two values can so become one text: compare and redact first, and call this last."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return _storable_text(value)
+    if isinstance(value, int | float):
+        try:
+            return value if math.isfinite(value) else str(value)
+        except OverflowError:  # a whole number no float can hold
+            return number_text(value)
+    if isinstance(value, dict):
+        out: dict[Any, Any] = {}
+        copies: dict[str, int] = {}
+        for key, item in cast("dict[Any, Any]", value).items():
+            # Only an app's own `audit_record` call has a key that is no text: `json` writes those left.
+            name = number_text(key) if type(key) is int else key
+            if isinstance(name, str):
+                name = _unused(_storable_text(name), out, copies)
+            out[name] = storable(item)
+        return out
+    if isinstance(value, list | tuple):
+        return [storable(item) for item in cast("list[Any]", value)]
+    return value
+
+
+def _storable_text(text: str) -> str:
+    if text.isascii() and "\0" not in text:
+        return text
+    return _UNSTORABLE.sub(lambda found: f"\\u{ord(found[0]):04x}", text)
+
+
+def _unused(name: str, taken: Mapping[str, Any], copies: dict[str, int]) -> str:
+    """`name`, or `name (2)`, `name (3)`... when another key of the same mapping is stored under it, so that none is
+    lost. `copies` is how many each name has so far: a caller can send thousands that become the same text."""
+    unused = name
+    while unused in taken:
+        copies[name] = copies.get(name, 1) + 1
+        unused = f"{name} ({copies[name]})"
+    return unused
+
+
+def dump_inputs(validated: BaseModel) -> dict[str, Any]:
+    """An action's validated inputs as JSON for the audit log: `model_dump(mode="json")`, which never fails and keeps
+    what that call does not. It raises for a lone surrogate in a key (or replaces it, so that two keys become one):
+    those characters alone go through it as others, and come back in the dump. It writes a NaN or an infinity of an
+    untyped value as null: named in the dump afterwards. So every value keeps its type and its key its name, and the
+    app's own serializers (which may mask a value) work as they do without them. A field that cannot be dumped at all
+    is `UNREADABLE`, and the others are kept."""
+    keys = _Swapped()
+    given = keys.swap(validated)
+    dumped = keys.put_back(_dump(given))
+    if keys.found_number:  # which nulls stand for a number: those a finite number would not leave null
+        dumped = _name_numbers(given, dumped, keys.put_back(_dump(_Swapped(finite=True).swap(given))), keys)
+    return dumped
+
+
+def _dump(model: BaseModel) -> dict[str, Any]:
+    try:
+        return model.model_dump(mode="json")
+    except ValueError:  # pydantic's serialization error and `UnicodeError` are both one
+        return {name: _dump_field(model, name) for name in type(model).model_fields}
+
+
+def _dump_field(model: BaseModel, name: str) -> Any:
+    try:
+        return model.model_dump(mode="json", warnings=False, include={name}).get(name)
+    except ValueError:
+        return UNREADABLE
+
+
+_CARRIED: Final = frozenset({str, int, bool, type(None)})
+"""The types whose values pydantic's JSON dump carries as they are: skipped inline, since a caller can send many."""
+
+
+class _Swapped:
+    """What one dump goes through with: its lone surrogates in keys, each written as a mark no caller can guess and one more character, all
+    of them private-use ones: like a surrogate, no letter or digit, so a key's name reads the same beside them.
+    With `finite`, it swaps numbers that are not finite for a finite one instead (which one does not matter)."""
+
+    def __init__(self, *, finite: bool = False) -> None:
+        self.found_number = False
+        self._finite = finite
+        self._mark = ""
+
+    def swap(self, value: Any) -> Any:
+        """`value` with its keys swapped, looking into dicts, lists, tuples, deques, models and dataclasses: a copy
+        down to each, or `value` itself when there is nothing to swap. The action's own values are never changed."""
+        if value is None or isinstance(value, str | int):
+            return value
+        if isinstance(value, float):
+            if math.isfinite(value):
+                return value
+            self.found_number = True
+            return 1.5 if self._finite else value
+        if isinstance(value, dict):
+            mapping = cast("dict[Any, Any]", value)
+            items = [(self._key(key), item if type(item) in _CARRIED else self.swap(item)) for key, item in mapping.items()]
+            same = all(a is c and b is d for (a, b), (c, d) in zip(items, mapping.items(), strict=True))
+            return mapping if same else dict(items)
+        if isinstance(value, list | tuple | deque):
+            sequence = cast("list[Any]", value)
+            if _CARRIED.issuperset(map(type, sequence)):
+                return sequence
+            swapped = [item if type(item) in _CARRIED else self.swap(item) for item in sequence]
+            if all(map(is_, swapped, sequence)):
+                return sequence
+            if isinstance(value, list):
+                return swapped
+            make: Any = getattr(cast("Any", value), "_make", deque if isinstance(value, deque) else tuple)  # a named tuple stays one
+            return make(swapped)
+        if isinstance(value, BaseModel):
+            return self._model(value)
+        if is_dataclass(value) and not isinstance(value, type):
+            names = [each.name for each in fields(value) if hasattr(value, each.name)]
+            changed = {name: new for name in names if (new := self.swap(old := getattr(value, name))) is not old}
+            if not changed:
+                return value
+            twin = copy(value)
+            for name, new in changed.items():
+                object.__setattr__(twin, name, new)  # a frozen one too
+            return twin
+        return value
+
+    def _key(self, key: Any) -> Any:
+        if self._finite or not isinstance(key, str) or key.isascii() or not _SURROGATE.search(key):
+            return key
+        if not self._mark:
+            self._mark = "".join(chr(0x100000 + secrets.randbelow(0xF000)) for _ in range(8))
+        return _SURROGATE.sub(lambda found: self._mark + chr(ord(found[0]) - 0xD800 + 0x10F000), key)
+
+    def _model(self, model: BaseModel) -> BaseModel:
+        changed: dict[str, Any] = {}
+        for name, old in model.__dict__.items():
+            if type(old) not in _CARRIED and (new := self.swap(old)) is not old:
+                changed[name] = new
+        extra = self.swap(model.__pydantic_extra__)
+        if not changed and extra is model.__pydantic_extra__:
+            return model
+        twin = model.model_copy(update=changed)
+        object.__setattr__(twin, "__pydantic_extra__", extra)
+        return twin
+
+    def put_back(self, value: Any) -> Any:
+        """The surrogates back in a dump, in text too: a serializer may have written a key into it."""
+        if not self._mark:
+            return value
+        if isinstance(value, str):
+            return self.text(value)
+        if isinstance(value, dict):
+            return {self.text(key): self.put_back(item) for key, item in cast("dict[str, Any]", value).items()}
+        if isinstance(value, list):
+            return [self.put_back(item) for item in cast("list[Any]", value)]
+        return value
+
+    def text(self, text: str) -> str:
+        if not self._mark or self._mark not in text:
+            return text
+        # Only what `_key` wrote: a serializer may have cut the key after the mark.
+        return re.sub(f"{self._mark}([\U0010F000-\U0010F7FF])", lambda found: chr(ord(found[1]) - 0x10F000 + 0xD800), text)
+
+
+def _name_numbers(given: Any, dumped: Any, finite: Any, keys: _Swapped) -> Any:
+    """`dumped`, the dump of `given`, with a NaN or an infinity in place of the null pydantic wrote for it. `finite` is
+    the dump with finite numbers instead: a null there too is the app's own serializer's, and stays."""
+    if dumped is None:
+        lost = isinstance(given, float) and not math.isfinite(given) and finite is not None
+        return given if lost else None
+    if isinstance(given, RootModel):
+        return _name_numbers(cast("RootModel[Any]", given).root, dumped, finite, keys)
+    if isinstance(dumped, dict) and isinstance(finite, dict):
+        out, probe = cast("dict[str, Any]", dumped), cast("dict[str, Any]", finite)
+        held: dict[Any, Any]
+        if isinstance(given, dict):
+            held = cast("dict[Any, Any]", given)
+        elif isinstance(given, BaseModel):
+            held = {**given.__dict__, **(given.__pydantic_extra__ or {})}
+        elif is_dataclass(given):
+            held = {each.name: getattr(given, each.name, None) for each in fields(given)}
+        else:
+            return out
+        # A name the dump does not have (an alias, an enum, a date) is the one at its place, when nothing else changed.
+        names = list(out) if len(out) == len(held) else None
+        for place, (key, item) in enumerate(held.items()):
+            if type(item) in _CARRIED:
+                continue
+            name = keys.text(_key_text(key))
+            if name not in out and names is not None:
+                name = names[place]
+            if name in out and name in probe:
+                out[name] = _name_numbers(item, out[name], probe[name], keys)
+        return out
+    if isinstance(given, list | tuple | deque) and isinstance(dumped, list) and isinstance(finite, list):
+        items, each, probes = cast("list[Any]", given), cast("list[Any]", dumped), cast("list[Any]", finite)
+        if len(items) == len(each) == len(probes):
+            return [_name_numbers(*three, keys) for three in zip(items, each, probes, strict=True)]
+    return cast("Any", dumped)
 
 
 # --- what `split_inputs` needs to know about a job's input schema -----------------------------------

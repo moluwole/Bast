@@ -498,7 +498,7 @@ def check_extension_targets(model: type[Model], parsed: ParsedExtension) -> None
             continue
         if target.__bast__.tenant:
             how = ""
-        elif organization_column(target) is not None:
+        elif target.__bast__.organization_columns:  # declared, whether or not the app has organizations yet
             how = " (through its organization_id)"
         else:
             continue
@@ -514,15 +514,8 @@ def check_extension_targets(model: type[Model], parsed: ParsedExtension) -> None
 def organization_column(target: type[Model]) -> str | None:
     """The column that ties each row of a global model to one organization, from the model's own declaration:
     `organization_id`, or the column of a belongs-to `Organization` (the first one declared, if there are
-    several: a model whose rows belong to two organizations is not one this check understands); None when it
-    declares neither. Its
-    declaration only: an extension cannot add `organization_id`, and a belongs-to Organization an app adds to
+    several: a model whose rows belong to two organizations is not one this check understands; a column the
+    app's features leave out does not count); None when it has neither. Its own declaration only: an extension cannot add `organization_id`, and a belongs-to Organization an app adds to
     User does not make users belong to one organization. Also read by the same-organization check
     (`bast.models.persistence`)."""
-    info = target.__bast__
-    if "organization_id" in info.declared_fields:
-        return "organization_id"
-    for relation in info.declared_relations.values():
-        if relation.kind == "belongs_to" and relation.target_name == "Organization":
-            return relation.column
-    return None
+    return target.__bast__.organization_column

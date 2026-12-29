@@ -53,6 +53,7 @@ from bast.database.refusal import is_constraint_refusal, is_refused_value, refus
 from bast.errors import ConfigurationError, FieldError, InvalidInput, NotFound
 from bast.json_depth import too_deep
 from bast.models.fields import as_uuid, is_json_dict, literal_values
+from bast.models.related_load import Tree, add_paths, load_tree, refuse_no_organization
 from bast.models.related_sort import Related, RelatedSort, related_sort
 from bast.models.relations import Condition, build_condition, group_of, reaches_related, related_filter
 from bast.settings import get_settings
@@ -64,6 +65,8 @@ if TYPE_CHECKING:
 LOOKUPS: Final[frozenset[str]] = frozenset({"gt", "gte", "lt", "lte", "in", "contains", "isnull"})
 _CURSOR_DEPTH: Final = 4
 """How deeply a cursor's JSON may nest: one this module writes is `{"id": …, "v": [values]}`, two deep."""
+_NOTHING: Final[Tree] = {}
+"""What a query loads with its records unless `with_related` names something."""
 BIGINT_MIN: Final = -(2**63)
 BIGINT_MAX: Final = 2**63 - 1
 
@@ -209,7 +212,7 @@ class _SortKey:
 class Query[M: "Model"]:
     """A scoped, immutable query over one model. Build with `Model.query()` / `Model.where(...)`."""
 
-    __slots__ = ("_model", "_conditions", "_ordering", "_limit", "_deleted", "_offset", "_lock")
+    __slots__ = ("_model", "_conditions", "_ordering", "_limit", "_deleted", "_offset", "_lock", "_loads")
 
     def __init__(
         self,
@@ -220,6 +223,7 @@ class Query[M: "Model"]:
         deleted: Deleted = "hide",
         offset: int | None = None,
         lock: _Lock | None = None,
+        loads: Tree = _NOTHING,
     ) -> None:
         self._model = model
         self._conditions = conditions
@@ -228,6 +232,7 @@ class Query[M: "Model"]:
         self._deleted: Deleted = deleted
         self._offset = offset
         self._lock = lock
+        self._loads = loads
 
     @property
     def model(self) -> type[M]:
@@ -253,18 +258,18 @@ class Query[M: "Model"]:
                 raise TypeError(f"where() takes filters as keywords, or bast.Q groups; got {type(group).__name__}")
         added = tuple(self._group_condition(group) for group in groups)
         added += tuple(self._filter_condition(key, value) for key, value in filters.items())
-        return Query(self._model, self._conditions + added, self._ordering, self._limit, self._deleted, self._offset, self._lock)
+        return Query(self._model, self._conditions + added, self._ordering, self._limit, self._deleted, self._offset, self._lock, self._loads)
 
     def _and(self, condition: ColumnElement[bool]) -> "Query[M]":
         """This query with one more SQL `condition` (for Bast's own code; apps use `where`)."""
-        return Query(self._model, self._conditions + (condition,), self._ordering, self._limit, self._deleted, self._offset, self._lock)
+        return Query(self._model, self._conditions + (condition,), self._ordering, self._limit, self._deleted, self._offset, self._lock, self._loads)
 
     def order_by(self, *fields: str | Related) -> "Query[M]":
         """Replace the ordering: `order_by("-total", "id")`; `-` sorts descending. Nulls sort last.
 
         `bast.Related` sorts by a field of a parent, or by a total of the records it has:
         `order_by(Related("notebook", "name"))`, `order_by(-Related("tasks", Count()))`."""
-        return Query(self._model, self._conditions, tuple(map(self._order_of, fields)), self._limit, self._deleted, self._offset, self._lock)
+        return Query(self._model, self._conditions, tuple(map(self._order_of, fields)), self._limit, self._deleted, self._offset, self._lock, self._loads)
 
     def _order_of(self, spec: str | Related) -> _Ordering:
         if isinstance(spec, Related):
@@ -277,11 +282,25 @@ class Query[M: "Model"]:
             raise InvalidInput(f"Cannot order by {name!r}", details={name: FieldError(code="not_orderable", message="Not orderable")})
         return _Ordering(column.name, descending)
 
+    def with_related(self, *relations: str) -> "Query[M]":
+        """Load these relations of every record the query returns, so that each reads as an attribute:
+
+            notes = await Note.query().with_related("notebook", "tag_links.tag").get()
+            notes[0].notebook.name
+
+        A dot leads to the next relation. A belongs-to is the record, or None when there is none or the caller may not
+        read it; a has-many is a list, by id, of at most `MAX_PAGE_SIZE` records for each parent. The related records are read
+        as a query of their own model reads them, one statement for each relation named (more for a long list), whatever
+        the number of records. Calls add up. For `get()`, `first()`, `first_or_fail()`, `paginate()` and `page()`;
+        `count()` ignores it, `aggregate()` and `update()` refuse it. See `bast.models.related_load`."""
+        loads = add_paths(self._model, self._loads, relations)
+        return Query(self._model, self._conditions, self._ordering, self._limit, self._deleted, self._offset, self._lock, loads)
+
     def limit(self, n: int) -> "Query[M]":
         """Return at most `n` rows from `get()` (ignored by `paginate()`, which has its own page size)."""
         if isinstance(n, bool) or not isinstance(n, int) or n < 0:  # pyright: ignore[reportUnnecessaryIsInstance]
             raise InvalidInput("limit must be a non-negative integer", details={"limit": FieldError(code="must_be_non_negative", message="Must be a non-negative integer")})
-        return Query(self._model, self._conditions, self._ordering, n, self._deleted, self._offset, self._lock)
+        return Query(self._model, self._conditions, self._ordering, n, self._deleted, self._offset, self._lock, self._loads)
 
     def offset(self, n: int) -> "Query[M]":
         """Skip the first `n` rows of `get()`, `first()` and `count()`, in the query's order (ignored by `paginate()`
@@ -292,7 +311,7 @@ class Query[M: "Model"]:
             raise InvalidInput("offset must be a non-negative integer", details={"offset": FieldError(code="must_be_non_negative", message="Must be a non-negative integer")})
         if n > BIGINT_MAX:
             raise InvalidInput(f"offset must be at most {BIGINT_MAX}", details={"offset": FieldError(code="above_maximum", message=f"At most {BIGINT_MAX}")})
-        return Query(self._model, self._conditions, self._ordering, self._limit, self._deleted, n, self._lock)
+        return Query(self._model, self._conditions, self._ordering, self._limit, self._deleted, n, self._lock, self._loads)
 
     def with_deleted(self) -> "Query[M]":
         """Read every row of a `bast.SoftDelete` model, deleted or not. `ConfigurationError` on any other model."""
@@ -309,11 +328,11 @@ class Query[M: "Model"]:
 
     def _beyond_filters(self) -> str | None:
         """The first thing this query asks for that a related query cannot (`bast.models.relations`), or None."""
-        asked = {"order_by": self._ordering, "limit": self._limit is not None, "offset": self._offset is not None, "for_update": self._lock}
+        asked = {"order_by": self._ordering, "limit": self._limit is not None, "offset": self._offset is not None, "for_update": self._lock, "with_related": self._loads}
         return next((name for name, value in asked.items() if value), None)
 
     def _with(self, deleted: Deleted) -> "Query[M]":
-        return Query(self._model, self._conditions, self._ordering, self._limit, deleted, self._offset, self._lock)
+        return Query(self._model, self._conditions, self._ordering, self._limit, deleted, self._offset, self._lock, self._loads)
 
     def for_update(self, *, key_share: bool = False, nowait: bool = False, skip_locked: bool = False) -> "Query[M]":
         """Lock the rows this query reads until the transaction ends: `get()`, `first()`, `first_or_fail()` and
@@ -335,7 +354,7 @@ class Query[M: "Model"]:
         if nowait and skip_locked:
             raise ConfigurationError("for_update: nowait and skip_locked cannot be combined; choose one")
         lock = _Lock(key_share=key_share, nowait=nowait, skip_locked=skip_locked)
-        return Query(self._model, self._conditions, self._ordering, self._limit, self._deleted, self._offset, lock)
+        return Query(self._model, self._conditions, self._ordering, self._limit, self._deleted, self._offset, lock, self._loads)
 
     def _unlocked(self, operation: str) -> None:
         """`ConfigurationError` when this query is locked: `operation` locks nothing a caller could hold."""
@@ -371,6 +390,7 @@ class Query[M: "Model"]:
         organization, only the current organization's records.
         """
         ctx = current_context()
+        refuse_no_organization(ctx, self._model, self._loads)
         statement, keys = self._sorted(ctx, self._select(ctx))
         statement = statement.order_by(*_order_clauses(keys, dialect_name(ctx.session)))
         if self._limit is not None:
@@ -378,7 +398,9 @@ class Query[M: "Model"]:
         if self._offset:
             statement = statement.offset(self._offset)
         result = await self._run(ctx, statement)
-        return cast(list[M], list(result.scalars().all()))
+        records = cast(list[M], list(result.scalars().all()))
+        await load_tree(records, self._loads)
+        return records
 
     async def first(self) -> M | None:
         """The first matching record in the query's order, or None."""
@@ -423,6 +445,7 @@ class Query[M: "Model"]:
         size = min(size, settings.max_page_size)
 
         ctx = current_context()
+        refuse_no_organization(ctx, self._model, self._loads)
         statement, keys = self._sorted(ctx, self._select(ctx))
         if after is not None:
             statement = statement.where(_after(keys, self._decode_cursor(after)))
@@ -432,6 +455,7 @@ class Query[M: "Model"]:
         rows = (await self._run(ctx, statement)).all()
         items = [cast(M, row[0]) for row in rows[:size]]
         next_cursor = self._encode_cursor(items[-1], rows[size - 1][1:]) if len(rows) > size else None
+        await load_tree(items, self._loads)
         return Page(items=items, next_cursor=next_cursor)
 
     async def page(self, number: int = 1, size: int | None = None) -> OffsetPage[M]:
@@ -449,6 +473,7 @@ class Query[M: "Model"]:
         cost nor shift: prefer it for large or fast-changing lists, feeds and exports."""
         self._unlocked("page")  # its COUNT locks nothing, so the total could not be held
         number, size = page_bounds(number, size)
+        refuse_no_organization(current_context(), self._model, self._loads)
         whole = self._unbounded()
         total = await whole.count()
         skipped = (number - 1) * size
@@ -459,7 +484,7 @@ class Query[M: "Model"]:
 
     def _unbounded(self) -> "Query[M]":
         """This query without its `limit`, `offset` and lock."""
-        return Query(self._model, self._conditions, self._ordering, None, self._deleted)
+        return Query(self._model, self._conditions, self._ordering, None, self._deleted, loads=self._loads)
 
     async def update(self, **values: Any) -> int:
         """Set `values` on every record the query matches, in one UPDATE; return how many rows it changed.

@@ -21,7 +21,7 @@ from bast import HasMany, Model, SoftDelete, field
 from bast._context import Actor, Context, context, system
 from bast.auth import CreatedBy, User, UserStamps
 from bast.database import Database
-from bast.errors import ConfigurationError
+from bast.errors import ConfigurationError, RelationNotLoaded
 from bast.models import registry
 from bast.organizations.models import Organization
 from tests.conftest import ALL_FEATURES
@@ -468,6 +468,44 @@ async def test_a_stamp_relation_given_none_on_a_new_row_counts_as_unset(m: Shape
     assert _stamps(await _row(m.Note, note.id)) == (ada, ada)
 
 
+@pytest.mark.parametrize("bulk", [False, True])
+async def test_a_loaded_stamp_record_is_kept_while_the_user_stays_the_same(m: Shapes, bulk: bool) -> None:
+    ada, bob = await _user("ada@example.test"), await _user("bob@example.test")
+    async with _as(ada):
+        await m.Note(text="a").save()
+    for user, kept in ((ada, True), (bob, False)):
+        async with _as(user):
+            note: Any = await m.Note.query().with_related("updated_by").first_or_fail()
+            assert note.updated_by.id == ada
+            if bulk:
+                await m.Note.where(id=note.id).update(text=f"by {user}")
+            else:
+                note.text = f"by {user}"
+                await note.save()
+            assert note.updated_by_id == user
+            if kept:
+                assert note.updated_by.id == ada
+            else:
+                with pytest.raises(RelationNotLoaded):
+                    note.updated_by  # noqa: B018
+
+
+async def test_a_save_with_a_loaded_stamp_record_that_a_rollback_expired(m: Shapes) -> None:
+    ada = await _user("ada@example.test")
+    async with _as(ada):
+        await m.Note(text="a").save()
+    async with _as(ada) as ctx:
+        note: Any = await m.Note.query().with_related("updated_by").first_or_fail()
+        user = note.updated_by
+        nested = await ctx.session.begin_nested()
+        user.name = "rolled back"
+        await user.save()
+        await nested.rollback()
+        note.text = "b"
+        await note.save()
+    assert _stamps(await _row(m.Note, note.id)) == (ada, ada)
+
+
 async def test_a_held_stamp_record_is_not_left_stale(m: Shapes) -> None:
     """A saved row holding its `updated_by` record: the flush moves the stamp and drops the held record, so the
     record and the id never disagree."""
@@ -508,7 +546,6 @@ def test_a_stamp_to_an_app_model_named_user_is_refused() -> None:
 def _relation_on_instance(record: Model, name: str) -> Any:
     """What the instance holds for relation `name`: the record or None it holds, or `UNLOADED` when it holds none
     (reading it then raises RelationNotLoaded): never a stale value."""
-    from bast.errors import RelationNotLoaded
 
     try:
         return getattr(record, name)

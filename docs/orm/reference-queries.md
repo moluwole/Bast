@@ -307,6 +307,77 @@ result = ([note.title for note in notes], [notebook.name for notebook in noteboo
 (["Call the bank", "Groceries", "Plan the week"], ["Home", "Work"])
 ```
 
+## Loading related records
+
+```python title="Model"
+from bast import HasMany, Model, field
+
+
+class Notebook(Model):
+    name: str = field(max_length=100)
+    notes: HasMany["Note"]
+
+
+class Note(Model):
+    notebook: Notebook | None
+    title: str = field(max_length=200)
+```
+
+Rows in `Notebook`:
+
+| id | name |
+|---|---|
+| 1 | Home |
+
+Rows in `Note`:
+
+| id | notebook_id | title |
+|---|---|---|
+| 1 | 1 | Groceries |
+| 2 | None | Loose page |
+
+### `Query.with_related()`
+
+```python title="Signature"
+def with_related(*relations: str) -> Query
+```
+
+Loads these relations of every record that `get()`, `first()`, `first_or_fail()`, `paginate()` or `page()` returns, so that
+each reads as an attribute. [Load them for a whole list](relations.md#load-them-for-a-whole-list) shows when to use it.
+
+- A dot leads to the next relation: `"tag_links.tag"` loads the links, and the tag of each.
+- Calls add up, and a relation named twice loads once.
+- A link to a parent is the record or `None`. A `HasMany` is a list of at most `MAX_PAGE_SIZE` (100) records for each
+  parent, in the order of their ids.
+- The related records are scoped as a query of their own model is: organization, scopes and soft delete.
+- Each relation takes one statement for a page: one for every 500 different parents, or for every 50 records that have a
+  `HasMany`. A `get()` of thousands of records sends more.
+- `count()` ignores it.
+
+`InvalidInput` for a name that is not a relation. `ConfigurationError` when:
+
+- no relation is named;
+- the query goes on to `update()` or `aggregate()`, or is given to a filter or to `Related`;
+- the related rows belong to an organization and the model does not, as from `User` to `Membership`. Query them instead, with
+  a filter on `organization_id`.
+
+One answer differs from [`related()`](#modelrelated). A `Membership` belongs to no organization, but names one. When such a
+record and a record of an organization are linked, in either direction, and the two name different organizations,
+`with_related()` on the organization's model does not load it: it gives `None`, or leaves the record out of the list.
+`related()` does not check that, and gives it.
+
+Name the relations in your own code. A name taken from a client lets it choose how much each request loads.
+
+<!-- statements: 2 -->
+```python title="Query"
+notes = await Note.query().with_related("notebook").get()
+result = [(note.title, note.notebook and note.notebook.name) for note in notes]
+```
+
+```python title="Response"
+[("Groceries", "Home"), ("Loose page", None)]
+```
+
 ## Running a query
 
 ```python title="Model"
@@ -544,7 +615,8 @@ async def related(name: str) -> Model | list[Model] | None
 ```
 
 Loads what the record links to: one record or `None`, or a list for a `HasMany`, of at most 100. One statement each time, so
-[do not call it in a loop](relations.md#load-them-for-a-whole-list).
+[do not call it in a loop](relations.md#load-them-for-a-whole-list). It does not fill in the attribute. In one case it gives a
+record that [`with_related()`](#querywith_related) does not.
 
 ```python title="Model"
 from bast import Model, field

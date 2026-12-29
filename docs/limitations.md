@@ -127,6 +127,8 @@ a generic dataclass.
 - **A `model_dump()` that you override is not called where a result is written by its declared type:** a result class, a page of
   one, or a type that holds a serializer. A field it leaves out is sent. Declare the field with `Field(exclude=True)`, or write
   a `@model_serializer`.
+- **A generic class used bare whose type variable is bound to a mask** (`class Box[T: Masked]`, `-> Box`) does not apply it: the
+  value is sent as it is. Write `-> Box[Masked]`.
 - **A generic class whose type variable has a mask as its default** (`class Box[T = Masked]`) counts as an ordinary class when it
   is used bare (`-> Box`). The mask applies, but a child of `Box` is sent with the fields of `Box`, also one that the child
   hides. Write `-> Box[Masked]`, which refuses the child. See [a serializer in the return
@@ -134,8 +136,8 @@ a generic dataclass.
 - **`to_string_ser_schema()` runs only in JSON mode unless you say `when_used="always"`,** so by default it does not apply, and
   Bast does not warn you. Pydantic writes some of its own types that way, and the two look the same.
 - **On GraphQL only, inside a result class, a serializer set in `__get_pydantic_core_schema__` is ignored, and a value it masks
-  is sent raw.** This is the mark on a field, or the class of a field, with that method of its own. In the return type itself
-  it applies on every door. Write a `@field_serializer`, a `@model_serializer` or a
+  is sent raw.** This is the mark on a field, or the class of a field, with that method of its own. A mark that sets one in the
+  return type itself is refused at start. Write a `@field_serializer`, a `@model_serializer` or a
   `PlainSerializer` instead.
 - **Your own serializer writes what it likes.** With a `model_serializer`, or a serializer on a field that holds the
   class, leave the value out yourself.

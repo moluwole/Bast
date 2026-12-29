@@ -448,7 +448,7 @@ sub-selection. A `JSON` result is whole: the client cannot choose its fields.
   undeclared keys are sent as returned.
 - A result with a serializer in its return type, outside a class: `Annotated[str, PlainSerializer(mask)]`,
   `list[Annotated[Note, PlainSerializer(public)]]`, `Page[Annotated[Card, PlainSerializer(public)]]`, or the same behind a
-  `type` alias or a `NewType`, or in a `NamedTuple`. The whole result is `JSON`, also around a Bast model. See
+  `type` alias or a `NewType`. The whole result is `JSON`, also around a Bast model. See
   [a serializer in the return type](#a-serializer-in-the-return-type).
 - A result with `SerializeAsAny` in its return type, when the type holds a result class or a `BigInt`. The whole result is
   `JSON`.
@@ -555,7 +555,7 @@ its place:
 | `BigInt` | `Annotated[BigInt, PlainSerializer(str)]` |
 | `AwareDatetime`, `NaiveDatetime`, `PastDate` or `FutureDate` | `datetime` or `date` |
 | A `SecretStr`, a URL, a path, an IP address, a `Flag` or another type with its own way of being written | `str`, or the type with a `PlainSerializer(str)` on it (not in a union) |
-| A type variable, also one bound to `Masked`, and a generic class used bare | `list[Masked]`, `Box[Masked]` |
+| A type variable, also one bound to `Masked`, and a generic class used bare beside a mask | `list[Masked]`, `Box[Masked]` |
 | `SerializeAsAny[...]`, a `Tag`, a `Discriminator` or a mark of your own that sets the schema | The type without it, or a `PlainSerializer` |
 | A class that sets its own Pydantic schema, a `RootModel`, or a class with `extra="allow"` | A class that declares its fields |
 | A class or a list in a `set` or in the key of a `dict` | `list[...]` |
@@ -597,6 +597,9 @@ Two things are not covered. A `model_dump()` that you override is not called, so
 generic class whose type variable has a mask as its default (`class Box[T = Masked]`), used bare (`-> Box`), counts as an
 ordinary class: the mask applies, but neither the list nor the check of the returned class does. Write `Box[Masked]`. See
 [the limitations](../limitations.md#hidden-fields).
+
+Bast must be able to read the return type to know. An alias or a `NewType` of a name in quotes that says nothing at run time
+(imported under `TYPE_CHECKING` only) is refused, also where there is no serializer.
 
 Neither rule applies where no serializer stands outside an ordinary class (`-> Card`, `list[Card]`, `Card | None`,
 `Page[Card]`, `Box[int]`), also if a field of `Card` has a serializer, which applies as always. There a child is not refused:

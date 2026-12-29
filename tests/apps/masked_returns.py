@@ -312,10 +312,16 @@ class Envelope(pydantic.BaseModel, Generic[T]):
     item: T
 
 
-def _constructed(tp: Any, value: Any) -> tuple[Any, Any]:
+class EnvelopeOfValues(Envelope[T], Generic[T]):
+    """One that keeps the value of an enum member in the place of the member."""
+
+    model_config = pydantic.ConfigDict(use_enum_values=True)
+
+
+def _constructed(tp: Any, value: Any, base: Any = Envelope) -> tuple[Any, Any]:
     """A generic model with a field of the type `tp`, filled with a mask, and an instance that skipped validation."""
     create: Any = pydantic.create_model
-    model = create("Limited", __base__=(Envelope[T], Generic[T]), limited=(tp, ...))
+    model = create("Limited", __base__=(base[T], Generic[T]), limited=(tp, ...))
     return model[Masked], model[Masked].model_construct(item=LEAK, limited=value)
 
 
@@ -406,6 +412,40 @@ BESIDE = {"beside_a_memo": (BoxWithMemo[Masked], BoxWithMemo(LEAK, _memo("seen")
 
 FILLED.update({f"constructed_{name}": (*_constructed(tp, value), {"item": STARS, "limited": sent}) for name, (tp, value, sent) in LIMITED.items()})
 MISPLACED.update({f"for_constructed_{name}": _constructed(tp, Whole(1)) for name, (tp, _, _) in LIMITED.items()})
+ENUMS: dict[str, tuple[Any, Any]] = {
+    "enum": (Colour, "red"),
+    "str_enum": (Enum("Text", {"A": "a"}, type=str), "a"),
+    "int_enum": (Enum("Number", {"A": 1}, type=int), 1),
+    "float_enum": (Enum("Part", {"A": 1.5}, type=float), 1.5),
+    "optional_enum": (Colour | None, "red"),
+}
+for name, (tp, value) in ENUMS.items():
+    FILLED[f"value_of_{name}"] = (*_constructed(tp, value, EnvelopeOfValues), {"item": STARS, "limited": value})
+    MISPLACED[f"for_value_of_{name}"] = _constructed(tp, Whole(1), EnvelopeOfValues)
+    MISPLACED[f"for_value_of_{name}_in_a_dict"] = _constructed(tp, {"a": Whole(1)}, EnvelopeOfValues)
+class Plain(pydantic.BaseModel):
+    value: int
+
+
+class PlainChild(Plain):
+    secret: str = Field(default="LEAK", exclude=True)
+
+
+@dataclass
+class WholeChild(Whole):
+    """Another class than the declared one."""
+
+
+KeptAlias = typing_extensions.TypeAliasType("KeptAlias", Whole)
+KeptName = NewType("KeptName", Whole)
+FILLED["model"] = (tuple[Masked, Plain], (LEAK, Plain(value=1)), [STARS, {"value": 1}])
+MISPLACED.update({
+    "for_model": (tuple[Masked, Plain], (LEAK, Whole(1))),
+    "child_for_model": (tuple[Masked, Plain], (LEAK, PlainChild(value=1))),
+    "for_alias": (tuple[Masked, KeptAlias], (LEAK, WholeChild(1))),
+    "for_new_type": (tuple[Masked, KeptName], (LEAK, WholeChild(1))),
+    "for_none": (tuple[Masked, None], (LEAK, Whole(1))),
+})
 REFUSED = {form: (declared, value, None) for form, (declared, value) in {**CHILDREN, **MISPLACED}.items()}
 ANSWERS = {**RETURNS, **FILLED, **REFUSED, **BESIDE, "card": (Card, CARD, None), "around_card": (MaskedCard, CARD, None)}
 

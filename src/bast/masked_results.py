@@ -231,7 +231,7 @@ class _Search:
         if _has_app_hook(named) and _runs_app_code(tp):
             return True
         # Pydantic does not look into a class that it does not know (`Collection[Row]`), and writes what it holds as it is.
-        unknown = bool(args) and isinstance(named, type) and named not in _KNOWN and _is_unknown(tp)
+        unknown = bool(args) and isinstance(named, type) and named not in (*_KNOWN, *_UNIONS) and _is_unknown(tp)
         return any(map(self._within(unknown).holds, (*args, *_parts(named))))
 
     def _within(self, lost: bool) -> "_Search":
@@ -385,6 +385,7 @@ class _Check:
     def __init__(self, declared: Any) -> None:
         self.declared = declared
         self.entered: list[tuple[Any, tuple[Any, ...], _Place]] = []
+        self.seen: list[tuple[Any, tuple[Any, ...], _Place]] = []
 
     def refuse(self, what: str, at: _Place, advice: str) -> NoReturn:
         place = f", in {at.where}," if at.where else ""
@@ -498,11 +499,10 @@ class _Check:
             self.check(member, replace(at, member=at.member or others))
         for number, one in enumerate(members):
             for other in members[number + 1 :]:
-                common = _kinds(one) & _kinds(other)
-                masked = _Search().holds(one) or _Search().holds(other)
-                if (common and (masked or dict in common)) or (masked and object in _kinds(one) | _kinds(other)):
-                    if type(None) in (one, other):
-                        continue
+                if type(None) in (one, other):
+                    continue
+                common, either = _kinds(one) & _kinds(other), _kinds(one) | _kinds(other)
+                if dict in common or ((common or object in either) and (_Search().holds(one) or _Search().holds(other))):
                     self.refuse(
                         f"a union whose value does not say which member it is ({type_label(one)} or {type_label(other)})", at,
                         "Declare a class for each",
@@ -537,18 +537,21 @@ class _Check:
         self.entered.pop()
 
     def enter(self, named: Any, args: tuple[Any, ...], at: _Place) -> bool:
-        """Whether to look into an alias or a class: not when it is being looked into already (a recursive type). One that
-        fills itself in with more each time is refused."""
-        around = [item for item in self.entered if item[0] is named]
-        if any(item[1] == args and item[2].writer == at.writer for item in around):
+        """Whether to look into an alias or a class: once for each kind of place, as a type that is not on the list ends the
+        check. One that fills itself in with more each time is refused."""
+        place = replace(at, where="")
+        if any(named is item[0] and (args, place) == item[1:] for item in self.seen):
             return False
-        if len(around) > _DEPTH:
+        self.seen.append((named, args, place))
+        if sum(item[0] is named for item in self.entered) > _DEPTH:
             self.refuse(f"{getattr(named, '__name__', named)}, which grows each time it is filled in", at, "Declare a class")
         self.entered.append((named, args, at))
         return True
 
 
 def _limits(mark: object, inner: Any) -> bool:
+    if type(mark) is _GENERAL and not vars(mark).keys() <= {"max_digits", "decimal_places"}:
+        return False  # Pydantic keeps any setting of a field in this one
     return any(inner is tp for tp in _LIMITS_OF.get(type(mark), ()))
 
 
@@ -670,6 +673,8 @@ def guarded_schema(schema: Any, write: Callable[[Any], Any]) -> Any:
         if node.get("serialization_exclude") is True or node.get("init_only") is True:
             return {**node, "schema": {"type": "any"}}  # it is not written
         named: _Schema = {key: node[key] for key in ("ref",) if key in node}
+        if (members := _kept_values(node, writer)) is not None:
+            return {**named, "type": "any", "serialization": _only(partial(_is_one_of, members))}
         if writer is not None and writer["type"] in ("function-plain", "function-wrap") and not is_record(node):
             made = {**writer, "return_schema": inside(writer.get("return_schema", {"type": "any"}), True)}
             wraps, own = writer["type"] == "function-wrap", _is_own(node, writer)
@@ -702,6 +707,14 @@ def guarded_schema(schema: Any, write: Callable[[Any], Any]) -> Any:
 
     written = copied(schema, False)
     return {"type": "definitions", "schema": written, "definitions": list(made_of.values())} if made_of else written
+
+
+def _kept_values(node: _Schema, writer: _Schema | None) -> tuple[Any, ...] | None:
+    """The members of an enum that a class keeps the values of (`use_enum_values`): Pydantic writes what is there as it is."""
+    held = node.get("schema") if node["type"] == "function-after" else None
+    if writer is None or held is None or held["type"] != "enum" or not _is_library(writer.get("function", BaseModel)):
+        return None
+    return tuple(held["members"])
 
 
 def _of_its_member(function: Callable[..., Any], wraps: bool) -> Callable[..., Any]:

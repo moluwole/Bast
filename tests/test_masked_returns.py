@@ -7,6 +7,7 @@ import functools
 import importlib
 import json
 import re
+import sys
 import typing
 from collections.abc import AsyncIterator, Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import InitVar, dataclass, field
@@ -14,8 +15,8 @@ from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum, Flag
 from pathlib import Path
-from types import MappingProxyType, SimpleNamespace
-from typing import Annotated, Any, ClassVar, Generic, Literal, NamedTuple, TypedDict, TypeVar, cast
+from types import MappingProxyType, ModuleType, SimpleNamespace
+from typing import Annotated, Any, ClassVar, Generic, Literal, NamedTuple, Optional, TypedDict, TypeVar, cast
 from uuid import UUID
 
 import annotated_types
@@ -44,9 +45,10 @@ from pydantic import (
 )
 from pydantic.color import Color
 from pydantic.networks import IPvAnyAddress
+from pydantic._internal._fields import pydantic_general_metadata
 from pydantic_core import core_schema
 
-from bast import Page, Settings, output_types
+from bast import Page, Settings, masked_results, output_types
 from bast._context import context, system
 from bast.actions import registry
 from bast.errors import ConfigurationError
@@ -1276,7 +1278,8 @@ def _forms(offered: Any) -> Iterator[Any]:
 
 @pytest.mark.filterwarnings("ignore")
 def test_no_other_type_that_pydantic_offers_may_stand_beside_a_serializer() -> None:
-    """Whatever Pydantic adds is refused until it is put on the list with a test (`ALLOWED` in the app)."""
+    """A type that Pydantic adds to these modules is refused until it is put on the list with a test (`ALLOWED` in the
+    app). A new class or enum of plain fields is not: it is one like the app's own, and checked field by field."""
     allowed: set[str] = set()
     for module in OFFERED:
         for name, offered in vars(importlib.import_module(module)).items():
@@ -1292,8 +1295,6 @@ def test_no_other_type_that_pydantic_offers_may_stand_beside_a_serializer() -> N
                         allowed.add(name)
                 except ConfigurationError as refused:
                     assert "beside a serializer" in str(refused)  # noqa: PT017
-                except TypeError:
-                    pass  # no type: a tuple cannot be of it
     assert allowed == {
         "Decimal", "UUID", "date", "datetime", "time", "timedelta", "NoneType", "Text", "bytes_", "int_",
         "UUID1", "UUID3", "UUID4", "UUID5", "UUID6", "UUID7", "UUID8", "FiniteFloat",
@@ -1315,6 +1316,7 @@ def test_no_other_type_that_pydantic_offers_may_stand_beside_a_serializer() -> N
         Annotated[str, None], Annotated[bool, None], Annotated[datetime, None], Annotated[UUID, None], Annotated[list[int], None],
         Annotated[str, pydantic.types.UuidVersion(4)], Annotated[int, pydantic.AllowInfNan(False)], Annotated[Decimal, pydantic.types.UuidVersion(4)],
         Annotated[Any, None], Annotated[BigInt, None],
+        Annotated[Decimal, pydantic_general_metadata(pattern="a")], Annotated[Decimal, pydantic_general_metadata(max_digits=3, strict=True)],
     ],
     ids=str,
 )  # fmt: skip
@@ -1378,6 +1380,292 @@ def test_a_refusal_where_the_mask_fills_no_class_does_not_say_so() -> None:
     with pytest.raises(ConfigurationError) as refused:
         renderer_for(tuple[Masked, DataEnvelope[int]])
     assert "[Card]" not in str(refused.value)
+
+
+def _linked_models(number: int, links: int) -> Any:
+    """The first of `number` models, each with a field of `links` others."""
+    create: Any = pydantic.create_model
+    names = [f"Linked{index}" for index in range(number)]
+    space: dict[str, Any] = {}
+    for index, name in enumerate(names):
+        others = [names[(index + step) % number] for step in range(1, links + 1)]
+        space[name] = create(name, value=(int, ...), **{f"to_{other}": (Optional[other], None) for other in others})  # noqa: UP045
+    for model in space.values():
+        model.model_rebuild(_types_namespace=space)
+    return space[names[0]]
+
+
+def _linked_dicts(number: int) -> Any:
+    """The first of `number` rows, each with a field of every other."""
+    names = [f"Linked{index}" for index in range(number)]
+    module = ModuleType("linked_dicts")
+    lines = ["from typing import NotRequired, TypedDict"]
+    for name in names:
+        lines += [f"class {name}(TypedDict):", *(f"    to_{other}: NotRequired['{other} | None']" for other in names if other != name)]
+    sys.modules[module.__name__] = module  # where the names in quotes are read
+    exec("\n".join(lines), vars(module))  # noqa: S102
+    return vars(module)[names[0]]
+
+
+def _linked_aliases(number: int) -> Any:
+    """A chain of `number` aliases, each with the next one twice."""
+    tp: Any = int
+    for index in range(number):
+        tp = typing_extensions.TypeAliasType(f"Linked{index}", tuple[tp, tp])
+    return tp
+
+
+@pytest.mark.parametrize(
+    "make",
+    [lambda: _linked_models(40, 2), lambda: _linked_models(12, 11), lambda: _linked_dicts(9), lambda: _linked_aliases(40)],
+    ids=["models", "models_all_linked", "dicts_all_linked", "aliases"],
+)
+def test_the_check_at_start_looks_into_a_type_that_many_others_hold_once(make: Callable[[], Any]) -> None:
+    """Counted in steps: were each way to a type followed, there would be millions. A schema of Pydantic's is many more."""
+    try:
+        tp, steps = tuple[Masked, make()], 0
+
+        def count(frame: Any, event: str, _: Any) -> None:
+            nonlocal steps
+            if event == "call" and frame.f_code is pydantic.TypeAdapter.__init__.__code__:
+                pytest.fail("It builds a schema for a type on the list")
+            if event == "call" and frame.f_code.co_filename == masked_results.__file__:
+                steps += 1
+                if steps > 50_000:
+                    pytest.fail("It follows each way to a type")
+
+        sys.setprofile(count)
+        try:
+            assert app_serializer(tp)
+        finally:
+            sys.setprofile(None)
+    finally:
+        sys.modules.pop("linked_dicts", None)
+
+
+def test_a_type_looked_into_once_is_looked_into_again_where_less_is_allowed() -> None:
+    items = typing_extensions.TypeAliasType("items", list[int])
+    renderer_for(tuple[Masked, items, dict[str, items]])
+    with pytest.raises(ConfigurationError, match="in a set or a key"):
+        renderer_for(tuple[Masked, items, dict[items, int]])
+
+
+class Marks:
+    """A mark of the app's that sets no serializer."""
+
+    def __get_pydantic_core_schema__(self, source: Any, handler: Any) -> Any:
+        return handler(source)
+
+
+class WritesItself(BaseModel):
+    token: str
+
+    @model_serializer
+    def write(self) -> dict[str, str]:
+        return {"token": "***"}
+
+
+class MaskedRow(TypedDict):
+    token: Masked
+
+
+class LooseRow(TypedDict):
+    token: Masked
+    other: Any
+
+
+class OneRow(TypedDict):
+    one: int
+
+
+class OtherRow(TypedDict):
+    other: int
+
+
+class HookedEnvelope(BaseModel, Generic[T]):
+    item: T
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: Any, handler: Any) -> Any:
+        return handler(source)
+
+
+class WrappedEnvelope(BaseModel, Generic[T]):
+    item: T
+
+    @model_serializer(mode="wrap")
+    def write(self, handler: Any) -> Any:
+        return handler(self)
+
+
+class WrappedChild(WrappedEnvelope[T], Generic[T]):
+    secret: str = Field("LEAK", exclude=True)
+
+
+class LimitedEnvelope(BaseModel, Generic[T]):
+    item: T
+    code: str = Field("a", pattern="a")
+
+
+class Cat(BaseModel):
+    kind: Literal["cat"] = "cat"
+
+
+class Dog(BaseModel):
+    kind: Literal["dog"] = "dog"
+
+
+class LabelledEnvelope(BaseModel, Generic[T]):
+    item: T
+    pet: Cat | Dog = Field(Cat(), discriminator="kind")
+
+
+@pydantic.dataclasses.dataclass(config=ConfigDict(polymorphic_serialization=True))
+class ManyShapes(Generic[T]):
+    item: T
+
+
+class NotPydantics(ManyShapes[T]):
+    """A child that is no Pydantic dataclass itself: Pydantic would write it by the fields of its parent."""
+
+
+class Hooked(Enum):
+    ONE = "one"
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: Any, handler: Any) -> Any:
+        return handler(source)
+
+
+class NoMember(Enum):
+    pass
+
+
+OpenRow = typing_extensions.TypedDict("OpenRow", {"one": int}, extra_items=int)
+
+
+def _stars(value: Any) -> str:
+    return "***"
+
+
+def _named(tp: Any, times: int) -> Any:
+    for index in range(times):
+        tp = typing_extensions.TypeAliasType(f"Name{index}", tp)
+    return tp
+
+
+NamedMask = typing_extensions.TypeAliasType("NamedMask", Masked)
+QuotedRow = typing_extensions.TypeAliasType("QuotedRow", "MaskedRow")
+CheckedMask = Annotated[Masked, pydantic.AfterValidator(lambda value: value)]
+
+
+@pytest.mark.parametrize(
+    ("tp", "reason"),
+    [
+        (Page[LooseRow | None], "holds Any, in LooseRow.other"),
+        (pydantic.SerializeAsAny[MaskedRow], "holds SerializeAsAny"),
+        (_named(str, 10) | Masked, "a union whose value does not say"),
+        (tuple[MaskedField, pydantic.SerializeAsAny[MaskedRow]], "holds SerializeAsAny"),
+        (tuple[Masked, OneRow | OtherRow], "a union whose value does not say"),
+        (HookedEnvelope[Masked], "which sets its own Pydantic schema"),
+        (LabelledEnvelope[Masked], "holds FieldInfo on"),
+        (tuple[Masked, NoMember], "holds NoMember"),
+        (tuple[Masked, Hooked], "holds Hooked"),
+        (tuple[Masked, OpenRow], "which takes extra fields"),
+    ],
+    ids=["loose_row", "as_any", "as_any_beside_a_class", "deep_alias", "two_rows", "own_schema", "labelled_union", "no_member", "own_schema_enum", "open_row"],
+)
+def test_the_refusal_names_the_reason(tp: Any, reason: str) -> None:
+    with pytest.raises(ConfigurationError, match=reason):
+        renderer_for(tp)
+
+
+@pytest.mark.parametrize(
+    ("tp", "value", "sent"),
+    [
+        (Annotated[WritesItself, Marks()], WritesItself(token="LEAK"), {"token": "***"}),
+        (Annotated[MaskedField, Marks()], MaskedField(value="LEAK"), {"value": "***"}),
+        (QuotedRow, {"token": "LEAK"}, {"token": "***"}),
+        (typing.NewType("NewRow", MaskedRow), {"token": "LEAK"}, {"token": "***"}),
+        (_named(Masked, 10) | None, "LEAK", "***"),
+        (_named(Masked, 10) | None, None, None),
+        (LimitedEnvelope[Masked], LimitedEnvelope[Masked](item="LEAK"), {"item": "***", "code": "a"}),
+        (int | CheckedMask, "LEAK", "***"),
+        (CheckedMask | int, 5, 5),
+        (tuple[NamedMask | int, NamedMask], (5, "LEAK"), [5, "***"]),
+        (int | list[Annotated[Any, PlainSerializer(_stars)]], ["LEAK"], ["***"]),
+    ],
+    ids=[
+        "mark_on_a_class_that_writes_itself", "mark_on_a_class", "quoted_row", "new_type_of_a_row", "deep_alias", "deep_alias_none", "limited_field",
+        "checked_member", "checked_member_first", "one_alias_in_two_places", "loose_items_under_a_serializer",
+    ],
+)  # fmt: skip
+def test_a_type_that_only_looks_like_a_refused_one_starts(tp: Any, value: Any, sent: Any) -> None:
+    assert json.loads(renderer_for(tp)(value)) == sent
+
+
+@pytest.mark.parametrize(
+    ("tp", "value"),
+    [
+        (WrappedEnvelope[Masked], WrappedChild[Masked](item="LEAK")),
+        (ManyShapes[Masked], NotPydantics("LEAK")),
+    ],
+    ids=["a_class_that_writes_itself", "a_child_that_is_not_pydantics"],
+)
+def test_a_child_that_is_written_by_the_fields_of_its_parent_is_refused(tp: Any, value: Any) -> None:
+    with pytest.raises(ResultMismatch, match="Only the declared class is sent"):
+        renderer_for(tp)(value)
+
+
+@dataclass
+class Shown:
+    value: int
+    hidden: Annotated[str, Field(exclude=True)] = "LEAK"
+
+
+def _as_text(value: Any) -> str:
+    return repr(value)
+
+
+AsText = Annotated[str, PlainSerializer(_as_text)]
+NamedText = typing_extensions.TypeAliasType("NamedText", AsText)
+
+
+@pytest.mark.parametrize(
+    "tp",
+    [Annotated[AsText | None, Field(description="d")] | Shown, tuple[NamedText | Shown, NamedText]],
+    ids=["in_a_marked_union", "one_alias_in_two_places"],
+)
+def test_the_serializer_of_a_member_never_gets_the_value_of_another(tp: Any) -> None:
+    alone = typing.get_origin(tp) is not tuple
+    sent = json.loads(renderer_for(tp)(Shown(1) if alone else (Shown(1), "a")))
+    assert (sent if alone else sent[0]) == {"value": 1}
+
+
+@pytest.mark.parametrize("given", [Colour.RED, "red"])
+def test_a_class_that_keeps_the_values_of_an_enum_takes_a_member_and_its_value(given: Any) -> None:
+    class Kept(BaseModel, Generic[T]):
+        model_config = ConfigDict(use_enum_values=True)
+        item: T
+        colour: Colour
+        again: Colour | None = None
+        masked: Annotated[Colour, PlainSerializer(_stars)] = Colour.RED
+
+    value = Kept[Masked].model_construct(item="LEAK", colour=given, again=given)
+    assert json.loads(renderer_for(Kept[Masked])(value)) == {"item": "***", "colour": "red", "again": "red", "masked": "***"}
+    for other in ("blue", 1, True):
+        with pytest.raises(ResultMismatch):
+            renderer_for(Kept[Masked])(Kept[Masked].model_construct(item="LEAK", colour=other))
+
+
+def test_an_object_that_says_it_is_a_record_is_refused() -> None:
+    from tests.apps.masked_returns import Memo
+
+    class Pretends:
+        __class__ = property(lambda self: Memo)  # type: ignore[assignment]
+
+    with pytest.raises(ResultMismatch):
+        renderer_for(tuple[Masked, Memo])(("LEAK", Pretends()))
 
 
 def test_a_schema_of_a_kind_that_is_not_known_is_refused() -> None:

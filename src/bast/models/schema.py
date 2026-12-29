@@ -109,8 +109,10 @@ def input_type(spec: FieldSpec, model: "type[Model] | None" = None) -> Any:
 
 def is_input(model: type["Model"], spec: FieldSpec) -> bool:
     """Whether a client may send `spec` to `model`'s generated inputs: not when it is read-only (ruling R16), nor when
-    it is a stamp's `<name>_id` (`ModelInfo.stamps`, set at the flush from the acting user, `bast.auth.stamps`)."""
-    return not spec.read_only and (spec.relation is None or spec.relation not in model.__bast__.stamps)
+    it is a stamp's `<name>_id` (`ModelInfo.stamps`, set at the flush from the acting user, `bast.auth.stamps`), nor
+    when it is the row's organization (`ModelInfo.owned_by`, which the call decides)."""
+    info = model.__bast__
+    return not spec.read_only and spec.name != info.owned_by and (spec.relation is None or spec.relation not in info.stamps)
 
 
 def _output_type(spec: FieldSpec) -> Any:
@@ -123,7 +125,7 @@ def _output_type(spec: FieldSpec) -> Any:
 def build_input_model(model: type["Model"], *, partial: bool) -> type[BaseModel]:
     fields: dict[str, Any] = {}
     for spec in model.__bast__.fields.values():
-        if not is_input(model, spec):  # ruling R16: output only; a stamp is set by the flush
+        if not is_input(model, spec):  # ruling R16: output only; a stamp is set by the flush, the organization by the call
             continue
         if partial:
             # Omitted fields stay unset (use `model_dump(exclude_unset=True)`); explicit null is

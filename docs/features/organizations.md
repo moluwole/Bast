@@ -1218,7 +1218,8 @@ the backfill refuses if other organizations already hold rows. The step-by-step 
 - **Global models.** `class Meta: global_model = True` makes a model shared by everyone (a list of
   countries, say). It has no `organization_id` and no scoping. If its rows do belong to an organization, as
   `Membership`'s do, an action's record parameter is still
-  [held to the caller's organization](../actions.md#records-that-belong-to-an-organization), but your queries are not.
+  [held to the caller's organization](../actions.md#records-that-belong-to-an-organization), and the generated `create`
+  puts a new row in it, but your queries are not filtered.
 - **Unique fields.** A unique field on a tenant model is unique *per organization*. Its `max_length`
   is capped at 766 (see [A unique or indexed string needs `max_length`](database.md#a-unique-or-indexed-string-needs-max_length)).
 - **Scripts and seeds** pass the organization to `bast.context(actor=..., org=ID)`; without

@@ -19,6 +19,28 @@ the newest pre-release, uv refuses it unless you pass `--prerelease=allow`).
 
 These changes are on `main` after 2.0.0a1.
 
+### The generated create and update set the organization of a global model's row
+
+**Likelihood of impact: low.** Only for an app with `organizations` that exposes `create` or `update` on a model with
+`Meta.global_model = True` and an `organization_id` or a belongs-to `Organization`.
+
+The organization of such a row is now the call's, as it always was for a tenant model. It is no longer an input:
+
+- **Clients stop sending it.** It is gone from the create and update inputs of REST, GraphQL and MCP. A client that still
+  sends it is refused, as for any unknown field. Results and list filters keep it.
+- **A `create` that names no organization** answers `organization_required`, or `401` when nobody is signed in. A script that
+  runs the generated `create` in no organization gets `PolicyDenied`.
+- **`Model.input_model()` leaves it out too.** An action of yours that uses it sets the organization itself:
+
+```python
+depot = Depot(**Depot.input_model().model_validate(values).model_dump())  # before
+depot = Depot(organization_id=ctx.organization_id, **Depot.input_model().model_validate(values).model_dump())  # after
+```
+
+An app that must create a row for another organization, or one that belongs to none, writes an action of its own and
+checks there who may do it. If your field named `organization_id` holds something else, rename it. See
+[Records that belong to an organization](docs/actions.md#records-that-belong-to-an-organization).
+
 ### `paginate()` refuses to sort by a hidden field
 
 **Likelihood of impact: low.** Only for a query with `order_by()` on a `field(hidden=True)`, or on `is_deleted`, that ends in

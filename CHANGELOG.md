@@ -610,6 +610,10 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
+- **Breaking: the organization of a generated row is set from the call** (17tnw2bwxpk), for a global model whose rows belong
+  to an organization too. Its organization column is no longer an input of the generated `create` and `update`, nor of
+  `Model.input_model()`, and a `create` that names no organization answers `organization_required`. Tenant models do not
+  change. See the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **Breaking: `paginate()` refuses to sort by a `hidden` field** (17tnw2bwhac), `is_deleted` included, with
   `ConfigurationError`: a cursor holds the values a page is sorted by. `get()`, `first()` and `page()` still sort by one. See
   the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).

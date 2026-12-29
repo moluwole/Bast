@@ -255,10 +255,4 @@ def organization_column(target: type[Model]) -> str | None:
     declaration only: an extension cannot add `organization_id`, and a belongs-to Organization an app adds to
     User does not make users belong to one organization. Also read by the same-organization check
     (`bast.models.persistence`)."""
-    info = target.__bast__
-    if "organization_id" in info.declared_fields:
-        return "organization_id"
-    for relation in info.declared_relations.values():
-        if relation.kind == "belongs_to" and relation.target_name == "Organization":
-            return relation.column
-    return None
+    return target.__bast__.declared_organization_column

@@ -137,6 +137,10 @@ checks a subscription to one record; `find_by_key` does the same when realtime r
 subscriber. An action opts a parameter out with
 [`across_organizations`](../actions.md#records-that-belong-to-an-organization).
 
+The generated `create` sets that column from the context, and refuses a call with no organization, as for a tenant model.
+Neither it nor the generated `update` takes the column as an input (`ModelInfo.owned_by`, `is_input` in
+`bast.models.schema`). A `save()` in your own code may still write any organization.
+
 ## Files
 
 With `storage` and `organizations` on, `disk()` called in a context that acts in an organization

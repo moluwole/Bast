@@ -185,6 +185,9 @@ class ModelInfo:
     tenant: bool = False
     """The model has an `organization_id` and is scoped to the context's organization: a model not
     declared global, in an app with the `organizations` feature."""
+    owned_by: str | None = None
+    """The column tying each row of a global model to an organization (`declared_organization_column`), in an app with
+    the `organizations` feature; else None. Never an input a client sends: the generated `create` sets it from the call."""
     mapped: bool = False
     schemas: dict[str, type[BaseModel]] = dataclass_field(default_factory=lambda: {})
     adapters: dict[str, "TypeAdapter[Any]"] = dataclass_field(default_factory=lambda: {})
@@ -204,6 +207,16 @@ class ModelInfo:
     def __post_init__(self) -> None:
         self.fields = dict(self.declared_fields)
         self.relations = dict(self.declared_relations)
+
+    @property
+    def declared_organization_column(self) -> str | None:
+        """See `bast.models.extensions.organization_column`."""
+        if "organization_id" in self.declared_fields:
+            return "organization_id"
+        for relation in self.declared_relations.values():
+            if relation.kind == "belongs_to" and relation.target_name == "Organization":
+                return relation.column
+        return None
 
     @property
     def triggers(self) -> tuple[Trigger, ...]:
@@ -246,6 +259,7 @@ class ModelInfo:
             if relation.requires is None or relation.requires in features
         }
         self.tenant = not self.global_model and "organizations" in features
+        self.owned_by = self.declared_organization_column if self.global_model and "organizations" in features else None
         self.public_id = None
         self.public_references = {}
         name = self.declared_public_id or public_ids
@@ -424,7 +438,7 @@ class Model:
     def input_model(cls, partial: bool = False) -> type[BaseModel]:
         """Pydantic model for create (`partial=False`) or update (`partial=True`) input.
 
-        Excludes id, timestamps and organization_id; belongs-to is `<name>_id: int`.
+        Excludes id, timestamps and the row's organization; belongs-to is `<name>_id: int`.
         """
         from bast.models.schema import build_input_model
 

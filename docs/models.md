@@ -339,6 +339,9 @@ policy named `<plural>.<operation>`:
 | `update` | `PATCH /api/notes/{id}` | mutation `updateNote(id, ...)` | `notes.update` | the note |
 | `delete` | `DELETE /api/notes/{id}` (204) | mutation `deleteNote(id)` | `notes.delete` | the note |
 
+With [organizations](features/organizations.md), the organization of a row is never an input: `create` takes it from the
+call. That holds for a [global model whose rows belong to an organization](actions.md#records-that-belong-to-an-organization) too.
+
 There is **no default policy**. Until each name is registered, the app refuses to start and lists
 every name it is missing:
 

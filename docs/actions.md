@@ -261,7 +261,9 @@ For such a model, all of these are the same `404 not_found` as an id that does n
 - a row whose organization is `NULL`;
 - any row, when the call acts in no organization.
 
-The generated `get`, `update` and `delete` follow the same rule, and so does subscribing to one record.
+The generated `get`, `update` and `delete` follow the same rule, and so does subscribing to one record. The generated
+`create` puts the new row in the caller's organization. A client cannot choose the organization of a row: it is not an input
+of `create` or `update`. A model with two belongs-to `Organization` takes the second one from the client.
 
 An action that must reach other organizations' records, such as a support tool, names those parameters in
 `across_organizations`:

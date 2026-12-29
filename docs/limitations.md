@@ -112,6 +112,7 @@ a generic dataclass.
 | A child class that hides a field, returned where its parent is declared: `-> Card`, returning `HiddenCard` | The child as the return type |
 | A type variable as the type of a computed field, in a generic Pydantic dataclass | The class itself: `def first(self) -> CardRow` |
 | `SerializeAsAny[CardRow]` | `CardRow` |
+| A field of a class whose type holds a serializer that Pydantic does not apply: `token: SerializeAsAny[Masked]`, or `tokens: Collection[Masked]` with `arbitrary_types_allowed=True` | `token: Masked`, `tokens: list[Masked]` |
 | A class of your own based on a container: `class Cards(list[CardRow])` | `list[CardRow]` |
 | A `type` alias that names a class in quotes: `type Cards = list["CardRow"]` | The name without quotes |
 | A `NamedTuple` whose annotation names nothing when the app runs (a class imported under `TYPE_CHECKING`) | A normal import |
@@ -120,7 +121,8 @@ a generic dataclass.
 
 - **A child of a filled generic `TypedDict` loses its parent's serializer.** With `class CardRow(Row[int])`, where `Row` has a
   `@field_serializer`, Pydantic does not pass it on, so the value is sent as it is. Return `Row[int]` itself, or
-  write the serializer again in the child. A class of your own based on a container (`class Names(list[Masked])`) loses it too:
+  write the serializer again in the child. A child of a filled generic dataclass (`class CardBox(Box[Masked])`) loses the
+  serializer too: declare the field again in it (`item: Masked`). A class of your own based on a container (`class Names(list[Masked])`) loses it too:
   return `list[Masked]`.
 - **A `model_dump()` that you override is not called where a result is written by its declared type:** a result class, a page of
   one, or a type that holds a serializer. A field it leaves out is sent. Declare the field with `Field(exclude=True)`, or write

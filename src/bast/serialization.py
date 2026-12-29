@@ -995,8 +995,7 @@ class JsonRenderer:
     rules (`json_values`, compiled per type by `_Converter`): a `datetime` through `_datetime`, so a naive one is
     UTC and written `Z` as in a plain result, a record through its output model. A refused value raises a
     `ResultMismatch` naming types only. An instance of a subclass dumps the declared fields only; where the result is
-    written by its type only for a serializer in it, one that hides a field its parent shows is refused
-    (`output_types.guarded_schema`).
+    written by its type only for a serializer in it, such an instance is refused (`output_types.guarded_schema`).
 
     A serializer Pydantic applies only in JSON mode (`when_used="json"`, a `ser_json_*` setting) would not apply
     to that dump: a declared type holding one is a `ConfigurationError` (`json_only_serializer`). Build one per
@@ -1095,7 +1094,7 @@ class JsonRenderer:
         return dumped
 
     def refused(self, error: PydanticSerializationError, value: object) -> ResultMismatch:
-        """Why Pydantic refused `value`: a child class (`output_types.guarded_schema`), or a value of another type."""
+        """Why Pydantic refused `value`: an object of another class (`output_types.guarded_schema`), or a value of another type."""
         cause = error.__cause__
         return cause if isinstance(cause, ResultMismatch) else result_mismatch(self.output_type, value)
 
@@ -1172,7 +1171,8 @@ def renderer_for(output_type: Any) -> Callable[[object], bytes]:
     sent as it always was. A new `JsonRenderer` is built on each call: call it once per action."""
     from bast.output_types import app_serializer  # on use: the kernel takes no feature module at import
 
-    return JsonRenderer(output_type) if always_typed(output_type) or app_serializer(output_type) else dumps
+    # `app_serializer` first: it refuses a type in which a serializer would not apply.
+    return JsonRenderer(output_type) if app_serializer(output_type) or always_typed(output_type) else dumps
 
 
 def always_typed(output_type: Any) -> bool:

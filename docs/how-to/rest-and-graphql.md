@@ -518,8 +518,8 @@ value, a Bast model or a page, inside a `list` or another container, or in a gen
 the wrong type is `internal_error`, and a mutation saves nothing. The value that a `PlainSerializer` is given is not
 checked: your function gets it as it is.
 
-**A child class that hides or masks more than its parent is refused there.** In this example `Box[...]` is written by the
-fields of `Box`, which would show the `token` that `PrivateBox` hides:
+**Return the class that you declare: a child of it is refused there.** In this example `Box[...]` is written by the fields
+of `Box`, which would show the `token` that `PrivateBox` hides:
 
 ```python
 type Masked = Annotated[str, PlainSerializer(lambda value: "***")]
@@ -537,16 +537,27 @@ async def handle(self, ctx: Context) -> Box[Masked]:
     return PrivateBox("a", "secret")  # internal_error, nothing saved
 ```
 
-The log names both classes and the field. Declare the class you return: `-> PrivateBox[Masked]`. The same holds for a child
-with `exclude_if` or a serializer of its own, also in a list, in a page or inside another class, and for a class that is no
-child at all, even with the same fields. A child that only adds fields or narrows a type is sent with its parent's fields. When
-Bast cannot tell that a field is written alike, it refuses: for example a `dict` field that the child declares as a
-`TypedDict`, which leaves out keys.
+The log names both classes. Declare the class you return: `-> PrivateBox[Masked]`, or `-> Box[Masked] | PrivateBox[Masked]`
+for either. Bast does not compare the two classes, so a child that hides nothing is refused too, also in a list, in a page or
+inside another class. So is an object of any other class, and one where a record or a `Literal` is declared. The one
+exception is a child of a class with `polymorphic_serialization=True`: Pydantic writes it by its own class.
 
 Where the type says nothing of the value (`Any`, a bare `list` or `dict`), an instance of a class is sent by its own class,
 as in a result with no declared type. An object that Bast does not know there, such as a mapping that is no `dict`, is
 `internal_error`. So is a generator or another iterator anywhere in such a result, also for `Iterable[...]`: return a
 `list`.
+
+**The app does not start if a serializer in the return type cannot apply.** The error names the type and what to write in
+its place:
+
+| Refused | Write instead |
+|---|---|
+| `Collection[Masked]`, or another generic class that Pydantic does not know | `list[Masked]` or `Sequence[Masked]` |
+| A type that Pydantic does not know, beside a serializer: `tuple[Masked, Collection[int]]` | `tuple[Masked, list[int]]` |
+| `tuple[int, *tuple[Masked, ...]]` | `list[...]`, or a tuple with each item written out |
+| `list[T]`, where `T` is a type variable bound to `Masked` | `list[Masked]` |
+| `SerializeAsAny[Masked]` | `Masked` |
+| A serializer with `when_used="json"` or `"json-unless-none"` | `when_used="always"` |
 
 If the return type names a result class that is not generic, or is a page of one (`-> Card`, `list[Card]`, `Card | None`,
 `Page[Card]`), a child is not refused: it is sent with its parent's fields. See [the limitations](../limitations.md#hidden-fields).

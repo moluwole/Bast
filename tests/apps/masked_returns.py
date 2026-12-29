@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Annotated, Any, Generic, NamedTuple, NewType, TypedDict, TypeVar
+from typing import Annotated, Any, Generic, Literal, NamedTuple, NewType, TypedDict, TypeVar
 
 import pydantic
 import typing_extensions
@@ -265,18 +265,26 @@ def _family(decorate: Any, prefix: str) -> dict[str, Any]:
 
 
 FAMILIES = {**_family(dataclass, "std"), **_family(pydantic.dataclasses.dataclass, "pyd")}
-CHILDREN: dict[str, tuple[Any, Any, Any]] = {}
-"""What an action declared to return the parent answers with a child of it: its values, or None for a refusal."""
+CHILDREN: dict[str, tuple[Any, Any]] = {}
+"""An action declared to return the parent, and the child that it returns: always refused."""
 for _kind in ("std", "pyd"):
     _parent = FAMILIES[f"{_kind}_Parent"]
     for _name in ("Hides", "HidesSometimes", "Masks", "Marks", "Adds", "Narrows"):
-        _child = FAMILIES[f"{_kind}_{_name}"](LEAK, "seen" if _name in ("Adds", "Narrows") else LEAK)
-        _written = {"item": STARS, "token": "seen"} if _name in ("Adds", "Narrows") else None
+        _child = FAMILIES[f"{_kind}_{_name}"](LEAK, LEAK)
         _key = f"{_kind}_{''.join(f'_{c.lower()}' if c.isupper() else c for c in _name).strip('_')}"
-        CHILDREN[_key] = (_parent[Masked], _child, _written)
-        CHILDREN[f"{_key}_listed"] = (list[_parent[Masked]], [_child], None if _written is None else [_written])
-        CHILDREN[f"{_key}_paged"] = (Page[_parent[Masked]], _page(_child), None if _written is None else _sent(_written))
-        CHILDREN[f"{_key}_held"] = (Box[_parent[Masked]], Box(_child), None if _written is None else {"item": _written})
+        CHILDREN[_key] = (_parent[Masked], _child)
+        CHILDREN[f"{_key}_listed"] = (list[_parent[Masked]], [_child])
+        CHILDREN[f"{_key}_paged"] = (Page[_parent[Masked]], _page(_child))
+        CHILDREN[f"{_key}_held"] = (Box[_parent[Masked]], Box(_child))
+
+MISPLACED: dict[str, tuple[Any, Any]] = {
+    "for_a_memo": (tuple[Masked, Memo], (LEAK, Whole(1))),
+    "for_memos": (tuple[Masked, list[Memo]], (LEAK, [Whole(1)])),
+    "for_a_literal": (tuple[Masked, Literal["a"]], (LEAK, Whole(1))),
+    "for_a_box": (Box[Masked], Whole(1)),
+    "for_text": (tuple[Masked, str], (LEAK, Whole(1))),
+}
+"""An object where another type is declared, beside a masked value: always refused."""
 
 
 BESIDE = {"beside_a_memo": (BoxWithMemo[Masked], BoxWithMemo(LEAK, _memo("seen")), None),
@@ -284,7 +292,8 @@ BESIDE = {"beside_a_memo": (BoxWithMemo[Masked], BoxWithMemo(LEAK, _memo("seen")
           "new_type_with_a_memo": (NewWithMemo, NewWithMemo(PairWithMemo(_memo("seen"), LEAK)), None)}  # fmt: skip
 """A record beside a masked value: a page template gets the record's visible fields."""
 
-ANSWERS = {**RETURNS, **FILLED, **CHILDREN, **BESIDE, "card": (Card, CARD, None), "around_card": (MaskedCard, CARD, None)}
+REFUSED = {form: (declared, value, None) for form, (declared, value) in {**CHILDREN, **MISPLACED}.items()}
+ANSWERS = {**RETURNS, **FILLED, **REFUSED, **BESIDE, "card": (Card, CARD, None), "around_card": (MaskedCard, CARD, None)}
 
 
 def _show(name: str, declared: Any, value: Any, prefix: str = "Show", **options: Any) -> type[Action]:

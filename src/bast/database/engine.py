@@ -161,7 +161,8 @@ def create_engine(url: "str | URL", **options: Any) -> AsyncEngine:
     A `sqlite+aiosqlite` engine opens Bast's own connections (`bast.database.sqlite`), which release the database's
     write lock when a statement is cancelled, unless `options` bring their own `creator`, `async_creator` or
     `connect_args["async_creator_fn"]`. A `mssql+aioodbc` engine runs each connection's calls on a thread of its own
-    (`bast.database.odbc`), unless `connect_args` bring an `async_creator_fn`."""
+    (`bast.database.odbc`), unless `connect_args` bring an `async_creator_fn`. A thread pool of your own
+    (`connect_args["executor"]`) is a ConfigurationError."""
     target = connection_url(url)
     scheme = target.drivername
     backend = target.get_backend_name()
@@ -178,6 +179,12 @@ def create_engine(url: "str | URL", **options: Any) -> AsyncEngine:
 
             options["connect_args"] = {"async_creator_fn": connect_sqlite, **options.get("connect_args", {})}
         elif scheme == ASYNC_SCHEMES["mssql"]:
+            given: dict[str, Any] = options.get("connect_args", {})
+            if "executor" in given and "async_creator_fn" not in given:
+                raise ConfigurationError(
+                    'connect_args["executor"]: Bast runs each SQL Server connection on a thread of its own, so it takes no '
+                    "thread pool. Remove it; the pool size and overflow decide how many threads there are"
+                )
             options["connect_args"] = {"async_creator_fn": odbc_threads(options).connect, **options.get("connect_args", {})}
         return create_async_engine(target, **options)
     except NoSuchModuleError:

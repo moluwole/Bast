@@ -19,6 +19,12 @@ the newest pre-release, uv refuses it unless you pass `--prerelease=allow`).
 
 These changes are on `main` after 2.0.0a1.
 
+### SQL Server: `create_engine` takes no thread pool
+
+**Likelihood of impact: very low.** Only if you call `create_engine` for SQL Server with `connect_args={"executor": ...}`.
+
+It now raises a `ConfigurationError`: Bast runs each SQL Server connection on a thread of its own. Remove the argument.
+
 ### The change log cuts a large value instead of keeping only its length
 
 **Likelihood of impact: low.** Only for code that does one of these: reads the mark of a value over 10,000 characters in the

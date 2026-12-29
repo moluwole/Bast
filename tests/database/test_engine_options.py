@@ -178,3 +178,10 @@ def test_create_engine_runs_sql_server_calls_on_threads_of_their_own(monkeypatch
     assert (threads.limit, threads.wait) == (2 + 1 + engine_module.ODBC_THREADS_MARGIN, 7)
     engine_module.create_engine(url, connect_args={"async_creator_fn": own})
     assert made[1] == {"async_creator_fn": own}
+
+
+def test_create_engine_refuses_a_thread_pool_for_sql_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    """At once, not at the first connection."""
+    monkeypatch.setattr(engine_module, "create_async_engine", lambda *_, **__: pytest.fail("made an engine"))  # pyright: ignore
+    with pytest.raises(ConfigurationError, match="each SQL Server connection on a thread of its own"):
+        engine_module.create_engine("mssql+aioodbc://u:p@h/db", connect_args={"executor": None, "timeout": 5})

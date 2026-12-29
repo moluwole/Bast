@@ -336,6 +336,7 @@ MySQL's `only_full_group_by` mode satisfied on every database.
   a lock wait included. Each SQL Server engine has a thread for every connection the pool can open
   (`DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW`, plus 4), so requests queued on one row lock can never
   take the thread the lock holder needs to finish. The calls of one connection run one after the other.
+  `create_engine` refuses a thread pool of your own (`connect_args={"executor": ...}`) with a `ConfigurationError`.
 - **SQL Server: a cancelled call stops its statement.** Bast asks the server to stop it and waits at most 5 seconds.
   A server that does not answer in time costs the pool that connection: it is closed in the background and never used
   again, a warning is logged, and until it is closed the statement may hold its locks and its thread. When every

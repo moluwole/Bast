@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 
 __all__ = ["CapturedEvents", "assert_audited", "assert_not_audited", "captured_events"]
 
-Outcome = Literal["succeeded", "denied", "failed"]
+Outcome = Literal["succeeded", "denied", "failed", "unknown"]
 _SHOWN: Final = 20
 """How many entries a failure message lists before saying how many more there are."""
 

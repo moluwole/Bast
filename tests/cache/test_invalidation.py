@@ -187,5 +187,5 @@ async def test_an_actions_declared_tags_are_invalidated_on_every_commit_of_its_c
     ctx.declared_invalidates = frozenset({("-", "imports")})
     for _ in range(2):  # a chunk's commit, then the next one (or the job's own)
         await remember_in(None, "imports", ("imports",))
-        assert await invalidate_committed(ctx) is False
+        assert await invalidate_committed(ctx) is None
         assert await cached_in(None, "imports") is None

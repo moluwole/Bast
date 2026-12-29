@@ -89,7 +89,8 @@ def _encode(value: object) -> str:
     as orjson spelled it (`_json.canonical`, so a counter keeps its key across versions). What that cannot write
     (an int beyond 64 bits, keys that would be written alike) goes through the stdlib `json`, and what neither
     can falls back to `repr`, so the value is still counted rather than turning the request
-    into a server error. A record gives its model's name and id (`_text`)."""
+    into a server error. A record gives its model's name and id (`_text`), but not inside a set or as a dict key, which are
+    printed whole: no parameter can declare such a shape, only an `Any` one filled by the app's own code holds it."""
     try:
         return _json.dumps(_json.canonical(value, _text, non_str_keys=True), sort_keys=True).decode()
     except TypeError:

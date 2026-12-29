@@ -18,7 +18,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   (`Bast(model_extensions={User: AccountFields})`) now works on the built-in model: methods, properties, class and static methods, constants,
   `super()`, `__str__` and `__repr__`. `isinstance(user, AccountFields)` is true. An extension cannot replace anything Bast relies on: a name
   the model has, or another special method, stops the app from starting, with an error that says what to write. An extension that is
-  refused leaves the models, and an app built before, as they were. The audit log and the rate limits never use a record's own text. See
+  refused leaves the models, and an app built before, as they were. A record given as an input
+  is named by its id in the audit log and by its model and id in a rate limit's key, not by its own text. See
   [Add a method or a property to `User`](https://bast.readthedocs.io/en/latest/orm/extending/#add-a-method-or-a-property-to-user).
 - **Copy a stored file inside a disk: `disk().copy(source, target)`** (17tnw2bwru8). On S3 and Spaces the provider copies, so
   the bytes do not pass through the app. `info()` now returns a `FileInfo` with a `version`, and `read`, `stream` and

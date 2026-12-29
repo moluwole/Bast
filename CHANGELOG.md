@@ -35,6 +35,15 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   order. A record the caller may not read never counts, at any step, and hidden fields are refused. Every page reads all the
   related records the caller can see. See
   [Sort by something related](https://bast.readthedocs.io/en/latest/orm/queries/#sort-by-something-related).
+- **Load related records for a whole list: `with_related()`** (17tnw2bvq8w). `Note.query().with_related("notebook").get()`
+  fills `note.notebook` on every note with one more statement, whatever the length of the page, and a dot leads further:
+  `with_related("tag_links.tag")`. It works with `get()`, `first()`, `first_or_fail()`, `page()` and `paginate()`, and calls add
+  up. A related record the caller may not read is `None`, or not in the list; a `HasMany` holds at most `MAX_PAGE_SIZE` records for
+  each parent. Setting `note.notebook_id` to another id forgets the notebook, loaded or assigned earlier, and so
+  does saving the note in a later context for one that was loaded: reading it raises `RelationNotLoaded`. See
+  [Load them for a whole list](https://bast.readthedocs.io/en/latest/orm/relations/#load-them-for-a-whole-list).
+- **A `HasMany` attribute is a read-only sequence to a type checker** (17tnw2bvq8w): `for note in notebook.notes` and `len()`
+  type-check, and `append()`, which saves nothing, is reported.
 - **Error reporting: `SENTRY_DSN` sends the app's errors to Sentry** (17tnw2bu8h6), with the new `sentry` extra. Every
   door, middleware, job, schedule and realtime path sends one event per failure, and a line that keeps failing sends one
   a minute, with a count. An event holds the exception's class and frames and where it happened, and never a local
@@ -610,6 +619,10 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
+- **Breaking: the organization of a generated row is set from the call** (17tnw2bwxpk), for a global model whose rows belong
+  to an organization too. Its organization column is no longer an input of the generated `create` and `update`, nor of
+  `Model.input_model()`, and a `create` that names no organization answers `organization_required`. Tenant models do not
+  change. See the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **Breaking: `paginate()` refuses to sort by a `hidden` field** (17tnw2bwhac), `is_deleted` included, with
   `ConfigurationError`: a cursor holds the values a page is sorted by. `get()`, `first()` and `page()` still sort by one. See
   the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
@@ -783,6 +796,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **A link to a soft-deleted record can be replaced by assigning the relation** (17tnw2bvq8w). `note.notebook = other`, or
+  `= None`, was refused with "no Notebook with id", about the old notebook. The old id is no longer checked, only the new one.
 - **An extension of a built-in model never loses something without a word** (17tnw2bwvdj). An app that attached an abstract
   model inheriting `ChangeLogged`, `CreatedBy` or `UserStamps` to `User`, `Organization`, `Membership` or `Invitation`, or
   `SoftDelete` to `Invitation`, started with no error, and nothing was recorded, stamped or soft-deleted. It is now refused at start-up, as

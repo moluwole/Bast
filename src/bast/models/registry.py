@@ -26,6 +26,7 @@ from sqlalchemy.orm.relationships import RelationshipProperty
 from bast._redaction import forget_all
 from bast.errors import ConfigurationError, RelationNotLoaded
 from bast.models.on_delete import SQL_ON_DELETE, Blocker, Referrer  # also registers the foreign key DDL hooks
+from bast.models.related_load import is_forgotten, watch_links
 
 if TYPE_CHECKING:
     from bast.models.base import Model, Relation
@@ -75,9 +76,11 @@ class _ExplicitOnlyLoader(_LazyLoader):  # pyright: ignore[reportUntypedBaseClas
     def _invoke_raise_load(self, state: Any, passive: Any, lazy: Any) -> NoReturn:
         owner: str = self.parent_property.parent.class_.__name__  # pyright: ignore[reportUnknownMemberType]
         key: str = self.key  # pyright: ignore[reportUnknownMemberType]
-        raise RelationNotLoaded(
-            f"{owner}.{key} is not loaded; relations load explicitly with `await obj.related(\"{key}\")`"
-        )
+        how = f"`await obj.related(\"{key}\")`, or for a whole list with `.with_related(\"{key}\")` on the query"
+        if is_forgotten(state, key):
+            why = "its link was changed, or the record was used in a later context"
+            raise RelationNotLoaded(f"{owner}.{key} is no longer loaded: {why}. Load it again with {how}")
+        raise RelationNotLoaded(f"{owner}.{key} is not loaded; relations load explicitly with {how}")
 
 
 RelationshipProperty.strategy_for(lazy=_LAZY)(_ExplicitOnlyLoader)  # pyright: ignore[reportUnknownMemberType]
@@ -252,6 +255,8 @@ def configure(
     for model, _ in resolved:
         _map(model)
     _orm.configure()
+    for model in pending:
+        watch_links(model)
     _index_referrers()
     _configured = (features, public_ids, attached, organization_owners)
     _extensions = attached

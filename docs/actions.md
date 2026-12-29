@@ -261,7 +261,11 @@ For such a model, all of these are the same `404 not_found` as an id that does n
 - a row whose organization is `NULL`;
 - any row, when the call acts in no organization.
 
-The generated `get`, `update` and `delete` follow the same rule, and so does subscribing to one record.
+The generated `get`, `update` and `delete` follow the same rule, and so does subscribing to one record. The generated
+`create` puts the new row in the caller's organization. A client cannot choose the organization of a row: it is not an input
+of `create` or `update`. With two belongs-to `Organization` and no `organization_id`, the first one declared is set from the
+call, and the second is still an input. Do not put the owner behind an optional feature (`field(requires=...)`): with
+that feature off, the column does not exist, and the rows belong to no organization.
 
 An action that must reach other organizations' records, such as a support tool, names those parameters in
 `across_organizations`:
@@ -473,7 +477,7 @@ async def log_pin(note: Note) -> None:
 - A handler that raises is logged on the `bast.events` logger, and does not affect the caller.
 - A handler runs **after** the call's context has closed. To read or write the database, open one
   with `bast.context(...)`, as in [Contexts](orm/contexts.md). Relations on the
-  payload are not loaded.
+  payload are not loaded, except those the action's query named in `with_related()`.
 - Put handlers in a package listed in `Bast(modules=[...])`, such as `actions/`, or they are never
   registered.
 

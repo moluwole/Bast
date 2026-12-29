@@ -618,7 +618,7 @@ class TransactionRolledBack(BastError):
 
 
 class RelationNotLoaded(BastError):
-    """A relation attribute was read directly; relations load only through `await obj.related(name)`.
+    """A relation attribute was read before it was loaded, with `await obj.related(name)` or `Query.with_related(name)`.
 
     Relations are never loaded implicitly, so every load goes through the scoped query API.
     """

@@ -43,8 +43,8 @@ SCOPE: Final[dict[str, Any]] = {
 }
 
 
-RUNG_5_BUDGET: Final = 5910
-"""Python and C calls per rung 5 approve on SQLite: 5891 since 17tnw2bx7vp (6045 before it), the same on Python 3.12
+RUNG_5_BUDGET: Final = 5800
+"""Python and C calls per rung 5 approve on SQLite: 5785 since 17tnw2bx7vp (6045 before it), the same on Python 3.12
 and 3.13. PostgreSQL's driver makes fewer. Tight on purpose, as `BUDGET` is: a merge of the creep added 30 to 260."""
 
 

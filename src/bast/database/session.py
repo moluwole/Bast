@@ -88,6 +88,7 @@ from bast.database.rolled_back import (
     refuse_failed,
     refuse_given_up,
     root_has_failed,
+    undisturbed,
 )
 from bast.errors import BastError, Busy
 from bast.hooks import audit_record, get_hooks
@@ -868,7 +869,9 @@ def _before_cursor_execute(
     if session is None:
         return statement, parameters
     control = _controls_a_savepoint(statement, context)
-    if root_has_failed(session) or not (control or _BUSY_TIMEOUT_SQL.fullmatch(statement)):
+    if not undisturbed(session) and (
+        root_has_failed(session) or not (control or _BUSY_TIMEOUT_SQL.fullmatch(statement))
+    ):
         refuse_failed(session, conn)
     ctx = owning_context(session)
     if ctx is None or statement == _SET_READ_ONLY or (

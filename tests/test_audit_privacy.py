@@ -1,6 +1,8 @@
 """The audit logs' personal-data policy (17tnw2bvnj4): the transforms in `bast._redaction`, and the one marker
 (17tnw2bq0z6)."""
 
+import ipaddress
+import random
 from typing import Any
 
 import pytest
@@ -125,6 +127,83 @@ def test_keys_are_checked() -> None:
 )
 def test_stored_address(address: str | None, mode: str, stored: str | None) -> None:
     assert stored_address(address, mode) == stored  # pyright: ignore[reportArgumentType]
+
+
+def _by_the_library(address: str) -> str | None:
+    """`truncate` as `ipaddress` alone answers it, for text that is no IPv6 address."""
+    try:
+        return str(ipaddress.IPv4Network(f"{ipaddress.IPv4Address(address)}/24", strict=False).network_address)
+    except ValueError:
+        return None
+
+
+def test_an_ordinary_ipv4_address_is_cut_without_parsing_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Every audit entry of a request stores one: parsing it costs about 80 calls (17tnw2bx7vp).
+    def parsed(address: object) -> None:
+        raise AssertionError(f"parsed {address!r}")
+
+    monkeypatch.setattr(ipaddress, "ip_address", parsed)
+    assert stored_address("203.0.113.7", "truncate") == "203.0.113.0"
+    assert stored_address("255.249.199.99", "truncate") == "255.249.199.0"
+    assert stored_address("0.0.0.0", "truncate") == "0.0.0.0"
+
+
+@pytest.mark.parametrize(
+    ("address", "stored"),
+    [
+        ("203.0.113.07", None),  # a leading zero: octal to some readers
+        ("0203.0.113.7", None),
+        ("00.0.0.0", None),
+        (" 203.0.113.7", None),
+        ("203.0.113.7 ", None),
+        ("203.0.113.7\n", None),
+        ("203.0. 113.7", None),
+        ("203.0.113.7:8080", None),
+        ("[203.0.113.7]", None),
+        ("203.0.113.7/24", None),
+        ("203.0.113.256", None),
+        ("203.0.113.1000", None),
+        ("203.0.113", None),
+        ("203.0.113.7.1", None),
+        ("203.0.113.", None),
+        ("+203.0.113.7", None),
+        ("203,0,113,7", None),
+        ("0xcb.0.113.7", None),
+        ("3405803783", None),
+        ("\u0662\u0660\u0663.0.113.7", None),  # digits of another script
+        ("\uff12\uff10\uff13.0.113.7", None),
+        ("203.0.113.7, 198.51.100.1", None),
+        ("", None),
+        ("::1", "::"),
+        ("2001:DB8:ABCD:12::1", "2001:db8:abcd::"),
+        ("2001:db8:abcd:12::203.0.113.7", "2001:db8:abcd::"),
+        ("fe80::1%eth0", "fe80::"),
+        ("[2001:db8::1]:443", None),
+        ("::ffff:203.0.113.7", "203.0.113.0"),
+        ("::FFFF:cb00:7107", "203.0.113.0"),
+        ("::ffff:203.0.113.07", None),
+        ("::203.0.113.7", "::"),
+    ],
+)
+def test_any_other_form_is_read_as_before(address: str, stored: str | None) -> None:
+    assert stored_address(address, "truncate") == stored
+
+
+def test_an_address_object_is_cut_as_its_text_is() -> None:
+    for given, stored in (("203.0.113.7", "203.0.113.0"), ("2001:db8:abcd:12::1", "2001:db8:abcd::")):
+        address: Any = ipaddress.ip_address(given)  # not the declared type, and always accepted
+        assert stored_address(address, "truncate") == stored
+
+
+def test_an_ipv4_address_is_cut_as_the_library_cuts_it() -> None:
+    pick = random.Random(17)
+    parts = [str(n) for n in range(301)] + [f"0{n}" for n in range(100)] + ["", " 1", "1 ", "+1", "-1", "1e1", "\u0661", "1000"]
+    for number in range(256):
+        for address in (f"{number}.0.113.7", f"203.{number}.113.7", f"203.0.{number}.7", f"203.0.113.{number}"):
+            assert stored_address(address, "truncate") == _by_the_library(address) is not None, address
+    for _ in range(20_000):
+        address = ".".join(pick.choice(parts) for _ in range(pick.choice((3, 4, 4, 4, 5)))) + pick.choice(("", "", "", "\n", ":80", "/8"))
+        assert stored_address(address, "truncate") == _by_the_library(address), address
 
 
 def test_stored_user_agent() -> None:

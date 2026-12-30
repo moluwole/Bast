@@ -173,8 +173,9 @@ warn you:
 
 **Name the class.** Declare it in the return type and in each field on the way to it: `details: Card`, not `details: Any` or
 `dict[str, Any]`. For a child, declare the child. A few forms still send the value: see the table and the list under
-[hidden fields](#hidden-fields). A serializer that masks only when `info.mode` is `"json"` is refused when the app starts if its own
-code looks at the mode. If it asks a helper function, Bast does not see that, and the value is sent as it is: let it mask always.
+[hidden fields](#hidden-fields). A serializer that masks only when `info.mode` is `"json"` is refused when the app starts, where the
+return type names its class and its own code looks at the mode. If the check is in a helper function or under a decorator, Bast does
+not see it, and the value is sent as it is: let it mask always.
 
 **Where there is no type to declare, pick each value yourself,** and only what the receiver may see:
 `ctx.emit("card.added", {"label": card.label})`. Do not turn the whole object into a `dict`: `dataclasses.asdict(card)` keeps

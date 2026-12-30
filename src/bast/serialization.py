@@ -393,7 +393,7 @@ def json_only_serializer(core_schema: Any) -> str | None:
     pending: list[tuple[Any, str | None]] = [(core_schema, None)]
     while pending:
         node, owner = pending.pop()
-        if isinstance(node, list):
+        if isinstance(node, list | tuple):  # a tuple: a member of a union beside its `Tag`
             pending.extend((item, owner) for item in cast(list[Any], node))
             continue
         if not isinstance(node, dict):
@@ -425,13 +425,15 @@ def json_only_serializer(core_schema: Any) -> str | None:
                     f"JSON mode only{_NOT_APPLIED}"
                 )
             if serializer.get("info_arg") and _looks_at_the_mode(serializer.get("function")):
+                function = serializer["function"]
+                named = getattr(function, "__qualname__", type(function).__qualname__)
                 return (
-                    f"{owner or type_label_of(core_schema)} has a serializer, {serializer['function'].__qualname__}, that looks at the mode. "
+                    f"{owner or type_label_of(core_schema)} has a serializer, {named}, that looks at the mode. "
                     "In a typed result it is never told that the answer is JSON, so what it does for JSON would not apply. Let it do the "
                     "same in every mode: to mask a value, mask it always"
                 )
         for item in schema.values():
-            if isinstance(item, dict | list):
+            if isinstance(item, dict | list | tuple):
                 pending.append((cast(Any, item), owner))
     return None
 
@@ -447,6 +449,8 @@ def _looks_at_the_mode(function: Any) -> bool:
     callable without Python code of its own (a built-in, a `partial`). A helper that `function` calls is not seen."""
     if isinstance(function, types.MethodType):
         function = function.__func__
+    elif not isinstance(function, types.FunctionType):
+        function = getattr(type(cast(Any, function)), "__call__", None)  # an object of a class that writes its own
     if not isinstance(function, types.FunctionType) or str(function.__globals__.get("__name__")).startswith("pydantic."):
         return False
     given = function.__code__.co_argcount - len(function.__defaults__ or ())
@@ -460,8 +464,10 @@ def _looks_at_the_mode(function: Any) -> bool:
             name: Any = step.argval
             if name in ("mode", "mode_is_json") and step.opname == "LOAD_ATTR" and loaded in info:
                 return True
-            if step.opname != "EXTENDED_ARG":
-                loaded = cast(Any, name[-1] if isinstance(name, tuple) and name else name)  # Python 3.13 can load two names in one step
+            if step.opname == "LOAD_ATTR":
+                loaded = None  # `value.info` is not the argument `info`
+            elif step.opname != "EXTENDED_ARG":
+                loaded = cast(Any, name[-1] if isinstance(name, tuple) and name else name)  # one step can load two names from Python 3.13 on
     return False
 
 

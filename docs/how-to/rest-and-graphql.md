@@ -553,9 +553,10 @@ or a return type has one, naming the action:
   result it is never told that the answer is JSON. Let it do the same in every mode: to mask a value, mask it always. If the class
   comes from a library, return the values you need in a class of your own.
 
-**Bast only sees a check written as `info.mode` or `info.mode_is_json()` in the serializer's own code**, whatever name you give
-`info`. If the serializer gives `info` to a helper and the helper looks at the mode, or asks in another way, such as
-`getattr(info, "mode")`, the app starts and what is done for JSON is skipped: a value masked for JSON is sent as it is. Pydantic's own types,
+**Bast only sees a check written as `info.mode` or `info.mode_is_json()` in the serializer's own code**, whatever the argument
+is called. It does not see a check in a helper that the serializer calls, under a decorator, in a `functools.partial`, or written in
+another way, such as `getattr(info, "mode")` or after `other = info`. The app then starts and what is done for JSON is skipped: a value
+masked for JSON is sent as it is. Pydantic's own types,
 such as `SecretStr` and `HttpUrl`, work as usual.
 
 MCP does the same, and tells the client the shape. A tool whose action returns an object class declares an

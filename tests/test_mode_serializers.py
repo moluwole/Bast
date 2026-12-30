@@ -10,7 +10,7 @@ from typing import Annotated, Any, TypedDict
 
 import pydantic
 import pytest
-from pydantic import BaseModel, PlainSerializer, SerializationInfo, WrapSerializer, field_serializer, model_serializer
+from pydantic import BaseModel, PlainSerializer, SerializationInfo, Tag, WrapSerializer, field_serializer, model_serializer
 from pydantic_core import core_schema
 
 from bast import Action, Context, Settings
@@ -35,6 +35,18 @@ def wrapped(value: Any, handler: Any, info: SerializationInfo) -> Any:
 
 def in_a_generator(value: Any, info: SerializationInfo) -> Any:
     return "".join("*" if info.mode == "json" else letter for letter in value)
+
+
+def beside_the_value(value: Any, info: SerializationInfo) -> Any:
+    return [value, info.mode]
+
+
+class Masker:
+    def mask(self, value: Any, info: SerializationInfo) -> Any:
+        return "***" if info.mode == "json" else value
+
+    def __call__(self, value: Any, info: SerializationInfo) -> Any:
+        return "***" if info.mode == "json" else value
 
 
 class FieldMasks(BaseModel):
@@ -106,6 +118,10 @@ class HoldsHook(BaseModel):
     token: Annotated[str, Hook()]
 
 
+class InATaggedUnion(BaseModel):
+    held: Annotated[Annotated[str, PlainSerializer(by_mode)], Tag("text")] | Annotated[int, Tag("number")]
+
+
 class ByKey(BaseModel):
     held: dict[Annotated[str, PlainSerializer(by_mode)], int]
 
@@ -125,6 +141,10 @@ REFUSED: dict[str, tuple[Any, str]] = {
     "in_a_list": (list[FieldMasks], "FieldMasks has a serializer, FieldMasks.mask,"),
     "another_name_for_info": (Annotated[str, PlainSerializer(by_method)], "a serializer, by_method,"),
     "in_a_generator": (Annotated[str, PlainSerializer(in_a_generator)], "a serializer, in_a_generator,"),
+    "beside_the_value": (Annotated[str, PlainSerializer(beside_the_value)], "a serializer, beside_the_value,"),
+    "bound_method": (Annotated[str, PlainSerializer(Masker().mask)], "a serializer, Masker.mask,"),
+    "callable_object": (Annotated[str, PlainSerializer(Masker())], "a serializer, Masker,"),
+    "tagged_union": (InATaggedUnion, "InATaggedUnion has a serializer, by_mode,"),
     "hook": (HoldsHook, "HoldsHook has a serializer, by_mode,"),
     "key": (ByKey, "ByKey has a serializer, by_mode,"),
 }
@@ -154,6 +174,16 @@ def test_the_error_names_the_action(fresh_process: None) -> None:
     assert registry["show_card"].action_cls is ShowCard
 
 
+def test_a_serializer_that_takes_no_info_may_read_the_mode_of_its_value() -> None:
+    JsonRenderer(Annotated[str, PlainSerializer(lambda colour: colour.mode)])
+
+
+def test_a_json_only_serializer_in_a_tagged_union_is_refused_too() -> None:
+    json_only = Annotated[str, PlainSerializer(str.upper, when_used="json")]
+    with pytest.raises(ConfigurationError, match="JSON mode only"):
+        JsonRenderer(list[Annotated[json_only, Tag("text")] | Annotated[int, Tag("number")]])
+
+
 def test_a_long_serializer_is_read_too() -> None:
     names = "\n".join(f"    value.a{number}" for number in range(300))
     made: dict[str, Any] = {}
@@ -177,6 +207,10 @@ def by_the_mode_of_the_value(value: Any, info: SerializationInfo) -> Any:
     return value.mode
 
 
+def by_the_info_of_the_value(value: Any, info: SerializationInfo) -> Any:
+    return value.info.mode
+
+
 def with_a_default(value: Any, info: SerializationInfo, style: Any = OTHER) -> Any:
     return style.mode
 
@@ -194,7 +228,7 @@ def wrapper(*args: Any) -> Any:
     return by_mode(*args)
 
 
-class Callable_:
+class PassesInfoOn:
     def __call__(self, value: Any, info: SerializationInfo) -> Any:
         return by_mode(value, info)
 
@@ -214,12 +248,13 @@ STARTS: dict[str, Callable[..., Any]] = {
     "field_name": by_field,
     "mode_of_another_object": by_another_mode,
     "mode_of_the_value": by_the_mode_of_the_value,
+    "mode_of_the_info_of_the_value": by_the_info_of_the_value,
     "mode_of_an_argument_with_a_default": with_a_default,
     "no_arguments": without_arguments,
     "helper": passes_info_on,
     "wrapper": wrapper,
     "partial": partial(by_mode),
-    "callable_object": Callable_(),
+    "callable_object": PassesInfoOn(),
     "built_in": max,
 }
 

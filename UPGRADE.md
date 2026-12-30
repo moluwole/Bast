@@ -60,8 +60,8 @@ REST, MCP and the WebSocket send the same keys and values as before.
 - **What to do:** let the serializer do the same in every mode. To mask a value, mask it always.
 - **A class from a library** can have such a serializer too, for example one that leaves out empty fields in JSON. Return the
   values you need in a class of your own.
-- **Check your helpers yourself.** Bast sees only the serializer's own code. If it gives `info` to a helper that looks at the
-  mode, the app starts and the value is sent as it is, as before.
+- **Check your helpers and decorators yourself.** Bast sees only the serializer's own code. If the check on the mode is in a helper,
+  under a decorator or in a `functools.partial`, the app starts and the value is sent as it is, as before.
 - Pydantic's own types, such as `SecretStr` and `HttpUrl`, work as before, and so does a serializer that takes `info` for something
   else, such as `info.field_name`.
 

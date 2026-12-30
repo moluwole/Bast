@@ -393,7 +393,7 @@ def json_only_serializer(core_schema: Any) -> str | None:
     pending: list[tuple[Any, str | None]] = [(core_schema, None)]
     while pending:
         node, owner = pending.pop()
-        if isinstance(node, list | tuple):  # a tuple: a member of a union beside its `Tag`
+        if isinstance(node, list):
             pending.extend((item, owner) for item in cast(list[Any], node))
             continue
         if not isinstance(node, dict):
@@ -405,6 +405,8 @@ def json_only_serializer(core_schema: Any) -> str | None:
         kind = schema.get("type")
         if is_record(schema):
             continue  # its output model, in either mode
+        if kind == "union":  # a member beside its `Tag` is a tuple
+            pending.extend((cast(Any, choice)[0], owner) for choice in cast(list[Any], schema["choices"]) if isinstance(choice, tuple))
         if kind in ("model", "dataclass", "typed-dict") and isinstance(schema.get("cls"), type):
             owner = cast(type, schema["cls"]).__qualname__
             config = cast(dict[str, Any], schema.get("config") or {})
@@ -447,10 +449,10 @@ def _looks_at_the_mode(function: Any) -> bool:
     """Whether the own code of the serializer `function` reads `mode` or `mode_is_json` of its `info`, the last argument that Pydantic
     gives it. False for Pydantic's own serializers, which write the same in both modes once `json_values` has run, and for a
     callable without Python code of its own (a built-in, a `partial`). A helper that `function` calls is not seen."""
+    if not isinstance(function, types.FunctionType | types.MethodType):
+        function = getattr(cast(Any, type(function)), "__call__", None)  # an object of a class that writes its own
     if isinstance(function, types.MethodType):
         function = function.__func__
-    elif not isinstance(function, types.FunctionType):
-        function = getattr(cast(Any, type(function)), "__call__", None)  # an object of a class that writes its own
     if not isinstance(function, types.FunctionType) or str(function.__globals__.get("__name__")).startswith("pydantic."):
         return False
     given = function.__code__.co_argcount - len(function.__defaults__ or ())

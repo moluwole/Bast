@@ -13,10 +13,10 @@ import pytest
 from pydantic import BaseModel, PlainSerializer, SerializationInfo, Tag, WrapSerializer, field_serializer, model_serializer
 from pydantic_core import core_schema
 
-from bast import Action, Context, Settings
+from bast import Action, Bast, Context, Settings
 from bast.actions import registry
 from bast.errors import ConfigurationError
-from bast.serialization import JsonRenderer, renderer_of
+from bast.serialization import JsonRenderer, template_renderer_of
 from bast.testing import TestClient, Via
 from tests.testing.conftest import built_app
 
@@ -46,6 +46,12 @@ class Masker:
         return "***" if info.mode == "json" else value
 
     def __call__(self, value: Any, info: SerializationInfo) -> Any:
+        return "***" if info.mode == "json" else value
+
+
+class ClassMasker:
+    @classmethod
+    def __call__(cls, value: Any, info: SerializationInfo) -> Any:
         return "***" if info.mode == "json" else value
 
 
@@ -144,6 +150,7 @@ REFUSED: dict[str, tuple[Any, str]] = {
     "beside_the_value": (Annotated[str, PlainSerializer(beside_the_value)], "a serializer, beside_the_value,"),
     "bound_method": (Annotated[str, PlainSerializer(Masker().mask)], "a serializer, Masker.mask,"),
     "callable_object": (Annotated[str, PlainSerializer(Masker())], "a serializer, Masker,"),
+    "callable_object_by_its_class": (Annotated[str, PlainSerializer(ClassMasker())], "a serializer, ClassMasker,"),
     "tagged_union": (InATaggedUnion, "InATaggedUnion has a serializer, by_mode,"),
     "hook": (HoldsHook, "HoldsHook has a serializer, by_mode,"),
     "key": (ByKey, "ByKey has a serializer, by_mode,"),
@@ -160,7 +167,7 @@ def test_a_serializer_that_looks_at_the_mode_is_refused_at_start(name: str) -> N
     assert "mask it always" in str(refused.value)
 
 
-def test_the_error_names_the_action(fresh_process: None) -> None:
+def test_the_app_does_not_start_and_the_error_names_the_action(settings: Settings, fresh_process: None) -> None:
     class ShowCard(Action):
         """Shows it."""
 
@@ -170,7 +177,7 @@ def test_the_error_names_the_action(fresh_process: None) -> None:
             return FieldMasks(token="LEAK")
 
     with pytest.raises(ConfigurationError, match=r"Action ShowCard .*FieldMasks has a serializer, FieldMasks\.mask,"):
-        renderer_of(registry["show_card"])
+        Bast(modules=[], features=(), settings=settings)
     assert registry["show_card"].action_cls is ShowCard
 
 
@@ -184,9 +191,10 @@ def test_a_json_only_serializer_in_a_tagged_union_is_refused_too() -> None:
         JsonRenderer(list[Annotated[json_only, Tag("text")] | Annotated[int, Tag("number")]])
 
 
-def test_a_default_that_holds_a_dict_is_not_read_as_a_schema() -> None:
-    made = pydantic.create_model("HoldsADefault", held=(Any, (1, {"serialization": 1})))
-    assert JsonRenderer(made)(made()) == b'{"held":[1,{"serialization":1}]}'
+@pytest.mark.parametrize("default", [(1, {"serialization": 1}), [("orders", {"serialization": "csv"})], {"a": [("b", {"serialization": 1})]}])
+def test_a_default_that_holds_a_tuple_is_not_read_as_a_schema(default: Any) -> None:
+    made = pydantic.create_model("HoldsADefault", held=(Any, default))
+    assert b'"serialization":' in JsonRenderer(made)(made())
 
 
 def test_a_long_serializer_is_read_too() -> None:
@@ -210,6 +218,10 @@ def by_another_mode(value: Any, info: Any) -> Any:
 
 def by_the_mode_of_the_value(value: Any, info: SerializationInfo) -> Any:
     return value.mode
+
+
+def by_the_mode_of_the_context(value: Any, info: Any) -> Any:
+    return info.context.mode
 
 
 def by_the_info_of_the_value(value: Any, info: SerializationInfo) -> Any:
@@ -253,6 +265,7 @@ STARTS: dict[str, Callable[..., Any]] = {
     "field_name": by_field,
     "mode_of_another_object": by_another_mode,
     "mode_of_the_value": by_the_mode_of_the_value,
+    "mode_of_the_context": by_the_mode_of_the_context,
     "mode_of_the_info_of_the_value": by_the_info_of_the_value,
     "mode_of_an_argument_with_a_default": with_a_default,
     "no_arguments": without_arguments,
@@ -287,3 +300,11 @@ async def test_pydantics_own_types_start_and_stay_masked(via: Via, tmp_path: Pat
                 "by_name": {"a": "**********", "b": None}, "url": "http://example.com/a", "dsn": "postgresql://db/shop",
                 "path": "/a/b", "address": "1.1.1.1", "network": "fe80::/64", "numbers": [1, 2],
             }  # fmt: skip
+
+
+async def test_pydantics_secrets_stay_masked_in_a_page_template(tmp_path: Path, settings: Settings, fresh_process: None) -> None:
+    async with built_app("tests.apps.pydantic_info", ("database", "mcp", "realtime"), tmp_path, settings):
+        from tests.apps.pydantic_info import PydanticTypes
+
+        given = template_renderer_of(registry["show_pydantic_types"])(PydanticTypes())
+        assert str(given["text"]) == "**********" and "LEAK" not in repr(given)

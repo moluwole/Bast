@@ -75,6 +75,8 @@ REST, MCP and the WebSocket send the same keys and values as before.
 - **The app stops at start, and the error names the action, the class and the serializer.** Before, the app started, and the
   serializer was told `python` although the answer is JSON. What it does for JSON, such as a mask, was skipped, and the value was
   sent as it is.
+- **A serializer that a type adds with `__get_pydantic_core_schema__`** is refused too. It may have masked on REST, MCP and the
+  WebSocket, but GraphQL and pages still got the value.
 - **What to do:** let the serializer do the same in every mode. To mask a value, mask it always.
 - **A class from a library** can have such a serializer too, for example one that leaves out empty fields in JSON. Return the
   values you need in a class of your own.

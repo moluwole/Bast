@@ -267,7 +267,7 @@ async def test_a_key_revoked_through_graphql_is_refused_over_rest(client: httpx.
 
     r = await client.post(
         "/graphql",
-        json={"query": "mutation ($id: Int!) { revokeApiKey(id: $id) }", "variables": {"id": key["id"]}},
+        json={"query": "mutation ($id: Int!) { revokeApiKey(id: $id) { ok } }", "variables": {"id": key["id"]}},
         headers=owner,
     )
     assert r.status_code == 200, r.text

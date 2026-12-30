@@ -51,6 +51,15 @@ from bast.auth.models import (
 from bast.auth.email_policy import MAX_EMAIL_LENGTH, NOT_AN_EMAIL, check_async_rules, mailable, refusal, sync_refusal
 from bast.auth.password_policy import PASSWORD_MAX_LENGTH, check_new_password
 from bast.auth.passwords import hash_password, verify_password
+from bast.auth.results import (
+    ApiKeyOut,
+    AssignRoleResult,
+    AuthTokens,
+    IssuedApiKey,
+    OkResult,
+    RegisterOrganizationResult,
+    RegisterResult,
+)
 from bast.auth.tokens import (
     access_subject,
     hash_token,
@@ -220,7 +229,7 @@ async def _issue_tokens(
     session_id: str | None = None,
     credential: str | None = "password",
     session_expires_at: datetime | None = None,
-) -> dict[str, Any]:
+) -> AuthTokens:
     """A new access token and a new stored refresh token for `user`, stamped with its current session
     generation, in the current context. `user` is locked (`locked_user`) or was created in this transaction.
     The refresh token expires after `REFRESH_TOKEN_TTL`, but never after `session_expires_at` (the sign-in's cap,
@@ -499,7 +508,7 @@ async def _create_user(
     return user
 
 
-async def _registered(user: User) -> dict[str, Any]:
+async def _registered(user: User) -> RegisterResult:
     """What registering `user` answers: tokens, after mailing a verification link unless verification is
     off; under `required`, no tokens (`{"ok": True, "verification": "sent"}`). A link that cannot be handed
     over fails the registration."""
@@ -510,7 +519,7 @@ async def _registered(user: User) -> dict[str, Any]:
         await start_verification(user, user.email)
     if mode == "required":
         return {"ok": True, "verification": "sent"}
-    return await _issue_tokens(user, session_expires_at=session_cap(False))
+    return {**await _issue_tokens(user, session_expires_at=session_cap(False))}
 
 
 def _register_hooks[A: Action](action: A) -> A | None:
@@ -586,7 +595,7 @@ class Register(Action):
 
     async def handle(
         self, ctx: Context, email: Email, password: NewPassword, name: Name, organization_name: Name
-    ) -> dict[str, Any]:
+    ) -> RegisterOrganizationResult:
         from bast.organizations.models import Membership, Organization
 
         flow = _register_hooks(self)
@@ -624,7 +633,7 @@ class RegisterWithoutOrganizations(Action):
     new_account = Register.new_account
     created = Register.created
 
-    async def handle(self, ctx: Context, email: Email, password: NewPassword, name: Name) -> dict[str, Any]:
+    async def handle(self, ctx: Context, email: Email, password: NewPassword, name: Name) -> RegisterResult:
         flow = _register_hooks(self)
         extra = extra_of(self)
         user = await _create_user(email, password, name, _new_account_hook(flow, ctx, extra))
@@ -682,7 +691,7 @@ class Login(Action):
 
     async def handle(
         self, ctx: Context, email: Annotated[str, Field(max_length=320)], password: Password, remember: bool = False
-    ) -> dict[str, Any]:
+    ) -> AuthTokens:
         # The hooks run only for an app's override (`override=True`); the built-in itself runs none.
         flow = self if override_of(type(self)) is not None else None
         user, credential = await _signed_in(ctx, email, password, flow)
@@ -818,7 +827,7 @@ class Refresh(Action):
     requires = ("auth",)
     path = "/auth/refresh"
 
-    async def handle(self, ctx: Context, refresh_token: Token) -> dict[str, Any]:
+    async def handle(self, ctx: Context, refresh_token: Token) -> AuthTokens:
         token = await locked_by_hash(ctx, RefreshToken, hash_token(refresh_token))
         if token is None:
             raise Unauthenticated(_BAD_REFRESH)
@@ -885,7 +894,7 @@ class Logout(Action):
     requires = ("auth",)
     path = "/auth/logout"
 
-    async def handle(self, ctx: Context, refresh_token: Token) -> dict[str, Any]:
+    async def handle(self, ctx: Context, refresh_token: Token) -> OkResult:
         # Found by hash without a lock, then updated by primary key, as `locked_by_hash` does: an UPDATE
         # through the unique `token_hash` index takes a next-key lock on MariaDB, and a refresh rotating
         # this token deadlocks on it when its new token's hash sorts just before this one.
@@ -929,7 +938,7 @@ class RequestPasswordReset(Action):
     requires = ("auth", "mail")
     path = "/auth/password-reset/request"
 
-    async def handle(self, ctx: Context, email: Annotated[str, Field(max_length=320)]) -> dict[str, Any]:
+    async def handle(self, ctx: Context, email: Annotated[str, Field(max_length=320)]) -> OkResult:
         # Always the same answer: an address of any shape, known or not, and a mail that cannot be sent.
         try:
             email = _normalise_email(email)
@@ -984,7 +993,7 @@ class ResetPassword(Action):
     requires = ("auth", "mail")
     path = "/auth/password-reset/confirm"
 
-    async def handle(self, ctx: Context, token: Token, password: NewPassword) -> dict[str, Any]:
+    async def handle(self, ctx: Context, token: Token, password: NewPassword) -> OkResult:
         reset = await locked_by_hash(ctx, PasswordReset, hash_token(token))
         now = utcnow()
         user = None if reset is None else await User.find(reset.user_id)
@@ -1025,7 +1034,7 @@ class ChangePassword(Action):
     requires = ("auth",)
     path = "/auth/change-password"
 
-    async def handle(self, ctx: Context, current_password: Password, new_password: NewPassword) -> dict[str, Any]:
+    async def handle(self, ctx: Context, current_password: Password, new_password: NewPassword) -> OkResult:
         user_id = _signed_in_user_id(ctx)
         user = await User.find(user_id)
         if user is None or not account_live(user):
@@ -1062,7 +1071,7 @@ class SignOutEverywhere(Action):
     requires = ("auth",)
     path = "/auth/sign-out-everywhere"
 
-    async def handle(self, ctx: Context) -> dict[str, Any]:
+    async def handle(self, ctx: Context) -> OkResult:
         if not await _sign_out_everywhere(ctx, _signed_in_user_id(ctx)):
             raise Unauthenticated("Invalid or expired access token")
         return {"ok": True}
@@ -1096,7 +1105,7 @@ else:
 """As `UserId`, with any int taken as a primary key (an id no user has is then `NotFound`)."""
 
 
-async def _issue_api_key(name: str, role: str, organization_id: int | None) -> dict[str, Any]:
+async def _issue_api_key(name: str, role: str, organization_id: int | None) -> IssuedApiKey:
     """Save a new API key and return its response: the plaintext key is in it, and only there. The key
     belongs to an organization only with the `organizations` feature, so `organization_id` is ignored
     without it."""
@@ -1118,7 +1127,7 @@ class CreateApiKey(Action):
     requires = ("auth",)
     path = "/auth/api-keys"
 
-    async def handle(self, ctx: Context, name: Name, role: Role) -> dict[str, Any]:
+    async def handle(self, ctx: Context, name: Name, role: Role) -> IssuedApiKey:
         await check_grantable(ctx, role)
         organization_id = require_organization(ctx) if "organizations" in get_hooks().features else None
         return await _issue_api_key(name, role, organization_id)
@@ -1144,16 +1153,16 @@ class ListApiKeys(Action):
     path = "/auth/api-keys/list"
     mutates = False
 
-    async def handle(self, ctx: Context) -> list[dict[str, Any]]:
+    async def handle(self, ctx: Context) -> list[ApiKeyOut]:
         from bast.models import registry
 
         keys = await ApiKey.where(**_api_key_scope(ctx)).order_by("id").get()
         in_organizations = "organizations" in get_hooks().features
         # Every key listed is the current organization's: its id as a client sees it is read once.
         organization = await shown_key(registry.models["Organization"], ctx.organization_id) if in_organizations else None
-        rows: list[dict[str, Any]] = []
+        rows: list[ApiKeyOut] = []
         for key in keys:
-            row: dict[str, Any] = {
+            row: ApiKeyOut = {
                 "id": shown_id(key),
                 "name": key.name,
                 "prefix": key.prefix,
@@ -1225,7 +1234,7 @@ class RevokeApiKey(Action):
     requires = ("auth",)
     path = "/auth/api-keys/revoke"
 
-    async def handle(self, ctx: Context, id: ApiKeyId) -> dict[str, Any]:
+    async def handle(self, ctx: Context, id: ApiKeyId) -> OkResult:
         found = await key_of(ApiKey, id)
         key = None if found is None else await locked_api_key(ctx, found)
         if key is None:
@@ -1247,7 +1256,7 @@ class RotateApiKey(Action):
     requires = ("auth",)
     path = "/auth/api-keys/rotate"
 
-    async def handle(self, ctx: Context, id: ApiKeyId) -> dict[str, Any]:
+    async def handle(self, ctx: Context, id: ApiKeyId) -> IssuedApiKey:
         found = await key_of(ApiKey, id)
         old = None if found is None else await locked_api_key(ctx, found)
         if old is None:
@@ -1283,7 +1292,7 @@ class AssignRole(Action):
     excluded_by = ("organizations",)
     path = "/auth/roles"
 
-    async def handle(self, ctx: Context, user_id: AnyUserId, role: Role) -> dict[str, Any]:
+    async def handle(self, ctx: Context, user_id: AnyUserId, role: Role) -> AssignRoleResult:
         await check_grantable(ctx, role)
         key = await key_of(User, user_id)
         user = None if key is None else await User.find(key)

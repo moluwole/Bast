@@ -206,10 +206,10 @@ def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[...,
         owned_by = model.__bast__.owned_by
 
         async def create_handle(self: Action, ctx: Context, **kwargs: Any) -> Any:
-            values = await resolve_references(model, kwargs)
-            if owned_by is not None:  # a tenant model's row gets its organization at the flush
-                values = {**values, owned_by: _organization_of(ctx, model)}
-            record = model(**values)
+            # A tenant model's row gets its organization at the flush. Another row's is found before its links are, so that
+            # a call with none is refused for the row.
+            owner = {} if owned_by is None else {owned_by: _organization_of(ctx, model)}
+            record = model(**{**await resolve_references(model, kwargs), **owner})
             await record.save()
             return record
 

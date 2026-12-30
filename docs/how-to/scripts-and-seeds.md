@@ -44,7 +44,8 @@ runs it, and shows what happens when it fails.
     - `actor=bast.system("seed")` is a system actor: it holds every role and skips scopes, which is what a
       seed wants. The name appears in the audit log. It cannot read another organization's rows.
     - `org=1` is the organization. Pass `org=None` when the `organizations` feature is off, or for
-      models that are `global_model`.
+      models that are `global_model`. A global row of no organization that
+      [links to an organization's records](../models.md#linking-to-an-organizations-records) needs that organization.
     - `label` names the audit entry. It defaults to `"context"`.
     - `await app.database.engine.dispose()` closes the connections so the script exits cleanly.
 

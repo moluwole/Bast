@@ -262,11 +262,11 @@ async def test_public_action_ignores_org_header(client: httpx.AsyncClient) -> No
 
     login = await gql(
         client,
-        'mutation { login(email: "owner@shop.io", password: "correct horse battery") }',
+        'mutation { login(email: "owner@shop.io", password: "correct horse battery") { accessToken refreshToken } }',
         {"X-Organization": "999"},
     )
     assert "errors" not in login, login
-    assert set(login["data"]["login"]) >= {"access_token", "refresh_token"}
+    assert login["data"]["login"]["accessToken"] and login["data"]["login"]["refreshToken"]
 
 
 async def test_public_and_other_fields_in_one_request_resolve_their_own_caller(
@@ -871,7 +871,7 @@ async def test_failed_mutation_keeps_sibling_results(client: httpx.AsyncClient) 
         client,
         """mutation {
             a: createCustomer(name: "A", email: "a@x.io") { name }
-            login(email: "owner@shop.io", password: "wrong password!")
+            login(email: "owner@shop.io", password: "wrong password!") { accessToken }
             b: createCustomer(name: "B", email: "b@x.io") { name }
         }""",
         auth,
@@ -977,7 +977,7 @@ def test_schema_shape(app: Bast) -> None:
         "checkout(customerId: Int!, total: Decimal!): Order\n",
         "deleteCustomer(id: Int!): Boolean\n",
         "ping(message: String): JSON\n",
-        "login(email: String!, password: String!, remember: Boolean): JSON\n",
+        "login(email: String!, password: String!, remember: Boolean): AuthTokens\n",
     ):
         assert expected in sdl, expected
     # Order exposes no create, so there is no createOrder; OrderItem has no get, so no orderItem(id).

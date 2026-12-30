@@ -328,17 +328,21 @@ To link a membership or an invitation to records of its organization, such as th
 model with two belongs-tos and a unique pair.
 [Link a member to some of an organization's records](orm/extending.md#link-a-member-to-some-of-an-organizations-records)
 shows it. The other direction, a `project: Project | None` on the `Membership` extension, is refused when the app starts:
-every organization shares that table, so nothing would keep the link inside one.
+every organization shares that table.
 
-**A link stays inside its organization.** When a tenant row is saved, Bast checks that the row it points at belongs to the
+**A link stays inside its organization.** When a row is saved, Bast checks that the row it points at belongs to the
 same organization. Another organization's row is refused as if it did not exist: `InvalidInput`,
 `invitation_id: no Invitation with id 7`.
 
-- **When it runs:** when the row is created and when the link changes. It costs one indexed read per link.
-- **What it covers:** any global model with an `organization_id` or a belongs-to `Organization`, yours included. A row whose
-  organization is `NULL` cannot be linked to.
-- **What it does not cover:** a global row's own links, a target moved to another organization afterwards, and raw SQL (see
-  [Limitations](limitations.md)).
+- **When it runs:** when the row is created, when the link changes, and when the row moves to another organization. It costs
+  one indexed read per link.
+- **What it covers:** links to a tenant model, and to any global model with an `organization_id` or a belongs-to
+  `Organization`, yours included. A row of such a global model whose organization is `NULL` cannot be linked to.
+- **Which organization counts:** the row's own, for a tenant row and for a global row that belongs to one. A global row that
+  belongs to none follows the call's organization. A script or a job in no organization gets `PolicyDenied` for such a link: run
+  it in one, with `bast.context(actor=bast.system("import"), org=1)`.
+- **What it does not cover:** a target moved to another organization afterwards, a link stored before the check existed, and raw
+  SQL (see [Limitations](limitations.md)).
 
 Removing a member cancels the invitations sent to them or by them, and suspending one cancels those they sent. The
 rows stay, with `cancelled_at` set, and so do their links.

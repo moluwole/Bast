@@ -9,7 +9,7 @@ validated input, the organization and the caller (actor type, id and roles):
 
 What is cached is what the door gets, so a hit and a miss answer alike:
 
-- `body`, for a door that renders with `bast.serialization.dumps` or a `JsonRenderer` (REST, MCP): the rendered
+- `sent`, for a door that renders with `bast.serialization.dumps` or a `JsonRenderer` (REST, MCP): the rendered
   bytes;
 - `exact`, for a door that renders nothing (GraphQL, `run_action` from code) when the result holds no
   records. A typed result (see `bast.serialization.renderer_for`) is checked as every door checks it, then stored as
@@ -205,9 +205,9 @@ def _mentions_records(tp: Any, seen: set[int]) -> bool:
 
 _PAGES: Final = frozenset({"Page", "OffsetPage"})
 """The page classes of `bast.models.query`: a result typed with one holds records."""
-FORM_JSON: Final = "body"
-"""Not `json`, its name before more forms of a result were written by their declared type: an entry stored then may hold
-a hidden key, and is never read."""
+FORM_JSON: Final = "sent"
+"""Not `json` nor `body`, its names before more forms of a result were written by their declared type: an entry stored then
+may hold a value that the type hides or masks, and is never read."""
 FORM_VALUE: Final = "exact"
 """Not `value`, its name before results were checked: an entry stored then may be wrong, and is never read."""
 

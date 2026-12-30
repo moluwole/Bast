@@ -817,6 +817,12 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **SQL Server: a cancelled call stops its statement** (17tnw2bwgre). Bast now asks the server to stop it, waits at most 5
+  seconds, and runs the calls of one connection one after the other. A connection whose statement does not stop is closed
+  in the background and not used again. See
+  [Database notes](https://bast.readthedocs.io/en/latest/features/database/#database-notes).
+- **A connection of your own saves again after a failed reconnect** (17tnw2bwgre). After `connection.invalidate()` and a
+  `begin()` that could not reconnect, a later `commit()` on that connection saved nothing and raised no error.
 - **An audit entry keeps a limited part of a large input** (17tnw2bwkqn). `inputs` was stored at any length and any depth. An
   input of up to 10,000 characters is still whole; a larger one keeps 10,000, its texts and keys cut to their first 1,000,
   and the entry says what was cut. Nesting stops at 20 levels, so MySQL and MariaDB no longer refuse a deeply nested

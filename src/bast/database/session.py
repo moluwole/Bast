@@ -79,6 +79,7 @@ from bast.database.dialect import (
 )
 from bast.database.engine import BastSession, get_database
 from bast.database.refusal import is_refused_value, refused_input, refused_pending_change, refused_write, refusal_of
+from bast.database.odbc import OdbcConnection, without_waiting
 from bast.database.rolled_back import (
     GIVEN_UP,
     forget_ended,
@@ -283,7 +284,7 @@ class DatabaseSessions:
                     except BaseException as exc:
                         if _is_given_up(session):
                             raise
-                        await session.rollback()
+                        await _roll_back(ctx, session, exc)
                         # A change never saved, refused as another statement wrote it first: answered as `_checked` does.
                         refused = refused_pending_change(exc) if isinstance(exc, StatementError) else None
                         if refused is None:
@@ -294,7 +295,8 @@ class DatabaseSessions:
                             refused.__context__ = None  # `exc` holds the row's values
                 except BaseException:
                     if not _is_given_up(session):
-                        await session.__aexit__(None, None, None)
+                        with without_waiting(ctx.has_follow_ups):
+                            await session.__aexit__(None, None, None)
                     raise
                 ctx.interrupted = await finish(  # committed
                     session.close(), ctx.interrupted, what="Closing a session"
@@ -509,6 +511,14 @@ def _on_commit(conn: Connection) -> None:
         session.info[_COMMIT_SENT] = True
 
 
+async def _roll_back(ctx: Context, session: AsyncSession, error: BaseException) -> None:
+    """End `ctx`'s transaction after `error`. One that has follow-ups, also from an error raised as it committed, does not
+    wait for a statement that was cancelled: they need the time, and take another connection."""
+    ctx.has_follow_ups = ctx.has_follow_ups or bool(getattr(error, "follow_ups", None))
+    with without_waiting(ctx.has_follow_ups):
+        await session.rollback()
+
+
 def _is_given_up(session: AsyncSession) -> bool:
     return bool(session.info.get(GIVEN_UP))
 
@@ -575,9 +585,9 @@ async def _joined(state: _RequestSession, ctx: Context, join: RequestJoin) -> As
             else:
                 await _checked(session.flush)
                 session.expunge_all()
-        except BaseException:
+        except BaseException as exc:
             if not _is_given_up(session):
-                await session.rollback()
+                await _roll_back(ctx, session, exc)
             raise
     finally:
         session.info[SESSION_CONTEXT_KEY] = previous
@@ -704,8 +714,8 @@ def _odbc_connection(dbapi_connection: Any) -> Any:
     """The pyodbc connection under SQLAlchemy's adapter (`_connection`) and aioodbc's (`_conn`), whose `timeout`
     applies to the cursors it creates from then on; None when there is none (the statements are then unbounded)."""
     candidate = dbapi_connection
-    for _ in range(3):  # SQLAlchemy's adapter, aioodbc's connection, pyodbc's
-        if candidate is None or type(candidate).__module__ == "pyodbc":
+    for _ in range(3):  # SQLAlchemy's adapter, aioodbc's connection, pyodbc's (behind Bast's)
+        if candidate is None or isinstance(candidate, OdbcConnection) or type(candidate).__module__ == "pyodbc":
             return candidate
         candidate = getattr(candidate, "_connection", None) or getattr(candidate, "_conn", None)
     return None
@@ -751,8 +761,16 @@ async def _make_read_only(session: AsyncSession) -> None:
 
 def _on_begin(conn: Connection) -> None:
     """Every transaction starts read-write, as far as Bast is concerned, whatever the last one on its
-    connection was: only a flag Bast set itself is taken off."""
+    connection was: only a flag Bast set itself is taken off. On SQL Server, a connection that was given up is replaced
+    as a session begins: SQLAlchemy may not know, when the cancelled call was the close of a cursor (`bast.database.odbc`)."""
+    if conn.invalidated:
+        return  # SQLAlchemy takes a new connection next, where it can fail cleanly
     record = conn.connection
+    if conn.dialect.name == "mssql":
+        driver = _odbc_connection(record.dbapi_connection)
+        if isinstance(driver, OdbcConnection) and driver.lost:
+            conn.invalidate()
+            return  # SQLAlchemy takes a new one next, where it can fail cleanly: in here, later commits would do nothing
     if record.info.pop(_FLAGGED_READ_ONLY, False) and record.dbapi_connection is not None:
         dialect: Any = conn.dialect
         dialect.set_readonly(record.dbapi_connection, False)

@@ -1,12 +1,12 @@
-"""An app (`database`, `mcp`, `realtime`) whose results hold an object that hides or masks a value where the declared type does not name its
-class, and where it does (tests/test_open_types.py). Every hidden value is `LEAK`."""
+"""An app (`database`, `mcp`, `realtime`) whose results hold an object that hides or masks a value where the declared type does not
+name its class, and where it does (tests/test_open_types.py). Every hidden value is `LEAK`."""
 
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Annotated, Any, NamedTuple, TypedDict
 
 import pydantic
-from pydantic import BaseModel, Field, PlainSerializer, SerializationInfo, computed_field
+from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, SerializationInfo, computed_field
 
 from bast import Action, Context
 
@@ -54,6 +54,10 @@ class RowMasks(TypedDict):
     token: Masked
 
 
+class RowShows(TypedDict):
+    token: str
+
+
 class RowHides(TypedDict):
     token: Hidden
 
@@ -76,6 +80,14 @@ class CardMasks(Card):
 
 class HoldsAny(BaseModel):
     held: Any
+
+
+class HoldsADict(BaseModel):
+    held: dict[str, Any]
+
+
+class HoldsExtra(BaseModel):
+    model_config = ConfigDict(extra="allow")
 
 
 class HoldsCard(BaseModel):
@@ -119,6 +131,8 @@ OBJECTS: dict[str, Any] = {
     "child_hides": CardHides,
     "any_holds_a_model": lambda: HoldsAny(held=ModelMasks()),
     "any_holds_a_dataclass": lambda: HoldsAny(held=DataclassMasks()),
+    "dict_holds_a_dataclass": lambda: HoldsADict(held={"one": DataclassMasks()}),
+    "extra_holds_a_dataclass": lambda: HoldsExtra.model_validate({"held": DataclassMasks()}),
     "any_holds_a_child": lambda: HoldsAny(held=CardHides()),
     "field_names_the_parent": lambda: HoldsCard(held=CardHides()),
     "field_names_the_child": lambda: HoldsChild(held=CardHides()),
@@ -134,6 +148,8 @@ DECLARED: dict[str, tuple[Any, Any]] = {
     "dataclass_in_a_field": (HoldsDataclass, lambda: HoldsDataclass(held=DataclassMasks())),
     "row_masks": (RowMasks, lambda: RowMasks(token="LEAK")),
     "row_hides": (RowHides, lambda: RowHides(token="LEAK")),
+    "row_first_in_a_union": (RowHides | RowShows, lambda: RowHides(token="LEAK")),
+    "row_after_one_that_shows": (RowShows | RowHides, lambda: RowHides(token="LEAK")),
     "child": (CardHides, CardHides),
     "child_in_a_field": (HoldsChild, lambda: HoldsChild(held=CardHides())),
     "parent_of_one_that_hides": (Card, CardHides),

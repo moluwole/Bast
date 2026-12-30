@@ -450,7 +450,7 @@ FOR_JSON = {"ModelMasksForJson", "polymorphic_for_json", "root_for_json"}
 def sent_today(name: str) -> set[str]:
     """The paths that send the hidden value."""
     shape, _, child = name.partition("/")
-    if shape == "returned_keys":
+    if shape == "returned_keys":  # no gap: the serializer's own return type masks the keys
         return set()
     if shape == "shown_again":  # the parent masks the value and the child shows it
         return {*TYPED, "in_a_model"}

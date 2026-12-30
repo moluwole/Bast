@@ -384,16 +384,16 @@ class CardRow(TypedDict):
     token: Annotated[str | None, Field(exclude=True)]
 ```
 
-REST, GraphQL, MCP, the WebSocket and page templates then leave `token` out, where the return type names the class. The class can be a Pydantic model, a
-dataclass or a `TypedDict`, in a list, in a page or behind a type alias. If it is generic, make it a Pydantic model: a
-generic `TypedDict` is sure to hide the field
+Where the return type names the class, REST, GraphQL, MCP, the WebSocket and page templates then leave `token` out. The class
+can be a Pydantic model, a dataclass or a `TypedDict`, in a list, in a page or behind a type alias. If it is generic, make it
+a Pydantic model: a generic `TypedDict` is sure to hide the field
 [only beside plain types](../limitations.md#what-hides-the-key-of-a-generic-typeddict).
 
 `Field(exclude_if=...)` hides the field only when the function you give says so of its value.
 
-**Name the class wherever you return it.** Under `Any`, or a bare `dict` or `list`, a class does not always hide or mask its
-fields, and the value can be sent: write `details: CardRow`, not `details: Any`. An event, the details of an error and a cached value have
-no declared type, so put only values there that the receiver may see. See
+**Name the class wherever you return it.** Under an open type, such as `Any`, `dict` or `dict[str, Any]`, a class does not
+always hide or mask its fields, and the value can be sent: write `details: CardRow`, not `details: Any`. An event, the details
+of an error and a cached value have no declared type, so put only values there that the receiver may see. See
 [where no type names the class](../limitations.md#where-no-type-names-the-class).
 
 **Put the mark around the whole type.** Pydantic ignores it anywhere else and the value is sent, with no error: with

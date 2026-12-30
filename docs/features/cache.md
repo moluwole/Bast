@@ -137,9 +137,10 @@ cannot also be across organizations, and Bast raises a `ConfigurationError` if y
 is the JSON form: a tuple comes back as a list, a `Decimal` as a string, a Model as a
 dict. Nothing is pickled: a person who can write to Redis cannot make your app run code by writing a value.
 
-**Hidden fields are never stored.** A Model is stored as its output form, which has no hidden field
-([Models](../models.md)), and a model you read back is a plain dict without it. This is not sure for other classes: a Pydantic
-model or a dataclass that hides or masks a field may be stored with the value. See
+**A Model's hidden fields are never stored.** A Model is stored as its output form, which has no hidden field
+([Models](../models.md)), and a model you read back is a plain dict without it. Other
+classes are different: a `TypedDict` or a `NamedTuple` is stored with the values it hides or masks, and so are some Pydantic
+models and dataclasses. Store only values that may be read. See
 [where no type names the class](../limitations.md#where-no-type-names-the-class).
 
 **Secrets are refused.** A `SecretStr` or `SecretBytes` in a value raises a `TypeError` and nothing is

@@ -189,7 +189,7 @@ A queued handler's payload is encoded when `ctx.emit` runs, inside the action:
   kind of value, never the value (for a payload too large, its size and the limit). An event with no
   queued handler is not encoded or checked.
 - **Hidden fields** (a user's password hash, say) never reach the queue, the job status or the audit
-  log: a model payload carries only its name and id.
+  log: a model payload carries only its name and id. A `TypedDict` is a plain `dict`, so the queue stores a key that it hides.
 
 For example, when an action emits a saved `Order` (a model of your own), the handler receives a fresh
 copy and can load its relationships:

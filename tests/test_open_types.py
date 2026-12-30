@@ -4,6 +4,7 @@ where there is no declared type: an event, the details of an error, a cached val
 These tests record a gap, they do not say how it should be: docs/limitations.md, "Where no type names the class". The app is
 tests/apps/open_types.py. When Bast covers more, change `SENT_IN_TYPED`, `SENT_ELSEWHERE` or `SENT_WHERE_DECLARED`."""
 
+import json
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,20 +17,23 @@ from bast.cache.api import encode_value
 from bast.doors import error_details
 from bast.errors import BastError
 from bast.reports.cache import cache_key
-from bast.serialization import dumps, to_jsonable
+from bast.serialization import dumps, to_jsonable, to_python
 from bast.testing import TestClient, Via
 from tests.testing.conftest import built_app
 
 EVERY_DOOR = pytest.mark.parametrize("via", ["rest", "graphql", "tool", "websocket"])
 
 SENT_ELSEWHERE = {
-    "any_holds_a_dataclass", "field_names_the_parent", "iterator_of_children", "computed_child", "row_masks", "row_hides", "tuple_masks",
+    "any_holds_a_dataclass", "dict_holds_a_dataclass", "extra_holds_a_dataclass", "field_names_the_parent", "iterator_of_children",
+    "computed_child", "row_masks", "row_hides", "tuple_masks",
 }  # fmt: skip
 """What a result typed `Any`, `dict` or `list`, an event, error details, a cached value and a report key let through."""
-SENT_IN_TYPED = {*SENT_ELSEWHERE, "dataclass_masks", "dataclass_hides", "model_masks_for_json", "model_masks_by_mode"}
+FOR_JSON = {"model_masks_for_json", "model_masks_by_mode"}
+SENT_IN_TYPED = {*SENT_ELSEWHERE, "dataclass_masks", "dataclass_hides", *FOR_JSON}
 """What a result class with a field typed `Any` sends."""
 SENT_WHERE_DECLARED = {
     "parent_of_one_that_hides", "parent_of_one_that_masks", "parent_in_a_field", "computed_child", "masks_by_mode",
+    "row_after_one_that_shows",
 }  # fmt: skip
 """What is sent although the return type names a class."""
 
@@ -95,3 +99,11 @@ def test_what_goes_out_today_where_there_is_no_declared_type(path: str, fresh_pr
     from tests.apps.open_types import OBJECTS
 
     assert {name for name, make in OBJECTS.items() if "LEAK" in str(WITHOUT_A_TYPE[path](make))} == SENT_ELSEWHERE
+
+
+def test_what_a_page_template_gets_today_from_an_open_type(fresh_process: None) -> None:
+    from tests.apps.open_types import OBJECTS
+
+    for write in (to_python, lambda value: to_python({"held": value})):
+        shown = {name: json.dumps(write(make()), default=list) for name, make in OBJECTS.items()}  # a template loops over an iterator
+        assert {name for name, text in shown.items() if "LEAK" in text} == SENT_ELSEWHERE | FOR_JSON

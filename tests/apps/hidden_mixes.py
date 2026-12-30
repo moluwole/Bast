@@ -240,6 +240,7 @@ MIXES: dict[str, tuple[Any, Any]] = {
     "alias_argument": (MixedOf[int], (1, ROW)),
     "rows": (tuple[MixedRow[int], ...], (ROW, ROW)),
     "described_row": (MixedNotedRow[int], {**ROW, "note": "a"}),
+    "masked_row": (MixedMaskedRow[int], {**ROW, "name": "LEAK"}),
 }
 """Forms no door may send a `LEAK` in: a name, the return annotation and the value answered."""
 
@@ -260,7 +261,6 @@ LIMITS: dict[str, tuple[Any, Any]] = {
     "limit_iterable": (Iterable[MixedRow[int]], [ROW]),
     "limit_collection": (Collection[MixedRow[int]], [ROW]),
     "limit_default_dict": (collections.defaultdict[str, MixedRow[int]], {"a": ROW}),
-    "limit_masked_row": (MixedMaskedRow[int], {**ROW, "name": "seen"}),
     "limit_plain_class": (MixedRow[MixedPlainClass], ROW),
 }
 """Forms where the `TypedDict`'s key is still sent, as before (docs/limitations.md, "Hidden fields")."""

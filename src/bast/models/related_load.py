@@ -16,7 +16,7 @@ A loaded belongs-to must never answer for a link that has changed, and a value a
 SQLAlchemy writes only what differs from what was loaded. So `watch_links` listens to both attributes of each belongs-to:
 
 - the id is set to another one: the loaded record is forgotten, and reading it raises `RelationNotLoaded`;
-- the relation is set to None where None was loaded, for a record the caller may not read: the id is set to None.
+- the relation is set to None, or deleted, where None was loaded, for a record the caller may not read: the id is set to None.
 
 `Query.update()` writes past the attributes, so it forgets the records itself (`changing_links`). A record that joins a later
 context forgets all that was loaded with it (`_joining`).
@@ -120,6 +120,7 @@ def watch_links(model: "type[Model]") -> None:
             assert relation.column is not None
             event.listen(getattr(model, relation.column), "set", _on_id(relation.name))
             event.listen(getattr(model, relation.name), "set", _on_record(relation.name, relation.column))
+            event.listen(getattr(model, relation.name), "remove", _on_deletion(relation.name, relation.column))
 
 
 def _on_id(name: str) -> Callable[..., None]:
@@ -136,13 +137,27 @@ def _on_record(name: str, column: str) -> Callable[..., None]:
         marks = state.info.get(_LOADED, {})
         if name in marks and marks[name] is value:
             del marks[name]  # what was loaded, or None, assigned by the app: its own from here on
-        if value is not None or name not in record.__dict__:
-            return
-        loaded = state.committed_state.get(name, record.__dict__[name])
-        if loaded is None and record.__dict__.get(column) is not None:  # else SQLAlchemy sees no change to write
-            setattr(record, column, None)
+        if value is None:
+            _empty_id(record, name, column)
 
     return assigned
+
+
+def _on_deletion(name: str, column: str) -> Callable[..., None]:
+    def deleted(record: Any, _value: Any, _initiator: Any) -> None:
+        _empty_id(record, name, column)
+
+    return deleted
+
+
+def _empty_id(record: Any, name: str, column: str) -> None:
+    """For `record.name = None` and `del record.name`: empty the id too when None was loaded, as for a record the caller may
+    not see. SQLAlchemy sees no change to write then."""
+    if name not in record.__dict__:
+        return
+    loaded = sa_inspect(record).committed_state.get(name, record.__dict__[name])
+    if loaded is None and record.__dict__.get(column) is not None:
+        setattr(record, column, None)
 
 
 def forget(state: "InstanceState[Any]", name: str) -> None:

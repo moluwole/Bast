@@ -433,7 +433,7 @@ def json_only_serializer(core_schema: Any) -> str | None:
                     "same in every mode: to mask a value, mask it always"
                 )
         for item in schema.values():
-            if isinstance(item, dict | list | tuple):
+            if isinstance(item, dict | list):
                 pending.append((cast(Any, item), owner))
     return None
 

@@ -74,6 +74,8 @@ REST, MCP and the WebSocket send the same keys and values as before.
     values you need in a class of your own.
 - **Check your helpers and decorators yourself.** Bast sees only the serializer's own code. If the check on the mode is in a helper,
     under a decorator or in a `functools.partial`, the app starts and the value is sent as it is, as before.
+- **A serializer with `when_used="json"` on a member of a union that has a `Tag`** is now refused too, as it already was
+    everywhere else, and so is a class there with a `ser_json_*` setting.
 - Pydantic's own types, such as `SecretStr` and `HttpUrl`, work as before, and so does a serializer that takes `info` for something
     else, such as `info.field_name`.
 

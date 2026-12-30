@@ -184,6 +184,11 @@ def test_a_json_only_serializer_in_a_tagged_union_is_refused_too() -> None:
         JsonRenderer(list[Annotated[json_only, Tag("text")] | Annotated[int, Tag("number")]])
 
 
+def test_a_default_that_holds_a_dict_is_not_read_as_a_schema() -> None:
+    made = pydantic.create_model("HoldsADefault", held=(Any, (1, {"serialization": 1})))
+    assert JsonRenderer(made)(made()) == b'{"held":[1,{"serialization":1}]}'
+
+
 def test_a_long_serializer_is_read_too() -> None:
     names = "\n".join(f"    value.a{number}" for number in range(300))
     made: dict[str, Any] = {}

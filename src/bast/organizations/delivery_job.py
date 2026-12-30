@@ -1,12 +1,11 @@
 """`invitations.deliver`: one held invitation delivered by a worker, queued by `release_invitations` with the `jobs`
 feature (imported only then: `bast.modules.organizations`)."""
 
-from typing import Any
-
 from bast._context import Context
 from bast.auth.actions import KeyId
 from bast.jobs.job import Job
 from bast.organizations.actions import deliver_held
+from bast.organizations.results import DeliverInvitationResult
 
 
 class DeliverInvitationJob(Job):
@@ -18,5 +17,5 @@ class DeliverInvitationJob(Job):
     retries = 3
     backoff = 30.0
 
-    async def handle(self, ctx: Context, invitation_id: KeyId) -> dict[str, Any]:
+    async def handle(self, ctx: Context, invitation_id: KeyId) -> DeliverInvitationResult:
         return await deliver_held(ctx, invitation_id)

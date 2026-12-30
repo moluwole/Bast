@@ -5,7 +5,7 @@ everyone, so the action is refused on every door.
 """
 
 from decimal import Decimal
-from typing import Any, Final
+from typing import Any, Final, TypedDict
 
 from bast._context import Actor, Context
 from bast.actions import Action
@@ -41,6 +41,12 @@ def _checked(limit: Decimal | None) -> int | None:
     return to_micros(limit)
 
 
+class SetAiLimitResult(TypedDict):
+    """The limit as it is now, a decimal as text; null when the app's default holds."""
+
+    limit: str | None
+
+
 class SetAiLimit(Action):
     """Set the current organization's monthly AI usage limit (0: no limit; null: the app's default).
 
@@ -51,7 +57,7 @@ class SetAiLimit(Action):
     mutates = True
     requires = ("ai", "database")
 
-    async def handle(self, ctx: Context, limit: Decimal | None) -> dict[str, Any]:
+    async def handle(self, ctx: Context, limit: Decimal | None) -> SetAiLimitResult:
         from bast.ai.models import AiLimit
 
         micros = _checked(limit)

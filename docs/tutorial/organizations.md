@@ -150,12 +150,11 @@ organization of their own:
 
     ```sh
     curl -s localhost:8000/graphql -H 'content-type: application/json' \
-      -d '{"query":"mutation { register(email: \"eve@example.com\", password: \"correct horse battery\", name: \"Eve\", organizationName: \"Eve Co\") }"}' \
-      | jq -c '{organization_id: .data.register.organization_id}'
+      -d '{"query":"mutation { register(email: \"eve@example.com\", password: \"correct horse battery\", name: \"Eve\", organizationName: \"Eve Co\") { organizationId } }"}'
     ```
 
     ```json
-    {"organization_id":3}
+    {"data":{"register":{"organizationId":3}}}
     ```
 
 Without `organization_name`, registering is a `422` (`"details":{"organization_name":[{"code":"missing","message":"Field required"}]}`).
@@ -296,11 +295,11 @@ production; [Shipping](shipping.md) adds that.) Restart the server, and invite C
 
     ```sh
     curl -s localhost:8000/graphql "${AUTH[@]}" \
-      -d '{"query":"mutation { inviteMember(email: \"carol2@example.com\", role: \"member\") }"}'
+      -d '{"query":"mutation { inviteMember(email: \"carol2@example.com\", role: \"member\") { id email role expiresAt } }"}'
     ```
 
     ```json
-    {"data":{"inviteMember":{"id":2,"email":"carol2@example.com","role":"member","expires_at":"2026-12-11T23:48:57.553097+00:00"}}}
+    {"data":{"inviteMember":{"id":2,"email":"carol2@example.com","role":"member","expiresAt":"2026-12-11T23:48:57.553097+00:00"}}}
     ```
 
 The mail is a file in `outbox/`:

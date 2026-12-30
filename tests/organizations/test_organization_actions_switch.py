@@ -221,8 +221,11 @@ async def test_switched_off_vanish_from_every_door(settings: Settings, tmp_path:
 def test_switched_off_result_types_leave_the_schema(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
     served = _sdl_types(_app(settings, tmp_path))
     switched_off = _sdl_types(_app(settings, tmp_path, organization_actions=False))
-    assert served - switched_off == set()  # the eleven answer JSON and take scalars: no type is theirs alone
-    assert switched_off == served
+    assert served - switched_off == {
+        "JSON", "InviteMemberResult", "AcceptInvitationResult", "ResendInvitationResult", "EditInvitationResult",
+        "InvitationOut", "LookupInvitationResult", "MemberOut", "RemoveMemberResult", "MemberStatusResult",
+    }  # fmt: skip
+    assert switched_off <= served
     on = _app(settings, tmp_path)
     off = _app(settings, tmp_path, organization_actions=False)
     assert "listMembers" in _queries(on) and "listMembers" not in _queries(off)

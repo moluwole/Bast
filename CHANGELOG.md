@@ -817,6 +817,10 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **What a savepoint did after a refusal is no longer stored** (17tnw2bx91h). In a `ctx.session.begin_nested()` block that caught
+  a database refusal, a later `save()` or `delete()` raised `TransactionRolledBack`, yet the surrounding context wrote it when
+  it committed. The end of the block now discards it, and any change made there without `save()`. See
+  [Try something, and go on if it is refused](https://bast.readthedocs.io/en/latest/orm/contexts/#try-something-and-go-on-if-it-is-refused).
 - **SQL Server: a cancelled call stops its statement** (17tnw2bwgre). Bast now asks the server to stop it, waits at most 5
   seconds, and runs the calls of one connection one after the other. A connection whose statement does not stop is closed
   in the background and not used again. See

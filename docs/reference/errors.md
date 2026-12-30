@@ -685,7 +685,8 @@ except InvalidInput:
 ```
 
 Put the `try` around the block, not inside it. If your code catches the refusal inside, the block raises
-`TransactionRolledBack` as it ends, because its work is gone. Emit events after the block: one emitted inside it is still
+`TransactionRolledBack` as it ends, because its work is gone, and so is whatever the block did after the refusal. Read a
+record changed in such a block again before you use it. Emit events after the block: one emitted inside it is still
 sent when the block is undone. On SQLite, keep the context short after a savepoint: even one that only reads holds a lock
 until the context ends, and others wait to write.
 

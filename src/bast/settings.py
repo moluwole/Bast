@@ -469,7 +469,8 @@ class Settings(BaseSettings):
     job_visibility_margin: int = Field(default=30, ge=20)
     """Seconds added to a job's time limit before an unacknowledged job is delivered again. At least 20: a
     job past its limit may still run follow-ups for 5 s (`bast.pipeline.FOLLOW_UP_FLOOR`), wait 5 s for the last one's
-    commit (`bast.database.session.COMMIT_GRACE`) and 5 s for its audit entry and event handlers
+    commit (`bast.database.session.COMMIT_GRACE`; or, on SQL Server, for its cancelled statement to stop,
+    `bast.database.odbc.STOP_GRACE`) and 5 s for its audit entry and event handlers
     (`bast._context.AFTER_COMMIT_GRACE`). The other 5 are for its own audit entry, for settling it and for clocks that
     differ. Handlers have no limit when nobody cancels: jobs with slow ones need more."""
     mail_job_max_age: int = Field(default=86_400, ge=3600)

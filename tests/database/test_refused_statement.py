@@ -237,8 +237,8 @@ async def test_a_lock_not_granted_at_once_finishes_the_context(stored: Any, data
 
 
 async def test_a_statement_cancelled_inside_the_context_finishes_it(stored: Any, database: Database) -> None:
-    if database.engine.dialect.name in ("sqlite", "mssql"):
-        pytest.skip("SQLite: tests/database/test_sqlite_cancel.py; SQL Server's driver can crash on a cancel (17tnw2bwgre)")
+    if database.engine.dialect.name == "sqlite":
+        pytest.skip("tests/database/test_sqlite_cancel.py")
     async with database.engine.connect() as holder:
         locked = stored.__table__
         await holder.execute(sa.update(locked).where(locked.c.id == 1).values(n=9))

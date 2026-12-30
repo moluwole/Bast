@@ -180,6 +180,30 @@ typed result as Python values: let it mask always.
 `ctx.emit("card.added", {"label": card.label})`. Do not turn the whole object into a `dict`: `dataclasses.asdict(card)` keeps
 the hidden fields, and `card.model_dump()` does not run a serializer that is for JSON only.
 
+**Do not use an object as a dictionary key:** a record, a Pydantic model or a dataclass, also inside a tuple or an enum member.
+Use a plain key, such as the object's id. Bast refuses most of these results. The caller then gets `internal_error`, and the log
+shows one of these errors:
+
+- `unhashable type: 'dict'`: a model or a dataclass is the key, in a result class.
+- `Cannot serialize a dict key of type Card`: the dictionary is directly in a result typed `Any`, `dict` or `list`, an event or
+  a cached value. An error is sent without its `details`.
+- `ResultMismatch` or `PydanticSerializationError`: a record is the key.
+
+In these places a model or a dataclass is not refused as a key. The key is sent or stored as the object's text, which can show
+its hidden fields:
+
+- in an object that is in a result typed `Any`, `dict` or `list`, in an event, in error details or in a cached value;
+- in a field of a record, and in the value of an enum member;
+- in an object that a serializer returns, when the serializer does not declare its return type. Declare it (`-> Card`), and the
+  result is refused;
+- where a serializer on the type of the key returns an object, except on GraphQL.
+
+An enum member that holds the object is sent as that text in these places too, and also in a result class: in a field with an
+open type, in a `deque` or an iterator there, and where the type of the key is the enum.
+
+A page template can get the object itself as the key: a record, an enum member that holds an object, or a key in the value of
+an enum member.
+
 **A cached report** refuses a parameter with an excluded field at start, but cannot see one under an open type
 ([reports](features/reports.md)). Its key is a hash of the parameters, so a hidden value may be part of what is hashed.
 

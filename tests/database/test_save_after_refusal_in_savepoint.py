@@ -1,15 +1,15 @@
 """What code still does inside a savepoint that a refusal has finished is discarded as the block ends, however it ends:
 the surrounding context, which goes on and commits, stores none of it (17tnw2bx91h). That is so for a `save()` or
-`delete()` that raised `TransactionRolledBack`, and for a change made without either."""
+`delete()` that raised `TransactionRolledBack`, and for a change made without either. After a savepoint ended by hand
+inside its block, only a block in which a call raised is discarded."""
 
-import inspect
+import contextlib
 from collections.abc import Awaitable, Callable, Iterator
 from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from sqlalchemy.exc import DBAPIError
-from sqlalchemy.orm import SessionTransaction
+from sqlalchemy.exc import DBAPIError, InvalidRequestError
 
 from bast import Model, TransactionRolledBack, field
 from bast._context import context, current_context, system
@@ -333,29 +333,205 @@ async def test_a_finished_transaction_leaves_nothing_for_the_sessions_next_one(
     assert await names(thing) == {"kept", "taken", "late"}
 
 
-# --- SQLAlchemy internals ------------------------------------------------------------------------
+# --- a savepoint ended by hand inside its block --------------------------------------------------
 
 
-async def test_sqlalchemy_internal_pin_restore_snapshot_discards_what_is_pending(stored: Any) -> None:
-    """`BastTransaction` calls `SessionTransaction._restore_snapshot(dirty_only=...)`, which is private. If this fails
-    after an upgrade of SQLAlchemy, see what `SessionTransaction.rollback()` calls now to discard the state of a
-    session "changed on a non-active transaction", and call that in `bast.database.rolled_back`."""
-    restore: Any = getattr(SessionTransaction, "_restore_snapshot", None)
-    assert restore is not None, "SQLAlchemy no longer has SessionTransaction._restore_snapshot"
-    assert list(inspect.signature(restore).parameters) == ["self", "dirty_only"]
+async def saved(thing: Any, kept: Any) -> None:
+    await thing(name="never").save()
+
+
+async def changed(thing: Any, kept: Any) -> None:
+    kept.name = "never"
+    await kept.save()
+
+
+async def deleted(thing: Any, kept: Any) -> None:
+    await kept.delete()
+
+
+async def refused_then_rolled_back(thing: Any, savepoint: Any) -> None:
+    with pytest.raises(InvalidInput):
+        await thing(name="taken").save()
+    await savepoint.rollback()
+
+
+async def rolled_back(thing: Any, savepoint: Any) -> None:
+    await savepoint.rollback()
+
+
+async def committed(thing: Any, savepoint: Any) -> None:
+    await savepoint.commit()
+
+
+every_hand_end = pytest.mark.parametrize(
+    "end", [refused_then_rolled_back, rolled_back, committed], ids=lambda f: f.__name__
+)
+
+
+@every_hand_end
+@pytest.mark.parametrize("left_by", ["its end", "an error"])
+@pytest.mark.parametrize("write", [saved, changed, deleted], ids=lambda f: f.__name__)
+async def test_a_write_that_raised_after_the_savepoint_was_ended_by_hand_is_not_stored(
+    stored: Any, end: Any, left_by: str, write: Any
+) -> None:
+    """SQLAlchemy refuses every use of the session for the rest of the block."""
     _, thing = stored
     async with context(actor=SYSTEM, org=None):
-        rows = {row.name: row for row in await thing.query().get()}
+        kept = await thing.where(name="kept").first()
+        with contextlib.suppress(LookupError):
+            async with current_context().session.begin_nested() as savepoint:
+                await end(thing, savepoint)
+                with pytest.raises(InvalidRequestError):
+                    await write(thing, kept)
+                if left_by == "an error":
+                    raise LookupError
+        await thing(name="late").save()
+    assert await names(thing) == {"kept", "taken", "late"}
+
+
+@every_hand_end
+async def test_what_raised_nothing_after_the_savepoint_was_ended_by_hand_is_stored(stored: Any, end: Any) -> None:
+    """No call told the app that the block was over, so nothing is dropped behind its back."""
+    _, thing = stored
+    async with context(actor=SYSTEM, org=None):
+        kept = await thing.where(name="kept").first()
+        async with current_context().session.begin_nested() as savepoint:
+            await end(thing, savepoint)
+            current_context().session.add(thing(name="added"))
+            kept.name = "set"
+    assert await names(thing) == {"set", "taken", "added"}
+
+
+@every_hand_end
+async def test_a_savepoint_after_one_ended_by_hand_stores_its_work(stored: Any, end: Any) -> None:
+    """Healthy ones, and one ended by hand in which nothing raised: what the first was told ends with it."""
+    _, thing = stored
+    async with context(actor=SYSTEM, org=None):
         session = current_context().session
-        savepoint = await session.begin_nested()
-        with pytest.raises(InvalidInput):
-            await thing(name="taken").save()
-        added = thing(name="never")
-        session.add(added)
-        rows["kept"].name = "never"
-        await session.delete(rows["taken"])
-        restore(savepoint.sync_transaction, dirty_only=True)
-        assert (list(session.new), list(session.dirty), list(session.deleted)) == ([], [], [])
-        assert added not in session
-        assert sa.inspect(rows["kept"]).expired
-        await savepoint.rollback()
+        async with session.begin_nested() as savepoint:
+            await end(thing, savepoint)
+            with pytest.raises(InvalidRequestError):
+                await thing(name="never").save()
+        async with session.begin_nested():
+            await thing(name="saved").save()
+            session.add(thing(name="added"))
+        async with session.begin_nested() as savepoint:
+            await savepoint.commit()
+            session.add(thing(name="added after"))
+    assert await names(thing) == {"kept", "taken", "saved", "added", "added after"}
+
+
+@every_hand_end
+async def test_an_inner_savepoint_ended_by_hand_leaves_the_outer_ones_work(stored: Any, end: Any) -> None:
+    _, thing = stored
+    async with context(actor=SYSTEM, org=None):
+        session = current_context().session
+        async with session.begin_nested() as outer:
+            await thing(name="outer before").save()
+            async with session.begin_nested() as inner:
+                await end(thing, inner)
+                with pytest.raises(InvalidRequestError):
+                    await thing(name="never").save()
+            await thing(name="outer after").save()
+            await outer.commit()
+            session.add(thing(name="added"))
+    assert await names(thing) == {"kept", "taken", "outer before", "outer after", "added"}
+
+
+async def test_an_outer_savepoint_ended_inside_an_inner_block_discards_what_raised_in_either(stored: Any) -> None:
+    _, thing = stored
+    async with context(actor=SYSTEM, org=None):
+        session = current_context().session
+        async with session.begin_nested() as outer:
+            async with session.begin_nested():
+                await outer.rollback()
+                with pytest.raises(InvalidRequestError):
+                    await thing(name="never").save()
+            with pytest.raises(InvalidRequestError):
+                await thing(name="never either").save()
+        await thing(name="late").save()
+    assert await names(thing) == {"kept", "taken", "late"}
+
+
+# --- records of another session ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("error", [TransactionRolledBack, LookupError])
+async def test_a_record_moved_to_another_session_is_left_alone(
+    stored: Any, database: Database, error: type[Exception]
+) -> None:
+    """One saved, and one deleted, in the savepoint before the refusal: neither is this session's as the block ends."""
+    _, thing = stored
+    async with database.session() as other, context(actor=SYSTEM, org=None):
+        session = current_context().session
+        kept, moved = await thing.where(name="kept").first(), thing(name="moved")
+        with pytest.raises(error):
+            async with session.begin_nested():
+                await moved.save()
+                await kept.delete()
+                with pytest.raises(InvalidInput):
+                    await thing(name="taken").save()
+                session.expunge(kept)
+                other.add_all([kept, moved])
+                session.add(thing(name="never"))
+                if error is LookupError:
+                    raise LookupError
+        assert kept in other
+        assert moved in other
+        await thing(name="late").save()
+        other.expunge_all()
+    assert await names(thing) == {"kept", "taken", "late"}
+
+
+async def test_a_deleted_record_that_holds_another_copy_of_a_parent_is_kept(stored: Any) -> None:
+    """Loaded in an earlier context with its parent, which this context has loaded too."""
+    owner, thing = stored
+    async with context(actor=SYSTEM, org=None):
+        row = thing(name="row", owner=owner(name="parent"))
+        await row.save()
+    async with context(actor=SYSTEM, org=None):
+        parent = await owner.where(name="parent").first()
+        session = current_context().session
+        with pytest.raises(TransactionRolledBack):
+            async with session.begin_nested():
+                with pytest.raises(InvalidInput):
+                    await thing(name="taken").save()
+                await session.delete(row)
+        assert parent in session
+        await thing(name="late").save()
+    assert await names(thing) == {"kept", "taken", "row", "late"}
+
+
+# --- SQLAlchemy ----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("finished_savepoint", [left_normally, left_by_an_error], ids=lambda f: f.__name__)
+async def test_discarding_warns_of_nothing(
+    stored: Any, finished_savepoint: Any, recwarn: pytest.WarningsRecorder
+) -> None:
+    _, thing = stored
+
+    async def use() -> None:
+        with pytest.raises(TransactionRolledBack):
+            await thing(name="never").save()
+
+    async with context(actor=SYSTEM, org=None):
+        recwarn.clear()
+        await finished_savepoint(thing, use)
+        assert [str(warning.message) for warning in recwarn] == []
+
+
+async def test_sqlalchemy_internal_pin_the_session_names_the_block_it_is_in(database: Database) -> None:
+    """`guarded` reads `Session._trans_context_manager`, which is private, to know that a call was refused because the
+    savepoint of the current block has ended. If this fails after an upgrade of SQLAlchemy, see what
+    `TransactionalContext._trans_ctx_check` reads now, and read that in `bast.database.rolled_back`."""
+    async with database.session() as session:
+        inside: Any = session.sync_session
+        assert inside._trans_context_manager is None
+        async with session.begin(), session.begin_nested() as savepoint:
+            assert inside._trans_context_manager is savepoint.sync_transaction
+            await savepoint.commit()
+            assert inside._trans_context_manager is savepoint.sync_transaction
+            with pytest.raises(InvalidRequestError, match="closed transaction inside context manager"):
+                await session.execute(sa.select(1))
+        assert inside._trans_context_manager is None

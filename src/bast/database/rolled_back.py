@@ -17,8 +17,9 @@ transaction itself. `BastTransaction` does the same for the transactions the ses
 
 A savepoint therefore undoes only itself (`session.begin_nested()`), and the work around it goes on; one that a caught
 refusal finished raises as its block ends, since its work is gone. What was added, changed or deleted in the session
-between the refusal and the end of the block goes too (`_discard_pending`). When the server refuses the rollback to a savepoint,
-it has already dropped the whole transaction, so all of it is marked. A savepoint opened on the connection rather than
+between the refusal and the end of the block goes too (`_discard_pending`), and so it does after a savepoint ended by
+hand inside its block, once a call in the block was refused for that. When the server refuses the rollback to a
+savepoint, it has already dropped the whole transaction, so all of it is marked. A savepoint opened on the connection rather than
 the session belongs to the code that opened it, which rolls back to it itself: SQLAlchemy's own is recognised, and one
 made by hand is announced with `OWN_SAVEPOINT_KEY` in `session.info`, which holds the task that made it."""
 
@@ -29,7 +30,7 @@ from functools import wraps
 from typing import Any, Final, NoReturn, cast, override
 
 from sqlalchemy.engine import Connection, ExceptionContext, RootTransaction, Transaction
-from sqlalchemy.exc import DBAPIError, PendingRollbackError, StatementError
+from sqlalchemy.exc import DBAPIError, InvalidRequestError, PendingRollbackError, StatementError
 from sqlalchemy.orm import Session, SessionTransaction
 from sqlalchemy.orm.session import SessionTransactionState
 from sqlalchemy.sql.elements import RollbackToSavepointClause
@@ -168,6 +169,9 @@ def guarded[F: Callable[..., Any]](method: F) -> F:
             result = method(self, *args, **kwargs)
         except PendingRollbackError:  # a lost connection, or a transaction that failed inside `method`
             pass
+        except InvalidRequestError:
+            _note_use_after_end(self)
+            raise
         except DBAPIError:
             _roll_back_marked(self)
             raise
@@ -180,10 +184,24 @@ def guarded[F: Callable[..., Any]](method: F) -> F:
     return cast(F, run)
 
 
+def _note_use_after_end(session: Session) -> None:
+    """Note on the transaction whose `async with` block the session is in that a call was refused because it has ended:
+    SQLAlchemy refuses every use of the session then, until the block ends. Reads `Session._trans_context_manager`, as
+    its check does (private API, pinned by tests/database/test_save_after_refusal_in_savepoint.py)."""
+    block: Any = cast(Any, session)._trans_context_manager
+    if block is not None and block._state is SessionTransactionState.CLOSED:
+        block.used_after_end = True
+
+
 class BastTransaction(SessionTransaction):
     """A transaction or savepoint of a `BastSession`. Ending it normally once a refusal has rolled it back raises
     `TransactionRolledBack`: SQLAlchemy closes it without a word, or names the driver's error, which can hold values.
     However its block ends then, the changes still pending are discarded, as its `rollback()` does (17tnw2bx91h)."""
+
+    used_after_end: bool = False
+    """The transaction was ended by hand inside its block, and a later call in the block was refused for that
+    (`_note_use_after_end`): what is pending as the block ends is discarded. While nothing was refused it stays, since
+    nothing told the app that its changes would go."""
 
     @override
     def commit(self, _to_root: bool = False) -> None:
@@ -200,28 +218,33 @@ class BastTransaction(SessionTransaction):
     @override
     def __exit__(self, type_: Any, value: Any, traceback: Any) -> None:
         session = self.session
+        if self.used_after_end:
+            _discard_pending(session)
         if type_ is not None:
             if self._state is SessionTransactionState.DEACTIVE:
-                _discard_pending(session, self)
+                _discard_pending(session)
             super().__exit__(type_, value, traceback)
             return
         _roll_back_marked(session)
         failed = _rolled_back(session) if self._state is SessionTransactionState.DEACTIVE else None
         if failed is not None:
-            _discard_pending(session, self)
+            _discard_pending(session)
         super().__exit__(None, None, None)
         if failed is not None:
             _raise(failed)
 
 
-def _discard_pending(session: Session, transaction: SessionTransaction) -> None:
-    """Discard what was added, changed or deleted in `session` since `transaction` was rolled back: a `save()` that
-    raised `TransactionRolledBack`, say. `SessionTransaction.__exit__` only closes a transaction already rolled back, so
-    the transaction around it would write those changes. Uses `SessionTransaction._restore_snapshot`, as
-    `SessionTransaction.rollback()` does, which also warns (private API, pinned by
-    tests/database/test_save_after_refusal_in_savepoint.py)."""
-    if session.new or session.dirty or session.deleted:
-        transaction._restore_snapshot(dirty_only=transaction.nested)  # pyright: ignore[reportPrivateUsage]
+def _discard_pending(session: Session) -> None:
+    """Discard what is pending in `session` as a block ends whose transaction ended before it: a `save()` that raised,
+    say. SQLAlchemy only closes such a transaction, so the one around it would write those changes. Nothing pending is
+    older than that end: opening a savepoint, committing it and rolling it back each leave nothing pending."""
+    for obj in session.deleted:
+        session.expire(obj)  # forgets the records it holds, which `add` would bring into the session with it
+        session.add(obj)  # no longer to be deleted
+    for obj in session.new:
+        session.expunge(obj)
+    for obj in session.dirty:
+        session.expire(obj)
 
 
 def make_bast_transaction(session: Session, transaction: SessionTransaction) -> None:

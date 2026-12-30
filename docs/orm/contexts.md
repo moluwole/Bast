@@ -248,9 +248,9 @@ Rows in `Notebook` now:
 | 2 | Work |
 
 The `try` goes around the block, not inside it: a block that catches the refusal itself raises `TransactionRolledBack` as it
-ends. Whatever the block did after the refusal is discarded too, saved or not, so read a record changed in such a block
-again before you use it. After a deadlock, MySQL, MariaDB and SQL Server undo the whole context
-even so.
+ends. What the block added, changed or deleted in the context after the refusal is discarded too, saved or not, so read a
+record changed or deleted in such a block again before you use it. After a deadlock, MySQL, MariaDB and SQL Server
+undo the whole context even so.
 
 To tell the two refusals apart in code, look at `error.database`. It is `None` when `save()` refused the value, and
 set when the database did.

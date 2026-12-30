@@ -251,6 +251,10 @@ class _Calls(Executor):
     def on_its_thread(self) -> bool:
         return threading.current_thread() is self._thread
 
+    def may_close_now(self) -> bool:
+        """On its thread, and not in the middle of another call there: Python may collect the connection at any point."""
+        return self.on_its_thread() and (self._running is None or self._running.closes)
+
     def refuse_while_running(self) -> None:
         """For what SQLAlchemy and Bast do straight on the connection, on the event loop's thread."""
         with self._state:
@@ -405,7 +409,7 @@ class OdbcConnection:
         return self._calls.lost or self._calls.closing
 
     def close(self) -> None:
-        if self._calls.on_its_thread():
+        if self._calls.may_close_now():
             self._calls.close()
         else:
             self._calls.close_later()

@@ -809,3 +809,24 @@ async def test_threads_end_with_their_engine_and_come_back_on_use(server: Odbc, 
     await connection.execute(connection._conn.commit)  # an engine used again after its dispose
     await connection.close()
     assert server.calls == ["commit", "close"]
+
+
+async def test_a_connection_collected_in_the_middle_of_its_own_call_is_closed_after_it(
+    server: Odbc, threads: OdbcThreads
+) -> None:
+    """Python may collect it on any thread, also on the connection's own, while a fetch runs a converter there."""
+    connection = await threads.connect(dsn="x")
+    driver = server.connections[0]
+    held = [connection]
+    server.hanging = {"fetch"}
+
+    def fetch() -> None:
+        driver.run("fetch", held.clear)
+
+    task = connection.execute(fetch)
+    del connection
+    await until(server.started.is_set)
+    task.cancel()
+    server.release.set()
+    await until(lambda: driver.closed)
+    assert server.calls == ["fetch", "close"] and server.overlaps == []

@@ -763,6 +763,8 @@ def _on_begin(conn: Connection) -> None:
     """Every transaction starts read-write, as far as Bast is concerned, whatever the last one on its
     connection was: only a flag Bast set itself is taken off. On SQL Server, a connection that was given up is replaced
     as a session begins: SQLAlchemy may not know, when the cancelled call was the close of a cursor (`bast.database.odbc`)."""
+    if conn.invalidated:
+        return  # SQLAlchemy takes a new connection next, where it can fail cleanly
     record = conn.connection
     if conn.dialect.name == "mssql":
         driver = _odbc_connection(record.dbapi_connection)

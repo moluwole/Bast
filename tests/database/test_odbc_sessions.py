@@ -228,8 +228,9 @@ async def test_a_follow_up_in_a_request_runs_while_the_cancelled_call_ends(serve
     await works(database)
 
 
+@pytest.mark.parametrize("failures", [1, 2])
 async def test_a_connection_of_the_app_that_could_not_be_replaced_still_commits_later(
-    server: Driver, database: bast_db.Database, monkeypatch: pytest.MonkeyPatch
+    server: Driver, database: bast_db.Database, monkeypatch: pytest.MonkeyPatch, failures: int
 ) -> None:
     """SQLAlchemy must not be left in the middle of a begin: each later commit would then do nothing, without a word."""
     monkeypatch.setattr(odbc, "STOP_GRACE", 0.05)
@@ -237,6 +238,22 @@ async def test_a_connection_of_the_app_that_could_not_be_replaced_still_commits_
         await cut_off_in_a_close(server, connection.execute)
         await asyncio.sleep(0.1)  # past the limit
         await connection.rollback()
+        connect = server.connect
+        server.connect = lambda dsn, **_: (_ for _ in ()).throw(Odbc.OperationalError("08001", "unreachable"))
+        for _ in range(failures):
+            with pytest.raises(DBAPIError, match="unreachable"):
+                await connection.begin()
+        server.connect = connect
+        await connection.execute(text("insert"))
+        await connection.commit()
+    assert commits(server) == 1
+
+
+async def test_a_connection_the_app_discarded_that_could_not_be_replaced_still_commits_later(
+    server: Driver, database: bast_db.Database
+) -> None:
+    async with database.engine.connect() as connection:
+        await connection.invalidate()
         connect = server.connect
         server.connect = lambda dsn, **_: (_ for _ in ()).throw(Odbc.OperationalError("08001", "unreachable"))
         with pytest.raises(DBAPIError, match="unreachable"):

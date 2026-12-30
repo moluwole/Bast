@@ -7,7 +7,7 @@ import sys
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -17,11 +17,14 @@ from bast._context import Actor, context, system
 from bast.actions import registry
 from bast.actors import ref_of
 from bast.audit import AuditEntry
+from bast.auth.models import User
 from bast.errors import NotFound
 from bast.jobs import run_pending
 from bast.jobs.job import queue_as
 from bast.jobs.runtime import runtime
 from bast.mcp import tokens as _tokens  # noqa: F401  # pyright: ignore[reportUnusedImport]  # registered once, outside any `fresh_process`
+from bast.models.ids import load_record
+from bast.models.query import Query
 from bast.testing import ALL_DOORS, TestClient, Via
 from tests.support.caller_counts import count_request_queries
 from tests.testing.conftest import built_app
@@ -211,6 +214,32 @@ async def test_a_models_own_find_or_fail_still_decides_what_the_rule_lets_throug
     refused = await town.ann.call("read_depot", {"target_id": town.foreign["depot"].id})
     same_refusal(refused, await town.ann.call("read_depot", {"target_id": UNKNOWN}))
     assert asked == [hidden, shown.id]
+
+
+async def test_a_record_is_loaded_with_the_filters_it_needs_and_no_others(
+    town: Town, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A model the rule does not hold builds its query once (17tnw2bx7vp); one it holds keeps its organization's filter."""
+    m, built = app_module(), list[str]()
+    condition = cast(Any, Query)._filter_condition
+
+    def noted(self: Query[Any], key: str, value: Any) -> Any:
+        built.append(key)
+        return condition(self, key, value)
+
+    monkeypatch.setattr(Query, "_filter_condition", noted)
+
+    async def filters(model: Any, id_: int, *, across: bool = False) -> list[str]:
+        built.clear()
+        assert (await load_record(model, id_, across=across)).id == id_
+        return list(built)
+
+    async with context(actor=SYSTEM, org=town.mine):
+        assert await filters(User, town.ann_id) == ["id"]
+        assert await filters(m.Depot, town.foreign["depot"].id, across=True) == ["id"]
+        assert await filters(m.Depot, town.own["depot"].id) == ["id", "home_id"]
+        with pytest.raises(NotFound):
+            await load_record(m.Depot, town.foreign["depot"].id)
 
 
 # --- the opt-out -------------------------------------------------------------------------------------

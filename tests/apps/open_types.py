@@ -156,7 +156,6 @@ DECLARED: dict[str, tuple[Any, Any]] = {
     "parent_of_one_that_masks": (list[Card], lambda: [CardMasks()]),
     "parent_in_a_field": (HoldsCard, lambda: HoldsCard(held=CardHides())),
     "computed_child": (ComputesACard, ComputesACard),
-    "masks_by_mode": (ModelMasksByMode, ModelMasksByMode),
 }
 """Return types that name a class, and what makes the result."""
 

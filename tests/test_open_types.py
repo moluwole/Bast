@@ -32,7 +32,7 @@ FOR_JSON = {"model_masks_for_json", "model_masks_by_mode"}
 SENT_IN_TYPED = {*SENT_ELSEWHERE, "dataclass_masks", "dataclass_hides", *FOR_JSON}
 """What a result class with a field typed `Any` sends."""
 SENT_WHERE_DECLARED = {
-    "parent_of_one_that_hides", "parent_of_one_that_masks", "parent_in_a_field", "computed_child", "masks_by_mode",
+    "parent_of_one_that_hides", "parent_of_one_that_masks", "parent_in_a_field", "computed_child",
     "row_after_one_that_shows",
 }  # fmt: skip
 """What is sent although the return type names a class."""

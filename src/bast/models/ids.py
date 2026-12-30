@@ -362,6 +362,8 @@ async def load_record(model: "type[Model]", value: Any, *, across: bool = False)
     public = public_id_of(model)
     column = None if across else _held_by(model)
     if public is None and column is None:
+        if not _finds_as_bast_does(model):
+            model.where(id=value)  # may refuse; and an id no column can hold is refused before the app's code sees it
         return await model.find_or_fail(value)  # no query of our own: a model may override it
     query = model.where(**{public or "id": value})
     held = query if column is None else _hold(query, column)
@@ -373,6 +375,16 @@ async def load_record(model: "type[Model]", value: Any, *, across: bool = False)
         # answers never tells another organization's row from an unknown id.
         return await model.find_or_fail(value)
     return record
+
+
+def _finds_as_bast_does(model: "type[Model]") -> bool:
+    """Whether `model` has Bast's own `where` and `find_or_fail`, so the second does all that the first would."""
+    from bast.models.base import Model
+
+    return (
+        getattr(model.where, "__func__", None) is Model.where.__func__
+        and getattr(model.find_or_fail, "__func__", None) is Model.find_or_fail.__func__
+    )
 
 
 def in_organization[M: "Model"](query: "Query[M]", model: type[M]) -> "Query[M]":

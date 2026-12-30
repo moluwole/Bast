@@ -189,6 +189,12 @@ def test_any_other_form_is_read_as_before(address: str, stored: str | None) -> N
     assert stored_address(address, "truncate") == stored
 
 
+def test_an_address_object_is_cut_as_its_text_is() -> None:
+    for given, stored in (("203.0.113.7", "203.0.113.0"), ("2001:db8:abcd:12::1", "2001:db8:abcd::")):
+        address: Any = ipaddress.ip_address(given)  # not the declared type, and always accepted
+        assert stored_address(address, "truncate") == stored
+
+
 def test_an_ipv4_address_is_cut_as_the_library_cuts_it() -> None:
     pick = random.Random(17)
     parts = [str(n) for n in range(301)] + [f"0{n}" for n in range(100)] + ["", " 1", "1 ", "+1", "-1", "1e1", "\u0661", "1000"]

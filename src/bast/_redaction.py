@@ -486,7 +486,8 @@ def stored_address(address: str | None, mode: AddressMode) -> str | None:
         return address
     if mode == "drop":
         return None
-    if (plain := _IPV4.fullmatch(address)) is not None:  # nearly every caller, once an entry: parsing it is slow
+    # Nearly every caller, once an entry: parsing it is slow. An address object, never declared, was always taken too.
+    if isinstance(address, str) and (plain := _IPV4.fullmatch(address)) is not None:  # pyright: ignore[reportUnnecessaryIsInstance]
         return f"{plain[1]}0"
     try:
         ip = ipaddress.ip_address(address)

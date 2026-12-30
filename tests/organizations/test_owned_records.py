@@ -18,7 +18,7 @@ from bast.actions import registry
 from bast.actors import ref_of
 from bast.audit import AuditEntry
 from bast.auth.models import User
-from bast.errors import NotFound
+from bast.errors import InvalidInput, NotFound
 from bast.jobs import run_pending
 from bast.jobs.job import queue_as
 from bast.jobs.runtime import runtime
@@ -240,6 +240,35 @@ async def test_a_record_is_loaded_with_the_filters_it_needs_and_no_others(
         assert await filters(m.Depot, town.own["depot"].id) == ["id", "home_id"]
         with pytest.raises(NotFound):
             await load_record(m.Depot, town.foreign["depot"].id)
+
+
+async def test_a_model_the_rule_does_not_hold_is_loaded_by_its_own_find_or_fail(
+    town: Town, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It answers for an id with no row too: Bast does not look first. An id no column can hold never reaches it."""
+    asked: list[int] = []
+
+    async def find_or_fail(cls: Any, id: int) -> Any:
+        asked.append(id)
+        return "its own answer"
+
+    monkeypatch.setattr(User, "find_or_fail", classmethod(find_or_fail))
+    async with context(actor=SYSTEM, org=town.mine):
+        assert await load_record(User, UNKNOWN) == "its own answer"
+        for impossible in (2**63, 2**70):
+            with pytest.raises(InvalidInput):
+                await load_record(User, impossible)
+    assert asked == [UNKNOWN]
+
+
+async def test_a_models_own_where_may_still_refuse_to_load_it(town: Town, monkeypatch: pytest.MonkeyPatch) -> None:
+    def where(cls: Any, *groups: Any, **filters: Any) -> Any:
+        raise NotFound("Not from here")
+
+    monkeypatch.setattr(User, "where", classmethod(where))
+    async with context(actor=SYSTEM, org=town.mine):
+        with pytest.raises(NotFound, match="Not from here"):
+            await load_record(User, town.ann_id)
 
 
 # --- the opt-out -------------------------------------------------------------------------------------

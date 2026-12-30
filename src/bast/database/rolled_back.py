@@ -55,8 +55,8 @@ def undisturbed(session: Session) -> bool:
     """Whether nothing is wrong with `session`: no refusal noted, not given up, and in no transaction or an active one.
     None of the checks in this module does anything then, so each is skipped: they surround every statement of every
     context. Anything else, also a state SQLAlchemy passes through, gets them all. Reads `Session._transaction` and
-    `SessionTransaction._state`: the public ways to ask cost several calls each (17tnw2bx7vp), and `Session.is_active` also
-    has no answer for a session given up. tests/database/test_undisturbed_session.py pins what they mean."""
+    `SessionTransaction._state`: the public ways to ask cost several calls each (17tnw2bx7vp), and `Session.is_active` does
+    not say whether the session was given up. tests/database/test_undisturbed_session.py pins what they mean."""
     info = session.info
     if _MARKED in info or GIVEN_UP in info:
         return False

@@ -181,6 +181,24 @@ not see it, and the value is sent as it is: let it mask always.
 `ctx.emit("card.added", {"label": card.label})`. Do not turn the whole object into a `dict`: `dataclasses.asdict(card)` keeps
 the hidden fields, and `card.model_dump()` does not run a serializer that is for JSON only.
 
+**Do not use an object as a dictionary key:** a record, a Pydantic model or a dataclass, also inside a tuple or an enum member.
+Use a plain key, such as the object's id. Bast refuses many of these, but not all, so do not rely on it, also where the return
+type is declared.
+
+**Where Bast refuses a result,** the caller gets `internal_error`. The log often shows `unhashable type: 'dict'` or
+`Cannot serialize a dict key of type Card`, and for a record often a `ResultMismatch`.
+
+**Where it does not,** the key is sent or stored as the object's text, which can show its hidden fields. Some of these places:
+
+- an object that holds such a dictionary, where the whole result has an open type, or where the object is in a published
+  payload, in the `details` of an error or in a cached value;
+- a field of a record, and the value of an enum member;
+- an object that a serializer in the return type returns, unless the serializer declares a return type that names the class
+  (`-> Card`, not `-> Any`);
+- an enum member that holds the object, as the key, also in a `deque`.
+
+A page template can get the object itself as the key.
+
 **A cached report** refuses a parameter with an excluded field at start, but cannot see one under an open type
 ([reports](features/reports.md)). Its key is a hash of the parameters, so a hidden value may be part of what is hashed.
 

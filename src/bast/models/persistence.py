@@ -181,8 +181,21 @@ async def _flush_with_hook(ctx: Context, obj: Model, hook: Any) -> None:
     state: InstanceState[Any] = sa_inspect(obj)
     table = type(obj).__table__
     columns = set(table.c.keys())
+    # A belongs-to assigned on this save is written to its column only by the flush, so it is held too: expiring
+    # it drops the pending assignment (no saved value is needed, nothing is read), and it is assigned again inside.
+    # First of all: to set an id, as done below, forgets a link set to None. Has-many relations are view-only: they write nothing.
+    links = {
+        relation.key: state.dict.get(relation.key) for relation in state.mapper.relationships
+        if not relation.viewonly and state.attrs[relation.key].history.has_changes()
+    }
+    for parent in _new_parents(session, obj):  # an unsaved one too: assigned again inside, it joins the session again
+        session.expunge(parent)
+    if links:
+        session.expire(obj, list(links))
     await _load_unsaved_originals(session, obj, state, columns)
     if not state.attrs["is_deleted"].history.has_changes():  # read back: the flag already said so, no flip
+        for key, value in links.items():
+            setattr(obj, key, value)
         await session.flush()
         return
     held: dict[str, Any] = {}
@@ -191,24 +204,11 @@ async def _flush_with_hook(ctx: Context, obj: Model, hook: Any) -> None:
         if attr.key in columns and history.has_changes() and history.deleted:
             held[attr.key] = state.dict.get(attr.key)
             setattr(obj, attr.key, history.deleted[0])
-    # A belongs-to assigned on this save is written to its column only by the flush, so it is held too: expiring
-    # it drops the pending assignment (no saved value is needed, nothing is read), and it is assigned again inside.
-    # Has-many relations are view-only: they write nothing.
-    relations = [
-        relation.key for relation in state.mapper.relationships
-        if not relation.viewonly and state.attrs[relation.key].history.has_changes()
-    ]
-    for key in relations:
-        held[key] = state.dict.get(key)
-    for parent in _new_parents(session, obj):  # an unsaved one too: assigned again inside, it joins the session again
-        session.expunge(parent)
-    if relations:
-        session.expire(obj, relations)
     connection = await session.connection()
     nested = await session.begin_nested()
     undo_buffers = _buffer_marks(ctx)
     try:
-        for key, value in held.items():
+        for key, value in [*held.items(), *links.items()]:
             setattr(obj, key, value)
         await session.flush()
         await hook(obj, ctx)
@@ -605,6 +605,7 @@ def _before_flush(session: Session, flush_context: UOWTransaction, instances: It
             org = _check_organization(ctx, obj, state)
             if state.key is None and state.dict.get("organization_id") is None:
                 setattr(obj, "organization_id", org)  # noqa: B010  (not declared on every model)
+        _empty_cleared_links(obj, state)
         check_values(obj, state)
         if tenants:  # without the `organizations` feature no reference check can apply
             _check_references(session, ctx, obj, state)
@@ -719,6 +720,17 @@ def _check_organization(ctx: Context | None, obj: Model, state: InstanceState[An
     return org
 
 
+def _empty_cleared_links(obj: Model, state: InstanceState[Any]) -> None:
+    """Empty the id of each belongs-to that was set to None or deleted (`del row.owner`), and make a deleted one None, before
+    anything reads the row. By itself, SQLAlchemy keeps the id of a deleted one when the row's link to its own model changes in
+    the same save. An id still here was set before: setting one after forgets that the link was cleared (`related_load`)."""
+    for relation in type(obj).__bast__.relations.values():
+        if relation.kind == "belongs_to" and state.dict.get(relation.name) is None and _changed(state, relation.name):
+            assert relation.column is not None
+            setattr(obj, relation.name, None)
+            setattr(obj, relation.column, None)
+
+
 _UNREAD: Any = object()  # the owner of a row whose links have not needed it yet
 
 
@@ -728,9 +740,6 @@ def _check_references(session: Session, ctx: Context | None, obj: Model, state: 
     (`ModelInfo.owned_by`). When the row itself changes organization, the ids it keeps are checked too, since each was
     right for the organization it leaves."""
     model = type(obj)
-    for relation in model.__bast__.relations.values():  # `del row.owner`: SQLAlchemy may skip it and keep the old id
-        if relation.kind == "belongs_to" and relation.name not in state.dict and _changed(state, relation.name):
-            setattr(obj, relation.name, None)
     owned_by = model.__bast__.owned_by
     moved = owned_by is not None and state.key is not None and _changed(state, owned_by, *_relations_over(model, owned_by))
     owner: Any = _UNREAD

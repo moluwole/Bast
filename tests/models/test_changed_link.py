@@ -1,13 +1,13 @@
 """Changing a link whose record was loaded with `with_related` (17tnw2bvq8w): what is assigned is always written, and the
 record a changed link had is forgotten, never shown for the new one."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
 import pytest
 from sqlalchemy import update
 
-from bast import HasMany, SoftDelete, field, policy, run_action
+from bast import HasMany, Model, SoftDelete, field, policy, run_action
 from bast._context import Actor, context, system
 from bast.crud import generate_crud
 from bast.database import Database
@@ -19,14 +19,18 @@ from tests.conftest import ALL_FEATURES
 pytestmark = pytest.mark.filterwarnings("ignore:This declarative base already contains a class")
 
 SYSTEM = system("test")
+CHECKED = pytest.mark.parametrize("shop", [True], ids=["organizations"], indirect=True)
+"""For a refusal of the checks of a link, which run with the `organizations` feature only."""
 
 
 class _Shop:
-    """One organization's Home and Work, and a note in each: `at_home`, and `lost`, whose notebook is deleted."""
+    """Home and Work, and two notes: `at_home`, and `lost`, whose notebook is deleted. All of one organization, or of none
+    without the `organizations` feature (`org` is None)."""
 
     Notebook: Any
     Note: Any
-    org: int
+    Page: Any
+    org: int | None
     home: int
     work: int
     gone: int
@@ -53,7 +57,15 @@ class _Shop:
 
 
 @pytest.fixture
-async def shop(database: Database) -> AsyncIterator[_Shop]:
+def _mapped_again(database: Database) -> Iterator[None]:
+    """After `shop`, map the models as `database` made their tables: it drops only the tables of mapped models, and `shop`
+    unmaps them all when it leaves out a feature."""
+    yield
+    registry.configure(features=frozenset(ALL_FEATURES))
+
+
+@pytest.fixture(params=[True, False], ids=["organizations", "no organizations"])
+async def shop(database: Database, _mapped_again: None, request: pytest.FixtureRequest) -> AsyncIterator[_Shop]:
     with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
 
         class ClNotebook(SoftDelete):
@@ -63,6 +75,7 @@ async def shop(database: Database) -> AsyncIterator[_Shop]:
         class ClNote(SoftDelete):
             title: str = field(max_length=50)
             notebook: ClNotebook | None
+            above: "ClNote | None"
 
             class Meta:
                 expose = ["update"]
@@ -70,18 +83,26 @@ async def shop(database: Database) -> AsyncIterator[_Shop]:
             async def _bast_soft_deleted(self, ctx: Any) -> None:  # a save that flips the flag runs in a savepoint
                 return None
 
-        registry.configure(features=frozenset(ALL_FEATURES))
-        tables = [registry.metadata.tables[model.__bast__.table_name] for model in (ClNotebook, ClNote)]
+            async def _bast_restored(self, ctx: Any) -> None:
+                return None
+
+        class ClPage(Model):
+            notebook: ClNotebook
+
+        registry.configure(features=frozenset(ALL_FEATURES) - (set() if request.param else {"organizations"}))
+        tables = [registry.metadata.tables[model.__bast__.table_name] for model in (ClNotebook, ClNote, ClPage)]
         async with database.engine.begin() as connection:
             for table in tables:
                 await connection.run_sync(table.create)
         try:
             found = _Shop()
-            found.Notebook, found.Note = ClNotebook, ClNote
-            async with context(actor=SYSTEM, org=None):
-                org = Organization(name="One", slug="one")
-                await org.save()
-                found.org = org.id
+            found.Notebook, found.Note, found.Page = ClNotebook, ClNote, ClPage
+            found.org = None
+            if request.param:
+                async with context(actor=SYSTEM, org=None):
+                    org = Organization(name="One", slug="one")
+                    await org.save()
+                    found.org = org.id
             async with found.reading():
                 made = [ClNotebook(name=name) for name in ("Home", "Work", "Gone")]
                 for notebook in made:
@@ -189,6 +210,7 @@ async def test_the_last_assignment_wins(shop: _Shop) -> None:
     assert await shop.stored(shop.at_home) == (shop.work, "Work")
 
 
+@CHECKED
 async def test_an_id_and_a_record_that_disagree_are_still_refused(shop: _Shop) -> None:
     async with shop.reading():
         note = await shop.note(shop.lost)
@@ -208,6 +230,7 @@ async def test_a_save_that_changes_no_link_leaves_it(shop: _Shop) -> None:
     assert await shop.stored(shop.lost) == (shop.gone, None)
 
 
+@CHECKED
 async def test_a_refused_save_puts_the_link_back(shop: _Shop) -> None:
     async with shop.reading():
         note = await shop.note(shop.at_home)
@@ -369,3 +392,146 @@ async def test_deleting_the_notebook_leaves_what_was_loaded(shop: _Shop) -> None
         await note.notebook.soft_delete()
         assert note.notebook.name == "Home"
     assert await shop.stored(shop.at_home) == (shop.home, None)
+
+
+async def test_a_link_is_deleted_when_a_link_to_the_same_model_changes(shop: _Shop) -> None:
+    """SQLAlchemy then saves row by row, and by itself would skip the deletion and keep the id."""
+    async with shop.reading():
+        note = await shop.note(shop.at_home)
+        note.above = await shop.Note.find_or_fail(shop.lost)
+        del note.notebook
+        await note.save()
+        assert (note.notebook_id, note.above_id) == (None, shop.lost)
+    assert await shop.stored(shop.at_home) == (None, None)
+
+
+def clear(note: Any, how: str) -> None:
+    if how == "del":
+        del note.notebook
+    else:
+        note.notebook = None
+
+
+async def to_clear(shop: _Shop, record: str) -> Any:
+    """A note whose notebook is loaded and visible, one the call may not see (it reads None), or not loaded."""
+    if record == "not loaded":
+        return await shop.Note.find_or_fail(shop.at_home)
+    return await shop.note(shop.at_home if record == "visible" else shop.lost)
+
+
+HOW = pytest.mark.parametrize("how", ["none", "del"])
+RECORD = pytest.mark.parametrize("record", ["visible", "not visible", "not loaded"])
+SELF_LINK = pytest.mark.parametrize("self_link", [False, True], ids=["", "self-link"])
+"""With a link to the row's own model that changes in the same save, SQLAlchemy saves row by row."""
+
+
+@SELF_LINK
+@RECORD
+@HOW
+async def test_an_id_set_after_the_link_is_cleared_wins(shop: _Shop, how: str, record: str, self_link: bool) -> None:
+    async with shop.reading():
+        note = await to_clear(shop, record)
+        other = await shop.Note.find_or_fail(shop.lost if note.id == shop.at_home else shop.at_home)
+        clear(note, how)
+        note.notebook_id = shop.work
+        if self_link:
+            note.above = other
+        assert forgotten(note)
+        await note.save()
+        assert note.notebook_id == shop.work
+        assert forgotten(note)
+    assert await shop.stored(note.id) == (shop.work, "Work")
+
+
+@SELF_LINK
+@RECORD
+@HOW
+async def test_a_link_cleared_after_its_id_is_set_is_empty(shop: _Shop, how: str, record: str, self_link: bool) -> None:
+    async with shop.reading():
+        note = await to_clear(shop, record)
+        other = await shop.Note.find_or_fail(shop.lost if note.id == shop.at_home else shop.at_home)
+        note.notebook_id = shop.work
+        if self_link:
+            note.above = other
+        clear(note, how)
+        await note.save()
+        assert note.notebook_id is None
+    assert await shop.stored(note.id) == (None, None)
+
+
+@HOW
+async def test_the_same_id_set_after_the_link_is_cleared_keeps_it(shop: _Shop, how: str) -> None:
+    async with shop.reading():
+        note = await shop.note(shop.at_home)
+        clear(note, how)
+        note.notebook_id = shop.home
+        note.title = "c"
+        await note.save()
+    assert await shop.stored(shop.at_home) == (shop.home, "Home")
+
+
+@HOW
+async def test_a_cleared_link_whose_id_is_set_to_none_is_empty(shop: _Shop, how: str) -> None:
+    async with shop.reading():
+        note = await shop.note(shop.at_home)
+        clear(note, how)
+        note.notebook_id = None
+        await note.save()
+        assert (note.notebook, note.notebook_id) == (None, None)
+    assert await shop.stored(shop.at_home) == (None, None)
+
+
+async def test_a_new_record_takes_the_last_of_none_and_an_id(shop: _Shop) -> None:
+    async with shop.reading():
+        kept = shop.Note(title="new", notebook=None, notebook_id=shop.work)
+        emptied = shop.Note(title="new", notebook_id=shop.work, notebook=None)
+        await kept.save()
+        await emptied.save()
+    assert await shop.stored(kept.id) == (shop.work, "Work")
+    assert await shop.stored(emptied.id) == (None, None)
+
+
+@HOW
+async def test_a_required_link_is_not_cleared(shop: _Shop, how: str) -> None:
+    """The save is refused before the database is asked, so the context goes on."""
+    async with shop.reading():
+        page = shop.Page(notebook_id=shop.home)
+        await page.save()
+        page = await shop.Page.where(id=page.id).with_related("notebook").first_or_fail()
+        clear(page, how)
+        with pytest.raises(InvalidInput, match="invalid value: notebook_id"):
+            await page.save()
+        assert (await shop.Page.find_or_fail(page.id)).notebook_id == shop.home
+
+
+@pytest.mark.parametrize("cleared", ["last", "first"])
+@pytest.mark.parametrize("expired", [False, True])
+@pytest.mark.parametrize("flip", ["soft_delete", "restore", "none"])
+@RECORD
+@HOW
+async def test_the_last_assignment_wins_in_a_save_that_runs_a_hook(
+    shop: _Shop, how: str, record: str, flip: str, expired: bool, cleared: str
+) -> None:
+    """Such a save sets the row's changes aside and puts them back. `none`: the flag is set to what the row already has."""
+    async with shop.reading() as ctx:
+        note = await to_clear(shop, record)
+        if flip != "soft_delete":
+            await note.soft_delete()
+            if record != "not loaded":
+                query = shop.Note.where(id=note.id).only_deleted().with_related("notebook")
+                note = await query.first_or_fail()
+        if expired:
+            ctx.session.expire(note, ["notebook_id"])
+        if flip == "none":
+            ctx.session.expire(note, ["is_deleted"])
+        if cleared == "last":
+            note.notebook_id = shop.work
+        clear(note, how)
+        if cleared == "first":
+            note.notebook_id = shop.work
+        note.is_deleted = flip != "restore"
+        await note.save()
+    async with shop.reading():
+        [note] = await shop.Note.where(id=note.id).with_deleted().get()
+        assert note.is_deleted == (flip != "restore")
+        assert note.notebook_id == (None if cleared == "last" else shop.work)

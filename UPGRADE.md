@@ -19,6 +19,24 @@ the newest pre-release, uv refuses it unless you pass `--prerelease=allow`).
 
 These changes are on `main` after 2.0.0a1.
 
+### The last assignment to a link or its id is the one saved
+
+**Likelihood of impact: low.** Only for code that clears a belongs-to and sets its id on the same record before one save.
+
+`note.notebook` and `note.notebook_id` write the same column. When one save both clears the link (`note.notebook = None` or
+`del note.notebook`) and sets the id, the last of the two now counts:
+
+- **The id last:** it is saved. Before, the link was saved empty, or the save was refused when the link names the organization
+  the record belongs to. The record's other links are then checked against that organization.
+- **The link cleared last:** it is saved empty, also when it names the organization the record belongs to, which was refused.
+- **The arguments of a new record count in order:** `Note(notebook=None, notebook_id=2)` saves 2.
+- **`created_by_id` set, then `created_by = None`, on a new record:** the acting user is saved, as for `created_by = None` alone.
+  Before, nobody was.
+
+Remove the assignment you do not mean. An id and a record that disagree are treated as before.
+
+See [Relations](docs/orm/relations.md).
+
 ### The built-in actions answer typed results: GraphQL clients select their fields
 
 **Likelihood of impact: high for a GraphQL client that signs in, registers, or calls another built-in action; low for the rest.**

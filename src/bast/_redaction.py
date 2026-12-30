@@ -473,6 +473,12 @@ def redact_personal(value: Any, privacy: AuditPrivacy) -> Any:
     return _personal(value, privacy, set())
 
 
+_OCTET: Final = "(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])"
+_IPV4: Final = re.compile(rf"((?:{_OCTET}\.){{3}}){_OCTET}")
+"""An IPv4 address as it is ordinarily written, its first three parts captured with their last dot. Matches only what
+`ipaddress` accepts, so no leading zero and only ASCII digits: any other text is left to `ipaddress`."""
+
+
 def stored_address(address: str | None, mode: AddressMode) -> str | None:
     """What an entry keeps of the caller's address: all of it (`keep`), none (`drop`), or its network (`truncate`:
     IPv4 /24, IPv6 /48, an IPv4-mapped address as IPv4, a 6to4 address with its IPv4 address's /24; a value that is no IP address is not kept)."""
@@ -480,6 +486,8 @@ def stored_address(address: str | None, mode: AddressMode) -> str | None:
         return address
     if mode == "drop":
         return None
+    if (plain := _IPV4.fullmatch(address)) is not None:  # nearly every caller, once an entry: parsing it is slow
+        return f"{plain[1]}0"
     try:
         ip = ipaddress.ip_address(address)
     except ValueError:

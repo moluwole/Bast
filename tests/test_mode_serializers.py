@@ -10,7 +10,7 @@ from typing import Annotated, Any, TypedDict
 
 import pydantic
 import pytest
-from pydantic import BaseModel, PlainSerializer, SerializationInfo, Tag, WrapSerializer, field_serializer, model_serializer
+from pydantic import BaseModel, Field, PlainSerializer, SerializationInfo, Tag, WrapSerializer, field_serializer, model_serializer
 from pydantic_core import core_schema
 
 from bast import Action, Bast, Context, Settings
@@ -191,10 +191,32 @@ def test_a_json_only_serializer_in_a_tagged_union_is_refused_too() -> None:
         JsonRenderer(list[Annotated[json_only, Tag("text")] | Annotated[int, Tag("number")]])
 
 
-@pytest.mark.parametrize("default", [(1, {"serialization": 1}), [("orders", {"serialization": "csv"})], {"a": [("b", {"serialization": 1})]}])
-def test_a_default_that_holds_a_tuple_is_not_read_as_a_schema(default: Any) -> None:
-    made = pydantic.create_model("HoldsADefault", held=(Any, default))
-    assert b'"serialization":' in JsonRenderer(made)(made())
+OWN_VALUES: list[Any] = [
+    {"type": "union"},
+    [{"type": "union", "choices": None}],
+    {"type": "union", "choices": [()]},
+    {"serialization": "csv"},
+    (1, {"serialization": 1}),
+    [("orders", {"serialization": "csv"})],
+    {"a": [("b", {"serialization": 1})]},
+    {"type": "str", "serialization": {"type": "function-plain", "when_used": "json"}},
+]
+
+
+@pytest.mark.parametrize("value", OWN_VALUES)
+def test_a_value_of_the_app_is_not_read_as_a_schema(value: Any) -> None:
+    default = pydantic.create_model("HasADefault", held=(Any, value))
+    assert JsonRenderer(default)(default()) == JsonRenderer(dict[str, Any])({"held": value})
+    JsonRenderer(pydantic.create_model("HasAnExample", held=(Any, Field(None, examples=[value]))))
+    JsonRenderer(pydantic.create_model("HasExtraSchema", held=(Any, Field(None, json_schema_extra={"type": "union", "held": value}))))
+
+
+def test_a_field_called_as_a_key_of_a_schema_is_read() -> None:
+    masked = Annotated[str, PlainSerializer(by_mode)]
+    for name in ("default", "metadata"):
+        fields: dict[str, Any] = {name: (masked, "x"), "type": (str, "union"), "choices": (str, "x")}
+        with pytest.raises(ConfigurationError, match="Named has a serializer, by_mode,"):
+            JsonRenderer(pydantic.create_model("Named", **fields))
 
 
 def test_a_long_serializer_is_read_too() -> None:

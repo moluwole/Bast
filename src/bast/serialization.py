@@ -405,7 +405,7 @@ def json_only_serializer(core_schema: Any) -> str | None:
         kind = schema.get("type")
         if is_record(schema):
             continue  # its output model, in either mode
-        if kind == "union":  # a member beside its `Tag` is a tuple
+        if kind == "union" and isinstance(schema.get("choices"), list):  # a member beside its `Tag` is a tuple
             pending.extend((cast(Any, choice)[0], owner) for choice in cast(list[Any], schema["choices"]) if isinstance(choice, tuple))
         if kind in ("model", "dataclass", "typed-dict") and isinstance(schema.get("cls"), type):
             owner = cast(type, schema["cls"]).__qualname__
@@ -434,7 +434,9 @@ def json_only_serializer(core_schema: Any) -> str | None:
                     "In a typed result it is never told that the answer is JSON, so what it does for JSON would not apply. Let it do the "
                     "same in every mode: to mask a value, mask it always"
                 )
-        for item in schema.values():
+        for key, item in schema.items():
+            if key in ("default", "metadata") and isinstance(kind, str):
+                continue  # the app's own values, not schemas; `kind` is no string where the keys are field names
             if isinstance(item, dict | list):
                 pending.append((cast(Any, item), owner))
     return None

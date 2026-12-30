@@ -384,12 +384,17 @@ class CardRow(TypedDict):
     token: Annotated[str | None, Field(exclude=True)]
 ```
 
-REST, GraphQL, MCP, the WebSocket and page templates then leave `token` out. The class can be a Pydantic model, a
-dataclass or a `TypedDict`, in a list, in a page or behind a type alias. If it is generic, make it a Pydantic model: a
-generic `TypedDict` is sure to hide the field
+Where the return type names the class, REST, GraphQL, MCP, the WebSocket and page templates then leave `token` out. The class
+can be a Pydantic model, a dataclass or a `TypedDict`, in a list, in a page or behind a type alias. If it is generic, make it
+a Pydantic model: a generic `TypedDict` is sure to hide the field
 [only beside plain types](../limitations.md#what-hides-the-key-of-a-generic-typeddict).
 
 `Field(exclude_if=...)` hides the field only when the function you give says so of its value.
+
+**Name the class wherever you return it.** Under an open type, such as `Any`, `dict` or `dict[str, Any]`, a class does not
+always hide or mask its fields, and the value can be sent: write `details: CardRow`, not `details: Any`. An event, the details
+of an error and a cached value have no declared type, so put only values there that the receiver may see. See
+[where no type names the class](../limitations.md#where-no-type-names-the-class).
 
 **Put the mark around the whole type.** Pydantic ignores it anywhere else and the value is sent, with no error: with
 `Hidden = Annotated[str, Field(exclude=True)]`, `token: Hidden | None` sends the token. See
@@ -574,7 +579,8 @@ declare is written by its type, and any other object is refused.
 - a `type` alias and a `NewType` of a type on the list.
 
 **An ordinary class with a masked field is not affected.** `-> Card`, `Page[Card]`, `Sequence[Card]` and `Envelope[Card]` start
-whatever the types of the other fields are, because `Card` masks its own field wherever it is written. So where a type is
+whatever the types of the other fields are, because `Card` masks its own field wherever the type names `Card`
+([not under `Any`](../limitations.md#where-no-type-names-the-class)). So where a type is
 refused in a generic class that you fill in with a mask, such as `Envelope[Masked]` with a field typed `HttpUrl`, put the
 masked value in a class:
 

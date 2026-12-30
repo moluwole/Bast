@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.exc import DBAPIError, InvalidRequestError
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from bast import Model, TransactionRolledBack, field
 from bast._context import context, current_context, system
@@ -500,6 +501,34 @@ async def test_a_deleted_record_that_holds_another_copy_of_a_parent_is_kept(stor
         assert parent in session
         await thing(name="late").save()
     assert await names(thing) == {"kept", "taken", "row", "late"}
+
+
+# --- an app's own mapped classes -----------------------------------------------------------------
+
+
+async def test_a_new_record_whose_relation_takes_its_children_along_is_discarded(database: Database) -> None:
+    """Bast's models never do: expunging such a parent expunges its children too."""
+
+    class Base(DeclarativeBase):
+        pass
+
+    class Parent(Base):
+        __tablename__ = "sr_parent"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        children: Mapped[list["Child"]] = relationship(cascade="all, delete-orphan")
+
+    class Child(Base):
+        __tablename__ = "sr_child"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        parent_id: Mapped[int] = mapped_column(sa.ForeignKey("sr_parent.id"))
+
+    async with database.session() as session:
+        with pytest.raises(TransactionRolledBack):
+            async with session.begin():
+                with pytest.raises(DBAPIError):
+                    await session.execute(sa.text("SELECT * FROM sr_no_such_table"))
+                session.add(Parent(children=[Child(), Child()]))
+        assert list(session.new) == []
 
 
 # --- SQLAlchemy ----------------------------------------------------------------------------------

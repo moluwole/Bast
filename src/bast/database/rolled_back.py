@@ -19,9 +19,10 @@ A savepoint therefore undoes only itself (`session.begin_nested()`), and the wor
 refusal finished raises as its block ends, since its work is gone. What was added, changed or deleted in the session
 between the refusal and the end of the block goes too (`_discard_pending`), and so it does after a savepoint ended by
 hand inside its block, once a call in the block was refused for that. When the server refuses the rollback to a
-savepoint, it has already dropped the whole transaction, so all of it is marked. A savepoint opened on the connection rather than
-the session belongs to the code that opened it, which rolls back to it itself: SQLAlchemy's own is recognised, and one
-made by hand is announced with `OWN_SAVEPOINT_KEY` in `session.info`, which holds the task that made it."""
+savepoint, it has already dropped the whole transaction, so all of it is marked. A savepoint opened on the connection
+rather than the session belongs to the code that opened it, which rolls back to it itself: SQLAlchemy's own is
+recognised, and one made by hand is announced with `OWN_SAVEPOINT_KEY` in `session.info`, which holds the task that
+made it."""
 
 import asyncio
 
@@ -242,7 +243,8 @@ def _discard_pending(session: Session) -> None:
         session.expire(obj)  # forgets the records it holds, which `add` would bring into the session with it
         session.add(obj)  # no longer to be deleted
     for obj in session.new:
-        session.expunge(obj)
+        if obj in session:  # an app's own relation can take a record along with the one that holds it
+            session.expunge(obj)
     for obj in session.dirty:
         session.expire(obj)
 

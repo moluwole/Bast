@@ -537,6 +537,37 @@ async def test_links_follow_the_owner_id_set_after_the_owner_is_cleared(port: Po
 
 @pytest.mark.parametrize("twin", [False, True])
 @pytest.mark.parametrize("how", ["none", "del"])
+async def test_a_row_whose_owner_is_cleared_after_its_id_is_set_belongs_to_none(port: Port, how: str, twin: bool) -> None:
+    """Its links are then of the context's organization."""
+    ours, foreign = await stored("dock", port.mine), await stored("dock", port.theirs)
+    async with context(actor=SYSTEM, org=None):
+        kept, other = boat(owner_id=port.mine, dock_id=ours.id), boat(owner_id=port.mine)
+        await kept.save()
+        await other.save()
+    for dock in (foreign, ours):
+        async with context(actor=SYSTEM, org=port.mine):
+            row = await model("boat").where(id=kept.id).with_related("owner").first()
+            twin_row = None if not twin else await model("boat").find_or_fail(other.id)
+            row.owner_id = port.theirs
+            row.dock_id = dock.id
+            if how == "del":
+                del row.owner
+            else:
+                row.owner = None
+            if dock is foreign:
+                with pytest.raises(InvalidInput, match="dock_id: no Dock with"):
+                    await row.save()
+            else:
+                if twin_row is not None:
+                    row.twin = twin_row
+                await row.save()
+    async with context(actor=SYSTEM, org=None):
+        row = await model("boat").find_or_fail(kept.id)
+        assert (row.owner_id, row.dock_id) == (None, ours.id)
+
+
+@pytest.mark.parametrize("twin", [False, True])
+@pytest.mark.parametrize("how", ["none", "del"])
 @pytest.mark.parametrize("seen", [True, False])
 async def test_an_id_of_another_organization_set_after_the_link_is_cleared_is_refused(
     port: Port, seen: bool, how: str, twin: bool

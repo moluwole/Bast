@@ -75,6 +75,9 @@ async def shop(database: Database, request: pytest.FixtureRequest) -> AsyncItera
             async def _bast_soft_deleted(self, ctx: Any) -> None:  # a save that flips the flag runs in a savepoint
                 return None
 
+            async def _bast_restored(self, ctx: Any) -> None:
+                return None
+
         class ClPage(Model):
             notebook: ClNotebook
 
@@ -467,3 +470,36 @@ async def test_a_required_link_is_not_cleared(shop: _Shop, how: str) -> None:
         with pytest.raises(InvalidInput, match="invalid value: notebook_id"):
             await page.save()
         assert (await shop.Page.find_or_fail(page.id)).notebook_id == shop.home
+
+
+@pytest.mark.parametrize("cleared", ["last", "first"])
+@pytest.mark.parametrize("expired", [False, True])
+@pytest.mark.parametrize("flip", ["soft_delete", "restore", "none"])
+@RECORD
+@HOW
+async def test_the_last_assignment_wins_in_a_save_that_runs_a_hook(
+    shop: _Shop, how: str, record: str, flip: str, expired: bool, cleared: str
+) -> None:
+    """Such a save sets the row's changes aside and puts them back. `none`: the flag is set to what the row already has."""
+    async with shop.reading() as ctx:
+        note = await to_clear(shop, record)
+        if flip != "soft_delete":
+            await note.soft_delete()
+            if record != "not loaded":
+                query = shop.Note.where(id=note.id).only_deleted().with_related("notebook")
+                note = await query.first_or_fail()
+        if expired:
+            ctx.session.expire(note, ["notebook_id"])
+        if flip == "none":
+            ctx.session.expire(note, ["is_deleted"])
+        if cleared == "last":
+            note.notebook_id = shop.work
+        clear(note, how)
+        if cleared == "first":
+            note.notebook_id = shop.work
+        note.is_deleted = flip != "restore"
+        await note.save()
+    async with shop.reading():
+        [note] = await shop.Note.where(id=note.id).with_deleted().get()
+        assert note.is_deleted == (flip != "restore")
+        assert note.notebook_id == (None if cleared == "last" else shop.work)

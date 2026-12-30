@@ -1,7 +1,7 @@
 """Changing a link whose record was loaded with `with_related` (17tnw2bvq8w): what is assigned is always written, and the
 record a changed link had is forgotten, never shown for the new one."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
 import pytest
@@ -56,8 +56,16 @@ class _Shop:
             await ctx.session.execute(update(table).where(table.c.id == note_id).values(notebook_id=notebook_id))
 
 
+@pytest.fixture
+def _mapped_again(database: Database) -> Iterator[None]:
+    """After `shop`, map the models as `database` made their tables: it drops only the tables of mapped models, and `shop`
+    unmaps them all when it leaves out a feature."""
+    yield
+    registry.configure(features=frozenset(ALL_FEATURES))
+
+
 @pytest.fixture(params=[True, False], ids=["organizations", "no organizations"])
-async def shop(database: Database, request: pytest.FixtureRequest) -> AsyncIterator[_Shop]:
+async def shop(database: Database, _mapped_again: None, request: pytest.FixtureRequest) -> AsyncIterator[_Shop]:
     with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
 
         class ClNotebook(SoftDelete):

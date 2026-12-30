@@ -396,6 +396,7 @@ async def test_a_cancelled_cursor_is_freed_on_the_thread_of_its_connection(serve
     gc.collect()
     await connection.execute(connection._conn.rollback)
     assert server.freed_on == []
+    await until(lambda: "bast-odbc-stop" not in names())  # it holds the cursor too: freed after the close, it calls no driver
     await connection.close()
     await until(lambda: server.freed_on == ["bast-odbc"])
 

@@ -66,7 +66,7 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   or dataclass returned inside the result of an action declared `-> Any` or `-> dict` is written as Pydantic
   writes it, so a `Decimal` in it may keep an exponent: declare the return type. A result class with a
   serializer that runs only in JSON mode (`when_used="json"`) or a `ser_json_*` setting is refused when the app
-  starts: a typed result is dumped in Python mode. See [typed results](how-to/rest-and-graphql.md#typed-results-payloads-value-objects-and-read-models).
+  starts, and so is one whose own code looks at `info.mode`: a typed result is dumped in Python mode. See [typed results](how-to/rest-and-graphql.md#typed-results-payloads-value-objects-and-read-models).
 - **A mutation is saved even if one of its relations cannot be sent.** Bast checks a mutation's own result before the
   commit and saves nothing if GraphQL cannot send it, but relation fields load after the commit: one that fails is
   `null` with an error. See [when GraphQL cannot send a mutation's
@@ -173,8 +173,9 @@ warn you:
 
 **Name the class.** Declare it in the return type and in each field on the way to it: `details: Card`, not `details: Any` or
 `dict[str, Any]`. For a child, declare the child. A few forms still send the value: see the table and the list under
-[hidden fields](#hidden-fields). A serializer that masks only when `info.mode` is `"json"` is one more, because Bast reads a
-typed result as Python values: let it mask always.
+[hidden fields](#hidden-fields). A serializer that masks only when `info.mode` is `"json"` is refused when the app starts, where the
+return type names its class and its own code looks at the mode. If the check is in a helper function or under a decorator, Bast does
+not see it, and the value is sent as it is: let it mask always.
 
 **Where there is no type to declare, pick each value yourself,** and only what the receiver may see:
 `ctx.emit("card.added", {"label": card.label})`. Do not turn the whole object into a `dict`: `dataclasses.asdict(card)` keeps

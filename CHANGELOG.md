@@ -988,6 +988,11 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Security
 
+- **Breaking: a serializer that looks at `info.mode` is refused in a typed result when the app starts** (17tnw2bx7qb). It was
+  told `python` although the answer is JSON, so a mask meant for JSON was skipped and the value was sent as it is. The error names
+  the action, the class and the serializer: let it mask always. Bast sees only the serializer's own code, not a helper or a decorator.
+  Pydantic's own types work as before. See
+  [REST, MCP and the WebSocket](https://bast.readthedocs.io/en/latest/how-to/rest-and-graphql/#rest-mcp-and-the-websocket).
 - **Breaking: with no organization, `ChangeEntry.for_record()` never returns an organization's entries** (17tnw2bwjaj).
   It returned every organization's entries about a global record, with who made each change and from which address: to a
   signed-in caller who left out the organization header, and to anyone in a `public` action. A call that names no

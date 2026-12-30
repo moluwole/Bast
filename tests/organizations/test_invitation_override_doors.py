@@ -119,7 +119,7 @@ async def test_rest_refuses_a_field_neither_the_builtin_nor_the_extra_has(client
 
 async def test_graphql_invite_refused_by_the_hook_sends_nothing(client: httpx.AsyncClient) -> None:
     headers = await _owner()
-    mutation = 'mutation { inviteMember(email: "full@example.com", role: "member", warehouseIds: [1]) }'
+    mutation = 'mutation { inviteMember(email: "full@example.com", role: "member", warehouseIds: [1]) { id } }'
     result = (await client.post("/graphql", json={"query": mutation}, headers=headers)).json()
 
     [error] = result["errors"]
@@ -140,7 +140,7 @@ async def test_a_secret_typed_extra_field_is_redacted_in_the_audit_row(client: h
 
 async def test_graphql_invite_takes_the_extra_fields(client: httpx.AsyncClient) -> None:
     headers = await _owner()
-    mutation = 'mutation ($ids: [Int!]) { inviteMember(email: "new@example.com", role: "member", warehouseIds: $ids) }'
+    mutation = 'mutation ($ids: [Int!]) { inviteMember(email: "new@example.com", role: "member", warehouseIds: $ids) { id } }'
     result = (await client.post("/graphql", json={"query": mutation, "variables": {"ids": [9]}}, headers=headers)).json()
 
     assert "errors" not in result, result

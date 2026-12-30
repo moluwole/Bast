@@ -101,12 +101,16 @@ it.
 
     ```graphql
     mutation {
-      login(email: "ada@example.com", password: "correct-horse-battery")
+      login(email: "ada@example.com", password: "correct-horse-battery") {
+        accessToken
+        refreshToken
+      }
     }
+    # {"data": {"login": {"accessToken": "eyJ...", "refreshToken": "..."}}}
     ```
 
-    The result is one JSON value, `{"data": {"login": {"access_token": "...", "refresh_token": "...",
-    "token_type": "bearer"}}}`.
+    What each action answers, field by field, is in
+    [what the built-in actions answer](../how-to/rest-and-graphql.md#what-the-built-in-actions-answer).
 
 Send the access token on every later request:
 

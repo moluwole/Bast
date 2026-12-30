@@ -121,7 +121,7 @@ async def test_an_override_extra_on_every_door_through_the_test_client(
         assert answered.status_code == 200, answered.text
         org = ', organizationName: "Beta"' if builtin is Register else ""
         sign_up = f'email: "grace@example.com", password: "{PASSWORD}", name: "Grace"{org}, acceptTerms: true, referralCode: "R-1"'
-        result = await client.graphql(f"mutation {{ register({sign_up}) }}")
+        result = await client.graphql(f"mutation {{ register({sign_up}) {{ accessToken }} }}")
         assert "errors" not in result, result
     assert seen == ["ada@example.com None", "grace@example.com R-1"]
 

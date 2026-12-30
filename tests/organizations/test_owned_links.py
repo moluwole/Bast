@@ -494,23 +494,71 @@ async def test_a_row_of_a_new_organization_links_to_no_stored_row(port: Port) ->
 
 
 async def test_an_owner_given_twice_that_disagrees_is_refused(port: Port) -> None:
-    """SQLAlchemy writes the relation, None included, over the id."""
+    """SQLAlchemy writes the relation over the id."""
     ours, foreign = await stored("dock", port.mine), await stored("dock", port.theirs)
     async with context(actor=SYSTEM, org=port.mine):
         theirs = await Organization.find_or_fail(port.theirs)
-        for owner in (None, theirs):
-            for dock in (ours, foreign):
-                with pytest.raises(InvalidInput, match="owner_id and owner disagree"):
-                    await boat(owner=owner, owner_id=port.mine, dock_id=dock.id).save()
-        kept = boat(owner_id=port.mine, dock_id=ours.id)
+        for dock in (ours, foreign):
+            with pytest.raises(InvalidInput, match="owner_id and owner disagree"):
+                await boat(owner=theirs, owner_id=port.mine, dock_id=dock.id).save()
+
+
+@pytest.mark.parametrize("twin", [False, True])
+@pytest.mark.parametrize("how", ["none", "del"])
+async def test_links_follow_the_owner_id_set_after_the_owner_is_cleared(port: Port, how: str, twin: bool) -> None:
+    """The last assignment is the one written, so it is the one the links are checked against."""
+    ours, foreign = await stored("dock", port.mine), await stored("dock", port.theirs)
+    async with context(actor=SYSTEM, org=None):
+        kept, other = boat(owner_id=port.mine, dock_id=ours.id), boat(owner_id=port.theirs)
         await kept.save()
+        await other.save()
+    for dock in (None, ours, foreign):  # None: the row keeps the link to ours
+        async with context(actor=SYSTEM, org=port.mine):
+            row = await model("boat").where(id=kept.id).with_related("owner").first()
+            twin_row = await model("boat").find_or_fail(other.id)
+            if how == "del":
+                del row.owner
+            else:
+                row.owner = None
+            row.owner_id = port.theirs
+            if twin:
+                row.twin = twin_row
+            if dock is not None:
+                row.dock_id = dock.id
+            if dock is foreign:
+                await row.save()
+            else:
+                with pytest.raises(InvalidInput, match="dock_id: no Dock with"):
+                    await row.save()
+    async with context(actor=SYSTEM, org=None):
+        row = await model("boat").find_or_fail(kept.id)
+        assert (row.owner_id, row.dock_id) == (port.theirs, foreign.id)
+
+
+@pytest.mark.parametrize("twin", [False, True])
+@pytest.mark.parametrize("how", ["none", "del"])
+@pytest.mark.parametrize("seen", [True, False])
+async def test_an_id_of_another_organization_set_after_the_link_is_cleared_is_refused(
+    port: Port, seen: bool, how: str, twin: bool
+) -> None:
+    ours, hidden, foreign = [await stored("memo", org) for org in (port.mine, port.theirs, port.theirs)]
+    row, other = await crane(port.mine), await crane(port.mine)
+    before = ours.id if seen else hidden.id
+    await forced(row, title="new", memo_id=before)
     async with context(actor=SYSTEM, org=port.mine):
-        row = await model("boat").where(id=kept.id).with_related("owner").first()
-        row.owner = None
-        row.owner_id = port.theirs
-        row.dock_id = foreign.id
-        with pytest.raises(InvalidInput, match="owner_id and owner disagree"):
+        row = await model("crane").where(title="new").with_related("memo").first()
+        other = await model("crane").find_or_fail(other.id)
+        assert (row.memo is not None) == seen
+        if how == "del":
+            del row.memo
+        else:
+            row.memo = None
+        row.memo_id = foreign.id
+        if twin:
+            row.twin = other
+        with pytest.raises(InvalidInput, match="memo_id: no Memo with"):
             await row.save()
+    assert await linked("crane", "memo_id") == [before]
 
 
 async def test_an_owner_that_is_not_written_is_refused(port: Port) -> None:
@@ -539,8 +587,7 @@ async def test_an_owner_replaces_an_empty_id(port: Port) -> None:
 
 
 async def test_a_deleted_owner_is_an_empty_one(port: Port) -> None:
-    """SQLAlchemy writes no organization for `del row.owner`, whatever the id says."""
-    ours, foreign = await stored("dock", port.mine), await stored("dock", port.theirs)
+    ours = await stored("dock", port.mine)
     async with context(actor=SYSTEM, org=None):
         kept = boat(owner_id=port.mine, dock_id=ours.id)
         await kept.save()
@@ -548,13 +595,6 @@ async def test_a_deleted_owner_is_an_empty_one(port: Port) -> None:
         row = await model("boat").where(id=kept.id).with_related("owner").first()
         del row.owner
         with pytest.raises(PolicyDenied):
-            await row.save()
-    async with context(actor=SYSTEM, org=port.mine):
-        row = await model("boat").where(id=kept.id).with_related("owner").first()
-        del row.owner
-        row.owner_id = port.theirs
-        row.dock_id = foreign.id
-        with pytest.raises(InvalidInput, match="owner_id and owner disagree"):
             await row.save()
 
 
@@ -607,8 +647,9 @@ async def test_a_new_record_is_of_the_organization_it_is_saved_with(port: Port) 
     """The owner of a record saved with the row that links to it is what the save writes, not what its id says."""
     async with context(actor=SYSTEM, org=None):
         with pytest.raises(InvalidInput, match="twin_id: no Boat with this id"):
-            await boat(owner_id=port.mine, twin=boat(owner=None, owner_id=port.mine)).save()
+            await boat(owner_id=port.mine, twin=boat(owner_id=port.mine, owner=None)).save()
         await boat(owner_id=port.mine, twin=boat(owner_id=port.mine)).save()
+        await boat(owner_id=port.mine, twin=boat(owner=None, owner_id=port.mine)).save()  # the last one counts
     async with context(actor=SYSTEM, org=None) as ctx:
         mine = await Organization.find_or_fail(port.mine)
         row = boat(owner_id=port.mine, twin=boat(owner=mine))

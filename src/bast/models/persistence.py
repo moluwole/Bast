@@ -605,8 +605,8 @@ def _before_flush(session: Session, flush_context: UOWTransaction, instances: It
             org = _check_organization(ctx, obj, state)
             if state.key is None and state.dict.get("organization_id") is None:
                 setattr(obj, "organization_id", org)  # noqa: B010  (not declared on every model)
-        check_values(obj, state)
         _empty_deleted_links(obj, state)
+        check_values(obj, state)
         if tenants:  # without the `organizations` feature no reference check can apply
             _check_references(session, ctx, obj, state)
     _stamp(session, ctx)  # global and tenant models alike, once every check let the flush through
@@ -721,8 +721,9 @@ def _check_organization(ctx: Context | None, obj: Model, state: InstanceState[An
 
 
 def _empty_deleted_links(obj: Model, state: InstanceState[Any]) -> None:
-    """Make `del row.owner` the same as `row.owner = None`. By itself, SQLAlchemy may skip the deletion and keep the old
-    id, or write None over an id set after it."""
+    """Make each deleted belongs-to (`del row.owner`) one set to None, before anything reads the row. By itself, SQLAlchemy
+    keeps the old id when the row's link to its own model changes in the same save. A deletion that an id was set after is
+    not here: it was forgotten (`related_load`)."""
     for relation in type(obj).__bast__.relations.values():
         if relation.kind == "belongs_to" and relation.name not in state.dict and _changed(state, relation.name):
             setattr(obj, relation.name, None)

@@ -810,6 +810,10 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **An id set after its link is cleared is saved** (17tnw2bx7qc). `note.notebook = None` or `del note.notebook`, then
+  `note.notebook_id = 2`, saved an empty link; now the last assignment counts. `del` of a required link is refused as `= None`
+  is, naming the field, and the call can go on. Without the `organizations` feature, `del` is no longer ignored when the
+  record's link to its own model changes in the same save.
 - **An audit entry keeps a limited part of a large input** (17tnw2bwkqn). `inputs` was stored at any length and any depth. An
   input of up to 10,000 characters is still whole; a larger one keeps 10,000, its texts and keys cut to their first 1,000,
   and the entry says what was cut. Nesting stops at 20 levels, so MySQL and MariaDB no longer refuse a deeply nested

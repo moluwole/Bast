@@ -230,7 +230,7 @@ class _Calls(Executor):
 
     def _close_here(self, call: _Call, error: RuntimeError) -> None:
         """No thread to close it on, and none that uses it: close it now, so that its place is free again."""
-        logger.debug("No thread to close a SQL Server connection on: %s", error)
+        logger.debug("No thread to close a SQL Server connection on: %s", type(error).__name__)
         try:
             self.close()
         except Exception as failure:

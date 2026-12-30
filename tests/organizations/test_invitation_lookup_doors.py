@@ -27,7 +27,7 @@ SYSTEM = system("test")
 FEATURES = ("database", "auth", "audit", "organizations", "mail", "mcp", "realtime")
 PATH = "/api/auth/invitations/lookup"
 EMAIL = "clara@example.com"
-QUERY = "query ($token: String!) { lookupInvitation(token: $token) }"
+QUERY = "query ($token: String!) { lookupInvitation(token: $token) { email } }"
 DOORS: tuple[Via, ...] = ("rest", "graphql", "websocket")
 
 pytestmark = pytest.mark.usefixtures("fresh_process")

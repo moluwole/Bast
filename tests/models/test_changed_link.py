@@ -354,6 +354,30 @@ async def test_a_record_loaded_in_an_earlier_context_can_be_saved_in_another(sho
         assert await shop.Note.where(id=shop.at_home).count() == 0
 
 
+@pytest.mark.parametrize("assigned_first", [False, True])
+async def test_a_deleted_link_is_emptied_when_its_record_read_none(shop: _Shop, assigned_first: bool) -> None:
+    """`del note.notebook` writes what `note.notebook = None` does, also when the notebook is one the caller may not see."""
+    async with shop.reading():
+        note = await shop.note(shop.lost)
+        assert (note.notebook, note.notebook_id) == (None, shop.gone)
+        if assigned_first:
+            note.notebook = await shop.Notebook.find_or_fail(shop.home)
+        del note.notebook
+        note.title = "c"
+        await note.save()
+        assert (note.notebook, note.notebook_id) == (None, None)
+    assert await shop.stored(shop.lost) == (None, None)
+
+
+async def test_an_id_set_after_a_deleted_link_is_written(shop: _Shop) -> None:
+    async with shop.reading():
+        note = await shop.note(shop.lost)
+        del note.notebook
+        note.notebook_id = shop.work
+        await note.save()
+    assert await shop.stored(shop.lost) == (shop.work, "Work")
+
+
 async def test_deleting_the_notebook_leaves_what_was_loaded(shop: _Shop) -> None:
     async with shop.reading():
         note = await shop.note(shop.at_home)

@@ -133,10 +133,10 @@ async def test_graphql_types_the_builtin_ids_as_id(client: httpx.AsyncClient) ->
     answer = (await client.post("/graphql", json={"query": query}, headers=owner.headers)).json()
     assert "errors" not in answer, answer
     created = await client.post(
-        "/graphql", json={"query": 'mutation { createApiKey(name: "ci", role: "admin") }'}, headers=owner.headers
+        "/graphql", json={"query": 'mutation { createApiKey(name: "ci", role: "admin") { id name prefix role apiKey } }'}, headers=owner.headers
     )
     key = created.json()["data"]["createApiKey"]
-    revoke = 'mutation($id: ID!) { revokeApiKey(id: $id) }'
+    revoke = 'mutation($id: ID!) { revokeApiKey(id: $id) { ok } }'
     revoked = await client.post("/graphql", json={"query": revoke, "variables": {"id": key["id"]}}, headers=owner.headers)
     assert "errors" not in revoked.json(), revoked.json()
     await _no_pk(answer["data"], key)

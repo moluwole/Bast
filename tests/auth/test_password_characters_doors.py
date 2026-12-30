@@ -132,7 +132,7 @@ async def test_rest_refuses_a_lone_surrogate_as_not_json(client: TestClient) -> 
 
 
 async def test_graphql_refuses_a_lone_surrogate_in_its_variables_as_unreadable_text(client: TestClient) -> None:
-    query = "mutation ($p: String!) { register(email: \\\"ada@example.com\\\", password: $p, name: \\\"Ada\\\", organizationName: \\\"Acme\\\") }"
+    query = "mutation ($p: String!) { register(email: \\\"ada@example.com\\\", password: $p, name: \\\"Ada\\\", organizationName: \\\"Acme\\\") { accessToken } }"
     body = ('{"query": "' + query + '", "variables": {"p": ' + SURROGATE_JSON + "}}").encode()
     response = await client.rest.post("/graphql", content=body, headers={"Content-Type": "application/json"})
     extensions = response.json()["errors"][0]["extensions"]
@@ -144,7 +144,7 @@ async def test_graphql_refuses_a_lone_surrogate_in_its_variables_as_unreadable_t
 async def test_graphql_refuses_a_lone_surrogate_escape_in_the_query(client: TestClient) -> None:
     document = (
         'mutation { register(email: "ada@example.com", password: "correct horse\\ud800battery staple", name: "Ada",'
-        ' organizationName: "Acme") }'
+        ' organizationName: "Acme") { accessToken } }'
     )
     response = await client.rest.post("/graphql", content=json.dumps({"query": document}).encode(), headers={"Content-Type": "application/json"})
     errors = response.json()["errors"]

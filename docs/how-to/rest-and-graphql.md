@@ -429,6 +429,46 @@ Two types with one name are a `ConfigurationError` when the app starts. That cov
 same name, a class and a model, a class and a generated name such as `OrderPage`, `MemberRowPage` or `NewNoteInput`, and a
 reserved name such as `Query`. Rename one with `bast.graphql_name`.
 
+### What the built-in actions answer
+
+Bast's own actions are typed the same way, so a client selects their fields:
+
+```graphql
+mutation {
+  login(email: "ada@example.com", password: "correct-horse-battery") { accessToken refreshToken }
+}
+```
+
+| Type | Fields | Answered by |
+|---|---|---|
+| `AuthTokens` | `accessToken refreshToken tokenType` | `login`, `refresh` |
+| `RegisterResult` | `accessToken refreshToken tokenType ok verification`, each may be `null` | `register` without a new organization |
+| `RegisterOrganizationResult` | the same, and `organizationId` | `register` |
+| `OkResult` | `ok` | `logout`, `requestPasswordReset`, `resetPassword`, `changePassword`, `signOutEverywhere`, `confirmEmail`, `requestEmailVerification`, `changeEmail`, `revokeApiKey`, `cancelInvitation`, `revokeMcpToken` |
+| `IssuedApiKey` | `id name prefix role apiKey` | `createApiKey`, `rotateApiKey` |
+| `ApiKeyOut` | `id name prefix role lastUsedAt createdAt organizationId` | `listApiKeys` (a list) |
+| `AssignRoleResult` | `userId role` | `assignRole` |
+| `InviteMemberResult` | `id email role expiresAt` | `inviteMember` |
+| `AcceptInvitationResult` | `ok organizationId` | `acceptInvitation` |
+| `LookupInvitationResult` | `organization email role expiresAt hasAccount details` | `lookupInvitation` |
+| `ResendInvitationResult` | `ok expiresAt` | `resendInvitation` |
+| `EditInvitationResult` | `ok role` | `editInvitation` |
+| `InvitationOut` | `id email role deliveryStatus deliveryFailure sentAt expiresAt acceptedAt cancelledAt invitedBy` | `listInvitations` (a list) |
+| `MemberOut` | `userId name email role status joinedAt` | `listMembers` (a list) |
+| `RemoveMemberResult` | `ok userId` | `removeMember` |
+| `MemberStatusResult` | `ok userId status` | `suspendMember`, `reinstateMember` |
+| `CreateMcpTokenResult` | `id name prefix expiresAt organizationId token` | `createMcpToken` |
+| `McpTokenOut` | `id name prefix createdAt expiresAt` | `listMcpTokens` (a list) |
+| `SetAiLimitResult` | `limit` | `setAiLimit` |
+
+- **`register` answers one of two things.** Normally the tokens, with `ok` and `verification` `null`. With
+  `EMAIL_VERIFICATION=required`, `ok: true` and `verification: "sent"`, with the tokens `null`. Select both and check
+  which came. Over REST the keys that do not apply are absent.
+- **`organizationId`** on an API key or an MCP token is `null` in an app without the `organizations` feature, and absent
+  over REST.
+- **Ids are `Int`**, or `ID` with [public ids](../models.md#public-ids).
+- **An app class with one of these names** is the clash above: rename yours with `bast.graphql_name`.
+
 ### What stays `JSON`
 
 Where GraphQL cannot follow a class, it stays the `JSON` scalar, dumped as REST dumps it, and takes no

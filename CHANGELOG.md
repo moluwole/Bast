@@ -626,6 +626,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
+- **Breaking: the built-in actions answer typed results, so GraphQL clients select their fields** (17tnw2bx555):
+  `login(...) { accessToken refreshToken }`. The auth, API key, invitation, member and MCP token actions and `setAiLimit` answered the
+  `JSON` scalar with snake_case keys; a query on one now needs a selection, and its keys are camelCase. An app class with the name of
+  one of the new types is a clash at start: rename it with `bast.graphql_name`. REST, MCP and WebSocket answers keep their keys and
+  values; an MCP tool that subclasses one also declares an output schema. See
+  [what the built-in actions answer](https://bast.readthedocs.io/en/latest/how-to/rest-and-graphql/#what-the-built-in-actions-answer) and the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **Breaking: `JOB_VISIBILITY_MARGIN` must be at least 20** (17tnw2bwgrd), where it was 10. The default stays 30. A job
   past its time limit may now wait 5 seconds for its commit, and 5 more for its audit entry and event handlers. See the
   [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).

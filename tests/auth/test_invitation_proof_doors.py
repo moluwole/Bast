@@ -32,7 +32,7 @@ INCORRECT_DETAILS = {"password": [{"code": "wrong_password", "message": "Incorre
 TOOL = "accept_invitation_tool"
 MUTATION = """
 mutation ($token: String!, $password: String) {
-  acceptInvitation(token: $token, password: $password)
+  acceptInvitation(token: $token, password: $password) { ok organizationId }
 }
 """
 
@@ -229,13 +229,13 @@ async def test_graphql_wrong_password_is_refused(client: httpx.AsyncClient, worl
 
 async def test_graphql_password_accepts(client: httpx.AsyncClient, world: World) -> None:
     result = await _graphql(client, {"token": world.token, "password": PASSWORD})
-    assert result == {"data": {"acceptInvitation": {"ok": True, "organization_id": world.org}}}
+    assert result == {"data": {"acceptInvitation": {"ok": True, "organizationId": world.org}}}
     assert await _membership_role(world) == "admin"
 
 
 async def test_graphql_signed_in_as_alice_accepts(client: httpx.AsyncClient, world: World) -> None:
     result = await _graphql(client, {"token": world.token}, _alice_bearer(world))
-    assert result == {"data": {"acceptInvitation": {"ok": True, "organization_id": world.org}}}
+    assert result == {"data": {"acceptInvitation": {"ok": True, "organizationId": world.org}}}
     assert await _membership_role(world) == "admin"
 
 

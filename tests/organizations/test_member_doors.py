@@ -173,18 +173,18 @@ async def _graphql(client: httpx.AsyncClient, world: World, caller: int, query: 
 
 
 async def test_graphql_list_members_query(client: httpx.AsyncClient, world: World) -> None:
-    result = await _graphql(client, world, world.owner, "{ listMembers }")
+    result = await _graphql(client, world, world.owner, "{ listMembers { userId } }")
 
     rows = result["data"]["listMembers"]
-    assert [row["user_id"] for row in rows] == [world.owner, world.admin, world.member]
+    assert [row["userId"] for row in rows] == [world.owner, world.admin, world.member]
 
 
 async def test_graphql_remove_member_mutation(client: httpx.AsyncClient, world: World) -> None:
-    mutation = "mutation ($userId: Int!) { removeMember(userId: $userId) }"
+    mutation = "mutation ($userId: Int!) { removeMember(userId: $userId) { ok userId } }"
 
     result = await _graphql(client, world, world.owner, mutation, userId=world.member)
 
-    assert result == {"data": {"removeMember": {"ok": True, "user_id": world.member}}}
+    assert result == {"data": {"removeMember": {"ok": True, "userId": world.member}}}
     refused = await _graphql(client, world, world.admin, mutation, userId=world.admin)
     [error] = refused["errors"]
     assert (error["message"], error["extensions"]["code"]) == (
@@ -197,16 +197,16 @@ async def test_graphql_remove_member_mutation(client: httpx.AsyncClient, world: 
 async def test_graphql_removing_an_admin_cancels_the_invitation_they_sent(
     client: httpx.AsyncClient, world: World
 ) -> None:
-    invite = "mutation ($email: String!) { inviteMember(email: $email, role: \"member\") }"
+    invite = "mutation ($email: String!) { inviteMember(email: $email, role: \"member\") { id } }"
     sent = await _graphql(client, world, world.admin, invite, email="friend@example.com")
     assert "errors" not in sent, sent
     token = token_in(outbox()[-1].text or "")
-    mutation = "mutation ($userId: Int!) { removeMember(userId: $userId) }"
+    mutation = "mutation ($userId: Int!) { removeMember(userId: $userId) { ok userId } }"
 
     await _graphql(client, world, world.owner, mutation, userId=world.admin)
 
     assert await _invitations(world) == []
-    accept = "mutation ($token: String!) { acceptInvitation(token: $token, password: \"x\", name: \"Friend\") }"
+    accept = "mutation ($token: String!) { acceptInvitation(token: $token, password: \"x\", name: \"Friend\") { ok } }"
     refused = await _graphql(client, world, world.owner, accept, token=token)
     [error] = refused["errors"]
     assert (error["message"], error["extensions"]["details"]) == (

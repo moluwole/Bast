@@ -721,9 +721,9 @@ def _check_organization(ctx: Context | None, obj: Model, state: InstanceState[An
 
 
 def _empty_cleared_links(obj: Model, state: InstanceState[Any]) -> None:
-    """Make each deleted belongs-to (`del row.owner`) one set to None, and empty the id of both, before anything reads the
-    row. By itself, SQLAlchemy keeps the id of a deleted one when the row's link to its own model changes in the same save. An
-    id still here was set before: setting one after forgets that the link was cleared (`related_load`)."""
+    """Empty the id of each belongs-to that was set to None or deleted (`del row.owner`), and make a deleted one None, before
+    anything reads the row. By itself, SQLAlchemy keeps the id of a deleted one when the row's link to its own model changes in
+    the same save. An id still here was set before: setting one after forgets that the link was cleared (`related_load`)."""
     for relation in type(obj).__bast__.relations.values():
         if relation.kind == "belongs_to" and state.dict.get(relation.name) is None and _changed(state, relation.name):
             assert relation.column is not None

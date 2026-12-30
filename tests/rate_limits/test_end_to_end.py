@@ -88,7 +88,7 @@ async def test_app_middleware_runs_inside_the_limiter(serve: Served) -> None:
 async def test_graphql_batching_counts_each_field(serve: Served) -> None:
     client = await serve()
     await make_user()
-    fields = " ".join(f'f{i}: login(email: "{EMAIL}", password: "{WRONG["password"]}")' for i in range(20))
+    fields = " ".join(f'f{i}: login(email: "{EMAIL}", password: "{WRONG["password"]}") {{ accessToken }}' for i in range(20))
     response = await client.post("/graphql", json={"query": f"mutation {{ {fields} }}"})
     assert response.status_code == 200, response.text
     by_field = {error["path"][0]: error["extensions"]["code"] for error in response.json()["errors"]}
@@ -210,7 +210,7 @@ async def test_store_down_fails_closed_through_graphql(
 ) -> None:
     client = await serve()
     await make_user()
-    query = f'mutation {{ login(email: "{EMAIL}", password: "{WRONG["password"]}") }}'
+    query = f'mutation {{ login(email: "{EMAIL}", password: "{WRONG["password"]}") {{ accessToken }} }}'
     with caplog.at_level(logging.WARNING):
         response = await client.post("/graphql", json={"query": query})
     assert response.status_code == 200, response.text

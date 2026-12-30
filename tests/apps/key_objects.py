@@ -11,6 +11,7 @@ from typing import Annotated, Any
 from pydantic import BaseModel, Field, PlainSerializer
 
 from bast import Action, Context, Model
+from bast.realtime import channels
 
 
 class Card(BaseModel, frozen=True):
@@ -47,11 +48,19 @@ class ByHolder(BaseModel):
     held: dict[Holder, int]
 
 
+class ByHolderOrText(BaseModel):
+    held: dict[Holder | str, int]
+
+
 class ByWritten(BaseModel):
     held: dict[Annotated[str, PlainSerializer(lambda _: Card())], int]
 
 
 def _out(_: str) -> Out:
+    return Out(held={Card(): 1})
+
+
+def _any(_: str) -> Any:
     return Out(held={Card(): 1})
 
 
@@ -84,12 +93,28 @@ SENT: dict[str, tuple[Any, Callable[[], Any]]] = {
     "declared_enum": (ByHolder, lambda: ByHolder(held={Holder.CARD: 1})),
     "enum_member_in_a_tuple": (Out, lambda: Out(held={(Holder.CARD, 1): 1})),
     "enum_member_in_a_deque": (Out, lambda: Out(held=deque([{Holder.CARD: 1}]))),
+    "enum_member_in_a_union": (ByHolderOrText, lambda: ByHolderOrText(held={Holder.CARD: 1})),
+    "object_as_object": (object, lambda: Out(held={Card(): 1})),
+    "returned_by_a_serializer_that_says_any": (Annotated[str, PlainSerializer(_any)], lambda: "x"),
     "field_of_a_record": (KeySheet, lambda: _sheet(by_card={Card(): 1})),
     "value_of_an_enum": (Out, lambda: Out(held=Value.BY_CARD)),
     "returned_by_a_serializer": (Annotated[str, PlainSerializer(lambda _: Out(held={Card(): 1}))], lambda: "x"),
     "written_by_a_key_serializer": (ByWritten, lambda: ByWritten(held={"a": 1})),
 }
 """Where the object's text is sent as the key."""
+
+
+channels.channel("room", policy="public")
+
+
+class PublishKey(Action):
+    """Publishes an object, or a dictionary, with an object as a key."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, in_an_object: bool) -> int:
+        channels.publish("room", {"held": Out(held={Card(): 1}) if in_an_object else {Card(): 1}})
+        return 1
 
 
 def _action(name: str, output: Any, make: Callable[[], Any]) -> None:

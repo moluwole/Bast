@@ -14,6 +14,7 @@ from bast import Settings
 from bast.cache.api import encode_value
 from bast.doors import error_details
 from bast.errors import BastError
+from bast.hooks import get_hooks
 from bast.serialization import JsonRenderer, TemplateRenderer, dumps
 from bast.testing import TestClient, Via
 from tests.testing.conftest import built_app
@@ -65,16 +66,38 @@ def test_an_object_as_a_key_where_there_is_no_declared_type_today(fresh_process:
     assert "token='LEAK'" in str(error_details(error))
 
 
+async def test_a_published_payload_with_an_object_as_a_key_today(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    published: list[str] = []
+
+    async def publish(message: dict[str, Any]) -> None:
+        published.append(str(message))
+
+    monkeypatch.setattr(cast(Any, get_hooks().realtime).broker, "publish", publish)
+    assert (await client.call("publish_key", {"in_an_object": False})).error == "internal_error"
+    assert "Cannot serialize a dict key of type Card" in caplog.text
+    assert published == []
+    assert (await client.call("publish_key", {"in_an_object": True})).error is None
+    assert len(published) == 1
+    assert "token=" in published[0]
+
+
 def test_a_page_template_gets_the_object_itself_as_a_key_today(fresh_process: None) -> None:
-    from tests.apps.key_objects import REFUSED, SENT, KeySheet
+    from tests.apps.key_objects import REFUSED, SENT, Card, KeySheet
 
-    def given(name: str) -> str:
+    def given(name: str) -> Any:
         output, make = SENT[name] if name in SENT else REFUSED[name][:2]
-        return str(TemplateRenderer(JsonRenderer(output))(make()))
+        return TemplateRenderer(JsonRenderer(output))(make())
 
-    for name in ("enum_member", "declared_enum", "enum_member_in_a_deque", "value_of_an_enum"):
-        assert "LEAK" in given(name), name
-    assert KeySheet.__name__ in given("record")
+    def key(held: Any) -> Any:
+        return next(iter(held))
+
+    for name in ("enum_member", "declared_enum"):
+        assert isinstance(key(given(name)["held"]).value, Card), name
+    assert isinstance(key(given("enum_member_in_a_deque")["held"][0]).value, Card)
+    assert isinstance(key(given("value_of_an_enum")["held"].value), Card)
+    assert isinstance(key(given("record")["held"]), KeySheet)
     for name in ("declared", "model", "field_of_a_record", "written_by_a_key_serializer"):
         with pytest.raises(TypeError, match="unhashable"):
             given(name)

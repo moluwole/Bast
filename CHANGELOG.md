@@ -823,6 +823,11 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   that raised because the block's savepoint had been ended by hand (`await savepoint.rollback()`) is no longer stored
   either. See
   [Try something, and go on if it is refused](https://bast.readthedocs.io/en/latest/orm/contexts/#try-something-and-go-on-if-it-is-refused).
+- **An id set after its link is cleared is saved** (17tnw2bx7qc). `note.notebook = None` or `del note.notebook`, then
+  `note.notebook_id = 2`, saved an empty link, or was refused for the organization a record belongs to; now the last
+  assignment counts, in a new record's arguments too. `del` of a required link is refused as `= None`
+  is, naming the field, and the call can go on. Without the `organizations` feature, `del` is no longer ignored when the
+  record's link to its own model changes in the same save.
 - **SQL Server: a cancelled call stops its statement** (17tnw2bwgre). Bast now asks the server to stop it, waits at most 5
   seconds, and runs the calls of one connection one after the other. A connection whose statement does not stop is closed
   in the background and not used again. See

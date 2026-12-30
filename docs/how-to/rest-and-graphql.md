@@ -549,7 +549,16 @@ or a return type has one, naming the action:
 - a `field_serializer`, `model_serializer`, `PlainSerializer` or `WrapSerializer` with `when_used="json"` or
   `"json-unless-none"`. Use the default, `when_used="always"`, or `"unless-none"`;
 - a `ser_json_*` setting other than the default in a model's, dataclass's or `TypedDict`'s config
-  (`ser_json_timedelta`, `ser_json_temporal`, `ser_json_bytes`, `ser_json_inf_nan`).
+  (`ser_json_timedelta`, `ser_json_temporal`, `ser_json_bytes`, `ser_json_inf_nan`);
+- a serializer of yours, or of a library you use, that takes `info` and looks at `info.mode` or `info.mode_is_json()`. In a typed
+  result it is never told that the answer is JSON. Let it do the same in every mode: to mask a value, mask it always. If the class
+  comes from a library, return the values you need in a class of your own.
+
+**Bast only sees a check written as `info.mode` or `info.mode_is_json()` in the serializer's own code**, whatever the argument
+is called. It does not see a check in a helper that the serializer calls, under a decorator, in a `functools.partial`, or written in
+another way, such as `getattr(info, "mode")` or after `other = info`. The app then starts and what is done for JSON is skipped: a value
+masked for JSON is sent as it is. Pydantic's own types,
+such as `SecretStr` and `HttpUrl`, work as usual.
 
 MCP does the same, and tells the client the shape. A tool whose action returns an object class declares an
 `outputSchema`, the JSON Schema of that class, and every result carries `structuredContent` with the same
@@ -711,7 +720,7 @@ the rest of the object is answered.
 - These also send a `BigInt` as a number, on every door: a dataclass or a `TypedDict` that renames its keys with an alias,
   and a field that only the child has, when a class with `polymorphic_serialization=True` or `SerializeAsAny` returns a child.
   `-> SerializeAsAny[BigInt]` is a number on every door but GraphQL.
-- A serializer that runs only in JSON mode, and a `ser_json_*` setting, are refused in a result class (see
+- A serializer that runs only in JSON mode or looks at `info.mode`, and a `ser_json_*` setting, are refused in a result class (see
   above), not applied.
 
 ## Enums

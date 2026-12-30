@@ -828,6 +828,12 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   imported under `TYPE_CHECKING`, though Bast could not know what the result holds. The error names the action, the class and
   the missing name. A `ClassVar` of a dataclass is no part of the result and does not count. See the
   [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#a-result-whose-annotation-cannot-be-read-is-refused).
+- **What a savepoint did after a refusal is no longer stored** (17tnw2bx91h). In a `ctx.session.begin_nested()` block that caught
+  a database refusal, a later `save()` or `delete()` raised `TransactionRolledBack`, yet the surrounding context wrote it when
+  it committed. The end of the block now discards it, and any change made there without `save()`. A `save()` or `delete()`
+  that raised because the block's savepoint had been ended by hand (`await savepoint.rollback()`) is no longer stored
+  either. See
+  [Try something, and go on if it is refused](https://bast.readthedocs.io/en/latest/orm/contexts/#try-something-and-go-on-if-it-is-refused).
 - **An id set after its link is cleared is saved** (17tnw2bx7qc). `note.notebook = None` or `del note.notebook`, then
   `note.notebook_id = 2`, saved an empty link, or was refused for the organization a record belongs to; now the last
   assignment counts, in a new record's arguments too. `del` of a required link is refused as `= None`
@@ -993,6 +999,11 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Security
 
+- **Breaking: a serializer that looks at `info.mode` is refused in a typed result when the app starts** (17tnw2bx7qb). It was
+  told `python` although the answer is JSON, so a mask meant for JSON was skipped and the value was sent as it is. The error names
+  the action, the class and the serializer: let it mask always. Bast sees only the serializer's own code, not a helper or a decorator.
+  Pydantic's own types work as before. See
+  [REST, MCP and the WebSocket](https://bast.readthedocs.io/en/latest/how-to/rest-and-graphql/#rest-mcp-and-the-websocket).
 - **Breaking: with no organization, `ChangeEntry.for_record()` never returns an organization's entries** (17tnw2bwjaj).
   It returned every organization's entries about a global record, with who made each change and from which address: to a
   signed-in caller who left out the organization header, and to anyone in a `public` action. A call that names no

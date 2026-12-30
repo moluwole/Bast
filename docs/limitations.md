@@ -65,7 +65,7 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   past its first level. A Pydantic model or dataclass returned inside the result of an action declared `-> Any`
   or `-> dict` is written as Pydantic writes it, so a `Decimal` in it may keep an exponent: declare the return type. A result class with a
   serializer that runs only in JSON mode (`when_used="json"`) or a `ser_json_*` setting is refused when the app
-  starts: a typed result is dumped in Python mode. See [typed results](how-to/rest-and-graphql.md#typed-results-payloads-value-objects-and-read-models).
+  starts, and so is one whose own code looks at `info.mode`: a typed result is dumped in Python mode. See [typed results](how-to/rest-and-graphql.md#typed-results-payloads-value-objects-and-read-models).
 - **A mutation is saved even if one of its relations cannot be sent.** Bast checks a mutation's own result before the
   commit and saves nothing if GraphQL cannot send it, but relation fields load after the commit: one that fails is
   `null` with an error. See [when GraphQL cannot send a mutation's
@@ -175,12 +175,31 @@ warn you:
 
 **Name the class.** Declare it in the return type and in each field on the way to it: `details: Card`, not `details: Any` or
 `dict[str, Any]`. For a child, declare the child. A few forms still send the value: see the table and the list under
-[hidden fields](#hidden-fields). A serializer that masks only when `info.mode` is `"json"` is one more, because Bast reads a
-typed result as Python values: let it mask always.
+[hidden fields](#hidden-fields). A serializer that masks only when `info.mode` is `"json"` is refused when the app starts, where the
+return type names its class and its own code looks at the mode. If the check is in a helper function or under a decorator, Bast does
+not see it, and the value is sent as it is: let it mask always.
 
 **Where there is no type to declare, pick each value yourself,** and only what the receiver may see:
 `ctx.emit("card.added", {"label": card.label})`. Do not turn the whole object into a `dict`: `dataclasses.asdict(card)` keeps
 the hidden fields, and `card.model_dump()` does not run a serializer that is for JSON only.
+
+**Do not use an object as a dictionary key:** a record, a Pydantic model or a dataclass, also inside a tuple or an enum member.
+Use a plain key, such as the object's id. Bast refuses many of these, but not all, so do not rely on it, also where the return
+type is declared.
+
+**Where Bast refuses a result,** the caller gets `internal_error`. The log often shows `unhashable type: 'dict'` or
+`Cannot serialize a dict key of type Card`, and for a record often a `ResultMismatch`.
+
+**Where it does not,** the key is sent or stored as the object's text, which can show its hidden fields. Some of these places:
+
+- an object that holds such a dictionary, where the whole result has an open type, or where the object is in a published
+  payload, in the `details` of an error or in a cached value;
+- a field of a record, and the value of an enum member;
+- an object that a serializer in the return type returns, unless the serializer declares a return type that names the class
+  (`-> Card`, not `-> Any`);
+- an enum member that holds the object, as the key, also in a `deque`.
+
+A page template can get the object itself as the key.
 
 **A cached report** refuses a parameter with an excluded field at start, but cannot see one under an open type
 ([reports](features/reports.md)). Its key is a hash of the parameters, so a hidden value may be part of what is hashed.

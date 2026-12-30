@@ -44,9 +44,24 @@ _FIRST: Final = "bast_first_refusal"
 """In `session.info`: the `DatabaseRefusal` that finished the transaction, named on every `TransactionRolledBack`."""
 
 
+_ACTIVE: Final = SessionTransactionState.ACTIVE
+
 GIVEN_UP: Final = "bast_given_up"
 """In `session.info`: the database did not answer the session's COMMIT in time, and nobody waits for it any more
 (`bast.database.session`). Nothing else may use the session: it would begin a transaction that nobody ends."""
+
+
+def undisturbed(session: Session) -> bool:
+    """Whether nothing is wrong with `session`: no refusal noted, not given up, and in no transaction or an active one.
+    None of the checks in this module does anything then, so each is skipped: they surround every statement of every
+    context. Anything else, also a state SQLAlchemy passes through, gets them all. Reads `Session._transaction` and
+    `SessionTransaction._state`: the public ways to ask cost several calls each (17tnw2bx7vp), and `Session.is_active` does
+    not say whether the session was given up. tests/database/test_undisturbed_session.py pins what they mean."""
+    info = session.info
+    if _MARKED in info or GIVEN_UP in info:
+        return False
+    transaction = session._transaction  # pyright: ignore[reportPrivateUsage]
+    return transaction is None or transaction._state is _ACTIVE  # pyright: ignore[reportPrivateUsage]
 
 
 def refuse_given_up(session: Session) -> None:
@@ -96,6 +111,8 @@ def forget_ended(session: Session, transaction: SessionTransaction) -> None:
     """`after_transaction_end`: what was noted of a transaction or savepoint ends with it."""
     if not transaction.nested and transaction.parent is not None:
         return  # a flush's own bracket, not a transaction
+    if _MARKED not in session.info and _FIRST not in session.info:
+        return
     if session.info.get(_MARKED) is transaction:
         del session.info[_MARKED]
     if _MARKED not in session.info:
@@ -118,6 +135,8 @@ def root_has_failed(session: Session) -> bool:
 def refuse_failed(session: Session, connection: Connection | None = None) -> None:
     """Raise when a refused statement finished the session's transaction, rolled back already or not: a statement sent
     on the session's `connection`, and a commit through the transaction itself, reach the database past `guarded`."""
+    if undisturbed(session):
+        return
     failed = _has_failed(session)
     if not failed and _MARKED not in session.info:
         return
@@ -159,10 +178,11 @@ def guarded[F: Callable[..., Any]](method: F) -> F:
 
     @wraps(method)
     def run(self: Session, *args: Any, **kwargs: Any) -> Any:
-        refuse_given_up(self)
-        _roll_back_marked(self)
-        if self.get_transaction() is not None and not self.is_active:
-            _raise_rolled_back(self)
+        if not undisturbed(self):
+            refuse_given_up(self)
+            _roll_back_marked(self)
+            if self.get_transaction() is not None and not self.is_active:
+                _raise_rolled_back(self)
         try:
             result = method(self, *args, **kwargs)
         except PendingRollbackError:  # a lost connection, or a transaction that failed inside `method`
@@ -171,6 +191,8 @@ def guarded[F: Callable[..., Any]](method: F) -> F:
             _roll_back_marked(self)
             raise
         else:
+            if undisturbed(self):
+                return result
             _roll_back_marked(self)  # a refusal swallowed in an event of the flush that `method` ran
             if not _has_failed(self):
                 return result
@@ -186,13 +208,15 @@ class BastTransaction(SessionTransaction):
     @override
     def commit(self, _to_root: bool = False) -> None:
         session = self.session
-        _roll_back_marked(session)
-        if not _has_failed(session):
-            try:
-                super().commit(_to_root=_to_root)
-                return
-            except PendingRollbackError:
-                pass
+        if not undisturbed(session):
+            _roll_back_marked(session)
+            if _has_failed(session):
+                _raise_rolled_back(session)
+        try:
+            super().commit(_to_root=_to_root)
+            return
+        except PendingRollbackError:
+            pass
         _raise_rolled_back(session)
 
     @override
@@ -201,7 +225,8 @@ class BastTransaction(SessionTransaction):
         if type_ is not None:
             super().__exit__(type_, value, traceback)
             return
-        _roll_back_marked(session)
+        if _MARKED in session.info:
+            _roll_back_marked(session)
         failed = _rolled_back(session) if self._state is SessionTransactionState.DEACTIVE else None
         super().__exit__(None, None, None)
         if failed is not None:

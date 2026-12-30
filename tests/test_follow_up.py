@@ -16,7 +16,8 @@ from typing import Any
 import httpx
 import pytest
 from pydantic import SecretStr
-from sqlalchemy import event as sa_event
+from sqlalchemy import event as sa_event, text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from bast import Action, Bast, Context, Settings, events
 from bast import pipeline
@@ -24,7 +25,8 @@ from bast._context import AFTER_COMMIT_GRACE, ANONYMOUS, context, system
 from bast.actions import registry as actions, spec_for
 from bast.audit import AuditEntry
 from bast.auth import RefreshToken, User, decode_access_token
-from bast.database import engine as bast_db
+from bast.database import engine as bast_db, odbc
+from bast.database.odbc import STOP_GRACE
 from bast.database.session import COMMIT_GRACE
 from bast.errors import BastError, ConfigurationError, NotFound, PolicyDenied, Unauthenticated
 from bast.models import registry
@@ -266,6 +268,28 @@ async def app(tmp_path: Path, fresh_process: None) -> AsyncIterator[Bast]:
                 group.create_task(child())
             return {}
 
+    class RefusesWhenItsStatementIsCutOff(Action):
+        """SQL Server: a slow statement locks a user's row and is cancelled; the refusal's follow-up needs that row."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, user: int) -> dict[str, Any]:
+            async def rename(own: Context) -> None:
+                found = await User.find_or_fail(user)
+                found.name = "renamed"
+                await found.save()
+
+            try:
+                async with asyncio.timeout(0.5):
+                    await ctx.session.execute(
+                        text("UPDATE users SET name = 'cut off' WHERE id = :id; WAITFOR DELAY '00:00:08'"), {"id": user}
+                    )
+            except TimeoutError:
+                raise Unauthenticated("refused").after_rollback(
+                    rename, actor=system("test-follow-up"), label="test.rename"
+                ) from None
+            return {}
+
     class Hangs(Action):
         """Never finishes on its own: cancelled by the test."""
 
@@ -276,6 +300,15 @@ async def app(tmp_path: Path, fresh_process: None) -> AsyncIterator[Bast]:
             FOLLOW_UPS.append("hanging")
             await asyncio.sleep(30)
             return {}
+
+    class RefusesWithoutFollowUp(Action):
+        """Write a user, then refuse without a follow-up."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context) -> dict[str, Any]:
+            await _write_user("no-follow-up")
+            raise Unauthenticated("refused")
 
     class RefusesAtCommit(Action):
         """The refusal comes from a flush listener while the action's context commits, after it left."""
@@ -288,6 +321,7 @@ async def app(tmp_path: Path, fresh_process: None) -> AsyncIterator[Bast]:
                     _counting("at-commit"), actor=system("test-follow-up"), label="test.at_commit"
                 )
 
+            await ctx.session.execute(text("SELECT 1"))  # its transaction has begun
             sa_event.listen(ctx.session.sync_session, "before_flush", refuse, once=True)
             ctx.session.add(User(email="pending@example.com", password_hash="x", name="pending"))
             return {}
@@ -551,14 +585,77 @@ async def test_follow_ups_survive_a_time_limit_that_ends_during_the_rollback(
     assert ("late_refusal", "failed", "TimeoutError") in audit
 
 
+async def test_the_clean_up_of_a_refusal_with_follow_ups_is_not_waited_for(
+    app: Bast, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What the driver's threads are told while each transaction rolls back (`bast.database.odbc`): wait for the clean-up
+    of a call without follow-ups, and not of one that has some; nothing of it stays for the follow-ups themselves."""
+    waited: list[bool] = []
+
+    def note(connection: Any) -> None:
+        waited.append(odbc.waits())
+
+    leave = AsyncSession.__aexit__
+
+    async def noted(session: AsyncSession, *error: Any) -> None:
+        waited.append(odbc.waits())
+        await leave(session, *error)
+
+    monkeypatch.setattr(AsyncSession, "__aexit__", noted)
+    sa_event.listen(app.database.engine.sync_engine, "rollback", note)
+    try:
+        for name, inputs, expected in (
+            ("refuse_after_writing", {"label": "one"}, False),
+            ("refuses_at_commit", {}, False),
+            ("refuses_without_follow_up", {}, True),
+        ):
+            waited.clear()
+            with pytest.raises(BastError):
+                await run_action(actions[name], inputs, actor=SYSTEM, organization_id=None, via="internal")
+            assert waited[:2] == [expected, expected], name  # its rollback, and the end of its session
+            assert odbc.waits()
+        waited.clear()
+        response = await client.post("/api/refuse-after-writing", json={"label": "rest"})  # on the request's session
+        assert response.status_code == 401 and waited[0] is False
+    finally:
+        sa_event.remove(app.database.engine.sync_engine, "rollback", note)
+
+
+@pytest.mark.parametrize("answers", [True, False])
+async def test_a_follow_up_needs_a_row_the_stopped_statement_had_locked(
+    app: Bast, monkeypatch: pytest.MonkeyPatch, answers: bool
+) -> None:
+    """It works when the server stops the statement, and is audited as failed when the server does not."""
+    if app.database.engine.dialect.name != "mssql":
+        pytest.skip("SQL Server only: the other drivers do not wait for a cancelled statement on a thread")
+    async with context(actor=SYSTEM, org=None):
+        user = User(email="locked@example.com", password_hash="x", name="locked")
+        await user.save()
+    if not answers:
+        monkeypatch.setattr(odbc, "STOP_GRACE", 0.2)
+        monkeypatch.setattr(odbc._Calls, "_stop", lambda *_: None)  # pyright: ignore[reportPrivateUsage]
+        monkeypatch.setattr(pipeline, "FOLLOW_UP_TIMEOUT", 2.0)
+    with pytest.raises(Unauthenticated):
+        await run_action(
+            actions["refuses_when_its_statement_is_cut_off"], {"user": user.id}, actor=SYSTEM, organization_id=None, via="internal"
+        )
+    outcomes = {action: outcome for action, outcome, _ in await _audit()}
+    assert outcomes["test.rename"] == ("succeeded" if answers else "failed")
+    assert outcomes["refuses_when_its_statement_is_cut_off"] == "failed"
+    if answers:
+        assert await _names() == {"renamed"}
+
+
 def test_redelivery_waits_longer_than_a_follow_up_may_run() -> None:
     """The longest a job past its limit may still wait must fit in the lowest visibility margin, with some seconds left
     to settle it and for clocks that differ, or it is delivered again meanwhile. Raise one of the waits, and the lowest
     margin (`Settings.job_visibility_margin`) must follow."""
     spare = 5
-    refused = pipeline.FOLLOW_UP_FLOOR + COMMIT_GRACE + AFTER_COMMIT_GRACE  # its follow-ups, the last one's commit, its events
+    # Its follow-ups, the last one's commit or cancelled statement, its events. Its own statement is not waited for.
+    refused = pipeline.FOLLOW_UP_FLOOR + max(COMMIT_GRACE, STOP_GRACE) + AFTER_COMMIT_GRACE
+    cut_off = STOP_GRACE + AFTER_COMMIT_GRACE + AFTER_COMMIT_GRACE  # its statement, its audit entry, its acknowledgement
     stopped = COMMIT_GRACE + AFTER_COMMIT_GRACE + AFTER_COMMIT_GRACE  # its commit, its events, its acknowledgement
-    lowest = math.ceil(max(refused, stopped)) + spare
+    lowest = math.ceil(max(refused, cut_off, stopped)) + spare
 
     assert Settings(job_visibility_margin=lowest).job_visibility_margin == lowest
     with pytest.raises(ConfigurationError):

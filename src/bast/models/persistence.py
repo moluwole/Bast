@@ -13,13 +13,13 @@ with the `organizations` feature; without it only the read-only rule and the che
   ConfigurationError;
 - every value of a new record, and every changed value of a loaded one, is one its field holds (else InvalidInput
   naming each wrong field: `bast.models.values`), so a wrong value is refused before any database sees it;
-- every new or changed belongs-to id pointing at a tenant model must exist in the context's
-  organization, and not be soft-deleted (else InvalidInput naming the field); with no organization in the
-  context such a reference is PolicyDenied, whichever model holds it;
-- the same holds for a tenant row's belongs-to a global model whose rows each belong to one organization
-  (one that declares an `organization_id` or a belongs-to `Organization`: `Membership`, `Invitation`, an
-  app's own): the row it points at must be of the tenant row's organization (17tnw2bux86). A global row's
-  link to such a model is not checked: it belongs to no organization to compare.
+- a link stays inside one organization (17tnw2bux86, 17tnw2bwgmt). Every new or changed belongs-to id pointing at a tenant
+  model, or at a global model whose rows each belong to one organization (one that declares an `organization_id` or a
+  belongs-to `Organization`: `Membership`, `Invitation`, an app's own), must name a row of the organization of the row that
+  holds it, not soft-deleted (else InvalidInput naming the field). That organization is a global row's own, whatever the
+  context's; the context's for a tenant row and for a row of no organization, and with none there the reference is
+  PolicyDenied. A tenant target must be of the context's too. A global row that moves to another organization has every
+  link checked. Links to the row that moved are not, nor is a link already stored that does not change.
 
 Once every check passed, the flush records the deleted models' `on_delete` actions (`bast.models.on_delete`):
 they run where the database does not, and the instances in the session are fixed up after the flush succeeds.
@@ -59,9 +59,8 @@ from bast.errors import (
     PolicyDenied,
 )
 from bast.models import registry
-from bast.models.base import Model
+from bast.models.base import Model, Relation
 from bast.models.changes import note_changes
-from bast.models.extensions import organization_column
 from bast.models.on_delete import emulate_delete_actions, fix_up_after_flush, refuse_referenced_deletes, run_delete_actions
 from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]
 from bast.models.relations import scoped_rows
@@ -182,8 +181,21 @@ async def _flush_with_hook(ctx: Context, obj: Model, hook: Any) -> None:
     state: InstanceState[Any] = sa_inspect(obj)
     table = type(obj).__table__
     columns = set(table.c.keys())
+    # A belongs-to assigned on this save is written to its column only by the flush, so it is held too: expiring
+    # it drops the pending assignment (no saved value is needed, nothing is read), and it is assigned again inside.
+    # First of all: to set an id, as done below, forgets a link set to None. Has-many relations are view-only: they write nothing.
+    links = {
+        relation.key: state.dict.get(relation.key) for relation in state.mapper.relationships
+        if not relation.viewonly and state.attrs[relation.key].history.has_changes()
+    }
+    for parent in _new_parents(session, obj):  # an unsaved one too: assigned again inside, it joins the session again
+        session.expunge(parent)
+    if links:
+        session.expire(obj, list(links))
     await _load_unsaved_originals(session, obj, state, columns)
     if not state.attrs["is_deleted"].history.has_changes():  # read back: the flag already said so, no flip
+        for key, value in links.items():
+            setattr(obj, key, value)
         await session.flush()
         return
     held: dict[str, Any] = {}
@@ -192,24 +204,11 @@ async def _flush_with_hook(ctx: Context, obj: Model, hook: Any) -> None:
         if attr.key in columns and history.has_changes() and history.deleted:
             held[attr.key] = state.dict.get(attr.key)
             setattr(obj, attr.key, history.deleted[0])
-    # A belongs-to assigned on this save is written to its column only by the flush, so it is held too: expiring
-    # it drops the pending assignment (no saved value is needed, nothing is read), and it is assigned again inside.
-    # Has-many relations are view-only: they write nothing.
-    relations = [
-        relation.key for relation in state.mapper.relationships
-        if not relation.viewonly and state.attrs[relation.key].history.has_changes()
-    ]
-    for key in relations:
-        held[key] = state.dict.get(key)
-    for parent in _new_parents(session, obj):  # an unsaved one too: assigned again inside, it joins the session again
-        session.expunge(parent)
-    if relations:
-        session.expire(obj, relations)
     connection = await session.connection()
     nested = await session.begin_nested()
     undo_buffers = _buffer_marks(ctx)
     try:
-        for key, value in held.items():
+        for key, value in [*held.items(), *links.items()]:
             setattr(obj, key, value)
         await session.flush()
         await hook(obj, ctx)
@@ -606,8 +605,9 @@ def _before_flush(session: Session, flush_context: UOWTransaction, instances: It
             org = _check_organization(ctx, obj, state)
             if state.key is None and state.dict.get("organization_id") is None:
                 setattr(obj, "organization_id", org)  # noqa: B010  (not declared on every model)
+        _empty_cleared_links(obj, state)
         check_values(obj, state)
-        if tenants:  # without a tenant model no reference check can apply
+        if tenants:  # without the `organizations` feature no reference check can apply
             _check_references(session, ctx, obj, state)
     _stamp(session, ctx)  # global and tenant models alike, once every check let the flush through
     if registry.has_change_logged():  # after the stamps, which it records; none mapped: nothing to look for
@@ -720,124 +720,212 @@ def _check_organization(ctx: Context | None, obj: Model, state: InstanceState[An
     return org
 
 
-def _check_references(session: Session, ctx: Context | None, obj: Model, state: InstanceState[Any]) -> None:
-    """Every belongs-to id that may be written must point at a record in the context's org: of a tenant model,
-    or, from a tenant row, of a global model whose rows each belong to one organization (`organization_column`).
-
-    Rather than predicting which of the FK column and a held related instance SQLAlchemy will write,
-    each is checked when it changed; if both changed and disagree, that is rejected. A column that did not change is not
-    checked: it names what the row already points at, which a new instance (or None) replaces.
-    """
-    is_new = state.key is None
-    from_tenant = type(obj).__bast__.tenant
+def _empty_cleared_links(obj: Model, state: InstanceState[Any]) -> None:
+    """Empty the id of each belongs-to that was set to None or deleted (`del row.owner`), and make a deleted one None, before
+    anything reads the row. By itself, SQLAlchemy keeps the id of a deleted one when the row's link to its own model changes in
+    the same save. An id still here was set before: setting one after forgets that the link was cleared (`related_load`)."""
     for relation in type(obj).__bast__.relations.values():
+        if relation.kind == "belongs_to" and state.dict.get(relation.name) is None and _changed(state, relation.name):
+            assert relation.column is not None
+            setattr(obj, relation.name, None)
+            setattr(obj, relation.column, None)
+
+
+_UNREAD: Any = object()  # the owner of a row whose links have not needed it yet
+
+
+def _check_references(session: Session, ctx: Context | None, obj: Model, state: InstanceState[Any]) -> None:
+    """Every belongs-to id that may be written must point at a record of the organization of the row it is written in
+    (`_organization_for`): of a tenant model, or of a global model whose rows each belong to one organization
+    (`ModelInfo.owned_by`). When the row itself changes organization, the ids it keeps are checked too, since each was
+    right for the organization it leaves."""
+    model = type(obj)
+    owned_by = model.__bast__.owned_by
+    moved = owned_by is not None and state.key is not None and _changed(state, owned_by, *_relations_over(model, owned_by))
+    owner: Any = _UNREAD
+    for relation in model.__bast__.relations.values():
         if relation.kind != "belongs_to":
             continue
         assert relation.column is not None
         target = _target(relation.target)
-        scope = _reference_scope(from_tenant, target)
+        scope = _reference_scope(target)
         if scope is None:
             continue
-        column_changed = is_new or state.attrs[relation.column].history.has_changes()
-        relation_held = relation.name in state.dict
-        relation_changed = relation_held and state.attrs[relation.name].history.has_changes()
-        if not (column_changed or relation_changed):
+        ids, pending = _written_ids(session, obj, state, relation, moved=moved)
+        if target is model and state.key is not None:
+            ids = [each for each in ids if each != state.key[1][0]]  # a row is always of its own organization
+        if not ids and pending is None:
             continue
-        candidates: list[Any] = []
-        column_value = state.dict.get(relation.column)
-        if column_value is not None and column_changed:
-            candidates.append(column_value)
-        if relation_held and state.dict[relation.name] is not None:
-            assigned_state: InstanceState[Any] = sa_inspect(state.dict[relation.name])
-            if assigned_state.key is None and not target.__bast__.tenant:
-                # A new tenant row is inserted under the same checks; a new row of a global model is not, so
-                # the organization it is about to get must already be the context's.
-                _check_pending_reference(ctx, obj, relation.column, target, assigned_state, scope)
-            if assigned_state.key is not None:
-                assigned_id = assigned_state.key[1][0]
-                if column_changed and relation_changed and column_value not in (None, assigned_id):
-                    raise InvalidInput(
-                        f"{relation.column} and {relation.name} disagree; set only one of them",
-                        details={relation.column: FieldError(code="relation_mismatch", message=f"Disagrees with {relation.name}")},
-                    )
-                candidates.append(assigned_id)
-        for target_id in dict.fromkeys(candidates):
-            _check_reference(session, ctx, obj, relation.column, target, target_id, scope)
+        if owner is _UNREAD:
+            owner = _owner(session, obj, state)
+        organization = _organization_for(ctx, model, relation.column, target, owner, ids[0] if ids else None)
+        if pending is not None:
+            _check_pending_reference(session, relation.column, target, pending, organization)
+        for target_id in ids:
+            _check_reference(session, relation.column, target, target_id, scope, organization)
 
 
-def _missing_reference(column: str, target: type[Model], target_id: Any) -> InvalidInput:
-    named = "" if target.__bast__.public_id is not None else f" {target_id}"  # a client never sees a public model's key
-    return InvalidInput(
-        f"{column}: no {target.__name__} with id{named}",
-        details={column: FieldError(code="not_found", message=f"No {target.__name__} with this id")},
-    )
+def _written_ids(
+    session: Session, obj: Model, state: InstanceState[Any], relation: Relation, *, moved: bool
+) -> tuple[list[Any], InstanceState[Any] | None]:
+    """The ids that `relation` of `obj` may hold after the flush, and the record it holds that is not stored yet.
 
-
-def _check_pending_reference(
-    ctx: Context | None,
-    obj: Model,
-    column: str,
-    target: type[Model],
-    assigned: InstanceState[Any],
-    scope: str,
-) -> None:
-    """A not yet stored `target` row held in a tenant row's relation must be of the context's organization:
-    its `scope` column and the stored row any belongs-to over that column holds must all be it (a held
-    organization not yet stored is refused). Refused as if it did not exist (no id: it has none yet)."""
-    if ctx is None:
-        raise MissingContextError(f"Writing {type(obj).__name__}.{column} needs a Bast context")
-    if ctx.organization_id is None:
-        raise PolicyDenied(
-            f"{type(obj).__name__}.{column}: a reference to a {target.__name__} requires an organization context"
-        )
-    # Every value the flush may write: the column, and the key of each held relation over it (the flush writes a
-    # held relation's key over the column). All must be the context's organization; none at all is refused.
-    written: list[Any] = [assigned.dict[scope]] if assigned.dict.get(scope) is not None else []
-    for relation in target.__bast__.relations.values():
-        held = assigned.dict.get(relation.name) if relation.column == scope else None
-        if held is not None:
-            held_state: InstanceState[Any] = sa_inspect(held)
-            written.append(held_state.key[1][0] if held_state.key is not None else None)
-    if not written or any(isinstance(value, bool) or value != ctx.organization_id for value in written):
+    Rather than predicting which of the FK column and a held related instance SQLAlchemy will write,
+    each is given when it changed; if both changed and disagree, that is rejected. A column that did not change is left
+    out: it names what the row already points at, which a new instance (or None) replaces. It is given when the row
+    `moved` and keeps it.
+    """
+    assert relation.column is not None
+    held = state.dict.get(relation.name)
+    held_state: InstanceState[Any] | None = None if held is None else sa_inspect(held)
+    relation_changed = _changed(state, relation.name)
+    column_changed = state.key is None or _changed(state, relation.column)
+    kept = moved and (not relation_changed or _outside(session, held_state))
+    if not (column_changed or relation_changed or kept):
+        return [], None
+    ids: list[Any] = []
+    column_value = getattr(obj, relation.column) if kept else state.dict.get(relation.column)  # read again if it expired
+    if column_value is not None and (column_changed or kept):
+        ids.append(column_value)
+    if held_state is None:
+        return ids, None
+    if held_state.key is None:
+        return ids, held_state
+    held_id = held_state.key[1][0]
+    if column_changed and relation_changed and column_value not in (None, held_id):
         raise InvalidInput(
-            f"{column}: no {target.__name__} with this id",
-            details={column: FieldError(code="not_found", message=f"No {target.__name__} with this id")},
+            f"{relation.column} and {relation.name} disagree; set only one of them",
+            details={relation.column: FieldError(code="relation_mismatch", message=f"Disagrees with {relation.name}")},
         )
+    ids.append(held_id)
+    return list(dict.fromkeys(ids)), None
 
 
-def _check_reference(
-    session: Session,
-    ctx: Context | None,
-    obj: Model,
-    column: str,
-    target: type[Model],
-    target_id: Any,
-    scope: str,
-) -> None:
-    """`target_id` must name a `target` row whose `scope` column is the context's organization."""
-    missing = _missing_reference(column, target, target_id)
-    if isinstance(target_id, bool) or not isinstance(target_id, int) or not -(2**63) <= target_id < 2**63:
-        raise missing
-    where = f"{type(obj).__name__}.{column}"
+def _outside(session: Session, held: InstanceState[Any] | None) -> bool:
+    """Whether a held record is not in the session that flushes: SQLAlchemy then leaves the column as it is."""
+    return held is not None and held.session is not session
+
+
+def _relations_over(model: type[Model], column: str) -> list[str]:
+    """The belongs-to relations of `model` whose id is `column`."""
+    return [relation.name for relation in model.__bast__.relations.values() if relation.kind == "belongs_to" and relation.column == column]
+
+
+def _owner(session: Session, obj: Model, state: InstanceState[Any]) -> Any:
+    """The one organization the flush writes as the owner of `obj` (`_owners`), None for none; InvalidInput when its id
+    and its relation name two."""
+    owners = _owners(session, obj, state)
+    if len(owners) > 1:
+        owned_by = type(obj).__bast__.owned_by
+        assert owned_by is not None  # else there is no owner
+        names = " and ".join(_relations_over(type(obj), owned_by))
+        raise InvalidInput(
+            f"{owned_by} and {names} disagree on the organization of this {type(obj).__name__}",
+            details={owned_by: FieldError(code="relation_mismatch", message=f"Disagrees with {names}")},
+        )
+    return owners[0] if owners else None
+
+
+def _owners(session: Session, obj: Model, state: InstanceState[Any]) -> list[Any]:
+    """Every organization the flush may write as the owner of `obj`, a row of a global model, each once: its id, the held
+    record itself while it is not stored, or None for a row that is left with none. Empty for a tenant row and for a model
+    whose rows belong to none."""
+    owned_by = type(obj).__bast__.owned_by
+    if owned_by is None:
+        return []
+    assigned = [name for name in _relations_over(type(obj), owned_by) if _changed(state, name)]
+    owners: list[Any] = []
+    replaced = bool(assigned)  # the assigned record's id is written over the column's
+    for name in assigned:
+        held = state.dict.get(name)  # missing: deleted, from a record not checked itself yet
+        held_state: InstanceState[Any] | None = None if held is None else sa_inspect(held)
+        owners.append(held if held_state is None or held_state.key is None else held_state.key[1][0])
+        replaced = replaced and not _outside(session, held_state)
+    own = getattr(obj, owned_by)
+    if not replaced or (own is not None and _changed(state, owned_by)):
+        owners.append(own)
+    return list({id(owner) if isinstance(owner, Model) else owner: owner for owner in owners}.values())
+
+
+def _organization_for(
+    ctx: Context | None, model: type[Model], column: str, target: type[Model], own: Any, target_id: Any
+) -> Any:
+    """The one organization a `target` row must be of to be linked from `column` of a row of `model` that belongs to
+    `own` (None: to none): the row's own. The context's for a tenant row and for a row of no organization; a tenant target must be of
+    both, as every tenant row is written and read in the context's. `target_id` is the id sent, for the error."""
+    if own is not None and not target.__bast__.tenant:
+        return own
+    organization = context_organization(ctx, model, column, target)
+    if own is not None and own != organization:
+        raise _missing_reference(column, target, target_id)
+    return organization
+
+
+def context_organization(ctx: Context | None, model: type[Model], column: str, target: type[Model]) -> int:
+    """The context's organization, for a link from `column` of `model` to a `target` row; PolicyDenied without one."""
+    where = f"{model.__name__}.{column}"
     if ctx is None:
         raise MissingContextError(f"Writing {where} needs a Bast context")
     if ctx.organization_id is None:
         refuse(ctx)
         raise PolicyDenied(f"{where}: a reference to a {target.__name__} requires an organization context")
-    with session.no_autoflush:
-        found = session.scalar(_reference_lookup(target, target_id, scope, ctx.organization_id))
-    if found is None:
-        raise missing
+    return ctx.organization_id
 
 
-def _reference_scope(from_tenant: bool, target: type[Model]) -> str | None:
-    """The column of `target` that must be the context's organization for a reference to one of its rows to be
-    written (from a tenant row when `from_tenant`); None when such a reference is not checked."""
+def _missing_reference(column: str, target: type[Model], target_id: Any) -> InvalidInput:
+    # A client never sees a public model's key; a record not yet stored has no id. As `ids.resolve_references` says it.
+    named = "this id" if target_id is None or target.__bast__.public_id is not None else f"id {target_id}"
+    return InvalidInput(
+        f"{column}: no {target.__name__} with {named}",
+        details={column: FieldError(code="not_found", message=f"No {target.__name__} with this id")},
+    )
+
+
+def _check_pending_reference(
+    session: Session, column: str, target: type[Model], assigned: InstanceState[Any], organization: Any
+) -> None:
+    """A not yet stored `target` row held in a row's relation must be of `organization`, whichever of its owner's id and
+    relation the flush writes (`_owners`). Refused as if it did not exist (no id: it has none yet)."""
     if target.__bast__.tenant:
-        return "organization_id"
-    if from_tenant:
-        return organization_column(target)
-    return None
+        return  # inserted in the context's organization, under its own check
+    record = assigned.obj()
+    assert record is not None  # the row's relation holds it
+    if any(not _same_organization(owner, organization) for owner in _owners(session, record, assigned)):
+        raise _missing_reference(column, target, None)
+
+
+def _same_organization(value: Any, organization: Any) -> bool:
+    """Whether both are the same id, or the same record not yet stored."""
+    if isinstance(organization, Model) or isinstance(value, Model):
+        return value is organization
+    return not isinstance(value, bool) and value == organization
+
+
+def _check_reference(
+    session: Session, column: str, target: type[Model], target_id: Any, scope: str, organization: Any
+) -> None:
+    """`target_id` must name a `target` row whose `scope` column is `organization`."""
+    if not (_is_key(target_id) and _is_key(organization)):  # an organization not yet stored has no stored rows
+        raise _missing_reference(column, target, target_id)
+    with session.no_autoflush:
+        found = session.scalar(_reference_lookup(target, target_id, scope, organization))
+    if found is None:
+        raise _missing_reference(column, target, target_id)
+
+
+def _is_key(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and -(2**63) <= value < 2**63
+
+
+def _reference_scope(target: type[Model]) -> str | None:
+    """The column of `target` that names the organization a link to one of its rows is held to; None when its rows
+    belong to none, and such a link is not checked."""
+    return "organization_id" if target.__bast__.tenant else target.__bast__.owned_by
+
+
+def is_held(target: type[Model] | None) -> bool:
+    """Whether a link to a `target` row is held to an organization."""
+    return _reference_scope(_target(target)) is not None
 
 
 def _reference_lookup(target: type[Model], target_id: int, scope: str, organization_id: int) -> Any:
@@ -849,23 +937,27 @@ def _reference_lookup(target: type[Model], target_id: int, scope: str, organizat
     return select(table.c.id).where(*conditions)
 
 
-async def check_reference(ctx: Context, model: type[Model], column: str, relation: Any, target_id: Any) -> None:
+async def check_reference(
+    ctx: Context, model: type[Model], column: str, relation: Any, target_id: Any, owners: Sequence[Any]
+) -> None:
     """For `update()` (`bast.models.bulk`): the flush's reference check of one belongs-to id that `model`'s rows are
-    about to get in `column` (`_check_references`): InvalidInput naming the column when it names no row of the
-    context's organization, PolicyDenied when the context has none."""
+    about to get in `column` (`_check_references`), for rows of `owners` and a `relation` that `is_held`: InvalidInput
+    naming the column when it names no row of their organization, PolicyDenied when the context has none and one is
+    needed."""
     target = _target(relation.target)
-    scope = _reference_scope(model.__bast__.tenant, target)
-    if scope is None:
-        return
-    missing = _missing_reference(column, target, target_id)
-    if isinstance(target_id, bool) or not isinstance(target_id, int) or not -(2**63) <= target_id < 2**63:
-        raise missing
-    if ctx.organization_id is None:
-        refuse(ctx)
-        raise PolicyDenied(f"{model.__name__}.{column}: a reference to a {target.__name__} requires an organization context")
-    found = await _execute(ctx.session, _reference_lookup(target, target_id, scope, ctx.organization_id))
+    scope = _reference_scope(target)
+    assert scope is not None  # `is_held`: the caller asks for no other
+    if len(owners) > 1:
+        raise InvalidInput(
+            f"{column}: the {model.__name__} rows to write are of more than one organization, and a link stays inside one",
+            details={column: FieldError(code="relation_mismatch", message="The rows to write are of more than one organization")},
+        )
+    organization = _organization_for(ctx, model, column, target, owners[0] if owners else None, target_id)
+    if not _is_key(target_id):
+        raise _missing_reference(column, target, target_id)
+    found = await _execute(ctx.session, _reference_lookup(target, target_id, scope, organization))
     if found.scalar() is None:
-        raise missing
+        raise _missing_reference(column, target, target_id)
 
 
 def _target(target: type[Model] | None) -> type[Model]:

@@ -730,8 +730,6 @@ async def test_a_context_whose_commit_nobody_answers_cannot_be_used_again(
 async def test_a_second_cancel_reaches_a_commit_that_has_not_been_sent(
     database: Database, save_and_tell: type[Action], monkeypatch: pytest.MonkeyPatch, repeated: bool
 ) -> None:
-    if repeated and database.engine.dialect.name == "mssql":
-        pytest.skip("not on SQL Server yet (17tnw2bwgre)")
     org = await make_org()
     scopes: list[anyio.CancelScope] = []
     tasks: list[asyncio.Task[Any]] = []

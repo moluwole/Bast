@@ -19,6 +19,86 @@ the newest pre-release, uv refuses it unless you pass `--prerelease=allow`).
 
 These changes are on `main` after 2.0.0a1.
 
+### The last assignment to a link or its id is the one saved
+
+**Likelihood of impact: low.** Only for code that clears a belongs-to and sets its id on the same record before one save.
+
+`note.notebook` and `note.notebook_id` write the same column. When one save both clears the link (`note.notebook = None` or
+`del note.notebook`) and sets the id, the last of the two now counts:
+
+- **The id last:** it is saved. Before, the link was saved empty, or the save was refused when the link names the organization
+  the record belongs to. The record's other links are then checked against that organization.
+- **The link cleared last:** it is saved empty, also when it names the organization the record belongs to, which was refused.
+- **The arguments of a new record count in order:** `Note(notebook=None, notebook_id=2)` saves 2.
+- **`created_by_id` set, then `created_by = None`, on a new record:** the acting user is saved, as for `created_by = None` alone.
+  Before, nobody was.
+
+Remove the assignment you do not mean. An id and a record that disagree are treated as before.
+
+See [Relations](docs/orm/relations.md).
+
+### The built-in actions answer typed results: GraphQL clients select their fields
+
+**Likelihood of impact: high for a GraphQL client that signs in, registers, or calls another built-in action; low for the rest.**
+REST, MCP and the WebSocket send the same keys and values as before.
+
+- **GraphQL queries need a selection, and its keys are camelCase.** Every built-in auth, API key, invitation, member and MCP
+  token action, and `setAiLimit`, answered the `JSON` scalar with snake_case keys:
+
+  ```graphql
+  mutation { login(email: "ada@example.com", password: "...") }                                 # before
+  mutation { login(email: "ada@example.com", password: "...") { accessToken refreshToken } }   # after
+  ```
+
+  Without a selection the query is refused (`bad_request`, "must have a selection of subfields"). In the answer,
+  `access_token` is now `accessToken`, `organization_id` is `organizationId`, and so on. An action that only says it worked
+  is selected as `{ ok }`. A key REST leaves out is `null`, in the test client's `data` too (`client.call(..., via="graphql")`). The
+  [table of types](docs/how-to/rest-and-graphql.md#what-the-built-in-actions-answer) has every field.
+- **Ids are `Int`**, 32 bits, or `ID` with public ids. An id past 2,147,483,647 cannot be selected as an `Int`: turn on
+  [public ids](docs/models.md#public-ids) before a table gets there.
+- **A class of yours with the name of one of these types** (`AuthTokens`, `OkResult`, `MemberOut`, ...) in an action's result
+  stops the app from starting, with "GraphQL type name clash". Rename it with `@bast.graphql_name("...")`.
+- **A tool of yours that subclasses a built-in action** (`tool = True`) now declares an `outputSchema` and sends
+  `structuredContent`, if it answers one object. Its text is unchanged.
+- **A subclass that writes its own `handle` with `-> dict[str, Any]`** still works, and its result stays `JSON`. A type
+  checker may now report that the return type differs from the built-in's. If you change it to `LookupInvitationResult`, pass what
+  you put in `details` through `model_dump(mode="json")` first: a serializer with `when_used="json"`, such as one that masks a
+  value, does not run there.
+- **Code that calls `lookup_invitation` with `run_action`** gets the `details` of your hook as JSON values (dicts, strings), no
+  longer the objects the hook returned.
+
+### A global model's links stay inside one organization
+
+**Likelihood of impact: medium** for an app with `organizations` that has a model with `Meta.global_model = True` and a
+belongs-to a tenant model, or a belongs-to a global model with an `organization_id` or a belongs-to `Organization`. None for any
+other app.
+
+Bast already checked the links of a tenant model. It now checks those of a global model too, when a row is created, when the
+link changes and when the row moves to another organization. A link to another organization's row is `InvalidInput` naming the
+field, as for a row that does not exist, and nothing is written.
+
+- **A row that belongs to an organization** links to rows of that organization, whatever the context's. To link to a tenant
+  model, the context must be in the same one.
+- **A row that belongs to none** links to rows of the call's organization. A script or a job in no organization now gets
+  `PolicyDenied` when it saves such a link: run it in one, with `bast.context(actor=bast.system("import"), org=1)`.
+- **A row whose organization is `NULL`** cannot be linked to.
+- **A row that moves to another organization** must change or empty its links in the same `save()`, those to soft-deleted rows
+  included.
+- **`update()`** that sets such a link refuses rows of several organizations: make one call for each.
+
+Links already stored stay as they are until they change. This query finds those that the check would refuse, for a table
+`parcels` with a `depot_id` (an illustration: use your own tables and columns, and the column of the belongs-to `Organization` if
+that is what your model declares). Run it for each such link, then correct or empty what it finds:
+
+```sql
+SELECT p.id FROM parcels p JOIN depots d ON d.id = p.depot_id
+WHERE d.organization_id IS NULL OR d.organization_id <> p.organization_id;
+```
+
+It skips a parcel whose own organization is `NULL` when its depot has one: check those by hand.
+
+See [Linking to an organization's records](docs/models.md#linking-to-an-organizations-records).
+
 ### The list and search of a global model hold one organization's rows
 
 **Likelihood of impact: medium** for an app with `organizations` that lists or searches a model with
@@ -51,6 +131,12 @@ page = await Listing.search("bicycle", across_organizations=True)  # after
 - **Any field named `organization_id` counts,** whatever it holds. If yours holds something else, rename it.
 
 Your own queries (`Listing.where(...)`) have not changed: filter them by `ctx.organization_id`.
+
+### SQL Server: `create_engine` takes no thread pool
+
+**Likelihood of impact: very low.** Only if you call `create_engine` for SQL Server with `connect_args={"executor": ...}`.
+
+It now raises a `ConfigurationError`: Bast runs each SQL Server connection on a thread of its own. Remove the argument.
 
 ### The change log cuts a large value instead of keeping only its length
 
@@ -1306,7 +1392,7 @@ See [Public ids](docs/models.md#public-ids).
 
 **Likelihood of impact: high for a GraphQL client that reads a built-in action or an action of yours that returns a Pydantic model, a dataclass or a `TypedDict`; low for REST and MCP clients.** A result class in an action's return annotation is now a named object type, not the `JSON` scalar. See [typed results](docs/how-to/rest-and-graphql.md#typed-results-payloads-value-objects-and-read-models).
 
-- **GraphQL queries need a sub-selection.** `{ jobStatus(jobId: "...") }` is now refused (`bad_request`, "must have a selection of subfields"). Select fields instead: `{ jobStatus(jobId: "...") { state done total } }`. The built-in actions that return a Pydantic model are `notifications`, `notificationsUnreadCount`, `markNotificationRead`, `markAllNotificationsRead` and `jobStatus`; they are the only ones in Bast, and your own actions that return a model, dataclass or `TypedDict` change the same way. Field names are camelCase (`nextBefore`, `createdAt`, `latestId`). An action that returns a `dict`, a report or a result GraphQL cannot follow (a custom serializer, a union of classes) stays `JSON` and takes no selection.
+- **GraphQL queries need a sub-selection.** `{ jobStatus(jobId: "...") }` is now refused (`bad_request`, "must have a selection of subfields"). Select fields instead: `{ jobStatus(jobId: "...") { state done total } }`. Bast's built-in actions change the same way: `notifications`, `notificationsUnreadCount`, `markNotificationRead`, `markAllNotificationsRead` and `jobStatus`, and [the auth, organization, MCP token and AI ones](#the-built-in-actions-answer-typed-results-graphql-clients-select-their-fields). Your own actions that return a model, dataclass or `TypedDict` change the same way. Field names are camelCase (`nextBefore`, `createdAt`, `latestId`). An action that returns a `dict`, a report or a result GraphQL cannot follow (a custom serializer, a union of classes) stays `JSON` and takes no selection.
 - **The body of a typed result carries the declared fields only.** REST, MCP and the WebSocket send what the annotation declares, in the spelling REST always used. A key a `TypedDict` does not declare, and a field a subclass adds, are no longer sent. A Bast model inside a result is always dumped through its output model, so a hidden field never leaves. MCP also declares an `outputSchema` for a tool that returns one object class and sends `structuredContent` with the result.
 - **A value that does not match its declared type is refused.** Where a model or dataclass is declared, the action must return an instance of it (a `dict` is refused, and so is a `str` where an `int` is declared, a value that is not one of a `Literal`'s, `None` in a field that is not optional, and a `TypedDict` without a required key). It fails as `internal_error` on every door, before the action commits: its writes roll back and it is audited "failed". The log names the action and the types, never the values. Before, REST sent whatever the value held. Return the model, or change the annotation.
 - **A naive `datetime` inside a typed result is sent as UTC, with `Z`, on every door.** It is spelled as in a plain `dict` result: `2026-01-01T00:00:00Z`. Before, a result that returned a Pydantic model or a dataclass sent it as Pydantic writes it, without an offset (`2026-01-01T00:00:00`). An aware datetime in UTC is written with `Z`, as before. GraphQL's `DateTime` fields and `JSON` leaves are spelled the same way.

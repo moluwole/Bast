@@ -384,12 +384,17 @@ class CardRow(TypedDict):
     token: Annotated[str | None, Field(exclude=True)]
 ```
 
-REST, GraphQL, MCP, the WebSocket and page templates then leave `token` out. The class can be a Pydantic model, a
-dataclass or a `TypedDict`, in a list, in a page or behind a type alias. If it is generic, make it a Pydantic model: a
-generic `TypedDict` is sure to hide the field
+Where the return type names the class, REST, GraphQL, MCP, the WebSocket and page templates then leave `token` out. The class
+can be a Pydantic model, a dataclass or a `TypedDict`, in a list, in a page or behind a type alias. If it is generic, make it
+a Pydantic model: a generic `TypedDict` is sure to hide the field
 [only beside plain types](../limitations.md#what-hides-the-key-of-a-generic-typeddict).
 
 `Field(exclude_if=...)` hides the field only when the function you give says so of its value.
+
+**Name the class wherever you return it.** Under an open type, such as `Any`, `dict` or `dict[str, Any]`, a class does not
+always hide or mask its fields, and the value can be sent: write `details: CardRow`, not `details: Any`. An event, the details
+of an error and a cached value have no declared type, so put only values there that the receiver may see. See
+[where no type names the class](../limitations.md#where-no-type-names-the-class).
 
 **Put the mark around the whole type.** Pydantic ignores it anywhere else and the value is sent, with no error: with
 `Hidden = Annotated[str, Field(exclude=True)]`, `token: Hidden | None` sends the token. See
@@ -428,6 +433,46 @@ classes: `page=` or `offset_page=` on a Bast model or an enum is a `Configuratio
 Two types with one name are a `ConfigurationError` when the app starts. That covers two classes with the
 same name, a class and a model, a class and a generated name such as `OrderPage`, `MemberRowPage` or `NewNoteInput`, and a
 reserved name such as `Query`. Rename one with `bast.graphql_name`.
+
+### What the built-in actions answer
+
+Bast's own actions are typed the same way, so a client selects their fields:
+
+```graphql
+mutation {
+  login(email: "ada@example.com", password: "correct-horse-battery") { accessToken refreshToken }
+}
+```
+
+| Type | Fields | Answered by |
+|---|---|---|
+| `AuthTokens` | `accessToken refreshToken tokenType` | `login`, `refresh` |
+| `RegisterResult` | `accessToken refreshToken tokenType ok verification`, each may be `null` | `register` without a new organization |
+| `RegisterOrganizationResult` | the same, and `organizationId` | `register` |
+| `OkResult` | `ok` | `logout`, `requestPasswordReset`, `resetPassword`, `changePassword`, `signOutEverywhere`, `confirmEmail`, `requestEmailVerification`, `changeEmail`, `revokeApiKey`, `cancelInvitation`, `revokeMcpToken` |
+| `IssuedApiKey` | `id name prefix role apiKey` | `createApiKey`, `rotateApiKey` |
+| `ApiKeyOut` | `id name prefix role lastUsedAt createdAt organizationId` | `listApiKeys` (a list) |
+| `AssignRoleResult` | `userId role` | `assignRole` |
+| `InviteMemberResult` | `id email role expiresAt` | `inviteMember` |
+| `AcceptInvitationResult` | `ok organizationId` | `acceptInvitation` |
+| `LookupInvitationResult` | `organization email role expiresAt hasAccount details` | `lookupInvitation` |
+| `ResendInvitationResult` | `ok expiresAt` | `resendInvitation` |
+| `EditInvitationResult` | `ok role` | `editInvitation` |
+| `InvitationOut` | `id email role deliveryStatus deliveryFailure sentAt expiresAt acceptedAt cancelledAt invitedBy` | `listInvitations` (a list) |
+| `MemberOut` | `userId name email role status joinedAt` | `listMembers` (a list) |
+| `RemoveMemberResult` | `ok userId` | `removeMember` |
+| `MemberStatusResult` | `ok userId status` | `suspendMember`, `reinstateMember` |
+| `CreateMcpTokenResult` | `id name prefix expiresAt organizationId token` | `createMcpToken` |
+| `McpTokenOut` | `id name prefix createdAt expiresAt` | `listMcpTokens` (a list) |
+| `SetAiLimitResult` | `limit` | `setAiLimit` |
+
+- **`register` answers one of two things.** Normally the tokens, with `ok` and `verification` `null`. With
+  `EMAIL_VERIFICATION=required`, `ok: true` and `verification: "sent"`, with the tokens `null`. Select both and check
+  which came. Over REST the keys that do not apply are absent.
+- **`organizationId`** on an API key or an MCP token is `null` in an app without the `organizations` feature, and absent
+  over REST.
+- **Ids are `Int`**, or `ID` with [public ids](../models.md#public-ids).
+- **An app class with one of these names** is the clash above: rename yours with `bast.graphql_name`.
 
 ### What stays `JSON`
 
@@ -535,7 +580,8 @@ declare is written by its type, and any other object is refused.
 - a `type` alias and a `NewType` of a type on the list.
 
 **An ordinary class with a masked field is not affected.** `-> Card`, `Page[Card]`, `Sequence[Card]` and `Envelope[Card]` start
-whatever the types of the other fields are, because `Card` masks its own field wherever it is written. So where a type is
+whatever the types of the other fields are, because `Card` masks its own field wherever the type names `Card`
+([not under `Any`](../limitations.md#where-no-type-names-the-class)). So where a type is
 refused in a generic class that you fill in with a mask, such as `Envelope[Masked]` with a field typed `HttpUrl`, put the
 masked value in a class:
 

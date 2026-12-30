@@ -33,6 +33,7 @@ from bast._context import Context
 from bast.actions import Action
 from bast.auth.actions import Password, generation_of, locked_user, login_flow, signed_in_user, user_id_of
 from bast.auth.models import account_live
+from bast.auth.results import OkResult
 from bast.errors import InvalidInput, PolicyDenied, Unauthenticated
 from bast.hooks import get_hooks
 from bast.models.query import BIGINT_MAX
@@ -166,7 +167,7 @@ class SignOut(Action):
     requires = ("auth", "views")
     internal = True
 
-    async def handle(self, ctx: Context, session_hash: SessionHash) -> dict[str, Any]:
+    async def handle(self, ctx: Context, session_hash: SessionHash) -> OkResult:
         if session_hash is not None:
             await store().delete(session_hash)
         return {"ok": True}

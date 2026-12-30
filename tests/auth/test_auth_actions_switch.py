@@ -189,12 +189,14 @@ def _sdl_types(app: Bast) -> set[str]:
 
 
 def test_switched_off_result_types_leave_the_schema(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
-    """A type only turned-off actions used goes with them: Bast's auth actions answer `JSON`, and with all of them off
-    (and `views`, so something still signs in) no mutation is left either."""
+    """A type only turned-off actions used goes with them, and with all of Bast's auth actions off (and `views`, so
+    something still signs in) no mutation is left either."""
     features = (*FEATURES, "views")
     served = _sdl_types(_app(settings, tmp_path, features=features))
     switched_off = _sdl_types(_app(settings, tmp_path, features=features, auth_actions=False))
-    assert served - switched_off == {"JSON", "Mutation"}
+    assert served - switched_off == {
+        "Mutation", "DateTime", "OkResult", "AuthTokens", "RegisterResult", "IssuedApiKey", "ApiKeyOut", "AssignRoleResult",
+    }  # fmt: skip
     assert switched_off <= served
 
 

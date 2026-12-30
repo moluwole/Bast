@@ -626,6 +626,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Changed
 
+- **Breaking: the built-in actions answer typed results, so GraphQL clients select their fields** (17tnw2bx555):
+  `login(...) { accessToken refreshToken }`. The auth, API key, invitation, member and MCP token actions and `setAiLimit` answered the
+  `JSON` scalar with snake_case keys; a query on one now needs a selection, and its keys are camelCase. An app class with the name of
+  one of the new types is a clash at start: rename it with `bast.graphql_name`. REST, MCP and WebSocket answers keep their keys and
+  values; an MCP tool that subclasses one also declares an output schema. See
+  [what the built-in actions answer](https://bast.readthedocs.io/en/latest/how-to/rest-and-graphql/#what-the-built-in-actions-answer) and the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **Breaking: `JOB_VISIBILITY_MARGIN` must be at least 20** (17tnw2bwgrd), where it was 10. The default stays 30. A job
   past its time limit may now wait 5 seconds for its commit, and 5 more for its audit entry and event handlers. See the
   [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
@@ -821,6 +828,17 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   imported under `TYPE_CHECKING`, though Bast could not know what the result holds. The error names the action, the class and
   the missing name. A `ClassVar` of a dataclass is no part of the result and does not count. See the
   [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#a-result-whose-annotation-cannot-be-read-is-refused).
+- **An id set after its link is cleared is saved** (17tnw2bx7qc). `note.notebook = None` or `del note.notebook`, then
+  `note.notebook_id = 2`, saved an empty link, or was refused for the organization a record belongs to; now the last
+  assignment counts, in a new record's arguments too. `del` of a required link is refused as `= None`
+  is, naming the field, and the call can go on. Without the `organizations` feature, `del` is no longer ignored when the
+  record's link to its own model changes in the same save.
+- **SQL Server: a cancelled call stops its statement** (17tnw2bwgre). Bast now asks the server to stop it, waits at most 5
+  seconds, and runs the calls of one connection one after the other. A connection whose statement does not stop is closed
+  in the background and not used again. See
+  [Database notes](https://bast.readthedocs.io/en/latest/features/database/#database-notes).
+- **A connection of your own saves again after a failed reconnect** (17tnw2bwgre). After `connection.invalidate()` and a
+  `begin()` that could not reconnect, a later `commit()` on that connection saved nothing and raised no error.
 - **An audit entry keeps a limited part of a large input** (17tnw2bwkqn). `inputs` was stored at any length and any depth. An
   input of up to 10,000 characters is still whole; a larger one keeps 10,000, its texts and keys cut to their first 1,000,
   and the entry says what was cut. Nesting stops at 20 levels, so MySQL and MariaDB no longer refuse a deeply nested
@@ -1028,6 +1046,12 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   hidden. On every door, the value of a hidden field is no longer checked against its type, and the value of a field
   shown again is. Treat a value that was sent as seen. See the [upgrade
   guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
+- **Breaking: a global model's links stay inside one organization** (17tnw2bwgmt), as a tenant model's do. A belongs-to a tenant
+  model, or a global model whose rows belong to an organization, must name a row of the organization of the row that holds it, or
+  of the call's when that row belongs to none; else the save is `InvalidInput` naming the field. It is checked on create, when
+  the link changes, when the row moves to another organization, and in `Query.update()`. A script in no organization that saves
+  such a link on a row of none gets `PolicyDenied`. Stored links stay until they change. See the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md), which has a query that finds them.
 - **Breaking: the generated `list` and the search of a global model whose rows belong to an organization hold the caller's
   organization only** (17tnw2bwgk3), as for a tenant model, with their totals, next pages and facets. Rows of no organization
   are left out, and a call that names no organization answers `organization_required`; a `public` action, which runs in no

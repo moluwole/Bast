@@ -318,6 +318,10 @@ And both `update()` and `for_update()` refuse a model such as `Membership`, whic
 rows each belong to one, unless you filter on the organization:
 `Membership.where(organization_id=ctx.organization_id)`.
 
+When `update()` sets a link to [a record of an organization](../models.md#linking-to-an-organizations-records) on such a
+model, every row it finds must be of that organization. If your filter finds rows of several, it is `InvalidInput`: make one
+call for each. If it finds none, the link is not checked, and the count is 0.
+
 !!! warning "Do not pass a request to `update()`"
     `update()` sets `read_only` and `hidden` fields too, as `save()` does. Name each value in your code.
 
@@ -343,7 +347,7 @@ rows each belong to one, unless you filter on the organization:
 
 | Call | Statements |
 |---|---:|
-| `update(...)` | 1, or 2 on MySQL and MariaDB. In an app with organizations, one more for each relation you set |
+| `update(...)` | 1, or 2 on MySQL and MariaDB. In an app with organizations, one more for each relation you set, and one to read the rows' organizations when the model is shared but its rows each belong to one |
 | A query with `for_update()` | 1, or 2 on SQLite, which first takes its lock |
 
 ## Next

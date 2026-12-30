@@ -58,6 +58,7 @@ from bast.auth.actions import _sign_out_everywhere  # pyright: ignore[reportPriv
 from bast.auth.actions import check_password
 from bast.auth.email_policy import check_async_rules
 from bast.auth.models import EmailVerification, PasswordReset, User, account_live, email_verified
+from bast.auth.results import OkResult
 from bast.auth.tokens import hash_token, new_opaque_token
 from bast.errors import DatabaseRefusal, FieldError, InvalidInput, PolicyDenied, logged
 from bast.settings import get_settings
@@ -225,7 +226,7 @@ class ConfirmEmail(Action):
     requires = ("auth", "mail")
     path = "/auth/email-verification/confirm"
 
-    async def handle(self, ctx: Context, token: Token) -> dict[str, Any]:
+    async def handle(self, ctx: Context, token: Token) -> OkResult:
         row = await locked_by_hash(ctx, EmailVerification, hash_token(token))
         now = utcnow()
         if row is None or row.used_at is not None or row.expires_at <= now:
@@ -333,7 +334,7 @@ class RequestEmailVerification(Action):
     requires = ("auth", "mail")
     path = "/auth/email-verification/resend"
 
-    async def handle(self, ctx: Context, email: Annotated[str, Field(max_length=320)]) -> dict[str, Any]:
+    async def handle(self, ctx: Context, email: Annotated[str, Field(max_length=320)]) -> OkResult:
         if get_settings().email_verification == "off":
             return {"ok": True}
         try:
@@ -372,7 +373,7 @@ class ChangeEmail(Action):
     requires = ("auth", "mail")
     path = "/auth/email/change"
 
-    async def handle(self, ctx: Context, password: Password, new_email: Email) -> dict[str, Any]:
+    async def handle(self, ctx: Context, password: Password, new_email: Email) -> OkResult:
         user = await _signed_in_user(ctx)
         if not await check_password(ctx, user, password):
             raise InvalidInput("Incorrect password", details={"password": FieldError(code="wrong_password", message="Incorrect password")})

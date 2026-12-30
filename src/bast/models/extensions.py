@@ -488,8 +488,8 @@ def constant_default(spec: FieldSpec) -> tuple[bool, object]:
 def check_extension_targets(model: type[Model], parsed: ParsedExtension) -> None:
     """Refuse an extension belongs-to of `model` (what `parsed` adds to it) whose target belongs to one
     organization: a tenant model, or a global model that declares an `organization_id` or a belongs-to
-    `Organization` (Membership, ApiKey, Invitation, an app's own). `model` is shared by every organization,
-    so nothing would keep the link inside one. Called once relations resolve."""
+    `Organization` (Membership, ApiKey, Invitation, an app's own). Every organization shares the table of `model`, so its
+    rows do not get a column naming one organization's records. Called once relations resolve."""
     for name, relation in parsed.relations.items():
         if relation.kind != "belongs_to":
             continue
@@ -505,7 +505,7 @@ def check_extension_targets(model: type[Model], parsed: ParsedExtension) -> None
         owner = parsed.owners.get(name, "an extension")
         raise ConfigurationError(
             f"{model.__name__}.{name} (from {owner}): {target.__name__} belongs to one organization{how}, and "
-            f"{model.__name__} is shared by all of them, so nothing would keep this link inside one organization. "
+            f"{model.__name__} is shared by all of them, so an extension of it cannot link there. "
             f"Link them the other way: a tenant model with {snake_case(model.__name__)}: {model.__name__} and "
             f"{name}: {target.__name__} (see \"Linking to an organization's records\" in docs/models.md)"
         )
@@ -516,6 +516,6 @@ def organization_column(target: type[Model]) -> str | None:
     `organization_id`, or the column of a belongs-to `Organization` (the first one declared, if there are
     several: a model whose rows belong to two organizations is not one this check understands; a column the
     app's features leave out does not count); None when it has neither. Its own declaration only: an extension cannot add `organization_id`, and a belongs-to Organization an app adds to
-    User does not make users belong to one organization. Also read by the same-organization check
-    (`bast.models.persistence`)."""
+    User does not make users belong to one organization. `ModelInfo.owned_by` is this column in an app with `organizations`:
+    what the check of a link reads (`bast.models.persistence`)."""
     return target.__bast__.organization_column

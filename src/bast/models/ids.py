@@ -360,10 +360,13 @@ async def load_record(model: "type[Model]", value: Any, *, across: bool = False)
     from bast.models.base import Model
 
     public = public_id_of(model)
+    column = None if across else _held_by(model)
+    if public is None and column is None:
+        if not _finds_as_bast_does(model):
+            model.where(id=value)  # may refuse; and an id no column can hold is refused before the app's code sees it
+        return await model.find_or_fail(value)  # no query of our own: a model may override it
     query = model.where(**{public or "id": value})
-    held = query if across else in_organization(query, model)
-    if public is None and held is query:
-        return await model.find_or_fail(value)  # not the query: a model may override it
+    held = query if column is None else _hold(query, column)
     record = await held._only()  # pyright: ignore[reportPrivateUsage]
     if record is None:
         raise NotFound(f"{model.__name__} not found")
@@ -374,21 +377,40 @@ async def load_record(model: "type[Model]", value: Any, *, across: bool = False)
     return record
 
 
+def _finds_as_bast_does(model: "type[Model]") -> bool:
+    """Whether `model` has Bast's own `where` and `find_or_fail`, so the second does all that the first would."""
+    from bast.models.base import Model
+
+    return (
+        getattr(model.where, "__func__", None) is Model.where.__func__
+        and getattr(model.find_or_fail, "__func__", None) is Model.find_or_fail.__func__
+    )
+
+
 def in_organization[M: "Model"](query: "Query[M]", model: type[M]) -> "Query[M]":
     """`query`, held to the context's organization when `model` is global but each of its rows belongs to one
     (`organization_column`): a tenant model's own filter does that, and a query of such a model has none. A row of
     no organization (NULL) matches in none, and with no organization in the context nothing does, as for a tenant
     model. Unchanged for every other model, and without the `organizations` feature."""
-    from bast._context import current_context
-    from bast._missing_organization import refuse
+    column = _held_by(model)
+    return query if column is None else _hold(query, column)
+
+
+def _held_by(model: "type[Model]") -> str | None:
+    """The column `in_organization` holds a query of `model` by, or None for a model it leaves unchanged."""
     from bast.hooks import get_hooks
     from bast.models.extensions import organization_column
 
     if model.__bast__.tenant or "organizations" not in get_hooks().features:
-        return query
-    column = organization_column(model)
-    if column is None:
-        return query
+        return None
+    return organization_column(model)
+
+
+def _hold[M: "Model"](query: "Query[M]", column: str) -> "Query[M]":
+    """`query`, held to the context's organization by `column` (`in_organization`)."""
+    from bast._context import current_context
+    from bast._missing_organization import refuse
+
     ctx = current_context()
     organization = ctx.organization_id
     if organization is None and ctx.missing_organization is not None:
@@ -618,11 +640,13 @@ def public_references_of(model: "type[Model]") -> "dict[str, type[Model]]":
     return out
 
 
-async def _reference_pk(target: "type[Model]", value: Any) -> int | None:
-    """The primary key of the `target` record a public id names, in the current scope (None: none)."""
+async def _reference_pk(target: "type[Model]", value: Any, *, held: bool = False) -> int | None:
+    """The primary key of the `target` record a public id names, in the current scope (None: none), and with `held` in
+    the context's organization too, where the save looks for it."""
     public = public_id_of(target)
     assert public is not None
-    record = await target.where(**{public: value})._only()  # pyright: ignore[reportPrivateUsage]
+    query = target.where(**{public: value})
+    record = await (in_organization(query, target) if held else query)._only()  # pyright: ignore[reportPrivateUsage]
     return None if record is None else record.id
 
 
@@ -630,7 +654,9 @@ async def resolve_references(model: "type[Model]", values: dict[str, Any]) -> di
     """`values` (a create or update input) with each belongs-to id given as the target's public id turned
     into the target's primary key, read in the current scope. A public id naming no visible record is
     `InvalidInput` naming the field, as an out-of-scope primary key is when saved, and never with the value."""
+    from bast._context import current_context
     from bast.errors import InvalidInput
+    from bast.models.persistence import context_organization, is_held
 
     if not model.__bast__.public_references:  # no reference to a model with a public id: nothing to resolve
         return values
@@ -641,7 +667,9 @@ async def resolve_references(model: "type[Model]", values: dict[str, Any]) -> di
             continue
         if not _is_public_value(value):
             continue
-        pk = await _reference_pk(target, value)
+        if is_held(target):  # looked for in the context's organization: with none, say so, not that the id is unknown
+            context_organization(current_context(), model, column, target)
+        pk = await _reference_pk(target, value, held=True)
         if pk is None:
             raise InvalidInput(f"{column}: no {target.__name__} with this id", details={column: FieldError(code="not_found", message=f"No {target.__name__} with this id")})
         resolved[column] = pk

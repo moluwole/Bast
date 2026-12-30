@@ -268,6 +268,7 @@ The generated `get`, `update` and `delete` follow the same rule, and so does sub
 of `create` or `update`. With two belongs-to `Organization` and no `organization_id`, the first one declared is set from the
 call, and the second is still an input. Do not put the owner behind an optional feature (`field(requires=...)`): with
 that feature off, the column does not exist, and the rows belong to no organization.
+A link that `create` or `update` sets [stays inside the row's organization](models.md#linking-to-an-organizations-records).
 
 An action that must reach other organizations' records, such as a support tool, names those parameters in
 `across_organizations`:

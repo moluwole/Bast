@@ -290,6 +290,7 @@ notes = await Note.where(notebook_id=None).get()
 
 `None` can also mean that there is a notebook this user [may not see](hidden-rows.md), or that is soft-deleted.
 `note.notebook_id` still has its id then. Setting `note.notebook = None` and saving clears the link in both cases.
+If you then set `note.notebook_id` before you save, that id is saved: the last one you set counts.
 
 ## A link to the same model
 

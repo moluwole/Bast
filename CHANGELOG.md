@@ -14,6 +14,13 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **Methods and properties on `User`, `Organization`, `Membership` and `Invitation`** (17tnw2bwxmu). What you write on an extension
+  (`Bast(model_extensions={User: AccountFields})`) now works on the built-in model: methods, properties, class and static methods, constants,
+  `super()`, `__str__` and `__repr__`. `isinstance(user, AccountFields)` is true. An extension cannot replace anything Bast relies on: a name
+  the model has, or another special method, stops the app from starting, with an error that says what to write. An extension that is
+  refused leaves the models, and an app built before, as they were; if that app cannot be set up again, the error says so. A record given as an input
+  is named by its id in the audit log and by its model and id in a rate limit's key, not by its own text. See
+  [Add a method or a property to `User`](https://bast.readthedocs.io/en/latest/orm/extending/#add-a-method-or-a-property-to-user).
 - **Copy a stored file inside a disk: `disk().copy(source, target)`** (17tnw2bwru8). On S3 and Spaces the provider copies, so
   the bytes do not pass through the app. `info()` now returns a `FileInfo` with a `version`, and `read`, `stream` and
   `copy` take `version=`: an app gets the file it checked, or `FileChanged` if a client replaced it through an upload
@@ -807,6 +814,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   seconds, and runs the calls of one connection one after the other. A connection whose statement does not stop is closed
   in the background and not used again. See
   [Database notes](https://bast.readthedocs.io/en/latest/features/database/#database-notes).
+- **A connection of your own saves again after a failed reconnect** (17tnw2bwgre). After `connection.invalidate()` and a
+  `begin()` that could not reconnect, a later `commit()` on that connection saved nothing and raised no error.
 - **An audit entry keeps a limited part of a large input** (17tnw2bwkqn). `inputs` was stored at any length and any depth. An
   input of up to 10,000 characters is still whole; a larger one keeps 10,000, its texts and keys cut to their first 1,000,
   and the entry says what was cut. Nesting stops at 20 levels, so MySQL and MariaDB no longer refuse a deeply nested
@@ -830,9 +839,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 - **An extension of a built-in model never loses something without a word** (17tnw2bwvdj). An app that attached an abstract
   model inheriting `ChangeLogged`, `CreatedBy` or `UserStamps` to `User`, `Organization`, `Membership` or `Invitation`, or
   `SoftDelete` to `Invitation`, started with no error, and nothing was recorded, stamped or soft-deleted. It is now refused at start-up, as
-  `AppendOnly` was, with an error that names the extension, the model and what to do instead. So are a method or a property, which never
-  ran for the built-in model, a value such as `is_active = False` that reads as an override, a `field(...)` with no type annotation and a name that
-  starts with `_bast_`. See
+  `AppendOnly` was, with an error that names the extension, the model and what to do instead. So are a value such as `is_active = False` that
+  reads as an override, a `field(...)` with no type annotation and a name that starts with `_bast_`. See
   [Rules for extension fields](https://bast.readthedocs.io/en/latest/models/#rules-for-extension-fields).
 - **A cursor never shows the id of a model with a public id** (17tnw2bvq8w), also when `paginate()` sorts by a link to one,
   as `order_by("vault_id")` does. Such a cursor is now sealed; one handed out before is refused once with `invalid_cursor`.
@@ -987,6 +995,17 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   renames the keys of a dataclass or a `TypedDict`. In a class with `polymorphic_serialization=True`, GraphQL now sends a
   child's own fields too, and a `BigInt` that only the child has is a number, where REST sent digits. What a `model_serializer(mode="wrap")` puts under a declared field follows
   that field's type. Treat a value that was sent as seen. See the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
+- **A serializer in a return type applies on every door** (17tnw2bwghq, 17tnw2bwk1a). A `PlainSerializer`, a
+  `WrapSerializer` or a serializer in a generic class was ignored in many forms of return type, and the value it masks was
+  sent and cached: around a plain value or a Bast model, in a page, behind a `NewType`, and in a generic
+  dataclass or `TypedDict` that is filled in. Such a result is now written by its declared type on REST, GraphQL, MCP and the
+  WebSocket and in page templates. A value that does not match the type is `internal_error` with nothing saved (a
+  `PlainSerializer` is given its value unchecked), and so is a child of the declared class, unless the class has
+  `polymorphic_serialization=True`: declare the class you return. The app starts only if every type beside such a serializer
+  is on a short list of types that Bast can be sure of: `Any`, `Sequence`, a `NamedTuple` and a `BigInt` are not on it, and
+  the error says what to write instead. On GraphQL, a result with a serializer outside a class is `JSON`. Answers that REST, MCP and the WebSocket cached
+  before are not read, so each cached action runs once more after the deploy. Treat a value that was sent as seen. See the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **A `TypedDict`'s key marked `exclude=True` or `exclude_if` is hidden in more forms of return type** (17tnw2bwghf). It
   was sent on every door, and cached, when the class was generic (`Row[int]`), or sat behind a `NewType`, in a
   `NamedTuple`, or in a page of `Row | None` or inside another type. Such a result is now written by its declared type when
@@ -1004,6 +1023,14 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   hidden. On every door, the value of a hidden field is no longer checked against its type, and the value of a field
   shown again is. Treat a value that was sent as seen. See the [upgrade
   guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
+- **Breaking: the generated `list` and the search of a global model whose rows belong to an organization hold the caller's
+  organization only** (17tnw2bwgk3), as for a tenant model, with their totals, next pages and facets. Rows of no organization
+  are left out, and a call that names no organization answers `organization_required`; a `public` action, which runs in no
+  organization, finds nothing. A search backend other than `database` needs a `panther search:reindex` of these models, and
+  its driver must filter by any column of `Entry.values`. `Model.search` and `search()` take
+  `across_organizations=True` for every organization's rows; a shared list is an
+  [action of your own](https://bast.readthedocs.io/en/latest/actions/#a-list-that-every-organization-shares). See the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **Breaking: a record parameter of a global model whose rows belong to an organization is held to the caller's**
   (17tnw2bvq8r), as a tenant model's is and as the documentation said: `Membership`, `Invitation`, `ApiKey`, an app's
   global model with an `organization_id` or a belongs-to `Organization`. Another organization's row, a row of no

@@ -291,10 +291,6 @@ class SecretNamedRow(BaseModel):
     token: SecretStr
 
 
-class StampedItem(NamedTuple):
-    id: Annotated[int, PlainSerializer(lambda value: value + 1, return_type=int)]
-
-
 class Narrow(BaseModel):
     id: int
 
@@ -403,7 +399,10 @@ INEXACT: dict[str, Case] = {
         list[SecretNamedRow], lambda: [SecretNamedRow(id=1, token=SecretStr(SECRET))],
         lambda rows: rows[0].token.get_secret_value(), SECRET, "SecretNamedRow.token may hold a secret",
     ),
-    "stamped_item": Case(StampedItem, lambda: StampedItem(1), lambda held: held.id, 1, "the result"),
+    "stamped_item": Case(
+        tuple[Annotated[int, PlainSerializer(lambda value: value + 1, return_type=int)]], lambda: (1,), lambda held: held[0], 1,
+        "the result",
+    ),
     "secret_field": Case(
         SecretFieldRow, lambda: SecretFieldRow(id=1, held=Secret(SECRET)), lambda row: row.held.get_secret_value(), SECRET,
         "SecretFieldRow.held",

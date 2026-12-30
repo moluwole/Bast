@@ -88,8 +88,8 @@ The declaration is checked when the class is defined. A mistake is a `Configurat
 - A **hidden** field can never be searched, filtered or counted: `'password_hash' is a hidden field, and a hidden
   field can never be searched`.
 - A field that is not a `str` cannot be in `text`: `'status' is not a text (str) field`.
-- A filter or facet may not be called `q`, `first`, `after` or `facets`, the parameters of `Model.search`:
-  `'first' shadows a parameter of Model.search (after, facets, first, q); it cannot be a search filter or facet`.
+- A filter or facet may not be called `q`, `first`, `after`, `facets` or `across_organizations`, the parameters of
+  `Model.search`: `'first' shadows a parameter of Model.search (across_organizations, after, facets, first, q); it cannot be a search filter or facet`.
 - `Model.search` itself reserves the name `search`: no model can have a field called `search`
   (`Note.search: 'search' is reserved by Bast`).
 
@@ -101,7 +101,9 @@ at startup, naming the command, about a model whose declaration changed and abou
 **Taking a field out of `Meta.search`, or making it `hidden`, does not take its text out of the index.** Until the
 reindex runs, the text of that field in every entry built before is still matched, and still quoted in snippets to
 anyone who can see the record. When a field leaves search because its text should not be found, run
-`panther search:reindex` as you deploy the change, before the app serves searches with it.
+`panther search:reindex` as you deploy the change, before the app serves searches with it. On a backend other than
+`database`, do the same after you add an `organization_id` or a belongs-to `Organization` to a searchable global model, or
+turn `organizations` on: a search in one organization does not find an entry built before.
 
 ## Searching a model
 
@@ -127,6 +129,7 @@ Its parameters:
 | `first` | How many hits per page: `DEFAULT_PAGE_SIZE` when left out, at most `MAX_PAGE_SIZE` |
 | `after` | The `next_cursor` of the page before |
 | `facets` | `True` for every declared facet, a list of some of them, or `False` (the default) for none |
+| `across_organizations` | `True` to search every organization's rows of a global model whose rows belong to one (see [Scoping](#scoping)). `False` by default |
 | any other name | A declared filter, such as `status="signed"`. `None` is no filter, as with `list` |
 
 A filter or facet that is not declared, a filter value of the wrong type, or a cursor that is not one, is
@@ -181,7 +184,7 @@ them to the database as bound values:
 only whether there is more. A search goes at most **1,000 hits** deep: past that there is no next page, and a
 cursor further than that is refused.
 
-A cursor belongs to its search. Reused with another text, other filters or other facets, it is `InvalidInput`:
+A cursor belongs to its search. Reused with another text, other filters, other facets or another `across_organizations`, it is `InvalidInput`:
 `Invalid cursor: This cursor belongs to a different search` (details key `after`).
 
 ## Searching several models
@@ -203,6 +206,8 @@ scoping and ranking, and the lists are merged by **reciprocal rank fusion**: the
 in `in_`. A `CrossHit` has the `model` (its name), the `record`, the fused `score`, and the `snippet`, `matches`,
 `source` and `passage` of its `SearchHit`.
 
+`across_organizations=True` works as on `Model.search`, for the models it concerns.
+
 `limit` is 10 by default and at most `MAX_PAGE_SIZE`. There is no cursor. An empty `in_` or a `limit` out of range
 is `InvalidInput`; a model with no `Meta.search` is `ConfigurationError`.
 
@@ -212,6 +217,24 @@ Every search path is built on the model's scoped query, the one `list` uses: the
 `organizations` on), then every policy list scope, then the search's filters. The hits, the records loaded for them
 and the facet counts all come from that same set, so a search never shows, or counts, a record the caller could not
 list. A system actor skips the policy scopes, as it does for `list`; it never skips the organization.
+
+**A [global model whose rows belong to an organization](../actions.md#records-that-belong-to-an-organization)** is searched in
+the caller's organization too, as its generated `list` is. Rows of no organization are left out, and a call that names no
+organization is refused with `organization_required`. Where nothing is refused, the search finds nothing: in a `public`
+action, which runs in no organization whoever calls it, in an action with `needs_organization = False`, and in a job or a
+script with no organization. To search every organization's rows, say so:
+
+<!-- skip: next "needs a built app with the search feature on" -->
+```python
+page = await Listing.search("bicycle", published=True, across_organizations=True)
+```
+
+Your action then decides who may call it. The policy scopes still apply, and a tenant model stays in its own organization
+whatever you pass.
+
+!!! warning "Name each filter yourself"
+    Never pass a client's dictionary on as `**filters`: a client could add `across_organizations` to it. Take each filter
+    as an input of your action, and pass it by name.
 
 On the `database` backend this is one statement: the scoped query joined to the search entries. A backend other
 than `database` keeps its own index: what it finds is loaded again through the scoped query, and a hit the caller
@@ -223,21 +246,23 @@ records hold can come back short, or empty, though visible records hold it too.
 **On such a backend, the shape of a page can reveal hidden records.** A caller who knows a visible record holds a
 word, and sees a page come back short or empty without it, learns that more than 500 records they cannot see hold
 the word too and rank above it. A caller who knows many visible records that hold the word, and rank below the
-hidden ones (their own notes, say), learns more: a short page holds the visible ones that fit in the 500 candidates,
-so its hit count gives the exact number of hidden records, for any number between 500 minus `first` and 500. With
+hidden ones (their own notes, say), learns more: hidden candidates use up the 500 a page reads and the 1,000 a search
+reads in all, so the number of hits, on one page or on all of them, can give the exact number of hidden records. With
 100 such notes and `first=100`, 420 hidden records give 80 hits, 450 give 50 and 470 give 30. The budget does not
 depend on `first` up to 499, but raising `MAX_PAGE_SIZE` past 499 lets `first` move it again (a page reads
 `first + 1` candidates when that is more). How long the search takes is a second, rougher signal of how many hidden
-records it read. This stays inside the caller's organization (the driver reads only its partition), and never
-happens on the `database` backend, which filters in the database. Weigh it before you put a scoped model on an
-external backend.
+records it read. This stays inside the caller's organization: the driver reads only its partition or, for a global model
+whose rows belong to an organization, only the entries of the caller's.
+The `database` backend filters in the database, so its pages never come back short this way. Weigh it before you put a
+scoped model on an external backend.
 
 Such a backend's cursor counts the candidates the scopes hid as well as the hits, so it is **sealed** with a key
 derived from `APP_KEY` (AES-GCM, with the `cryptography` package): it reads as nothing, and a changed one is refused.
 So such a backend needs `APP_KEY` (at least 32 bytes) and the `cryptography` package: the app does not start
 without them. Such a backend counts facets in its own index, which holds every record, so a model
 that declares both `facets` and a policy scope stops startup on it, and a search asking for its facets is refused
-if a scope is registered after startup.
+if a scope is registered after startup. A search of a global model whose rows belong to an organization is refused its facets
+there too, unless it passes `across_organizations=True` to count every organization's.
 
 A search does work in proportion to what it matches: every matching entry in the caller's scope is ranked before the
 page is cut, and each facet asked for runs the match again. Put a [rate limit](rate-limiting.md) on an action that

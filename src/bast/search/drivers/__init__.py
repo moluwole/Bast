@@ -51,7 +51,8 @@ class Entry:
     texts: tuple[str | None, ...]
     """The text of weight classes 1 to 4, class 1 weighing most (None where a class has no text)."""
     values: Mapping[str, object] = field(default_factory=lambda: dict[str, object]())
-    """The record's filter and facet columns, by column name, as the record holds them."""
+    """The record's filter and facet columns, by column name, as the record holds them. A global model whose rows belong
+    to an organization has the column naming it too, declared in `Meta.search` or not: `filters` may name it."""
     source: str = ""
     passage: int = 0
 
@@ -128,7 +129,8 @@ class ExternalDriver(Protocol):
     ) -> list[Candidate]:
         """At most `limit` records of `model` in `organization_id` (None: the global model's; a tenant model is never
         asked with None, a caller with no organization gets an empty page without the driver) whose entries match
-        every word and phrase of `terms` and whose values equal `filters` (column to value), from the `offset`th
+        every word and phrase of `terms` and whose values equal `filters` (column to value: any column of
+        `Entry.values`), from the `offset`th
         on: one candidate per record, its best entry, best first (ties by record id)."""
         ...
 

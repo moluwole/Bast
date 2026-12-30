@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field, JsonValue, RootModel, computed_field, cre
 
 from bast import Action, BigInt, Context
 from bast.actions import spec_for
+from bast.errors import ConfigurationError
 from bast.graphql import build_schema
 
 type MaybeOf[V] = V | None
@@ -88,6 +89,7 @@ NULLABLE: list[Any] = [
     Unknown[int],
 ]
 """Types that allow `None` (or whose value can be `null`), none of them the `X | None` of one type."""
+KNOWN_NULLABLE = [tp for tp in NULLABLE if getattr(tp, "__origin__", None) is not Unknown]
 REQUIRED: list[Any] = [
     int,
     int | str,
@@ -144,12 +146,19 @@ def test_a_list_item_that_may_be_none_is_nullable(tp: Any) -> None:
     assert (type_of(text, "value"), type_of(text, "inner")) == ("[JSON]!", "[[JSON]!]!")
 
 
-@pytest.mark.parametrize("tp", NULLABLE, ids=str)
+@pytest.mark.parametrize("tp", [list[Unknown[int]], list[list[Unknown[int]]]], ids=str)
+def test_a_list_of_an_alias_that_names_nothing_is_refused_where_it_is_returned_whole(tp: Any) -> None:
+    """It may name a type with a serializer, so it cannot be known how to send it (17tnw2bwghq)."""
+    with pytest.raises(ConfigurationError, match="Unknown, which cannot be read"):
+        sdl(tp)
+
+
+@pytest.mark.parametrize("tp", KNOWN_NULLABLE, ids=str)
 def test_a_list_returned_whole_has_nullable_items(tp: Any) -> None:
     assert type_of(sdl(list[tp]), "answer") == "[JSON]"
 
 
-@pytest.mark.parametrize("tp", NULLABLE, ids=str)
+@pytest.mark.parametrize("tp", KNOWN_NULLABLE, ids=str)
 def test_a_list_of_lists_returned_whole_has_nullable_items(tp: Any) -> None:
     assert type_of(sdl(list[list[tp]]), "answer") == "[[JSON]!]"
 

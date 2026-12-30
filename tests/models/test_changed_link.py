@@ -19,14 +19,17 @@ from tests.conftest import ALL_FEATURES
 pytestmark = pytest.mark.filterwarnings("ignore:This declarative base already contains a class")
 
 SYSTEM = system("test")
+CHECKED = pytest.mark.parametrize("shop", [True], ids=["organizations"], indirect=True)
+"""For a refusal of the checks of a link, which run with the `organizations` feature only."""
 
 
 class _Shop:
-    """One organization's Home and Work, and a note in each: `at_home`, and `lost`, whose notebook is deleted."""
+    """Home and Work, and two notes: `at_home`, and `lost`, whose notebook is deleted. All of one organization, or of none
+    without the `organizations` feature (`org` is None)."""
 
     Notebook: Any
     Note: Any
-    org: int
+    org: int | None
     home: int
     work: int
     gone: int
@@ -52,8 +55,8 @@ class _Shop:
             await ctx.session.execute(update(table).where(table.c.id == note_id).values(notebook_id=notebook_id))
 
 
-@pytest.fixture
-async def shop(database: Database) -> AsyncIterator[_Shop]:
+@pytest.fixture(params=[True, False], ids=["organizations", "no organizations"])
+async def shop(database: Database, request: pytest.FixtureRequest) -> AsyncIterator[_Shop]:
     with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
 
         class ClNotebook(SoftDelete):
@@ -63,6 +66,7 @@ async def shop(database: Database) -> AsyncIterator[_Shop]:
         class ClNote(SoftDelete):
             title: str = field(max_length=50)
             notebook: ClNotebook | None
+            above: "ClNote | None"
 
             class Meta:
                 expose = ["update"]
@@ -70,7 +74,7 @@ async def shop(database: Database) -> AsyncIterator[_Shop]:
             async def _bast_soft_deleted(self, ctx: Any) -> None:  # a save that flips the flag runs in a savepoint
                 return None
 
-        registry.configure(features=frozenset(ALL_FEATURES))
+        registry.configure(features=frozenset(ALL_FEATURES) - (set() if request.param else {"organizations"}))
         tables = [registry.metadata.tables[model.__bast__.table_name] for model in (ClNotebook, ClNote)]
         async with database.engine.begin() as connection:
             for table in tables:
@@ -78,10 +82,12 @@ async def shop(database: Database) -> AsyncIterator[_Shop]:
         try:
             found = _Shop()
             found.Notebook, found.Note = ClNotebook, ClNote
-            async with context(actor=SYSTEM, org=None):
-                org = Organization(name="One", slug="one")
-                await org.save()
-                found.org = org.id
+            found.org = None
+            if request.param:
+                async with context(actor=SYSTEM, org=None):
+                    org = Organization(name="One", slug="one")
+                    await org.save()
+                    found.org = org.id
             async with found.reading():
                 made = [ClNotebook(name=name) for name in ("Home", "Work", "Gone")]
                 for notebook in made:
@@ -189,6 +195,7 @@ async def test_the_last_assignment_wins(shop: _Shop) -> None:
     assert await shop.stored(shop.at_home) == (shop.work, "Work")
 
 
+@CHECKED
 async def test_an_id_and_a_record_that_disagree_are_still_refused(shop: _Shop) -> None:
     async with shop.reading():
         note = await shop.note(shop.lost)
@@ -208,6 +215,7 @@ async def test_a_save_that_changes_no_link_leaves_it(shop: _Shop) -> None:
     assert await shop.stored(shop.lost) == (shop.gone, None)
 
 
+@CHECKED
 async def test_a_refused_save_puts_the_link_back(shop: _Shop) -> None:
     async with shop.reading():
         note = await shop.note(shop.at_home)
@@ -345,3 +353,25 @@ async def test_deleting_the_notebook_leaves_what_was_loaded(shop: _Shop) -> None
         await note.notebook.soft_delete()
         assert note.notebook.name == "Home"
     assert await shop.stored(shop.at_home) == (shop.home, None)
+
+
+async def test_an_id_set_after_the_link_is_deleted_wins_when_its_record_read_none(shop: _Shop) -> None:
+    """As after `note.notebook = None`."""
+    async with shop.reading():
+        note = await shop.note(shop.lost)
+        del note.notebook
+        note.notebook_id = shop.work
+        await note.save()
+        assert note.notebook_id == shop.work
+    assert await shop.stored(shop.lost) == (shop.work, "Work")
+
+
+async def test_a_link_is_deleted_when_a_link_to_the_same_model_changes(shop: _Shop) -> None:
+    """SQLAlchemy then saves row by row, and by itself would skip the deletion and keep the id."""
+    async with shop.reading():
+        note = await shop.note(shop.at_home)
+        note.above = await shop.Note.find_or_fail(shop.lost)
+        del note.notebook
+        await note.save()
+        assert (note.notebook_id, note.above_id) == (None, shop.lost)
+    assert await shop.stored(shop.at_home) == (None, None)

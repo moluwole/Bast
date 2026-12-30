@@ -606,6 +606,7 @@ def _before_flush(session: Session, flush_context: UOWTransaction, instances: It
             if state.key is None and state.dict.get("organization_id") is None:
                 setattr(obj, "organization_id", org)  # noqa: B010  (not declared on every model)
         check_values(obj, state)
+        _empty_deleted_links(obj, state)
         if tenants:  # without the `organizations` feature no reference check can apply
             _check_references(session, ctx, obj, state)
     _stamp(session, ctx)  # global and tenant models alike, once every check let the flush through
@@ -719,6 +720,14 @@ def _check_organization(ctx: Context | None, obj: Model, state: InstanceState[An
     return org
 
 
+def _empty_deleted_links(obj: Model, state: InstanceState[Any]) -> None:
+    """Make `del row.owner` the same as `row.owner = None`. By itself, SQLAlchemy may skip the deletion and keep the old
+    id, or write None over an id set after it."""
+    for relation in type(obj).__bast__.relations.values():
+        if relation.kind == "belongs_to" and relation.name not in state.dict and _changed(state, relation.name):
+            setattr(obj, relation.name, None)
+
+
 _UNREAD: Any = object()  # the owner of a row whose links have not needed it yet
 
 
@@ -728,9 +737,6 @@ def _check_references(session: Session, ctx: Context | None, obj: Model, state: 
     (`ModelInfo.owned_by`). When the row itself changes organization, the ids it keeps are checked too, since each was
     right for the organization it leaves."""
     model = type(obj)
-    for relation in model.__bast__.relations.values():  # `del row.owner`: SQLAlchemy may skip it and keep the old id
-        if relation.kind == "belongs_to" and relation.name not in state.dict and _changed(state, relation.name):
-            setattr(obj, relation.name, None)
     owned_by = model.__bast__.owned_by
     moved = owned_by is not None and state.key is not None and _changed(state, owned_by, *_relations_over(model, owned_by))
     owner: Any = _UNREAD

@@ -817,6 +817,12 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **What a savepoint did after a refusal is no longer stored** (17tnw2bx91h). In a `ctx.session.begin_nested()` block that caught
+  a database refusal, a later `save()` or `delete()` raised `TransactionRolledBack`, yet the surrounding context wrote it when
+  it committed. The end of the block now discards it, and any change made there without `save()`. A `save()` or `delete()`
+  that raised because the block's savepoint had been ended by hand (`await savepoint.rollback()`) is no longer stored
+  either. See
+  [Try something, and go on if it is refused](https://bast.readthedocs.io/en/latest/orm/contexts/#try-something-and-go-on-if-it-is-refused).
 - **An id set after its link is cleared is saved** (17tnw2bx7qc). `note.notebook = None` or `del note.notebook`, then
   `note.notebook_id = 2`, saved an empty link, or was refused for the organization a record belongs to; now the last
   assignment counts, in a new record's arguments too. `del` of a required link is refused as `= None`

@@ -109,7 +109,7 @@ a generic dataclass.
 | A `TypedDict` in a `NamedTuple`, behind a `NewType` or an alias made by `typing_extensions`, or in a page of `CardRow \| None` or of lists, with anything but plain types in it or beside it | A Pydantic model in place of the `TypedDict` |
 | A generic dataclass with a hidden field, inside another generic dataclass: `Box[Data[int]]` | A Pydantic model for the inner class |
 | A record or a `BigInt` in a union with a `TypedDict` or a standard dataclass: `Note \| CardRow`, `BigInt \| Card` | A Pydantic model for the class |
-| A child class that hides a field, returned where its parent is declared: `-> Card`, returning `HiddenCard` | The child as the return type |
+| A child class that hides or masks a field, where its parent is declared, in a return type or a field: `-> Card`, returning `HiddenCard` | The child as the declared type |
 | A type variable as the type of a computed field, in a generic Pydantic dataclass | The class itself: `def first(self) -> CardRow` |
 | `SerializeAsAny[CardRow]` | `CardRow` |
 | A field of a class whose type holds a serializer that Pydantic does not apply: `token: SerializeAsAny[Masked]`, or `tokens: Collection[Masked]` with `arbitrary_types_allowed=True` | `token: Masked`, `tokens: list[Masked]` |
@@ -117,7 +117,7 @@ a generic dataclass.
 | A `type` alias that names a class in quotes: `type Cards = list["CardRow"]` | The name without quotes |
 | A `NamedTuple` whose annotation names nothing when the app runs (a class imported under `TYPE_CHECKING`) | A normal import |
 | A union with a loose type: `JsonValue \| CardRow`, `Any \| Card`, `Box[Any] \| Box[CardRow]` | The class alone |
-| `dict`, `Any`, and the payload of an event | A result class; leave the value out of an event |
+| `Any`, `object`, a bare `dict` or `list`, and every place with no declared type, such as the payload of an event | See [where no type names the class](#where-no-type-names-the-class) |
 
 - **A child of a filled generic `TypedDict` loses its parent's serializer.** With `class CardRow(Row[int])`, where `Row` has a
   `@field_serializer`, Pydantic does not pass it on, so the value is sent as it is. Return `Row[int]` itself, or
@@ -150,6 +150,35 @@ a generic dataclass.
   does not start with such a union.
 - **Your own serializer writes what it likes.** With a `model_serializer`, or a serializer on a field that holds the
   class, leave the value out yourself.
+
+### Where no type names the class
+
+**A class does not always hide or mask its own fields where the declared type does not name it.** That is so in a result under `Any`,
+`object`, or a `dict` or `list` that does not say what it holds. It is also so where there is no declared type: the payload
+of `ctx.emit` or `realtime.publish`, the `details` of an error, a value in the [cache](features/cache.md) and a parameter of a
+cached report. A field marked `exclude=True` or `exclude_if`, or one with a serializer that masks it, can then be sent or
+stored as it is, and Bast does not warn you:
+
+| The object | Where its value can go out |
+|---|---|
+| A `TypedDict` or a `NamedTuple` | Everywhere |
+| A standard `@dataclass` | In a field that says only `Any`, `object`, `dict` or `list`, of any object you return, emit or store |
+| A class with a serializer that runs only for JSON (`when_used="json"`), or that masks only when `info.mode` is `"json"` | In a field that says only `Any`, `object`, `dict` or `list`, of a result class |
+| A child class that hides or masks more than its parent, held by a field that declares the parent. A computed field or an iterator of the parent is the same | Everywhere |
+
+The key of a cached report is a hash of the value as it would be sent, so a hidden value may be part of what is hashed.
+
+**Name the class.** Declare it in the return type and in each field on the way to it: `details: Card`, not `details: Any`. For
+a child, declare the child. Where there is no type to declare, pass plain values, and only those that the receiver may see:
+`ctx.emit("card.added", {"label": card.label})`.
+
+Naming the class is not enough in two cases: the forms in the table under [hidden fields](#hidden-fields), and a serializer
+that masks only when `info.mode` is `"json"`, because a typed result is written in Python mode. Let the serializer mask
+always.
+
+**`polymorphic_serialization=True` on a Pydantic dataclass can end the process.** With Pydantic 2.14.4, this happens when an
+object of a child class is written where the parent is declared, and the child does not have Pydantic's own `@dataclass`. Put
+that decorator on every child, or use a Pydantic model.
 
 ### What hides the key of a generic `TypedDict`
 

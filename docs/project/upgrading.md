@@ -31,6 +31,39 @@ for where the notes are.
 
 These changes are on `main` after 2.0.0a1.
 
+### The list and search of a global model hold one organization's rows
+
+**Likelihood of impact: medium** for an app with `organizations` that lists or searches a model with
+`Meta.global_model = True` and an `organization_id` or a belongs-to `Organization`. None for any other app.
+
+The generated `list` of such a model, `Model.search` and `search()` now find the rows of the caller's organization only, as
+for a tenant model. The totals, the next pages and the facets follow. Before, they covered every organization's rows.
+
+- **A row whose organization is `NULL` is left out.**
+- **A call that names no organization** answers `organization_required`, or `401` when nobody is signed in. A script or a job in no
+  organization finds nothing: run it in one.
+- **A `public` action finds nothing, with no error,** whoever calls it: it runs in no organization. A public search passes
+  `across_organizations=True`. So does an action with `needs_organization = False`.
+- **A list that every organization shares** becomes an action of yours: take `list` out of `expose` and copy
+  [the example](../actions.md#a-list-that-every-organization-shares).
+- **A search of every organization** passes `across_organizations=True`:
+
+```python
+page = await Listing.search("bicycle")  # before
+page = await Listing.search("bicycle", across_organizations=True)  # after
+```
+
+- **A cached list** (`Meta.cached`) in a store that outlives the deploy, such as Redis, may still hold the old answer until its
+  `ttl` ends. Change `CACHE_PREFIX` as you deploy to start empty.
+- **On a search backend other than `database`,** run `panther search:reindex` for such a model once every web process and
+  worker runs the new release: until then a search in one organization finds nothing. Asking for the model's facets raises
+  `ConfigurationError`, unless you pass `across_organizations=True`. A backend of your own must filter by any column of
+  `Entry.values`, one that `Meta.search` does not name included.
+- **A search filter or facet named `across_organizations`** stops the app at start: rename the field.
+- **Any field named `organization_id` counts,** whatever it holds. If yours holds something else, rename it.
+
+Your own queries (`Listing.where(...)`) have not changed: filter them by `ctx.organization_id`.
+
 ### The change log cuts a large value instead of keeping only its length
 
 **Likelihood of impact: low.** Only for code that does one of these: reads the mark of a value over 10,000 characters in the
@@ -112,14 +145,22 @@ An extension only ever added its fields, relations, indexes and checks to `User`
   or stamped before, so nothing is lost. To keep the column a stamp added, declare it yourself:
   `created_by: User | None = field(on_delete="set_null")`. Unlike a stamp, `input_model()` then takes `created_by_id`: leave
   it out of what a client may send. `SoftDelete` was already refused on all but `Invitation`. An `is_deleted` column on `Invitation` goes with the next migration.
-- **It has a method or a property, its own or inherited:** move it to a function that takes the record, such as
-  `def full_name(user: User) -> str`. It never ran for the built-in model. If your own models share that base, move its
-  fields to a base with no methods, and let both the extension and the first base inherit it.
+- **It has a method, a property or a constant:** it now works on the built-in model
+  ([an example](https://bast.readthedocs.io/en/latest/orm/extending/#add-a-method-or-a-property-to-user)). Rename one that has the name of
+  something the model has, such as `save` or `is_active`: it never replaced that, and now stops the app from starting. So does
+  a special method other than `__str__` and `__repr__`.
+- **It inherits `abc.ABC`, a `Protocol` or a generic class, or has a metaclass or `__slots__`:** leave that out. The methods work
+  without it.
+- **It uses SQLAlchemy's `@validates` or `@reconstructor`:** remove it. Neither ran for the built-in model before. Use `Meta.checks`
+  for a rule on your own fields, or call a plain method.
+- **It has something named `organization_id` or `is_deleted`:** rename it. Bast reads these names on its own models.
+- **Two extensions of one model have a method, a property or a constant of the same name:** rename one, or move it to a base that
+  both inherit.
 - **It has a `field(...)` with no type annotation:** add the type, then run `panther migration:create` and
   `panther migration:run`. There was no column.
-- **It has a value under a name the model has, such as `is_active = False`, or a new default for a field of its own base:**
-  remove it, or set the default where the field is declared. It changed nothing.
-- **It has a name that starts with `_bast_`:** remove it.
+- **It gives a field of its own base a new default with no annotation:** set the default where the field is declared. It changed
+  nothing.
+- **It has a name that starts with `_bast_` or `_sa_`:** rename it.
 
 ### `paginate()` refuses to sort by a hidden field
 
@@ -545,8 +586,9 @@ affected, search your actions, jobs and reports for a `handle` or `query` parame
 - **Realtime:** subscribing to such a record needs the same as `get`, and a change to another organization's row is no
   longer delivered. Before, it was only when code acting in the subscriber's own organization made the change.
 
-Your own queries (`Membership.find(...)`, `Membership.where(...)`) and the generated `list` have not changed: they get
-no organization filter on a global model. A parameter typed `User` or `Organization` still loads any row. See
+Your own queries (`Membership.find(...)`, `Membership.where(...)`) have not changed: they get no organization filter on a
+global model. The generated `list` has, see
+[above](#the-list-and-search-of-a-global-model-hold-one-organizations-rows). A parameter typed `User` or `Organization` still loads any row. See
 [Records that belong to an organization](../actions.md#records-that-belong-to-an-organization).
 
 ### Error messages never repeat the caller's value
@@ -1351,6 +1393,29 @@ GraphQL had `token` in the schema and sent it. REST, MCP and the WebSocket did n
 - **On every door, a hidden field is no longer checked against its type, and a field shown again is.** A `None` in a hidden `str` field was `internal_error`. The result is now answered, without the field. A `None` in a `str` field that the child shows again was sent. It is now `internal_error`.
 - **A description that Pydantic took from the parent's docstrings** (`use_attribute_docstrings`) is no longer in the GraphQL schema of a standard child. Pydantic does not pass it on.
 - **If GraphQL sent a hidden value, treat it as seen.** Rotate a token or a password that such a result held.
+
+### A serializer in a return type applies on every door
+
+**Likelihood of impact: high if an action's return type holds a `PlainSerializer`, a `WrapSerializer` or a class with a serializer in one of the forms below; low for an app that caches action results; none otherwise.** Bast ignored the serializer and sent the real value, on every door and in page templates. These results are now written by their declared type, which runs it:
+
+| Form | Example, where `Masked` is `Annotated[str, PlainSerializer(mask)]` |
+|---|---|
+| Around a plain value, alone, in a container or with `None` | `Masked`, `list[Masked]`, `dict[str, Masked]`, `Masked \| None` |
+| Around a Bast model, or a list or page of one | `Annotated[Note, PlainSerializer(public)]` |
+| In a page, or around one | `Page[Annotated[Card, PlainSerializer(public)]]` |
+| Behind a `type` alias or a `NewType` | `NewType("PublicCard", Annotated[Card, PlainSerializer(public)])` |
+| In a generic dataclass or `TypedDict` that is filled in | `Box[Masked]`, or `Row[int]` where `Row` has a `@field_serializer` |
+
+- **If a masked value was sent, treat it as seen.** Rotate a token or a password that such a result held.
+- **On GraphQL the whole result becomes `JSON`** when the serializer is outside a class, also around a Bast model. A query with a sub-selection on it is refused (`bad_request`): remove the sub-selection. A generic class that is filled in keeps the type it had.
+- **A value that does not match its declared type is `internal_error`, and a mutation saves nothing.** Before, it was sent. The value that a `PlainSerializer` is given is not checked. Keys that a `TypedDict` does not declare are no longer sent.
+- **A child of the declared class is refused,** also with `internal_error`: for example a child of `Box` where `Box[Masked]` is declared, even if it hides nothing. So is an object of any other class, and one where a record or a `Literal` is declared. Declare the class you return. The one exception is a child of a class with `polymorphic_serialization=True`. See [a serializer in the return type](../how-to/rest-and-graphql.md#a-serializer-in-the-return-type).
+- **A generator or another iterator in such a result is `internal_error` on every door.** Return a list.
+- **A `model_dump()` that you override is no longer called** for these results, so a field it leaves out is sent. Use `Field(exclude=True)` or a `@model_serializer`.
+- **An MCP tool whose result is a class inside a serializer declares no `outputSchema`,** and its result has no `structuredContent`: the serializer may write anything.
+- **The app may no longer start: every type beside the serializer must be on a short list.** On it are plain values, a `Literal`, an `Enum`, `list`, `dict`, `Mapping`, `tuple`, `set` and `frozenset` with their types given, pages, Bast models, unions whose value says which member it is, and classes whose every sent field is of such a type. Not on it, among others: `Any`, `JsonValue`, a bare `list` or `dict`, `Sequence`, `Iterable`, a `NamedTuple`, `BigInt`, `AwareDatetime`, a `SecretStr`, a URL, `SerializeAsAny`, a class with `extra="allow"`, a class or a mark with a `__get_pydantic_core_schema__` of its own, two serializers for one value, a serializer on one member of a union (`int | Masked`, but not `Masked | None`), a class or a `TypedDict` with a `@model_serializer`, its own or inherited, as one member of a union, and a serializer with `when_used="json"`. This also holds inside a generic class that is filled in: `Box[Masked]` is refused if a field of `Box` is `Any`, and `Box[Card]`, where `Card` is a class with the masked field, is not. In a union, `tuple[Masked, Card | str]` no longer starts if `Card` has a `@model_serializer`. `Card | None` still starts, and so do a `Card` that masks by its field (`token: Masked`) in a union, and `-> Card | str` with no other serializer in the return type. The error names the type, where it is and what to write instead: see [the list](../how-to/rest-and-graphql.md#a-serializer-in-the-return-type).
+
+**Every cached action runs once more after you deploy,** on REST, MCP and the WebSocket. An answer cached by an older Bast may hold a masked value, so none is read.
 
 ### GraphQL sends what a serializer writes, not the value it masks
 

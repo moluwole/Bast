@@ -264,7 +264,8 @@ app-wide `public_ids="uid"`, Bast uses an inherited `uid` in place of a generate
 
 `User`, `Organization`, `Membership` and `Invitation` are Bast's models. Declare your own fields for them on an abstract
 model, and attach it with `Bast(model_extensions={User: AccountFields})`. A value can also be a list of abstract models.
-[Add fields to `User`](orm/extending.md#add-fields-to-user) teaches it with examples.
+[Add fields to `User`](orm/extending.md#add-fields-to-user) teaches it with examples. The methods and properties you
+write there work on the built-in model as well: [an example](orm/extending.md#add-a-method-or-a-property-to-user).
 
 There is no `config/app.py` setting for this, because that file is read before your models are imported.
 
@@ -279,15 +280,22 @@ There is no `config/app.py` setting for this, because that file is read before y
 - A belongs-to can point at a global model, but not at one whose rows belong to an organization. Bast looks only at the
   target itself: a global model that reaches one organization through another model is not noticed.
 - `on_delete="cascade"` is refused. Use `set_null` or `restrict`.
-- An extension adds fields, not behaviour. So it cannot inherit `ChangeLogged`, `SoftDelete`, `CreatedBy`, `UserStamps` or
-  `AppendOnly`: the app would start, and what they do would be missing. The error says what to do instead.
-- A method or a property on an extension is refused, inherited ones too, because it would never run for the built-in model.
-  Write a function that takes the record: `def full_name(user: User) -> str`. A function that is a field's default is fine,
-  if the field names it itself: `field(default=new_code)`, not a `lambda` that calls it.
-- A `field(...)` with no type annotation is refused, because it would not become a column. So is a name that starts with
-  `_bast_`.
-- A constant or a nested class, such as an enum, stays on the extension: write `AccountFields.MAX`, not `user.MAX`. It
-  cannot have the name of something the model has, such as `is_active = False`: that would change nothing.
+- An extension adds to a model and never changes how it works. So it cannot inherit `ChangeLogged`, `SoftDelete`, `CreatedBy`, `UserStamps` or
+  `AppendOnly`. The error says what to do instead.
+- Methods, properties, constants and nested classes, inherited ones too, work on the built-in model, and `super()` reaches your
+  own bases. `isinstance(user, AccountFields)` is true. No property is in an answer or an input.
+- Each needs a name that is new. The app does not start if the model or another extension has it, or if it starts with `_bast_` or
+  `_sa_`. On these models, `organization_id` and `is_deleted` are never free.
+- Of the special methods, only `__str__` and `__repr__` are allowed. Bast itself prints no record, not even in its logs. A Pydantic error
+  quotes a record's `__repr__`, and reaches a log if you turn on `LOG_EXCEPTION_MESSAGES` or use a formatter of your own, so
+  keep private data out of it.
+- SQLAlchemy's `@validates` and `@reconstructor` are refused, because they could change a field of Bast's own. For a rule on your own
+  fields, use `Meta.checks`.
+- An extension cannot inherit `abc.ABC`, a `Protocol` or a generic class, or have a metaclass or `__slots__`.
+- A `field(...)` with no type annotation is refused, because it would not become a column.
+- Building an app changes the built-in classes while it runs, so set up one app at a time in one process. When an extension is
+  refused, the models are as they were, and an app built before keeps working. If that app cannot be set up again either, for example
+  because a model declared since is broken, no model is ready, and the error says so.
 - A `created_by` you declare yourself is an ordinary link, not a stamp. `Organization.input_model()` takes `created_by_id`, so
   leave it out of what a client may send.
 - A plain `<name>_id: int` is a number with no foreign key, so nothing keeps it pointing at a row.
@@ -312,7 +320,7 @@ They are fields like any other, in queries and in what your actions return. `hid
 Bast's own actions, such as `login` and `list_members`, never show them. Your type checker does not know them, so write
 `cast(AccountFields, user).is_test`.
 
-`User`, `Organization`, `Membership` and `Invitation` are global models: filter by `ctx.organization_id` yourself.
+`User`, `Organization`, `Membership` and `Invitation` are global models: filter your queries by `ctx.organization_id` yourself.
 
 ### Linking to an organization's records
 

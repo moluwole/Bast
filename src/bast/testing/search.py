@@ -439,6 +439,23 @@ class DriverSuite:
         assert page.facets == {"status": {"closed": 2, "open": 1}}
         assert (await self.search(org, "travel", status="draft", facets=True)).facets == {"status": {}}
 
+    async def test_a_filter_reads_any_value_an_entry_holds(self, search_app: "Bast") -> None:
+        """An external driver filters by every column of `Entry.values`, one the model's `Meta.search` does not name
+        included: Bast holds a global model whose rows belong to an organization to the caller's that way."""
+        from bast.search import runtime
+        from bast.search.drivers import Entry
+        from bast.search.terms import parse_terms
+
+        driver = runtime().driver
+        if driver.kind != "external":
+            return
+        texts = ("Harbour lease", None, None, None)
+        await driver.index([Entry("SuiteNote", n, None, texts, {"owner_id": owner}) for n, owner in ((1, 7), (2, 8), (3, 7))])
+        terms = parse_terms("harbour")
+        for owner, expected in ((7, [1, 3]), (8, [2]), (9, [])):
+            candidates = await driver.query("SuiteNote", terms, None, {"owner_id": owner}, 10, 0)
+            assert [candidate.record_id for candidate in candidates] == expected
+
     async def test_pages_through_every_hit_once(self, search_app: "Bast") -> None:
         org = await self.organization()
         made = {await self.note(org, f"Meeting minutes {n}") for n in range(5)}

@@ -106,7 +106,8 @@ authenticates" on the WebSocket, and "Choose an organization first" on a [page](
 
 **What needs an organization.** Bast works it out per call. A signed-in call is refused when it:
 
-- runs a generated action of a tenant model (`list`, `get`, `create`, `update`, `delete`);
+- runs a generated action of a tenant model (`list`, `get`, `create`, `update`, `delete`), or lists, creates or searches a row of a
+  [global model whose rows belong to an organization](../actions.md#records-that-belong-to-an-organization);
 - is given a record that belongs to an organization, unless the parameter is in
   [`across_organizations`](../actions.md#records-that-belong-to-an-organization);
 - reads, searches or saves a tenant model in its own code, however deep, reads the organization's audit or change log
@@ -115,7 +116,8 @@ authenticates" on the WebSocket, and "Choose an organization first" on a [page](
   an organization, so the missing organization is the likelier reason. A policy that raises its own error or message
   keeps it.
 
-An action that touches only global models (users, organizations, `my_organizations`) runs without one. In GraphQL each
+An action that touches only global models (users, organizations, `my_organizations`) runs without one, unless it lists or
+searches one whose rows belong to an organization. In GraphQL each
 field is judged on its own: a global field in the same query still answers, and a relation to a tenant model is an
 error on that relation.
 
@@ -129,7 +131,7 @@ such a record reaches it before its policy is asked. For any other action the po
 |---|---|
 | `None` (default) | Bast works it out, as above |
 | `True` | Always refused. For code Bast cannot see into, such as raw SQL or a `handle` that only reads `ctx.organization_id`. Not allowed with a `"public"` policy |
-| `False` | Never refused. Queries on tenant models find nothing, and the policy's own answer is kept |
+| `False` | Never refused. Queries on tenant models, and a search of a global model whose rows belong to an organization, find nothing, and the policy's own answer is kept |
 
 ```python title="app/actions.py"
 from bast import Action, Context
@@ -150,7 +152,7 @@ would not help them. A generated action has nowhere to set it: for a global mode
 raise a message of its own.
 
 **Not affected:** public actions, jobs, scripts, `bast.context(...)` and system actors. With no organization, a query on
-a tenant model there still finds nothing. Three answers also stay as they are: `job_status` is `404` for a job queued in
+a tenant model there still finds nothing, and so does a search of a global model whose rows belong to an organization. Three answers also stay as they are: `job_status` is `404` for a job queued in
 an organization when the call names none, and a [realtime](realtime.md) channel or a GraphQL subscription to a JSON event
 gives its policy's own refusal.
 
@@ -1217,7 +1219,7 @@ the backfill refuses if other organizations already hold rows. The step-by-step 
 
 - **Global models.** `class Meta: global_model = True` makes a model shared by everyone (a list of
   countries, say). It has no `organization_id` and no scoping. If its rows do belong to an organization, as
-  `Membership`'s do, an action's record parameter is still
+  `Membership`'s do, the generated `list`, a search and an action's record parameter are still
   [held to the caller's organization](../actions.md#records-that-belong-to-an-organization), and the generated `create`
   puts a new row in it, but your queries are not filtered.
 - **Unique fields.** A unique field on a tenant model is unique *per organization*. Its `max_length`

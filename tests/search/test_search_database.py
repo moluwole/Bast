@@ -236,6 +236,13 @@ async def test_cursor_for_other_query_refused(searchshop: Bast) -> None:
     assert len(again.hits) == 1
 
 
+def test_a_search_in_one_organization_keeps_its_cursor_key() -> None:
+    """A cursor a client holds stays good: only a search across organizations has a key of its own."""
+    terms = parse_terms('late "due date"')
+    assert cursor_key("Note", terms, {"status": "open"}, ["status"]) == "a09df0c9d550b846"
+    assert cursor_key("Note", terms, {"status": "open"}, ["status"], across=True) != "a09df0c9d550b846"
+
+
 def test_cursor_key_ignores_facet_order() -> None:
     terms = parse_terms("late fee")
     assert cursor_key("Contract", terms, {}, ["a", "b"]) == cursor_key("Contract", terms, {}, ["b", "a"])

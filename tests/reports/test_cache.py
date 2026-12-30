@@ -179,7 +179,8 @@ async def test_run_from_a_job_uses_the_cache(app: Bast) -> None:
 async def test_new_app_starts_with_an_empty_cache(app: Bast, tmp_path: Path) -> None:
     await cache.remember("left over", 60, _counting([]))
     assert cache._store  # pyright: ignore[reportPrivateUsage]
-    Bast(modules=[], features=("database", "reports"), settings=_settings(tmp_path))
+    # With other features the model registry starts over, and the clean-up of `app` leaves the tables it forgot.
+    Bast(modules=[], features=app.features, settings=_settings(tmp_path))
     assert not cache._store  # pyright: ignore[reportPrivateUsage]
 
 

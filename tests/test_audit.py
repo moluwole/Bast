@@ -2,11 +2,12 @@
 
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
-from bast.audit import AuditEntry, DatabaseAuditSink, record
+from bast.audit import AuditEntry, DatabaseAuditSink, record, redact
+from bast.auth.models import User
 from bast._context import Actor, context, current_context, system
 from bast.database import Database
 from bast.hooks import AuditRecord
@@ -211,3 +212,19 @@ async def test_audit_entry_records_the_chunk_count(database: Database) -> None:
     async with context(actor=SYSTEM, org=None):
         found = {entry.action: entry.chunks for entry in await AuditEntry.where(action__in=["a.chunked", "a.plain"]).get()}
     assert found == {"a.chunked": 3, "a.plain": None}
+
+
+def test_a_record_with_no_id_is_named_never_printed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its text may be the app's own, from an extension's `__str__`, and hold what the audit log hides (17tnw2bwxmu)."""
+
+    def printed(self: object) -> str:
+        raise AssertionError("the record was printed")
+
+    monkeypatch.setattr(User, "__str__", printed, raising=False)
+    monkeypatch.setattr(User, "__repr__", printed, raising=False)
+    user = User(email="ada@example.com")
+    assert redact({"user": user, "users": [user]}) == {"user": "unsaved User", "users": ["unsaved User"]}
+    cast(Any, user).id = 5
+    assert redact({"user": user}) == {"user": 5}
+    cast(Any, user).id = 0
+    assert redact({"user": user}) == {"user": 0}

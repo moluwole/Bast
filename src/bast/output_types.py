@@ -27,6 +27,7 @@ from uuid import UUID
 # Imported here, not on use: should a release of Pydantic move it, Bast does not start, where a later failure, or a rule of
 # our own that finds less than Pydantic, would send a value that a serializer masks.
 from pydantic._internal._decorators import DecoratorInfos
+from pydantic_core import PydanticSerializationError
 
 from bast._annotations import own_annotations
 from bast._lazy import is_model_class, offset_page_class, page_class
@@ -103,7 +104,7 @@ def is_object_output(tp: Any) -> bool:
     only, never an instance or a generic alias."""
     if not isinstance(tp, type):
         return False
-    if is_model_class(tp) or _is_page(tp):
+    if is_model_class(tp) or is_page(tp):
         return False
     if is_typeddict(tp) or is_dataclass(tp):
         return True
@@ -112,7 +113,7 @@ def is_object_output(tp: Any) -> bool:
     return issubclass(tp, BaseModel) and not issubclass(tp, RootModel)
 
 
-def _is_page(tp: Any) -> bool:
+def is_page(tp: Any) -> bool:
     """Whether `tp` is a `Page` or an `OffsetPage` (bare or of a model): each door shows it as a page."""
     for page in (page_class(), offset_page_class()):
         if page is not None and (tp is page or typing.get_origin(tp) is page):
@@ -131,7 +132,7 @@ def contains_object_output(tp: Any) -> bool:
 def _contains_object_output(tp: Any, aliases: set[int]) -> bool:
     if is_object_output(tp):
         return True
-    if is_model_class(tp) or _is_page(tp) or typing.get_origin(tp) is Literal:
+    if is_model_class(tp) or is_page(tp) or typing.get_origin(tp) is Literal:
         return False
     if isinstance(tp, typing.TypeAliasType):
         if id(tp) in aliases:  # a recursive alias: its value is being looked into already
@@ -151,7 +152,7 @@ def _hides_by_type_alone(tp: Any) -> bool:
     return _is_safe(tp, (), reached) and any(_hides_a_key(named) for named, _ in reached if is_typeddict(named))
 
 
-_SAFE: Final = (str, int, float, bool, bytes, type(None), date, datetime, time, timedelta, Decimal, UUID)
+PLAIN_TYPES: Final = (str, int, float, bool, bytes, type(None), date, datetime, time, timedelta, Decimal, UUID)
 """Plain values. Pydantic refuses any other value where one of these is declared. Where a `Literal` or a `Sequence` is, it
 writes what it is given by guessing, so they are not here."""
 _SAFE_CONTAINERS: Final = (list, tuple, dict, Mapping, typing.Union, types.UnionType)
@@ -161,14 +162,14 @@ def _is_safe(tp: Any, filled: tuple[Any, ...], reached: set[tuple[Any, bool]]) -
     """Whether a value declared `tp` shows no more when written by that type than as it is: every part is exactly one of the
     types named here, never a subclass, nor a type that is not known. `filled` are the type variables that stand for an
     argument (looked into where it is given); `reached` collects the classes and aliases, each with whether it had any."""
-    if tp is None or any(tp is known for known in (*_SAFE, *filled)):
+    if tp is None or any(tp is known for known in (*PLAIN_TYPES, *filled)):
         return True
     origin, args = typing.get_origin(tp), typing.get_args(tp)
     if origin is Annotated:
-        return all(map(_is_note, tp.__metadata__)) and _is_safe(args[0], filled, reached)
+        return all(map(is_note, tp.__metadata__)) and _is_safe(args[0], filled, reached)
     if not all(_is_safe(arg, filled, reached) for arg in args if arg is not Ellipsis):
         return False
-    if args and (origin in _SAFE_CONTAINERS or _is_page(tp)):
+    if args and (origin in _SAFE_CONTAINERS or is_page(tp)):
         return True
     named: Any = tp if origin is None else origin
     parts = _declared_parts(named)
@@ -181,7 +182,7 @@ def _is_safe(tp: Any, filled: tuple[Any, ...], reached: set[tuple[Any, bool]]) -
     return all(_is_safe(part, variables if args else (), reached) for part in parts)
 
 
-def _is_note(metadata: Any) -> bool:
+def is_note(metadata: Any) -> bool:
     """Whether an `Annotated` item cannot change how Pydantic writes the value, but by hiding it: a `Field`, a limit, text."""
     from pydantic.fields import FieldInfo
 
@@ -511,6 +512,18 @@ def object_fields(cls: Any) -> list[ObjectField] | None:
     ]
 
 
+def named_tuple_types(tp: Any) -> list[Any]:
+    """The types of the fields of a `NamedTuple`, as far as they can be read; none for anything else."""
+    return list(_declared_parts(tp) or tp.__annotations__.values()) if _is_named_tuple(tp) else []
+
+
+def extra_items(cls: Any) -> bool:
+    """Whether a `TypedDict` takes keys that it does not declare (`extra_items=`)."""
+    from typing_extensions import NoExtraItems  # lazy: comes with Pydantic, which the kernel imports on use
+
+    return getattr(cls, "__extra_items__", NoExtraItems) not in (NoExtraItems, None)
+
+
 # --- a page of a result class -----------------------------------------------------------------------
 
 
@@ -540,7 +553,7 @@ def typed_page(tp: Any) -> TypedPage | None:
         nullable = True
         found = _named_type(rest[0])
     args = typing.get_args(found)
-    if not _is_page(found) or len(args) != 1:
+    if not is_page(found) or len(args) != 1:
         return None
     item = _named_type(args[0])
     return TypedPage(cast(type, typing.get_origin(found)), item, nullable) if is_object_output(item) else None
@@ -602,8 +615,38 @@ class _Failed(Exception):
 
 
 def type_label(tp: Any) -> str:
-    """A type as a mismatch message names it: a class by its qualified name, anything else as written."""
-    return tp.__qualname__ if isinstance(tp, type) else repr(tp).replace("typing.", "")
+    """A type as a mismatch message names it: a class by its qualified name, anything else as written. A serializer is named
+    by its function alone: what the function was given (`partial(mask, key)`) may be a secret."""
+    filled = cast(dict[str, Any], vars(tp).get("__pydantic_generic_metadata__") or {}) if isinstance(tp, type) else {}
+    if filled.get("args"):
+        return f"{filled['origin'].__qualname__}[{', '.join(map(type_label, filled['args']))}]"
+    if isinstance(tp, type):
+        return tp.__qualname__
+    if isinstance(tp, list):  # the arguments of a `Callable`
+        return f"[{', '.join(map(type_label, cast(list[Any], tp)))}]"
+    origin, args = typing.get_origin(tp), typing.get_args(tp)
+    if origin is Annotated:
+        marks = (_mark_label(item) for item in tp.__metadata__)
+        return f"Annotated[{', '.join((type_label(args[0]), *marks))}]"
+    if not args or origin is Literal or not any(isinstance(arg, list) or typing.get_args(arg) or _is_filled(arg) for arg in args):
+        return repr(tp).replace("typing.", "")
+    names = ["..." if arg is Ellipsis else "None" if arg is type(None) else type_label(arg) for arg in args]
+    if origin in (typing.Union, types.UnionType):
+        return " | ".join(names)
+    return f"{getattr(origin, '__qualname__', None) or getattr(origin, '__name__', origin)}[{', '.join(names)}]"
+
+
+def _is_filled(tp: Any) -> bool:
+    return isinstance(tp, type) and bool(cast(dict[str, Any], vars(tp).get("__pydantic_generic_metadata__") or {}).get("args"))
+
+
+def _mark_label(mark: Any) -> str:
+    if not has_serializer(mark):
+        return repr(mark) if is_note(mark) else type(mark).__name__
+    function = mark.func
+    while isinstance(function, partial):
+        function = cast(Any, function).func
+    return str(getattr(function, "__name__", type(function).__name__))
 
 
 # What a typed result must hold, compiled once from its declared type (`_Compiler`) into a plan of these nodes.
@@ -1381,7 +1424,6 @@ def _locate(tp: Any, value: Any, seen: set[int]) -> None:  # noqa: C901  (one br
 def _leaf_locate(tp: Any, value: Any) -> None:
     """Refuse `value` (`_Refused`) when Pydantic's serializer for `tp` warns about it."""
     from pydantic import ConfigDict, TypeAdapter
-    from pydantic_core import PydanticSerializationError
 
     try:
         adapter: Any = TypeAdapter(tp)
@@ -1444,7 +1486,7 @@ def reshapes(metadata: Any) -> bool:
     return has_serializer(metadata) or isinstance(metadata, cast(type, SerializeAsAny))
 
 
-def _decorators(cls: type) -> DecoratorInfos:
+def decorators_of(cls: type) -> DecoratorInfos:
     """The Pydantic decorators of the class `cls`, its own and those it takes from a parent or a mix-in. A Pydantic model or
     dataclass keeps a record of them. A standard dataclass or a `TypedDict` has none (`getattr` may find one parent's, which
     does not know the others'): Pydantic collects them when it builds the serializer, and this asks it the same way."""
@@ -1454,7 +1496,7 @@ def _decorators(cls: type) -> DecoratorInfos:
 
 def serializes_itself(cls: type) -> bool:
     """Whether the class `cls` has a `model_serializer` or a `field_serializer`: its dump is that code's."""
-    decorators = _decorators(cls)
+    decorators = decorators_of(cls)
     return bool(decorators.model_serializers or decorators.field_serializers)
 
 
@@ -1476,7 +1518,7 @@ def dump_unforeseen(cls: type) -> bool:
 def serialized_fields(cls: type) -> frozenset[str] | None:
     """The names of the fields of `cls` whose dump is a `field_serializer`'s (`"*"`: every field's). None when the whole dump
     is code of the app: a `model_serializer` that does not wrap Pydantic's own."""
-    decorators = _decorators(cls)
+    decorators = decorators_of(cls)
     writers = list(decorators.model_serializers.values())
     if writers and writers[-1].info.mode != "wrap":  # Pydantic runs the last one
         return None
@@ -1494,7 +1536,14 @@ def _holds(tp: Any, seen: set[int]) -> bool:  # noqa: C901  (one branch per kind
         return True
     if tp in _CONTAINERS or tp is typing.Union:
         return True  # unparameterized: holds anything
+    if isinstance(tp, typing.NewType):
+        return _holds(tp.__supertype__, seen)
+    if _is_named_tuple(tp):
+        parts = _declared_parts(tp)
+        return parts is None or any(_holds(part, seen) for part in parts)
     origin = typing.get_origin(tp)
+    if is_object_output(origin):
+        return True  # a generic class: its own fields may hold one, whatever fills it
     if isinstance(origin, typing.TypeAliasType):
         return True  # a generic type alias, subscripted: as a plain one, assumed to hold one
     if origin is Literal:
@@ -1513,7 +1562,7 @@ def _holds(tp: Any, seen: set[int]) -> bool:  # noqa: C901  (one branch per kind
             if any(reshapes(item) for item in metadata) or _holds(field.annotation, seen):
                 return True
         return False
-    if _is_page(tp):
+    if is_page(tp):
         return True
     if origin is not None:
         return any(_holds(arg, seen) for arg in typing.get_args(tp) if arg is not Ellipsis)

@@ -432,12 +432,13 @@ UNTYPED: list[Any] = [
     Sequence[Row[int]], Iterable[Row[int]], Collection[Row[int]], MutableMapping[str, Row[int]], set[Row[int]],
     collections.deque[Row[int]], collections.OrderedDict[str, Row[int]], collections.defaultdict[str, Row[int]],
     # a class that says itself how it is written, or cannot be read
-    MaskedRow[int], BareRow[Annotated[str, PlainSerializer(str.upper)]], SerializedRow[int], ExtendsSerialized[int],
-    ConfiguredRow[int], ExtraRow[int], ClosedRow[int], tuple[OpenPair, Row[int]], OwnSchemaPair, NewType("Extended", ExtendsRow),
-    tuple[NewType("LostOne", Lost), Row[int]], tuple[ListOf, Row[int]], VariadicRow[int, str], Row[Annotated[int, 5]],
+    ExtendsSerialized[int], ConfiguredRow[int], ExtraRow[int], ClosedRow[int], tuple[OpenPair, Row[int]], OwnSchemaPair,
+    NewType("Extended", ExtendsRow), tuple[ListOf, Row[int]], VariadicRow[int, str], Row[Annotated[int, 5]],
     TaggedRow[int], RefilledRow[str], RefilledChild[str],
 ]  # fmt: skip
 """What is written as it always was."""
+SERIALIZED: list[Any] = [MaskedRow[int], BareRow[Annotated[str, PlainSerializer(str.upper)]], SerializedRow[int]]
+"""What is written by its type for its serializer (tests/test_masked_returns.py), not for the key it hides."""
 
 
 def test_a_key_with_a_qualifier_is_hidden() -> None:
@@ -450,6 +451,17 @@ def test_a_key_with_a_qualifier_is_hidden() -> None:
 def test_a_result_is_typed_only_when_its_type_alone_hides_a_key(tp: Any, typed: bool) -> None:
     assert contains_object_output(tp) is typed
     assert isinstance(renderer_for(tp), JsonRenderer) if typed else renderer_for(tp) is dumps
+
+
+def test_a_type_that_cannot_be_read_is_refused() -> None:  # a serializer in it would not run
+    with pytest.raises(ConfigurationError, match="holds Lost, which cannot be read"):
+        renderer_for(tuple[NewType("LostOne", Lost), Row[int]])
+
+
+@pytest.mark.parametrize("tp", SERIALIZED, ids=str)
+def test_a_serializer_makes_a_result_typed_whatever_it_hides(tp: Any) -> None:
+    assert not contains_object_output(tp)
+    assert isinstance(renderer_for(tp), JsonRenderer)
 
 
 type NumbersInQuotes = list["Numeric"]

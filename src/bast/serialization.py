@@ -450,7 +450,7 @@ def _looks_at_the_mode(function: Any) -> bool:
     if isinstance(function, types.MethodType):
         function = function.__func__
     elif not isinstance(function, types.FunctionType):
-        function = getattr(type(cast(Any, function)), "__call__", None)  # an object of a class that writes its own
+        function = getattr(cast(Any, type(function)), "__call__", None)  # an object of a class that writes its own
     if not isinstance(function, types.FunctionType) or str(function.__globals__.get("__name__")).startswith("pydantic."):
         return False
     given = function.__code__.co_argcount - len(function.__defaults__ or ())

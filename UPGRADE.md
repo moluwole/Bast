@@ -49,6 +49,38 @@ REST, MCP and the WebSocket send the same keys and values as before.
 - **Code that calls `lookup_invitation` with `run_action`** gets the `details` of your hook as JSON values (dicts, strings), no
   longer the objects the hook returned.
 
+### A global model's links stay inside one organization
+
+**Likelihood of impact: medium** for an app with `organizations` that has a model with `Meta.global_model = True` and a
+belongs-to a tenant model, or a belongs-to a global model with an `organization_id` or a belongs-to `Organization`. None for any
+other app.
+
+Bast already checked the links of a tenant model. It now checks those of a global model too, when a row is created, when the
+link changes and when the row moves to another organization. A link to another organization's row is `InvalidInput` naming the
+field, as for a row that does not exist, and nothing is written.
+
+- **A row that belongs to an organization** links to rows of that organization, whatever the context's. To link to a tenant
+  model, the context must be in the same one.
+- **A row that belongs to none** links to rows of the call's organization. A script or a job in no organization now gets
+  `PolicyDenied` when it saves such a link: run it in one, with `bast.context(actor=bast.system("import"), org=1)`.
+- **A row whose organization is `NULL`** cannot be linked to.
+- **A row that moves to another organization** must change or empty its links in the same `save()`, those to soft-deleted rows
+  included.
+- **`update()`** that sets such a link refuses rows of several organizations: make one call for each.
+
+Links already stored stay as they are until they change. This query finds those that the check would refuse, for a table
+`parcels` with a `depot_id` (an illustration: use your own tables and columns, and the column of the belongs-to `Organization` if
+that is what your model declares). Run it for each such link, then correct or empty what it finds:
+
+```sql
+SELECT p.id FROM parcels p JOIN depots d ON d.id = p.depot_id
+WHERE d.organization_id IS NULL OR d.organization_id <> p.organization_id;
+```
+
+It skips a parcel whose own organization is `NULL` when its depot has one: check those by hand.
+
+See [Linking to an organization's records](docs/models.md#linking-to-an-organizations-records).
+
 ### The list and search of a global model hold one organization's rows
 
 **Likelihood of impact: medium** for an app with `organizations` that lists or searches a model with
@@ -1387,6 +1419,29 @@ GraphQL had `token` in the schema and sent it. REST, MCP and the WebSocket did n
 - **On every door, a hidden field is no longer checked against its type, and a field shown again is.** A `None` in a hidden `str` field was `internal_error`. The result is now answered, without the field. A `None` in a `str` field that the child shows again was sent. It is now `internal_error`.
 - **A description that Pydantic took from the parent's docstrings** (`use_attribute_docstrings`) is no longer in the GraphQL schema of a standard child. Pydantic does not pass it on.
 - **If GraphQL sent a hidden value, treat it as seen.** Rotate a token or a password that such a result held.
+
+### A serializer in a return type applies on every door
+
+**Likelihood of impact: high if an action's return type holds a `PlainSerializer`, a `WrapSerializer` or a class with a serializer in one of the forms below; low for an app that caches action results; none otherwise.** Bast ignored the serializer and sent the real value, on every door and in page templates. These results are now written by their declared type, which runs it:
+
+| Form | Example, where `Masked` is `Annotated[str, PlainSerializer(mask)]` |
+|---|---|
+| Around a plain value, alone, in a container or with `None` | `Masked`, `list[Masked]`, `dict[str, Masked]`, `Masked \| None` |
+| Around a Bast model, or a list or page of one | `Annotated[Note, PlainSerializer(public)]` |
+| In a page, or around one | `Page[Annotated[Card, PlainSerializer(public)]]` |
+| Behind a `type` alias or a `NewType` | `NewType("PublicCard", Annotated[Card, PlainSerializer(public)])` |
+| In a generic dataclass or `TypedDict` that is filled in | `Box[Masked]`, or `Row[int]` where `Row` has a `@field_serializer` |
+
+- **If a masked value was sent, treat it as seen.** Rotate a token or a password that such a result held.
+- **On GraphQL the whole result becomes `JSON`** when the serializer is outside a class, also around a Bast model. A query with a sub-selection on it is refused (`bad_request`): remove the sub-selection. A generic class that is filled in keeps the type it had.
+- **A value that does not match its declared type is `internal_error`, and a mutation saves nothing.** Before, it was sent. The value that a `PlainSerializer` is given is not checked. Keys that a `TypedDict` does not declare are no longer sent.
+- **A child of the declared class is refused,** also with `internal_error`: for example a child of `Box` where `Box[Masked]` is declared, even if it hides nothing. So is an object of any other class, and one where a record or a `Literal` is declared. Declare the class you return. The one exception is a child of a class with `polymorphic_serialization=True`. See [a serializer in the return type](docs/how-to/rest-and-graphql.md#a-serializer-in-the-return-type).
+- **A generator or another iterator in such a result is `internal_error` on every door.** Return a list.
+- **A `model_dump()` that you override is no longer called** for these results, so a field it leaves out is sent. Use `Field(exclude=True)` or a `@model_serializer`.
+- **An MCP tool whose result is a class inside a serializer declares no `outputSchema`,** and its result has no `structuredContent`: the serializer may write anything.
+- **The app may no longer start: every type beside the serializer must be on a short list.** On it are plain values, a `Literal`, an `Enum`, `list`, `dict`, `Mapping`, `tuple`, `set` and `frozenset` with their types given, pages, Bast models, unions whose value says which member it is, and classes whose every sent field is of such a type. Not on it, among others: `Any`, `JsonValue`, a bare `list` or `dict`, `Sequence`, `Iterable`, a `NamedTuple`, `BigInt`, `AwareDatetime`, a `SecretStr`, a URL, `SerializeAsAny`, a class with `extra="allow"`, a class or a mark with a `__get_pydantic_core_schema__` of its own, two serializers for one value, a serializer on one member of a union (`int | Masked`, but not `Masked | None`), a class or a `TypedDict` with a `@model_serializer`, its own or inherited, as one member of a union, and a serializer with `when_used="json"`. This also holds inside a generic class that is filled in: `Box[Masked]` is refused if a field of `Box` is `Any`, and `Box[Card]`, where `Card` is a class with the masked field, is not. In a union, `tuple[Masked, Card | str]` no longer starts if `Card` has a `@model_serializer`. `Card | None` still starts, and so do a `Card` that masks by its field (`token: Masked`) in a union, and `-> Card | str` with no other serializer in the return type. The error names the type, where it is and what to write instead: see [the list](docs/how-to/rest-and-graphql.md#a-serializer-in-the-return-type).
+
+**Every cached action runs once more after you deploy,** on REST, MCP and the WebSocket. An answer cached by an older Bast may hold a masked value, so none is read.
 
 ### GraphQL sends what a serializer writes, not the value it masks
 

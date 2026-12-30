@@ -996,6 +996,17 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   renames the keys of a dataclass or a `TypedDict`. In a class with `polymorphic_serialization=True`, GraphQL now sends a
   child's own fields too, and a `BigInt` that only the child has is a number, where REST sent digits. What a `model_serializer(mode="wrap")` puts under a declared field follows
   that field's type. Treat a value that was sent as seen. See the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
+- **A serializer in a return type applies on every door** (17tnw2bwghq, 17tnw2bwk1a). A `PlainSerializer`, a
+  `WrapSerializer` or a serializer in a generic class was ignored in many forms of return type, and the value it masks was
+  sent and cached: around a plain value or a Bast model, in a page, behind a `NewType`, and in a generic
+  dataclass or `TypedDict` that is filled in. Such a result is now written by its declared type on REST, GraphQL, MCP and the
+  WebSocket and in page templates. A value that does not match the type is `internal_error` with nothing saved (a
+  `PlainSerializer` is given its value unchecked), and so is a child of the declared class, unless the class has
+  `polymorphic_serialization=True`: declare the class you return. The app starts only if every type beside such a serializer
+  is on a short list of types that Bast can be sure of: `Any`, `Sequence`, a `NamedTuple` and a `BigInt` are not on it, and
+  the error says what to write instead. On GraphQL, a result with a serializer outside a class is `JSON`. Answers that REST, MCP and the WebSocket cached
+  before are not read, so each cached action runs once more after the deploy. Treat a value that was sent as seen. See the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 - **A `TypedDict`'s key marked `exclude=True` or `exclude_if` is hidden in more forms of return type** (17tnw2bwghf). It
   was sent on every door, and cached, when the class was generic (`Row[int]`), or sat behind a `NewType`, in a
   `NamedTuple`, or in a page of `Row | None` or inside another type. Such a result is now written by its declared type when
@@ -1013,6 +1024,12 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
   hidden. On every door, the value of a hidden field is no longer checked against its type, and the value of a field
   shown again is. Treat a value that was sent as seen. See the [upgrade
   guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
+- **Breaking: a global model's links stay inside one organization** (17tnw2bwgmt), as a tenant model's do. A belongs-to a tenant
+  model, or a global model whose rows belong to an organization, must name a row of the organization of the row that holds it, or
+  of the call's when that row belongs to none; else the save is `InvalidInput` naming the field. It is checked on create, when
+  the link changes, when the row moves to another organization, and in `Query.update()`. A script in no organization that saves
+  such a link on a row of none gets `PolicyDenied`. Stored links stay until they change. See the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md), which has a query that finds them.
 - **Breaking: the generated `list` and the search of a global model whose rows belong to an organization hold the caller's
   organization only** (17tnw2bwgk3), as for a tenant model, with their totals, next pages and facets. Rows of no organization
   are left out, and a call that names no organization answers `organization_required`; a `public` action, which runs in no

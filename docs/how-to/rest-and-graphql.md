@@ -486,10 +486,12 @@ sub-selection. A `JSON` result is whole: the client cannot choose its fields.
   `field_serializer` writes follows its type: a `BigInt` is a string of digits, and your
   own `5` under it is sent as `"5"`. A number past 64 bits there is an `internal_error`. Text such as `"***"`, `None` and
   undeclared keys are sent as returned.
-- A result with a `PlainSerializer`, a `WrapSerializer` or `SerializeAsAny` in its return type, when the type holds a
-  result class or a `BigInt` (`list[Annotated[Card, PlainSerializer(public)]]`). The whole result is `JSON`.
-  Around another plain value or a Bast model (`Annotated[str, PlainSerializer(mask)]`) in a return type, no door runs the
-  serializer: put it on a field of a result class.
+- A result with a serializer in its return type, outside a class: `Annotated[str, PlainSerializer(mask)]`,
+  `list[Annotated[Note, PlainSerializer(public)]]`, `Page[Annotated[Card, PlainSerializer(public)]]`, or the same behind a
+  `type` alias or a `NewType`. The whole result is `JSON`, also around a Bast model. See
+  [a serializer in the return type](#a-serializer-in-the-return-type).
+- A result with `SerializeAsAny` in its return type, when the type holds a result class or a `BigInt`. The whole result is
+  `JSON`.
 - A class with `polymorphic_serialization=True` in its config: REST sends a child of it by the child's own class. The class
   is `JSON` as a whole.
 - A class with a field name that is not a valid GraphQL name, or two fields that are one name in camelCase
@@ -536,7 +538,7 @@ any other offset as it is. GraphQL's `DateTime` fields and `JSON` leaves use the
 
 The result is dumped once by its declared type in Python mode, then written as JSON by Bast's rules. So a
 serializer that Pydantic runs only in JSON mode cannot apply, and the app refuses to start when a result class
-has one, naming the action and the class:
+or a return type has one, naming the action:
 
 - a `field_serializer`, `model_serializer`, `PlainSerializer` or `WrapSerializer` with `when_used="json"` or
   `"json-unless-none"`. Use the default, `when_used="always"`, or `"unless-none"`;
@@ -546,7 +548,115 @@ has one, naming the action and the class:
 MCP does the same, and tells the client the shape. A tool whose action returns an object class declares an
 `outputSchema`, the JSON Schema of that class, and every result carries `structuredContent` with the same
 JSON as the text item. This holds when the return type is one object class. A tool that returns `X | None`,
-`list[X]`, a page, a model, a `dict` or a scalar declares no output schema and sends text only. See [MCP](../features/mcp.md#what-a-tool-returns).
+`list[X]`, a page, a model, a `dict`, a scalar or a class inside a serializer declares no output schema and sends text only. See [MCP](../features/mcp.md#what-a-tool-returns).
+
+### A serializer in the return type
+
+A serializer of yours anywhere in the return type applies on every door, in a page template and in a cached answer: around a
+value, a Bast model or a page, inside a `list` or another container, or in a generic class that you fill in
+(`Box[Annotated[str, PlainSerializer(mask)]]`). Such a result is written by its declared type, so it must match it: a value of
+the wrong type is `internal_error`, and a mutation saves nothing. The value that a `PlainSerializer` is given is not
+checked: your function gets it as it is.
+
+**The app starts only if every type beside the serializer is on this list.** Bast can be sure of these: the value that you
+declare is written by its type, and any other object is refused.
+
+- `str`, `int`, `float`, `bool`, `bytes`, `None`, `Decimal`, `UUID`, `date`, `datetime`, `time` and `timedelta`, a `Literal`,
+  and an `Enum` whose values are plain;
+- `list`, `dict`, `Mapping`, `tuple`, `set` and `frozenset`, each with its types given; a `Page` and an `OffsetPage`; a union whose value says which member it is;
+- a Bast model;
+- a Pydantic model, a dataclass and a `TypedDict`, if the type of every field that is sent is on the list;
+- `Annotated` with one `PlainSerializer` or `WrapSerializer`, a `Field(...)`, a limit (`annotated_types`, `Strict`,
+  `StringConstraints`), an `AfterValidator` or a `BeforeValidator`;
+- Bast's `Id`, `Int32` and `AsString`, on the type each belongs to (`Id`, `Annotated[int, Int32]`, `Annotated[Decimal, AsString]`);
+- Pydantic's `conint`, `confloat`, `condecimal`, `condate`, `FiniteFloat` and `UUID4` (and its other versions), which only limit
+  a number, a date or a `UUID`;
+- a `type` alias and a `NewType` of a type on the list.
+
+**An ordinary class with a masked field is not affected.** `-> Card`, `Page[Card]`, `Sequence[Card]` and `Envelope[Card]` start
+whatever the types of the other fields are, because `Card` masks its own field wherever it is written. So where a type is
+refused in a generic class that you fill in with a mask, such as `Envelope[Masked]` with a field typed `HttpUrl`, put the
+masked value in a class:
+
+```python
+class Card(BaseModel):
+    token: Masked
+
+async def handle(self, ctx: Context) -> Envelope[Card]: ...
+```
+
+For any type that is not on the list, the error names the return type, the refused type, where it is, and what to write in
+its place:
+
+| Refused | Write instead |
+|---|---|
+| `Any`, `object`, `JsonValue`, or a bare `list` or `dict` | The type of the value, or a class that declares its fields |
+| `Sequence`, `Iterable`, a `deque`, `Collection` or another container | `list[Masked]` |
+| A `NamedTuple`, or a tuple with an unpacked one in it: `tuple[int, *tuple[Masked, ...]]` | A dataclass, or a tuple with each item written out |
+| `BigInt` | `Annotated[BigInt, PlainSerializer(str)]` |
+| `AwareDatetime`, `NaiveDatetime`, `PastDate` or `FutureDate` | `datetime` or `date` |
+| A `SecretStr`, a URL, a path, an IP address, a `Flag` or another type with its own way of being written | `str`, or the type with a `PlainSerializer(str)` on it |
+| A type variable, also one bound to `Masked`, and a generic class used bare beside a mask | `list[Masked]`, `Box[Masked]` |
+| `SerializeAsAny[...]`, a `Tag`, a `Discriminator` or a mark of your own that sets the schema | The type without it, or a `PlainSerializer` |
+| A class that sets its own Pydantic schema, a `RootModel`, or a class with `extra="allow"` | A class that declares its fields |
+| A class or a list in a `set` or in the key of a `dict` | `list[...]` |
+| A serializer on one member of a union: `int \| Masked`, `Annotated[Note, PlainSerializer(public)] \| str`. Only `Masked \| None` is fine | A class with the masked field: `int \| Card` |
+| A class or a `TypedDict` with a `@model_serializer`, its own or inherited, as one member of a union: `Card \| str` where `Card` has one. Only `Card \| None` is fine | A class that masks by its field (`token: Masked`) |
+| A validator on a member that holds a mask: `Annotated[list[Masked], AfterValidator(check)] \| str` | The same |
+| A union in which two members take the same value and one holds a mask: `list[str] \| list[Masked]` | A class for each |
+| Two serializers for one value, one around the other | One serializer that does both |
+| A serializer inside a type that a `PlainSerializer` writes, where it never runs | A `WrapSerializer` around it |
+| A serializer with `when_used="json"` or `"json-unless-none"` | `when_used="always"` |
+| An alias or a class that fills itself in with more each time | A class |
+
+What a serializer says that it returns must be on the list too (`-> dict[str, int]`). There, `Any`, a bare `dict` and no type at
+all are allowed: what it returns is then sent as a result with no declared type is.
+
+**Return the class that you declare: a child of it is refused there.** In this example `Box[...]` is written by the fields
+of `Box`, which would show the `token` that `PrivateBox` hides:
+
+```python
+type Masked = Annotated[str, PlainSerializer(lambda value: "***")]
+
+@dataclass
+class Box(Generic[T]):
+    item: T
+    token: str
+
+@dataclass
+class PrivateBox(Box[T], Generic[T]):
+    token: Annotated[str, Field(exclude=True)]
+
+async def handle(self, ctx: Context) -> Box[Masked]:
+    return PrivateBox("a", "secret")  # internal_error, nothing saved
+```
+
+The log names both classes. Declare the class you return: `-> PrivateBox[Masked]`. Bast does not compare the two classes, so a
+child that hides nothing is refused too, also in a list, in a page, inside another class or under a `WrapSerializer`. So is an
+object of any other class, and one where a record or a `Literal` is declared. The one exception is a child of a class with
+`polymorphic_serialization=True`: Pydantic writes it by its own class. A generator or another iterator is `internal_error`:
+return a `list`.
+
+A union sends the value by the first member that can write it. So a masked value whose type had changed on the way, in a
+validator or by `use_enum_values=True`, would be sent by another member, without the mask. And the `@model_serializer` of a
+`TypedDict` would be given the object of another member. This is why no member may have a serializer of its own there, on the
+type or in the class: `tuple[Masked, Card | str]` does not start if `Card` has a `@model_serializer`. These start:
+
+- `Card | None`, also where `Card` has one;
+- `Card | Note`, `Card | str` and `Box[Masked] | int`, where the classes mask by their fields;
+- `-> Card | str` where nothing else in the return type has a serializer.
+
+Two things are not covered. A `model_dump()` that you override is not called, so a field it leaves out is sent. And a
+generic class whose type variable has a mask as its default (`class Box[T = Masked]`), used bare (`-> Box`), counts as an
+ordinary class: the mask applies, but neither the list nor the check of the returned class does. Write `Box[Masked]`. See
+[the limitations](../limitations.md#hidden-fields).
+
+Bast must be able to read the return type to know. An alias or a `NewType` of a name in quotes that says nothing at run time
+(imported under `TYPE_CHECKING` only) is refused, also where there is no serializer.
+
+Neither rule applies where no serializer stands outside an ordinary class (`-> Card`, `list[Card]`, `Card | None`,
+`Page[Card]`, `Box[int]`), also if a field of `Card` has a serializer, which applies as always. There a child is not refused:
+it is sent with its parent's fields. See [the limitations](../limitations.md#hidden-fields).
 
 ### When GraphQL cannot send a mutation's result
 

@@ -407,9 +407,7 @@ FORMS: dict[str, tuple[Any, Callable[[], Any]]] = {
     "record_lists": (list[Note] | list[BesideData[int]] | R, lambda: [DATA]),
     "record_tuples": (tuple[Note] | tuple[BesideData[int]] | R, lambda: (DATA,)),
     "record_dicts": (dict[str, Note] | dict[str, BesideData[int]] | R, lambda: {"a": DATA}),
-    # a serializer in a union
-    "serializer": (Annotated[int, PlainSerializer(str)] | BesideData[int] | R, lambda: DATA),
-    "serializer_same": (Annotated[int, PlainSerializer(lambda value: value)] | BesideData[int] | R, lambda: DATA),
+    # a type with a serializer of Pydantic's in a union
     "secret": (SecretStr | BesideData[int] | R, lambda: DATA),
     # a type written by guessing
     "untyped_tuple": (Untyped | R, lambda: Untyped(CARD)),

@@ -107,21 +107,47 @@ a generic dataclass.
 | A generic base action whose `handle` returns its own type variable (`-> T`) | `handle` again in the concrete action: `-> CardRow` |
 | A generic `TypedDict` with anything but [plain types](#what-hides-the-key-of-a-generic-typeddict) in it or beside it: `Row[Any]`, `Row[Color]`, `Box[Row[int]]`, `Sequence[Row[int]]` | A Pydantic model in place of the `TypedDict`; or a `TypedDict` that is not generic |
 | A `TypedDict` in a `NamedTuple`, behind a `NewType` or an alias made by `typing_extensions`, or in a page of `CardRow \| None` or of lists, with anything but plain types in it or beside it | A Pydantic model in place of the `TypedDict` |
-| A `TypedDict` in any form of the two rows above, with a key that a serializer masks | A Pydantic model |
 | A generic dataclass with a hidden field, inside another generic dataclass: `Box[Data[int]]` | A Pydantic model for the inner class |
 | A record or a `BigInt` in a union with a `TypedDict` or a standard dataclass: `Note \| CardRow`, `BigInt \| Card` | A Pydantic model for the class |
 | A child class that hides a field, returned where its parent is declared: `-> Card`, returning `HiddenCard` | The child as the return type |
 | A type variable as the type of a computed field, in a generic Pydantic dataclass | The class itself: `def first(self) -> CardRow` |
 | `SerializeAsAny[CardRow]` | `CardRow` |
+| A field of a class whose type holds a serializer that Pydantic does not apply: `token: SerializeAsAny[Masked]`, or `tokens: Collection[Masked]` with `arbitrary_types_allowed=True` | `token: Masked`, `tokens: list[Masked]` |
 | A class of your own based on a container: `class Cards(list[CardRow])` | `list[CardRow]` |
 | A `type` alias that names a class in quotes: `type Cards = list["CardRow"]` | The name without quotes |
 | A `NamedTuple` whose annotation names nothing when the app runs (a class imported under `TYPE_CHECKING`) | A normal import |
 | A union with a loose type: `JsonValue \| CardRow`, `Any \| Card`, `Box[Any] \| Box[CardRow]` | The class alone |
 | `dict`, `Any`, and the payload of an event | A result class; leave the value out of an event |
 
-- **On GraphQL only, a serializer set in `__get_pydantic_core_schema__` is ignored, and a value it masks is sent raw.** This
-  is a class, or an item in `Annotated`, with that method of its own. Write a `@field_serializer`, a `@model_serializer` or a
+- **A child of a filled generic `TypedDict` loses its parent's serializer.** With `class CardRow(Row[int])`, where `Row` has a
+  `@field_serializer`, Pydantic does not pass it on, so the value is sent as it is. Return `Row[int]` itself, or
+  write the serializer again in the child. A child of a filled generic dataclass (`class CardBox(Box[Masked])`) loses the
+  serializer too: declare the field again in it (`item: Masked`). A class of your own based on a container (`class Names(list[Masked])`) loses it too:
+  return `list[Masked]`.
+- **A `model_dump()` that you override is not called where a result is written by its declared type:** a result class, a page of
+  one, or a type that holds a serializer. A field it leaves out is sent. Declare the field with `Field(exclude=True)`, or write
+  a `@model_serializer`.
+- **A generic class used bare whose type variable is bound to a mask** (`class Box[T: Masked]`, `-> Box`) does not apply it: the
+  value is sent as it is. Write `-> Box[Masked]`.
+- **A generic class whose type variable has a mask as its default** (`class Box[T = Masked]`) counts as an ordinary class when it
+  is used bare (`-> Box`). The mask applies, but a child of `Box` is sent with the fields of `Box`, also one that the child
+  hides. Write `-> Box[Masked]`, which refuses the child. See [a serializer in the return
+  type](how-to/rest-and-graphql.md#a-serializer-in-the-return-type).
+- **`to_string_ser_schema()` runs only in JSON mode unless you say `when_used="always"`,** so by default it does not apply, and
+  Bast does not warn you. Pydantic writes some of its own types that way, and the two look the same.
+- **On GraphQL only, inside a result class, a serializer set in `__get_pydantic_core_schema__` is ignored, and a value it masks
+  is sent raw.** This is the mark on a field, or the class of a field, with that method of its own. A mark that sets one in the
+  return type itself is refused at start. Write a `@field_serializer`, a `@model_serializer` or a
   `PlainSerializer` instead.
+- **A validator that takes the value out of its class also takes it out of the mask.** `Card` masks
+  its `token`, but where a validator returns `card.token`, the field holds text, and the text is sent as it is. The validator
+  can stand in four places: on one member of a union (`Annotated[Card, AfterValidator(token_of)] | str`), on the whole union,
+  on the field (`@field_validator`), or in the class itself (a `@model_validator(mode="wrap")`). Bast does not run your
+  validators at start, so it cannot see this. Return the class from the validator.
+- **In a union, put a class before a `TypedDict` that has a `@model_serializer`.** The `TypedDict`'s serializer may be given an
+  object of a class that stands after it, and write a field that the class masks. Or use a Pydantic model in place of the
+  `TypedDict`. Beside [a serializer in the return type](how-to/rest-and-graphql.md#a-serializer-in-the-return-type), the app
+  does not start with such a union.
 - **Your own serializer writes what it likes.** With a `model_serializer`, or a serializer on a field that holds the
   class, leave the value out yourself.
 

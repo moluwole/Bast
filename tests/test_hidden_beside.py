@@ -6,11 +6,14 @@ before 17tnw2bwghf."""
 
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any, Final
+from typing import Annotated, Any, Final
 
 import pytest
+from pydantic import PlainSerializer
 
 from bast import Settings
+from bast.errors import ConfigurationError
+from bast.serialization import renderer_for
 from bast.testing import TestClient, Via
 from tests.testing.conftest import built_app
 
@@ -41,8 +44,6 @@ ANSWERS: dict[str, Any] = {
     "record_lists": [{"v": 1}],
     "record_tuples": [{"v": 1}],
     "record_dicts": {"a": {"v": 1}},
-    "serializer": {"v": 1},
-    "serializer_same": {"v": 1},
     "secret": {"v": 1},
     "untyped_tuple": [{"label": "a"}],
     "partly_typed_tuple": [1, {"label": "a"}],
@@ -74,6 +75,15 @@ def test_every_form_is_tested(fresh_process: None) -> None:
     from tests.apps import hidden_beside
 
     assert tuple(hidden_beside.FORMS) == tuple(ANSWERS)
+
+
+@pytest.mark.parametrize("write", [str, lambda value: value])
+def test_a_serializer_on_a_member_beside_such_a_class_is_refused_at_start(write: Any, fresh_process: None) -> None:
+    """A masked value could be sent by another member (17tnw2bwghq)."""
+    from tests.apps.hidden_beside import BesideData, BesideRow
+
+    with pytest.raises(ConfigurationError, match="a serializer on one member of a union"):
+        renderer_for(Annotated[int, PlainSerializer(write)] | BesideData[int] | BesideRow[int])
 
 
 @pytest.mark.parametrize("via", ["rest", "graphql", "tool"])

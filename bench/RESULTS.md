@@ -602,7 +602,7 @@ runner printed `--rungs`, `--jobs` and `--stretch`; regenerating it from a JSON 
 
 - **Where it runs.** The development machine is macOS, so the run happens inside Docker Desktop's Linux VM (10 CPUs,
   10.7 GiB). One user-defined Docker network holds Postgres 16, one `python:3.12` container with this checkout mounted
-  and installed (`pip install -e ".[dev]"`) that runs each app under Granian (1 worker), and the oha container
+  and installed, with the exact library versions of `uv.lock` (`INSTALL` in `bench/ladder/run.py`), that runs each app under Granian (1 worker), and the oha container
   (`ghcr.io/hatoo/oha:1.17.0`). `--network host` does not exist on Docker Desktop, so the shared network is used on
   Linux too (CI): one code path. Load generator, Postgres and the app share the VM's CPUs, so **absolute numbers are
   a laptop VM's; the comparison between the apps, run on the same data in the same VM, is the point.**
@@ -696,7 +696,8 @@ runs (2026-12-05 to 2026-12-16):
   With main's baselines, 30% of those 114 runs tripped somewhere on rungs 2 to 6. With #185's rung 2 and rung 6
   values, 18% would trip; with rungs 3 and 4 as above as well, 6%. The rest is the tail noise that the second
   attempt deals with ("A second attempt on a fresh runner").
-- **FastAPI is not pinned.** The ladder installs `.[dev]` with pip, so the rival's version moved under the ratio:
+- **FastAPI was not pinned.** Until 17tnw2bx7wk the ladder installed `.[dev]` with pip, so the rival's version moved
+  under the ratio (it now installs `uv.lock`'s versions):
   FastAPI 0.165.2 to 2026-12-08, 0.167.0 and 0.168.0 from 2026-12-11, and 0.168.1 from 2026-12-14. The per-run
   `meta.versions` record it.
 

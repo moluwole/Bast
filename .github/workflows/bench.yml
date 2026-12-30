@@ -36,6 +36,7 @@ on:
     paths:
       - "src/bast/**"
       - "bench/**"
+      - "uv.lock"
       - "!bench/RESULTS.md"
       - ".github/workflows/bench.yml"
   workflow_dispatch:

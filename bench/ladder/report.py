@@ -22,6 +22,9 @@ it is printed as a NOTE (`new_rungs`) and not ratio-gated until the next re-base
 more than 1% non-2xx responses from either app still breaks the run. Any other rung or endpoint missing from the
 baseline (one a re-baseline left out, a renamed endpoint) is a broken run.
 
+The bench installs the versions of uv.lock. When a run's versions differ from the baseline's, a NOTE names each
+(`version_notes`), so a drop that came with a lock update can be told from one of Bast's own; it never fails a run.
+
 Rung 7 (a signed-in HTML page) is an ordinary rung and endpoint; the table adds a line saying what it measures.
 
 Rung 6's job throughput sits under a top-level `jobs` key (absent when rung 6 did not run), one entry per
@@ -662,6 +665,24 @@ def p99_notes(current: Json, baseline: Json) -> list[str]:
     return notes
 
 
+NOT_LIBRARIES: Final[frozenset[str]] = frozenset({"Bast", "Docker"})
+"""The entries of `meta.versions` that `version_notes` leaves out: what is measured, and the runner's own."""
+
+
+def version_notes(current: Json, baseline: Json) -> list[str]:
+    """What this run measured with in another version than the baseline (a changed uv.lock, or a newer Postgres, Redis
+    or Python image): printed, never gated. Nothing when either has no versions."""
+    now, then = (data.get("meta", {}).get("versions") for data in (current, baseline))
+    if not now or not then:
+        return []
+    changed = [
+        f"{name} {then.get(name, 'none')} -> {now.get(name, 'none')}"
+        for name in sorted((now.keys() | then.keys()) - NOT_LIBRARIES)
+        if now.get(name) != then.get(name)
+    ]
+    return [f"other versions than the baseline's, so a changed ratio may not be Bast's: {', '.join(changed)}"] if changed else []
+
+
 class MergeError(ValueError):
     """Shards that cannot be one run: a key measured twice, different settings, or no shard at all."""
 
@@ -894,7 +915,7 @@ def main(argv: list[str] | None = None) -> int:
         _say(f"CLEARED {message}")
     for message in excused:
         _say(f"SLOW-RUNNER {message}")
-    for message in (*new_rungs(current, baseline), *p99_notes(current, baseline)):
+    for message in (*new_rungs(current, baseline), *version_notes(current, baseline), *p99_notes(current, baseline)):
         _say(f"NOTE {message}")
     if retry is not None and (slower or excused):
         for message in _slow_runner_notes(current, retry, baseline):

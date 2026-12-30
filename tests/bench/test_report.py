@@ -472,6 +472,40 @@ def test_a_rung_new_since_the_baseline_is_noted_not_gated(tmp_path: Path, capsys
     assert "NOTE rung 7: new since the baseline" in capsys.readouterr().out
 
 
+def _with_versions(data: dict[str, Any], **versions: str) -> dict[str, Any]:
+    data = copy.deepcopy(data)
+    data["meta"]["versions"] = versions
+    return data
+
+
+def test_other_library_versions_than_the_baseline_s_are_noted_not_gated(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    baseline = _with_versions(fixture(), fastapi="0.165.1", granian="2.8.9", celery="5.7.0")
+    current = _with_versions(fixture(), fastapi="0.170.6", granian="2.8.9", asyncpg="0.32.0")
+    assert _check(tmp_path, current, baseline) == 0
+    assert (
+        "NOTE other versions than the baseline's, so a changed ratio may not be Bast's: "
+        "asyncpg none -> 0.32.0, celery 5.7.0 -> none, fastapi 0.165.1 -> 0.170.6\n"
+    ) in capsys.readouterr().out
+
+
+def test_the_baseline_s_own_versions_are_not_noted(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # Bast's own version is what is measured, and Docker is the runner's.
+    baseline = _with_versions(fixture(), fastapi="0.165.1", Bast="2.0.0a1", Docker="29.4.2")
+    current = _with_versions(fixture(), fastapi="0.165.1", Bast="2.0.0a2", Docker="30.0.0")
+    assert _check(tmp_path, current, baseline) == 0
+    assert "other versions" not in capsys.readouterr().out
+
+
+def test_a_run_or_baseline_without_versions_is_not_noted(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    bare = fixture()
+    bare["meta"].pop("versions", None)
+    assert _check(tmp_path, _with_versions(fixture(), fastapi="0.165.1"), bare) == 0
+    assert _check(tmp_path, bare, _with_versions(fixture(), fastapi="0.165.1")) == 0
+    assert "other versions" not in capsys.readouterr().out
+
+
 def test_a_lower_rung_missing_from_the_baseline_still_fails() -> None:
     baseline, current = fixture(), fixture()
     del baseline["results"]["1"]  # a re-baseline that left a lower rung out: not a new rung

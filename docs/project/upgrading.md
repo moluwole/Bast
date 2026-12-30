@@ -31,6 +31,38 @@ for where the notes are.
 
 These changes are on `main` after 2.0.0a1.
 
+### A global model's links stay inside one organization
+
+**Likelihood of impact: medium** for an app with `organizations` that has a model with `Meta.global_model = True` and a
+belongs-to a tenant model, or a belongs-to a global model with an `organization_id` or a belongs-to `Organization`. None for any
+other app.
+
+Bast already checked the links of a tenant model. It now checks those of a global model too, when a row is created, when the
+link changes and when the row moves to another organization. A link to another organization's row is `InvalidInput` naming the
+field, as for a row that does not exist, and nothing is written.
+
+- **A row that belongs to an organization** links to rows of that organization, whatever the context's. To link to a tenant
+  model, the context must be in the same one.
+- **A row that belongs to none** links to rows of the call's organization. A script or a job in no organization now gets
+  `PolicyDenied` when it saves such a link: run it in one, with `bast.context(actor=bast.system("import"), org=1)`.
+- **A row whose organization is `NULL`** cannot be linked to.
+- **A row that moves to another organization** must change or empty its links in the same `save()`, those to soft-deleted rows
+  included.
+- **`update()`** that sets such a link refuses rows of several organizations: make one call for each.
+
+Links already stored stay as they are until they change. This query finds those that the check would refuse, for a table
+`parcels` with a `depot_id` (an illustration: use your own tables and columns, and the column of the belongs-to `Organization` if
+that is what your model declares). Run it for each such link, then correct or empty what it finds:
+
+```sql
+SELECT p.id FROM parcels p JOIN depots d ON d.id = p.depot_id
+WHERE d.organization_id IS NULL OR d.organization_id <> p.organization_id;
+```
+
+It skips a parcel whose own organization is `NULL` when its depot has one: check those by hand.
+
+See [Linking to an organization's records](../models.md#linking-to-an-organizations-records).
+
 ### The list and search of a global model hold one organization's rows
 
 **Likelihood of impact: medium** for an app with `organizations` that lists or searches a model with

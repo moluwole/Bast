@@ -452,7 +452,7 @@ async def test_a_global_model_that_belongs_to_one_must_say_which_organization_to
     one, two = await make_org("one"), await make_org("two")
     ada = await add(m.Person, None, name="Ada")
     seats = [await add(m.Seat, org, organization_id=org, person_id=ada, role="boss") for org in (one, two)]
-    notices = [await add(m.Notice, None, seat_id=seat) for seat in seats]
+    notices = [await add(m.Notice, org, seat_id=seat) for org, seat in zip((one, two), seats, strict=True)]
     assert await ids(m.Notice.where(seat=m.Seat.where(role="boss", organization_id=one)), one) == notices[:1]
 
 

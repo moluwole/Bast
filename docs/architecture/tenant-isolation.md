@@ -105,13 +105,16 @@ without `save()` and then autoflushed or committed, a cascade, `session.add`. Th
 - A new tenant row takes the context's organization. With none in the context: `PolicyDenied`.
 - `organization_id` never changes, and must equal the context's organization, for inserts, updates and
   deletes alike. Else `PolicyDenied`.
-- Every new or changed belongs-to id that points at a tenant model must exist in the context's
-  organization. Else `InvalidInput` naming the field. With no organization in the context, such a
-  reference is `PolicyDenied`.
-- The same holds for a tenant row's belongs-to a global model whose rows each belong to one
-  organization: one that declares an `organization_id` or a belongs-to `Organization`, such as
-  `Membership` and `Invitation`. The row it points at must be of the tenant row's organization. A global
-  row's link to such a model is not checked, since it belongs to no organization to compare.
+- **A link stays inside one organization.** This covers every new or changed belongs-to id that points at a tenant
+  model, or at a global model whose rows each belong to one organization: one that declares an `organization_id` or a
+  belongs-to `Organization`, such as `Membership` and `Invitation`. The row it points at must be of the same organization as
+  the row that holds the link, and not soft-deleted. Else `InvalidInput` naming the field.
+    - A tenant row is of the context's organization.
+    - A global row that belongs to an organization is of its own, whatever the context's. If it links to a tenant model, the
+      context must be in that organization too.
+    - A global row of no organization follows the context's. With none in the context, the link is `PolicyDenied`.
+- When a global row moves to another organization, every link it keeps is checked again. The rows that link to it are not.
+- `Query.update()` checks the links it sets in the same way (`bast.models.bulk`), for the organizations of the rows it finds.
 - Nothing at all is written in a read-only context (`ConfigurationError`).
 
 `save()` and `delete()` also pre-check the organization rule without I/O, so a foreign instance is
@@ -124,7 +127,7 @@ at a foreign notebook. The check refuses it.
 ## Global models
 
 A model with `Meta.global_model = True` gets no automatic `organization_id` and is shared by every organization.
-The filter and the flush check do not apply. Use it for data that is the same for everyone, such as
+The filter does not apply, and the flush checks its links only. Use it for data that is the same for everyone, such as
 the built-in `User` (an account belongs to no single organization). What such a model returns is
 limited only by its scopes and the policies of the actions that expose it.
 
@@ -141,7 +144,7 @@ subscriber. An action opts a parameter out with
 
 The generated `create` sets that column from the context, and refuses a call with no organization, as for a tenant model.
 Neither it nor the generated `update` takes the column as an input (`ModelInfo.never_inputs`, `is_input` in
-`bast.models.schema`). A `save()` in your own code may still write any organization.
+`bast.models.schema`). A `save()` in your own code may still write any organization, and the row's links must be of that one.
 
 ## Files
 

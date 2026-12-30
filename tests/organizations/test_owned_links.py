@@ -603,6 +603,27 @@ async def test_a_row_moves_without_a_link_it_deletes(port: Port) -> None:
         assert (row.organization_id, row.memo_id) == (port.theirs, None)
 
 
+@pytest.mark.parametrize("twin", [False, True])
+@pytest.mark.parametrize("moves", [False, True])
+async def test_a_deleted_link_is_emptied_when_its_record_read_none(port: Port, moves: bool, twin: bool) -> None:
+    """The call may not see the memo, so it reads None while the row has its id. With `twin`, SQLAlchemy saves row by row."""
+    ours = await stored("memo", port.mine)
+    owner = port.theirs if moves else port.mine
+    other = await crane(owner)
+    async with context(actor=SYSTEM, org=port.mine):
+        await model("crane")(title="new", organization_id=port.mine, memo_id=ours.id).save()
+    async with context(actor=SYSTEM, org=port.theirs):
+        row = await model("crane").where(title="new").with_related("memo").first()
+        assert (row.memo, row.memo_id) == (None, ours.id)
+        if twin:
+            row.twin = await model("crane").find_or_fail(other.id)
+        row.organization_id = owner
+        del row.memo
+        await row.save()
+    assert await linked("crane", "memo_id") == [None]
+    assert await linked("crane", "organization_id") == [owner]
+
+
 async def test_a_new_record_is_of_the_organization_it_is_saved_with(port: Port) -> None:
     """The owner of a record saved with the row that links to it is what the save writes, not what its id says."""
     async with context(actor=SYSTEM, org=None):

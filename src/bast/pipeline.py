@@ -235,7 +235,7 @@ async def run_action(
                 owned_by_job(ctx, via == "job"),  # the job's own context: the one its chunked loop may run in
                 leaving,  # exits first: sees the error leaving the action, before the rollback
             ):
-                opened = ctx
+                opened = leaving.context = ctx
                 ctx.credential_id = credential_id
                 ctx.client_address = client_address
                 ctx.user_agent = user_agent
@@ -513,6 +513,7 @@ class _LeavingFollowUps:
 
     def __init__(self) -> None:
         self.follow_ups: list[FollowUp] = []
+        self.context: Context | None = None
 
     async def __aenter__(self) -> None:
         return None
@@ -520,6 +521,8 @@ class _LeavingFollowUps:
     async def __aexit__(self, kind: object, error: BaseException | None, traceback: object) -> None:
         if error is not None:
             self.follow_ups = _take_follow_ups(error)
+            if self.context is not None:
+                self.context.has_follow_ups = bool(self.follow_ups)
 
 
 def _take_follow_ups(error: BaseException) -> list[FollowUp]:

@@ -17,7 +17,7 @@ leave the same rows behind.
 | 4 | + organizations | the same, `X-Organization`, membership roles, clerk scope |
 | 5 | + audit | the same, an audit row and the `order.approved` event |
 | 6 | + jobs | the same, and `POST /api/orders/{id}/approve` also queues `notify_customer` |
-| 7 | rung 5's + views | `GET /orders`: a signed-in HTML page (session cookie) of the first 25 orders; not yet measured |
+| 7 | rung 5's + views | `GET /orders`: a signed-in HTML page (session cookie) of the first 25 orders |
 
 ## Results
 
@@ -638,7 +638,7 @@ runner's CPU model, so absolute numbers can be compared like with like by hand.
 **The baseline** (17tnw2bx7wk, 2026-12-31) comes from nine `workflow_dispatch` runs of commit `ccdb796`, with the
 library versions of `uv.lock` (FastAPI 0.165.1, Granian 2.8.9): Bast's code is main's at `e8ab5d1`. Each row is copied as
 is from the run whose ratio was closest to that row's median of the nine, first attempts only; one row differs, below.
-Before, most rows came from a single run, whose reading can be 9% to 12% off. `meta.sources` names the run behind each
+Before, most rows came from a single run, whose reading is often several percent off, and sometimes 12% or far more. `meta.sources` names the run behind each
 row. `meta.machine` and `meta.versions` are run [52926987743](https://github.com/moluwole/Bast/actions/runs/52926987743)'s; the versions are the same in all nine,
 the machines are not.
 
@@ -656,7 +656,7 @@ the machines are not.
 | 6, approve | 0.983 | **0.915** | -6.9% | 0.888 to 1.011 |
 | 7, signed-in page | none | **0.623** | new | 0.595 to 0.673 |
 | Jobs/s, concurrency 1 | 0.708 | **0.701** | -0.9% | 0.683 to 0.787 |
-| Jobs/s, concurrency 4 | 0.736 | **0.810** | +10.1% | 0.768 to 0.945 |
+| Jobs/s, concurrency 4 | 0.736 | **0.810** | +10.0% | 0.768 to 0.945 |
 
 - **Approve got slower, and it is Bast.** Rungs 5 and 6 fell 7%. The owner accepted today's speed as the baseline, so that
   the check stops failing pull requests that changed nothing; the loss is written down here instead. Run
@@ -669,16 +669,25 @@ the machines are not.
   | 6, approve | **-10.8%** (-14.8 to -6.6) | -0.5% (-2.8 to +1.9) |
   | 5, list | **-7.2%** (-9.3 to -5.1) | -5.2% (-10.7 to +0.6) |
 
-  Bast was slower on all nine machines in every row. What the libraries cost cannot be told from nothing: one machine makes
-  most of it. Bast's loss is larger than the fall in the table above because the baselines it replaces were single readings
-  that already sat below what the December code reads here.
-- **Rung 1 rose because of the locked libraries, not Bast.** With the newest ones (FastAPI 0.170, Granian 3.0) main read
-  1.007 to 1.051 in three runs of 30 and 31 December. So **a `uv.lock` update to those versions will fail rung 1**, whose
-  limit is now 1.101, until the baseline is re-taken in that pull request; the NOTE on versions says so in the run.
+  Bast was slower on all nine machines in every row. What the libraries cost an approve cannot be told from nothing: one
+  machine makes most of it (without it, -1.7% at rung 5 and +0.1% at rung 6). For the list it may be real: eight of nine
+  machines read lower, -3.0% (-6.2 to +0.2) without that machine. Bast's loss is larger than the fall in the table above,
+  because the old baselines sat below what the December code reads here; they were taken with other library versions, from
+  one run (rung 5) or three (rung 6).
+- **Rung 1 rose because of the locked libraries, not Bast.** With the newest ones (FastAPI 0.170, Granian 3.0), five
+  pull request runs of 30 and 31 December read 0.980 to 1.092 (six readings; runs [52748047261](https://github.com/moluwole/Bast/actions/runs/52748047261),
+  [52840975071](https://github.com/moluwole/Bast/actions/runs/52840975071), [52841519897](https://github.com/moluwole/Bast/actions/runs/52841519897),
+  [52860689707](https://github.com/moluwole/Bast/actions/runs/52860689707) and [52872910987](https://github.com/moluwole/Bast/actions/runs/52872910987)).
+  Rung 1's limit is now 1.101. So **a `uv.lock` update to those versions needs a new baseline**: without one it will most
+  likely fail rung 1. "To re-baseline" below says how; the run's NOTE on versions names what changed.
 - **Jobs at concurrency 4 follow the runner's CPU**: 0.74 to 0.83 on an EPYC 7763, EPYC 9V74 or Xeon 8370C, 0.87 to 0.95 on
   the faster ones. The median of the nine, 0.894, was a fast runner's, and its limit would fail 7 of the 18 readings of this
   commit (the nine and the split run's nine). So this row is the run of the nine closest to the median of all 18 (0.807):
-  none of them falls below its limit of 0.713. On a fast runner a slowdown of the jobs must pass about 24% to be caught.
+  none of them falls below its limit of 0.713. The cost: on the fastest runners (Xeon 6975P-C) a slowdown of the jobs must
+  pass about 24% to be caught, and 18% to 22% on the other fast ones. On an EPYC 7763 only 4% to 12% of room is left, so if
+  this row fails with no change to the jobs, look at the runner first.
+- **The other rows have less room on some runners too.** On an EPYC 9V45, rung 4's list reads about 0.94, 4% above its
+  limit, and rungs 5 and 6 leave 8% to 9% (two to four readings each). The second attempt, on another runner, covers this.
 
 No reading of this commit falls below the new limits on any other row, except one of ten at rung 2 approve (0.585).
 
@@ -836,11 +845,14 @@ So **a slow runner cannot fail rung 1 on its own** (`SLOW_RUNNER` in bench/ladde
 ran on a slow runner when FastAPI's median there is below **0.75** of its reference rate, and the ratio is at most
 **15%** below the baseline (the limit plus about the slow runners' bias). The reference rates are `meta.reference_rates`
 in the baseline: each row's rival median (FastAPI's requests/s, Celery's jobs/s), over those 82 runs then and over the
-nine runs of the baseline since 17tnw2bx7wk (FastAPI's rung 1 is slower at its locked version: 4,169 against 5,131). Rung 1 too slow in both attempts, both on slow runners, prints `SLOW-RUNNER`, gets a warning annotation on the
+nine runs of the baseline since 17tnw2bx7wk (FastAPI's rung 1 is slower at its locked version: 4,169 against 5,131).
+Nine runs are a weaker reference than 82, and none of them measured rung 1 on an EPYC 7763. Rung 1 too slow in both attempts, both on slow runners, prints `SLOW-RUNNER`, gets a warning annotation on the
 run, and does not fail. One normal-speed attempt that is too slow, or a drop beyond 15%, still fails. Only rung 1 is
-excused, because only there does the ratio follow the runner's speed (correlation 0.73 with the log of FastAPI's rate;
--0.24 to +0.27 on the other rows). Nothing is excused when half or more of the first attempt's rows ran below 0.75 of
-their reference (at most 3 of 12 did in those 82 runs; one slow runner on the rungs 1-3 shard can account for up to 5): the rates, not the runners, moved (a slower FastAPI release
+excused, because only there did the ratio follow the runner's speed over those 82 runs (correlation 0.73 with the log of FastAPI's
+rate; -0.24 to +0.27 on the other rows). With the locked libraries jobs at concurrency 4 follow it as well; their baseline
+allows for that instead ("The baseline" above). Nothing is excused when half or more of the first attempt's rows ran below 0.75 of
+their reference (at most 3 of 12 did in those 82 runs, and 6 of 13 in run 52926987743 against the present rates, one row short of half;
+one slow runner on the rungs 1-3 shard can account for up to 5): the rates, not the runners, moved (a slower FastAPI release
 in `uv.lock`, or a slower harness), and a NOTE says to re-take them. Without `reference_rates`,
 no runner counts as slow and the gate is as strict as before. Every too-slow line names the rival's rate, its share of
 the reference and the runner's CPU model. `tests/bench/test_ladder_call_budget.py`, which counts Bast's Python calls
@@ -849,22 +861,27 @@ per request and so cannot be moved by a runner, is still the backstop.
 What it costs and buys (Vera, 17tnw2bujpq), resampled from rung 1's 43 readings since the step, as two independent
 runners per run, against a baseline at their median of 1.077 (against the re-taken 1.057, which sits below them, every
 catch rate is lower: 12% / 15% / 20% caught 3% / 52% / 91% without the rule, 1% / 48% / 91% with it):
-- **False alarms: none either way.** The limit is 0.948 and the lowest reading 1.036; slow runners read 1.060 (sd about
-  0.014). With rung 1 re-baselined the rule has nothing left to clear, and it would not have saved #198 either: that
+- **False alarms: none either way.** The limit was 0.948 and the lowest reading 1.036; slow runners read 1.060 (sd about
+  0.014). With rung 1 re-baselined then, the rule had nothing left to clear, and it would not have saved #198 either: that
   run's second attempt was on an EPYC 9V74 at 0.97 of the reference, a normal runner. It is insurance against the next
   stale or high baseline pick, which is what failed rung 1 in December.
 - **Catch rate on rung 1:** a drop of 12% is caught 17% of the time against 24% without it; 15% and beyond, 78% and
   100% either way. Elsewhere nothing changes. If the second attempt's runner tends to share the first's speed class
   (the data has too few pairs to say), the loss at 12% grows: about 14% against 28% at a correlation of 0.5.
 
-To re-baseline: run bench.yml on the integration branch (`workflow_dispatch`), download the `bench-results` artifact
-of that run (never of a pull request's run, whose numbers come from the pull request's code) and commit its
-`bench-results.json` as `bench/ladder/baseline.json`. That replaces `meta.sources`, so remove the list of
-re-taken rows under "The baseline", and copy the old `meta.reference_rates` and their `meta.sources` entry across:
-without them no runner counts as slow, and a test fails. One run's reading can be 12% off, so prefer the median of several
-(nine for the present baseline: each row from the run closest to its median, `meta.reference_rates` worked out again from
-them, `meta.sources` naming them). To re-take only part, copy whole measurement groups (a rung,
-or a jobs row) from such a run into the baseline as is, then update `meta.sources` and that list.
+**To re-baseline** (this is the full description; other places point here):
+1. **Where.** Dispatch bench.yml (`workflow_dispatch`) on main, or on a branch whose `src/bast` is the same as main's. A
+   pull request that updates `uv.lock` takes its new baseline on its own branch, because main does not have the new versions
+   yet. Never use numbers of a branch that changes Bast: they would record its own slowdown as normal.
+2. **How many.** Several runs, nine for the present baseline, one after another: GitHub keeps one waiting run per branch, and a
+   newer one replaces it. Use each run's `bench-results.json` (the `bench-results` artifact), not the second attempts.
+3. **Rows.** Per row (a rung and endpoint, or a jobs row), take the median of the runs' ratios and copy the row as is, both
+   apps, from the run closest to it. Check that no reading of the unchanged code falls below the new limit too often.
+4. **`meta`.** Work out `meta.reference_rates` again from the same runs: the median of the rival's rate per row. Name the run
+   behind each row, and the runs behind the rates, in `meta.sources`. A test fails when a rate is missing.
+5. **Around it.** Empty `UNBASELINED` when the new baseline has its rungs, and rewrite "The baseline" above.
+
+To re-take only some rows, do the same for those rows alone, and leave the others and their sources as they are.
 
 A failed run is not lost: the results gathered so far are written next to `--out` as `<name>.partial.json` (for
 example `bench/ladder/results.partial.json`), marked `"partial": true` with the error in `meta`, and `--out` is left

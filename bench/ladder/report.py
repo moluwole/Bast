@@ -540,7 +540,7 @@ SLOW_RUNNER: Final = 0.75
 """An attempt of a row ran on a slow runner when its rival's median (FastAPI's requests/s, or Celery's jobs/s for a
 jobs row) is below this share of the row's reference rate (`meta.reference_rates` of the baseline: the rival's median
 across CI's runners). No pull request changes the rivals, so their rate measures the runner. On rung 1 a runner that
-slow (an EPYC 7763: 0.67 of the reference) reads Bast/FastAPI about 2.5% lower than the others; see "The CI gate" in
+slow (an EPYC 7763, 0.67 of the reference of December 2026) reads Bast/FastAPI about 2.5% lower than the others; see "The CI gate" in
 bench/RESULTS.md."""
 
 SLOW_RUNNER_DROP: Final = 0.15
@@ -549,13 +549,14 @@ runners' bias on rung 1 (2.6% at the median, at a runner 0.67 of the reference).
 
 SLOW_RUNNER_ROWS: Final[frozenset[str]] = frozenset({"rung 1 POST /api/quote"})
 """The rows a slow runner may excuse: those where slow runners read the ratio low. Elsewhere (rungs 2 to 6, the jobs
-rows) the ratio does not follow the runner's speed (correlation -0.24 to +0.27 over 82 CI runs), so a slow runner's
-reading is as good as any other's."""
+rows) it did not follow the runner's speed over 82 CI runs of December 2026 (correlation -0.24 to +0.27). With the locked
+libraries jobs at concurrency 4 do ("The baseline" in bench/RESULTS.md); that row's baseline allows for it instead."""
 
 STALE_SHARE: Final = 0.5
 """When this share or more of the first attempt's rows (those with a reference rate) ran below SLOW_RUNNER, the
 reference rates are stale (a slower FastAPI release, a slower harness), not one runner slow: nothing is excused. The
-first attempt spreads over five runners; over 82 CI runs at most 3 of its 12 rows (25%) were below. The second
+first attempt spreads over five runners; over 82 CI runs at most 3 of its 12 rows (25%) were below, and in one of the
+nine runs behind the present rates 6 of 13 (46%). The second
 attempt is one shard on one runner, where a slow CPU puts most rows near the line, so it is not judged."""
 
 

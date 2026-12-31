@@ -687,7 +687,7 @@ the machines are not.
   pass about 24% to be caught, and 18% to 22% on the other fast ones. On an EPYC 7763 only 4% to 12% of room is left, so if
   this row fails with no change to the jobs, look at the runner first.
 - **The other rows have less room on some runners too.** On an EPYC 9V45, rung 4's list reads about 0.94, 4% above its
-  limit, and rungs 5 and 6 typically 8% to 9%, their lowest single readings 3% to 4% (two to four readings each). The
+  limit, and rungs 5 and 6 typically 8% to 9%, rung 5's lowest single readings 3% to 4% (two to four readings each). The
   second attempt usually covers this; it can land on the same kind of runner.
 
 No reading of this commit falls below the new limits on any other row, except one of ten at rung 2 approve (0.585).
@@ -888,7 +888,8 @@ catch rate is lower: 12% / 15% / 20% caught 3% / 52% / 91% without the rule, 1% 
    Bast's own code) and get the loss accepted by the owner: a new baseline makes it normal.
 6. **Around it.** Empty `UNBASELINED` when the new baseline has its rungs, and rewrite "The baseline" above, losses included.
 
-To re-take only some rows, do the same for those rows alone, and leave the others and their sources as they are.
+To re-take only some rows, with the versions unchanged: replace those rows, their reference rates and their sources, and leave
+the rest of the file as it is. A `uv.lock` update that changes a version the bench records needs all rows re-taken.
 
 A failed run is not lost: the results gathered so far are written next to `--out` as `<name>.partial.json` (for
 example `bench/ladder/results.partial.json`), marked `"partial": true` with the error in `meta`, and `--out` is left

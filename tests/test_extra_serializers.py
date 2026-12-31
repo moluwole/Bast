@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, PlainSerializer, RootModel, TypeAdap
 from bast import Action, Bast, Context, Page, Settings
 from bast.actions import registry
 from bast.errors import ConfigurationError
-from bast.serialization import JsonRenderer, TemplateRenderer, renderer_for
+from bast.serialization import JsonRenderer, TemplateRenderer, dumps, renderer_for
 
 T = TypeVar("T")
 ALLOW = ConfigDict(extra="allow")
@@ -158,6 +158,62 @@ class DeferredRow(TypedDict):
 
 NewHook = NewType("NewHook", ByStar)
 
+
+class LateList(RootModel["list[Late]"]):
+    """Names a class that is defined after it: Pydantic completes it on first use."""
+
+
+class LateHolder(BaseModel):
+    held: "Late | None" = None
+
+
+class Late(ByStar):
+    pass
+
+
+class HoldsAsExtras(BaseModel):
+    model_config = ALLOW
+    __pydantic_extra__: dict[str, ByStar]  # pyright: ignore[reportIncompatibleVariableOverride]
+
+
+class RowOfExtras(typing_extensions.TypedDict, extra_items=ByStar):  # pyright: ignore[reportGeneralTypeIssues, reportCallIssue]
+    value: int
+
+
+class WritesAHook(BaseModel):
+    value: int = 1
+
+    @field_serializer("value")
+    def write(self, value: Any) -> ByStar:
+        return ByStar.model_validate({"token": "LEAK"})
+
+
+class Unknown:
+    """A class that Pydantic cannot describe."""
+
+
+@dataclasses.dataclass
+class HoldsUnknown:
+    held: Unknown
+
+
+class HookBesideUnknown(NamedTuple):
+    hook: ByStar
+    unknown: HoldsUnknown
+
+
+@dataclasses.dataclass
+class Note:
+    note: str = ""
+
+
+class AlsoADataclass(Note, BaseModel):
+    model_config = ALLOW
+
+    @field_serializer("*")
+    def mask(self, value: Any) -> str:
+        return "***"
+
 REFUSED: dict[str, tuple[Any, str, str]] = {
     "star": (ByStar, "ByStar", "every field"),
     "star_that_wraps": (ByStarWrap, "ByStarWrap", "every field"),
@@ -184,6 +240,13 @@ REFUSED: dict[str, tuple[Any, str, str]] = {
     "root_model": (RootModel[ByStar], "ByStar", "every field"),
     "root_model_class": (HookList, "ByStar", "every field"),
     "list_of_root_models": (list[RootModel[dict[str, ByStar]]], "ByStar", "every field"),
+    "root_model_of_a_later_class": (LateList, "Late", "every field"),
+    "new_type_around_a_later_class": (NewType("NewLate", LateHolder), "Late", "every field"),
+    "root_model_around_typed_extras": (RootModel[HoldsAsExtras], "ByStar", "every field"),
+    "root_model_around_extra_items": (RootModel[RowOfExtras], "ByStar", "every field"),
+    "root_model_around_what_a_serializer_returns": (RootModel[WritesAHook], "ByStar", "every field"),
+    "beside_a_class_that_pydantic_cannot_describe": (HookBesideUnknown, "ByStar", "every field"),
+    "also_a_dataclass": (AlsoADataclass, "AlsoADataclass", "every field"),
     "deferred": (Deferred, "Deferred", "every field"),
     "deferred_around_a_typed_dict": (DeferredOpenAround, "PlainRow", "every field"),
     "deferred_typed_dict": (DeferredRow, "DeferredRow", "every field"),
@@ -220,6 +283,11 @@ def test_a_serializer_that_applies_behind_a_root_model_or_a_new_type_still_start
         model_config = ALLOW
         token: Annotated[str, PlainSerializer(lambda value: "***", when_used="json")] = "LEAK"
 
+    class Raw(BaseModel):
+        model_config = ConfigDict(ser_json_bytes="base64")
+        data: bytes = b"a"
+
+    assert renderer_for(RootModel[Raw])(RootModel[Raw](Raw())) == b'{"data":"YQ=="}'
     Named = NewType("Named", Row)
     assert renderer_for(RootModel[Row])(RootModel[Row](Row())) == b'{"token":"***"}'
     assert renderer_for(Named)(Row()) == b'{"token":"***"}'
@@ -396,3 +464,11 @@ def test_a_child_of_a_parent_that_takes_extra_fields_is_not_seen_at_start() -> N
 
     assert renderer_for(Parent)(Child.model_validate({"token": "LEAK"})) == b'{"token":"LEAK"}'
     assert renderer_for(MaskingParent)(ItsChild.model_validate({"token": "LEAK"})) == b'{"token":"***"}'
+
+
+def test_a_type_that_pydantic_cannot_describe_still_starts_beside_a_closed_class() -> None:
+    class Pair(NamedTuple):
+        closed: ClosedByStar
+        unknown: HoldsUnknown
+
+    assert renderer_for(Pair) is dumps

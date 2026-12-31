@@ -457,9 +457,11 @@ def _unused_on_extras(cls: type) -> str | None:
     """Why `cls`, a model or a `TypedDict` that takes extra values, is refused: its `field_serializer` is for every field (`"*"`) or
     for a name it does not declare, and Pydantic sends an extra value without it. None when it has no such serializer, or
     writes itself. (A dataclass's extra values are never sent.)"""
+    from pydantic import BaseModel  # lazy, as below
+
     from bast.output_types import decorators_of, is_typeddict, serialized_fields
 
-    if is_dataclass(cast(Any, cls)) or serialized_fields(cls) is None:
+    if (is_dataclass(cast(Any, cls)) and not issubclass(cls, BaseModel)) or serialized_fields(cls) is None:
         return None
     decorators = decorators_of(cls)
     a_row: Any = cls if is_typeddict(cls) else None
@@ -1261,14 +1263,17 @@ def renderer_for(output_type: Any) -> Callable[[object], bytes]:
     # `app_serializer` first: it refuses a type in which a serializer would not apply.
     if app_serializer(output_type) or always_typed(output_type):
         return JsonRenderer(output_type)
-    if any(_unused_on_extras(cls) for cls in named):  # refused only where one takes extra values, which its schema says
-        for cls in named:
-            adapter: TypeAdapter[Any] = TypeAdapter(cls)
+    for tp in (output_type, *named):  # each class too: the whole type may hold one that Pydantic cannot describe
+        try:
+            adapter: TypeAdapter[Any] = TypeAdapter(tp)
             if not adapter.pydantic_complete:
                 adapter.rebuild(raise_errors=True)
-            refused = json_only_serializer(adapter.core_schema, extras_only=True)
-            if refused is not None:
-                raise ConfigurationError(refused)
+            schema = adapter.core_schema
+        except Exception:  # noqa: BLE001  (no schema: `dumps` writes such a value by its class, as ever)
+            continue
+        refused = json_only_serializer(schema, extras_only=True)
+        if refused is not None:
+            raise ConfigurationError(refused)
     return dumps
 
 

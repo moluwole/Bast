@@ -300,9 +300,13 @@ def _only_types(hints: dict[str, Any]) -> dict[str, Any]:
     return hints
 
 
-def refuse_unreadable(tp: Any) -> None:
+def refuse_unreadable(tp: Any) -> list[Any]:
     """`ConfigurationError` when a `NamedTuple`, a `TypedDict` or a dataclass anywhere in the return type `tp` has an annotation
-    that cannot be read: what it holds is then unknown, and so is how to write it. A Bast model is not looked into."""
+    that cannot be read: what it holds is then unknown, and so is how to write it. A Bast model is not looked into. Returns the
+    object output classes that `tp` names, also behind a `NewType`, a `NamedTuple` or a `RootModel`."""
+    from pydantic import RootModel  # lazy: as `is_object_output`
+
+    found: list[Any] = []
     pending: list[Any] = [tp]
     seen: dict[int, Any] = {}  # by identity, and kept: an id is used again once its object is gone
     while pending:
@@ -325,9 +329,13 @@ def refuse_unreadable(tp: Any) -> None:
                 ) from exc
             pending.extend(map(strip_qualifiers, hints.values()))
         if is_object_output(named):
+            found.append(named)
             pending.extend(object_field_types(named) or ())  # a computed field's type too
+        elif isinstance(named, type) and issubclass(named, RootModel):
+            pending.extend(field.annotation for field in cast(Any, named).model_fields.values())
         else:
             pending.extend(_declared_parts(named) or ())
+    return found
 
 
 def _is_customized(cls: Any) -> bool:

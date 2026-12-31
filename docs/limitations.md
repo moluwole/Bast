@@ -65,7 +65,8 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   past its first level. A Pydantic model or dataclass returned inside the result of an action declared `-> Any`
   or `-> dict` is written as Pydantic writes it, so a `Decimal` in it may keep an exponent: declare the return type. A result class with a
   serializer that runs only in JSON mode (`when_used="json"`) or a `ser_json_*` setting is refused when the app
-  starts, and so is one whose own code looks at `info.mode`: a typed result is dumped in Python mode. See [typed results](how-to/rest-and-graphql.md#typed-results-payloads-value-objects-and-read-models).
+  starts, and so is one whose own code looks at `info.mode`: a typed result is dumped in Python mode. So too a class that takes extra fields and
+  has a `field_serializer` for `"*"` or for a name it does not declare, which Pydantic does not run on an extra field. See [typed results](how-to/rest-and-graphql.md#typed-results-payloads-value-objects-and-read-models).
 - **A mutation is saved even if one of its relations cannot be sent.** Bast checks a mutation's own result before the
   commit and saves nothing if GraphQL cannot send it, but relation fields load after the commit: one that fails is
   `null` with an error. See [when GraphQL cannot send a mutation's
@@ -123,6 +124,11 @@ a generic dataclass.
   write the serializer again in the child. A child of a filled generic dataclass (`class CardBox(Box[Masked])`) loses the
   serializer too: declare the field again in it (`item: Masked`). A class of your own based on a container (`class Names(list[Masked])`) loses it too:
   return `list[Masked]`.
+- **A serializer for extra fields is not seen in a child that the return type does not name.** A class that takes extra fields and has a
+  `field_serializer` for `"*"`, or for a name it does not declare, is refused when the app starts. Bast cannot see a child at start
+  where the type names only its parent. The child's extra fields are sent as they are where the parent takes extra fields too, or with
+  `polymorphic_serialization=True` or `SerializeAsAny`. Declare the child as the type. Or give the extra fields a masked type
+  (`__pydantic_extra__: dict[str, Masked]`): on the parent if it takes extra fields, on the child in the other two cases.
 - **A `model_dump()` that you override is not called where a result is written by its declared type:** a result class, a page of
   one, or a type that holds a serializer. A field it leaves out is sent. Declare the field with `Field(exclude=True)`, or write
   a `@model_serializer`.

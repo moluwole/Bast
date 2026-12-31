@@ -380,7 +380,7 @@ def is_record(schema: dict[str, Any]) -> bool:
     return is_model_class(schema.get("cls")) and (not writer or getattr(function, "__module__", None) == "bast.models.base")
 
 
-def json_only_serializer(core_schema: Any) -> str | None:
+def json_only_serializer(core_schema: Any, *, extras_only: bool = False) -> str | None:
     """What, in the core schema of a declared type, Pydantic applies only in JSON mode, which a typed result does
     not (it is dumped in Python mode, then turned into JSON values by `json_values`): a `field_serializer`,
     `model_serializer`, `PlainSerializer` or `WrapSerializer` with `when_used="json"` or `"json-unless-none"`, or a
@@ -388,7 +388,9 @@ def json_only_serializer(core_schema: Any) -> str | None:
     class it belongs to; None when there is none. The record hook (`Model.__get_pydantic_core_schema__`, a
     record's output model in JSON mode) is Bast's own: `json_values` writes a record the same way.
 
-    So too a serializer of the app whose own code looks at `info.mode`: it is told "python" (`_looks_at_the_mode`)."""
+    So too a serializer of the app whose own code looks at `info.mode`: it is told "python" (`_looks_at_the_mode`), and one for a
+    value that the class does not declare: Pydantic runs it on no extra value (`_unused_on_extras`).
+    `extras_only`: that last one alone, for a result that Pydantic dumps in JSON mode."""
     seen: set[int] = set()
     pending: list[tuple[Any, str | None]] = [(core_schema, None)]
     while pending:
@@ -410,11 +412,15 @@ def json_only_serializer(core_schema: Any) -> str | None:
         if kind in ("model", "dataclass", "typed-dict") and isinstance(schema.get("cls"), type):
             owner = cast(type, schema["cls"]).__qualname__
             config = cast(dict[str, Any], schema.get("config") or {})
+            if schema.get("extra_behavior", config.get("extra_fields_behavior")) == "allow":
+                unused = _unused_on_extras(schema["cls"])
+                if unused is not None:
+                    return unused
             for key, default in _SER_JSON_DEFAULTS.items():
-                if config.get(key, default) != default:
+                if not extras_only and config.get(key, default) != default:
                     return f"{owner} sets {key}={config[key]!r}, which Pydantic applies in JSON mode only{_NOT_APPLIED}"
         serialization = schema.get("serialization")
-        if isinstance(serialization, dict):
+        if isinstance(serialization, dict) and not extras_only:
             serializer = cast(dict[str, Any], serialization)
             if (
                 serializer.get("type") in _SERIALIZERS
@@ -445,6 +451,36 @@ def json_only_serializer(core_schema: Any) -> str | None:
 _NOT_APPLIED: Final = (
     "; a typed result is dumped in Python mode, so it would not apply. Use when_used='always' (or 'unless-none'), or the default setting"
 )
+
+
+def _unused_on_extras(cls: type) -> str | None:
+    """Why `cls`, a model or a `TypedDict` that takes extra values, is refused: its `field_serializer` is for every field (`"*"`) or
+    for a name it does not declare, and Pydantic sends an extra value without it. None when it has no such serializer, or
+    writes itself. (A dataclass's extra values are never sent.)"""
+    from pydantic import BaseModel  # lazy, as below
+
+    from bast.output_types import decorators_of, is_typeddict, serialized_fields
+
+    if (is_dataclass(cast(Any, cls)) and not issubclass(cls, BaseModel)) or serialized_fields(cls) is None:
+        return None
+    decorators = decorators_of(cls)
+    a_row: Any = cls if is_typeddict(cls) else None
+    fields = cast(Any, cls).model_fields if a_row is None else a_row.__required_keys__ | a_row.__optional_keys__
+    declared = {*fields, *decorators.computed_fields}
+    for name, serializer in decorators.field_serializers.items():
+        for field in serializer.info.fields:
+            if field not in declared:
+                a_star = field == "*"
+                named = "every field ('*')" if a_star else repr(field)
+                extras = "extra_items=..." if a_row is not None else "__pydantic_extra__: dict[str, ...]"
+                around = " (its own setting, or that of the class around it)" if a_row is not None else ""
+                return (
+                    f"{cls.__qualname__} takes extra fields{around}, and its serializer {name} is for {named}. Pydantic does not run it "
+                    f"on an extra field, which would be sent as it is. {'Name' if a_star else 'Declare the field, or name'} the declared "
+                    f"fields in the serializer and give the extra ones a type that has a serializer ({extras})"
+                    + ("; '*' also covers a field that a child class adds, so mask each of those" if a_star else "")
+                )
+    return None
 
 
 def _looks_at_the_mode(function: Any) -> bool:
@@ -1059,8 +1095,8 @@ class JsonRenderer:
         self.adapter: TypeAdapter[Any] = TypeAdapter(output_type)
         page = typed_page(output_type)
         self.page = None if page is None else page.page
-        if page is not None and not self.adapter.pydantic_complete:
-            self.adapter.rebuild(raise_errors=True)  # raises, naming the annotation: else every call would fail
+        if not self.adapter.pydantic_complete:  # a page, or a class with `defer_build`: it has no schema to check yet
+            self.adapter.rebuild(raise_errors=page is not None)  # a page's names the annotation: else every call would fail
         self.serializer = self.adapter.serializer
         refused = json_only_serializer(self.adapter.core_schema)
         if refused is not None:
@@ -1218,13 +1254,27 @@ def renderer_for(output_type: Any) -> Callable[[object], bytes]:
     declared type) or holds a serializer of the app's own (`app_serializer`), else `dumps` itself, so every other result is
     sent as it always was. A new `JsonRenderer` is built on each call: call it once per action. `ConfigurationError` when a
     class in it has an annotation that cannot be read, or when a serializer in it would not apply."""
+    from bast.errors import ConfigurationError
     from bast.masked_results import app_serializer  # on use: the kernel takes no feature module at import
     from bast.output_types import refuse_unreadable
 
-    refuse_unreadable(output_type)
+    named = refuse_unreadable(output_type)
 
     # `app_serializer` first: it refuses a type in which a serializer would not apply.
-    return JsonRenderer(output_type) if app_serializer(output_type) or always_typed(output_type) else dumps
+    if app_serializer(output_type) or always_typed(output_type):
+        return JsonRenderer(output_type)
+    for tp in (output_type, *named):  # each class too: the whole type may hold one that Pydantic cannot describe
+        try:
+            adapter: TypeAdapter[Any] = TypeAdapter(tp)
+            if not adapter.pydantic_complete:
+                adapter.rebuild(raise_errors=True)
+            schema = adapter.core_schema
+        except Exception:  # noqa: BLE001  (no schema: `dumps` writes such a value by its class, as ever)
+            continue
+        refused = json_only_serializer(schema, extras_only=True)
+        if refused is not None:
+            raise ConfigurationError(refused)
+    return dumps
 
 
 def always_typed(output_type: Any) -> bool:

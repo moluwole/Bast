@@ -394,6 +394,12 @@ class OwnMask(pydantic.BaseModel):
     token: Masked
 
 
+HoldsBox: Any = pydantic.create_model("HoldsBox", held=(Box[Masked], ...))
+HoldsRow: Any = pydantic.create_model("HoldsRow", held=(SerializedRow[int], ...))
+FILLED["box_held"] = (HoldsBox, HoldsBox(held=Box(LEAK)), {"held": {"item": STARS}})
+FILLED["serialized_row_held"] = (HoldsRow, HoldsRow.model_construct(held={"value": 1, "token": LEAK}), {"held": {"value": 1, "token": STARS}})
+
+
 class OwnWriter(pydantic.BaseModel):
     token: str
 

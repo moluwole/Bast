@@ -552,7 +552,14 @@ or a return type has one, naming the action:
   (`ser_json_timedelta`, `ser_json_temporal`, `ser_json_bytes`, `ser_json_inf_nan`);
 - a serializer of yours, or of a library you use, that takes `info` and looks at `info.mode` or `info.mode_is_json()`. In a typed
   result it is never told that the answer is JSON. Let it do the same in every mode: to mask a value, mask it always. If the class
-  comes from a library, return the values you need in a class of your own.
+  comes from a library, return the values you need in a class of your own;
+- a `field_serializer` for `"*"`, or for a name that the class does not declare, in a Pydantic model or a `TypedDict` that takes
+  extra fields (`extra="allow"`, `extra_items=`). Pydantic does not run it on an extra field. For a name, declare the
+  field. For `"*"`, name the declared fields in the serializer, and give the extra ones a type with a serializer:
+  `__pydantic_extra__: dict[str, Masked]` in a model, `extra_items=Masked` in a `TypedDict` (from `typing_extensions` before
+  Python 3.15). **`"*"` also covers each field that a child class adds, and a list of names does not:** give each of those a mask
+  of its own (`ssn: Masked`). A field with an alias takes only the alias: a value sent under the field's own name is an extra one, so give
+  the extra ones a mask there too.
 
 **Bast only sees a check written as `info.mode` or `info.mode_is_json()` in the serializer's own code**, whatever the argument
 is called. It does not see a check in a helper that the serializer calls, under a decorator, in a `functools.partial`, or written in
@@ -720,8 +727,8 @@ the rest of the object is answered.
 - These also send a `BigInt` as a number, on every door: a dataclass or a `TypedDict` that renames its keys with an alias,
   and a field that only the child has, when a class with `polymorphic_serialization=True` or `SerializeAsAny` returns a child.
   `-> SerializeAsAny[BigInt]` is a number on every door but GraphQL.
-- A serializer that runs only in JSON mode or looks at `info.mode`, and a `ser_json_*` setting, are refused in a result class (see
-  above), not applied.
+- A serializer that runs only in JSON mode or looks at `info.mode`, one for extra fields, and a `ser_json_*` setting are refused in a
+  result class (see above), not applied.
 
 ## Enums
 

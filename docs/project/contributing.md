@@ -42,9 +42,9 @@ This creates `.venv` from the committed `uv.lock`. If you change dependencies in
 
 ## Run the checks
 
-CI runs these on every pull request. Eight checks are required to merge: `test-sqlite (3.12)`,
-`test-sqlite (3.13)`, `test-postgres (3.12)` and `test-postgres (3.13)` with the second half of each
-(`shard 2/2`), `typecheck` and `json-cost`. They report on every pull request, and a skipped required check
+CI runs these on every pull request. Nine checks are required to merge: `test-sqlite (3.12)`,
+`test-sqlite (3.13)`, `test-sqlite (3.14)`, `test-postgres (3.12)` and `test-postgres (3.14)` with the second half of
+each Postgres one (`shard 2/2`), `typecheck` and `json-cost`. They report on every pull request, and a skipped required check
 counts as passing. SQLite's suite runs in three parts, and its check passes only when every part did, or
 when the pull request does not run that Python. `checks` (the lockfile, the architecture
 rules, the docs build and its examples, known advisories), `integration` (S3, the Docker image and the
@@ -64,9 +64,9 @@ uv run pytest tests/docs -q
 ```
 
 CI runs the suite on every supported database: PostgreSQL 16, MySQL 8.4, MariaDB 11.4, SQL Server 2022
-and SQLite. A pull request runs each database on one Python: SQLite and MariaDB on 3.13, the others on
+and SQLite. A pull request runs each database on one Python: SQLite and MariaDB on 3.14, the others on
 3.12. A push to `main`, the Sunday schedule and a manual run (Actions > CI > Run workflow, on any branch)
-run both 3.12 and 3.13 on every database.
+run SQLite on 3.12, 3.13 and 3.14, and every other database on 3.12 and 3.14.
 
 A pull request that changes only `docs/`, `bench/`, `overrides/`, `mkdocs.yml` or Markdown files
 (outside `src/` and `tests/`, where Markdown can be package data or a test fixture) runs the suite on

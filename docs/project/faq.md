@@ -20,7 +20,7 @@ PyPI. Bast 2 is a pre-release until 2.0.0, so name its version: `pip install "Ba
 
 ### Which Python versions does it need?
 
-Python 3.12 or newer. CI tests 3.12 and 3.13.
+Python 3.12 or newer. CI tests 3.12, 3.13 and 3.14.
 
 ### Do I need a database?
 
@@ -162,7 +162,7 @@ It is a baseline, not a promise. See [Performance](../architecture/performance.m
 ### Is it tested?
 
 Yes: the test suite runs on every pull request on SQLite, PostgreSQL, MySQL, MariaDB and SQL Server
-(one Python each; the full matrix of 3.12 and 3.13 runs on every push to `main`), with Redis for
+(one Python each; every push to `main` runs SQLite on 3.12, 3.13 and 3.14, and the others on 3.12 and 3.14), with Redis for
 the jobs tests. A docs-only pull request runs SQLite alone; one that only changes the benchmark's code
 (`bench/`, apart from Markdown) runs SQLite and PostgreSQL. See [Contributing](contributing.md).
 

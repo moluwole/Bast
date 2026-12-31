@@ -1216,8 +1216,12 @@ def renderer_for(output_type: Any) -> Callable[[object], bytes]:
     the annotation mentions an object output class (a Pydantic model, a dataclass or a TypedDict; see
     `bast.output_types`), is a page of one (`typed_page`), holds a `BigInt` (`holds_bigint`: its base-10 string comes from its
     declared type) or holds a serializer of the app's own (`app_serializer`), else `dumps` itself, so every other result is
-    sent as it always was. A new `JsonRenderer` is built on each call: call it once per action."""
+    sent as it always was. A new `JsonRenderer` is built on each call: call it once per action. `ConfigurationError` when a
+    class in it has an annotation that cannot be read, or when a serializer in it would not apply."""
     from bast.masked_results import app_serializer  # on use: the kernel takes no feature module at import
+    from bast.output_types import refuse_unreadable
+
+    refuse_unreadable(output_type)
 
     # `app_serializer` first: it refuses a type in which a serializer would not apply.
     return JsonRenderer(output_type) if app_serializer(output_type) or always_typed(output_type) else dumps

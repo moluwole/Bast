@@ -1,13 +1,16 @@
 """Typed outputs: a named tuple result is written as the fixed tuple of its fields, so a `BigInt` in it is a string
-(Quinn F4). One whose annotations cannot be resolved (a name imported only for type checking) is written whole, as
-before; one that holds itself is written as far as it does not, and whole where it meets itself (Cody M2)."""
+(Quinn F4). One whose annotations cannot be resolved (a name imported only for type checking) is refused; one
+that holds itself is written as far as it does not, and whole where it meets itself (Cody M2)."""
 
 from decimal import Decimal
 from typing import TYPE_CHECKING, NamedTuple
 
+import pytest
+
 from bast import BigInt
 from bast.actions import spec_for
-from bast.serialization import renderer_for
+from bast.errors import ConfigurationError
+from bast.serialization import renderer_for, renderer_of
 from tests.test_graphql_outputs import action, sdl_for
 
 if TYPE_CHECKING:
@@ -34,11 +37,9 @@ def test_a_named_tuple_holding_a_bigint_writes_it_as_a_string() -> None:
     assert render(Counted(Decimal("1E+3"), 2**62)) == b'["1000","4611686018427387904"]'
 
 
-def test_a_named_tuple_whose_annotations_cannot_be_resolved_starts_and_is_written_whole() -> None:
-    spec_for(action("ShowForward", Forward))
-    sdl_for(action("ShowForwardSdl", Forward))
-    render = renderer_for(Forward)
-    assert render(Forward(Decimal("12.50"))) == b'["12.50",null]'
+def test_a_named_tuple_whose_annotations_cannot_be_resolved_is_refused() -> None:
+    with pytest.raises(ConfigurationError, match="annotations of Forward cannot be read .name 'Missing' is not defined"):
+        renderer_of(spec_for(action("ShowForward", Forward)))
 
 
 def test_a_named_tuple_that_holds_itself_starts_and_ends() -> None:

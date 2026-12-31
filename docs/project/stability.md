@@ -90,10 +90,19 @@ always in the upgrade guide.
 
 ## Supported Python versions
 
-Bast needs **Python 3.12 or newer** (`requires-python = ">=3.12"`). CI tests 3.12 and 3.13 on every
-change to `main`. A new Python version is added when the test suite passes on it. Support for a Python
+Bast needs **Python 3.12 or newer** (`requires-python = ">=3.12"`). CI tests 3.12, 3.13 and 3.14
+on every change to `main`: SQLite on all three, the other databases on the oldest and the newest. A new Python version is added when the test suite passes on it. Support for a Python
 version is dropped only in a minor release, never in a patch release, and not before CPython's own end of
 life for it.
+
+On Python 3.14, Bast is tested on 3.14.4 to 3.14.6. **Use 3.14.5 or newer in production**:
+
+- **Cost:** 3.14.0 to 3.14.4 have another garbage collector, which
+  [3.14.5 took out again](https://www.python.org/downloads/release/python-3145/). On 3.14.4, a 1 MiB request body full of
+  decimal numbers took up to 4.4 times the CPU time of the costliest ordinary body of that size. On 3.12, 3.13 and
+  3.14.5 it stays below 1.75 times.
+- **An error message:** on 3.14.4, the start-up error for an unsupported field type can show part of the type as
+  `__annotationlib_name_1__` instead of its name. It still names the field.
 
 ## Supported databases
 
@@ -103,7 +112,7 @@ life for it.
 | MySQL | 8.4 | 8.0.24 |
 | MariaDB | 11.4 | 10.6 |
 | SQL Server | 2022 | 2017 |
-| SQLite | the one bundled with Python 3.12 and 3.13 | 3.35 |
+| SQLite | the one bundled with Python 3.12, 3.13 and 3.14 | 3.35 |
 
 Other databases SQLAlchemy supports asynchronously (Oracle, for one) are best-effort: not tested, and
 not covered by this policy. [Database](../features/database.md) says why each oldest version is the

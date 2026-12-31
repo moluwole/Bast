@@ -62,9 +62,8 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   fields by an alias stay `JSON`. A model with `extra="allow"` sends its extra fields over REST, and they
   cannot be selected on GraphQL. A `BigInt` inside one of two union members that both dump to an object may be
   sent as a number, not a string, and so may one in a named tuple that holds itself (`next: "Chain | None"`),
-  past its first level, or in a named tuple whose annotations cannot be resolved at run time. A Pydantic model
-  or dataclass returned inside the result of an action declared `-> Any` or `-> dict` is written as Pydantic
-  writes it, so a `Decimal` in it may keep an exponent: declare the return type. A result class with a
+  past its first level. A Pydantic model or dataclass returned inside the result of an action declared `-> Any`
+  or `-> dict` is written as Pydantic writes it, so a `Decimal` in it may keep an exponent: declare the return type. A result class with a
   serializer that runs only in JSON mode (`when_used="json"`) or a `ser_json_*` setting is refused when the app
   starts, and so is one whose own code looks at `info.mode`: a typed result is dumped in Python mode. See [typed results](how-to/rest-and-graphql.md#typed-results-payloads-value-objects-and-read-models).
 - **A mutation is saved even if one of its relations cannot be sent.** Bast checks a mutation's own result before the
@@ -115,7 +114,6 @@ a generic dataclass.
 | A field of a class whose type holds a serializer that Pydantic does not apply: `token: SerializeAsAny[Masked]`, or `tokens: Collection[Masked]` with `arbitrary_types_allowed=True` | `token: Masked`, `tokens: list[Masked]` |
 | A class of your own based on a container: `class Cards(list[CardRow])` | `list[CardRow]` |
 | A `type` alias that names a class in quotes: `type Cards = list["CardRow"]` | The name without quotes |
-| A `NamedTuple` whose annotation names nothing when the app runs (a class imported under `TYPE_CHECKING`) | A normal import |
 | A union in which an earlier member also takes the `dict` and shows the key: `Row \| HiddenRow`, `dict[str, str] \| CardRow` | A Pydantic model for each class; or a `Literal` key that tells them apart |
 | A union with a loose type: `JsonValue \| CardRow`, `Any \| Card`, `Box[Any] \| Box[CardRow]` | The class alone |
 | `Any`, `object`, a container that does not name the class (`dict`, `list[Any]`), and every place with no declared type, such as the payload of an event | See [where no type names the class](#where-no-type-names-the-class) |
@@ -140,6 +138,10 @@ a generic dataclass.
   is sent raw.** This is the mark on a field, or the class of a field, with that method of its own. A mark that sets one in the
   return type itself is refused at start. Write a `@field_serializer`, a `@model_serializer` or a
   `PlainSerializer` instead.
+- **A `TypedDict` made in a class or a function loses data when it is named like a type that its parent uses.** For
+  `class Views: class Row(Base)`, where `Base` is in another module and has `row: "Row"`, Pydantic takes `"Row"` for the
+  nested class and sends `row` as `{}`. With `rows: list["Row"]` the app does not start, unless the nested class's module has
+  a `Row` of its own: that one is then used. Give the nested class another name.
 - **A validator that takes the value out of its class also takes it out of the mask.** `Card` masks
   its `token`, but where a validator returns `card.token`, the field holds text, and the text is sent as it is. The validator
   can stand in four places: on one member of a union (`Annotated[Card, AfterValidator(token_of)] | str`), on the whole union,

@@ -15,18 +15,18 @@ dependency is installed.
 
 Outputs, one ``key=value`` line each:
 
-- ``full``: ``true`` for every event but ``pull_request``, or when the diff is unknown. Then every Python
-  version runs.
+- ``full``: ``true`` for every event but ``pull_request``, or when the diff is unknown. Then SQLite runs on every
+  Python and the other databases on the oldest and the newest.
 - ``suites``: ``true`` when the database suites run. On a pull request that is any non-light path, or an
   empty diff.
 - ``postgres``: ``true`` when the pull request's Postgres leg runs: whenever ``suites`` is, and also when a
   benchmark file other than Markdown changes, because the ladder's parity tests (tests/bench) run on Postgres
   and SQLite and bench/ladder/models.py has Postgres-only columns.
-- ``mysql``, ``mariadb``, ``mssql``: compact JSON lists of Python versions for those matrices. Both
-  versions when ``full``, else only the one that pull requests run (``PR_PYTHON``).
+- ``mysql``, ``mariadb``, ``mssql``: compact JSON lists of Python versions for those matrices. The oldest and
+  the newest when ``full``, else only the one that pull requests run (``PR_PYTHON``).
 
 The rule is to fail open. An unknown diff (``CI_PLAN_DIFF_FAILED=1``) or an event other than a pull request
-runs everything, on every Python. An empty diff runs the database suites, on the pull request's Pythons.
+runs everything. An empty diff runs the database suites, on the pull request's Pythons.
 """
 
 from __future__ import annotations
@@ -35,10 +35,14 @@ import json
 import os
 import sys
 
-PYTHONS = ("3.12", "3.13")
+PYTHONS = ("3.12", "3.13", "3.14")
+"""Every supported Python: SQLite runs on all of them."""
 
-# The one Python each database runs on in a pull request, spread so that both versions get coverage.
-PR_PYTHON = {"sqlite": "3.13", "postgres": "3.12", "mysql": "3.12", "mariadb": "3.13", "mssql": "3.12"}
+SERVER_PYTHONS = (PYTHONS[0], PYTHONS[-1])
+"""The oldest and the newest: what every other database runs on, because a third leg of each would cost far more time."""
+
+# The one Python each database runs on in a pull request, spread so that the oldest and the newest get coverage.
+PR_PYTHON = {"sqlite": "3.14", "postgres": "3.12", "mysql": "3.12", "mariadb": "3.14", "mssql": "3.12"}
 
 # Paths that cannot change what a database suite tests: docs, benchmarks, the docs site config, and Markdown
 # anywhere but src/ and tests/, where a .md file can be package data or a fixture a test reads, so it is code.
@@ -60,7 +64,7 @@ def is_bench_code(path: str) -> bool:
 
 
 def _versions(full: bool, database: str) -> str:
-    return json.dumps(list(PYTHONS) if full else [PR_PYTHON[database]], separators=(",", ":"))
+    return json.dumps(list(SERVER_PYTHONS) if full else [PR_PYTHON[database]], separators=(",", ":"))
 
 
 def plan(event: str, paths: list[str] | None) -> dict[str, str]:

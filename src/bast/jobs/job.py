@@ -21,7 +21,6 @@ their place (`split_inputs`), and the real inputs are sealed with a key from APP
 (ConfigurationError) and nothing is queued. A secret that is None is no secret: nothing is sealed.
 """
 
-import inspect
 import ipaddress
 import json
 import math
@@ -40,6 +39,7 @@ from pydantic import BaseModel, RootModel, Secret, SecretBytes, SecretStr, Valid
 from pydantic_core import ErrorDetails, PydanticSerializationError, to_jsonable_python
 
 from bast import policies
+from bast._annotations import signature
 from bast._context import Actor, Context, current_context, system
 from bast._redaction import (
     REDACTED, InputPlan, hidden_names_of_class, input_plan, serialized_fields, serialized_model,
@@ -87,7 +87,7 @@ class Job(Action, abstract=True):
     def __init_subclass__(cls, *, abstract: bool = False, **kwargs: Any) -> None:
         handle = getattr(cls, "handle", None)
         if handle is not None:
-            clash = sorted(_DISPATCH_ARGUMENTS & set(list(inspect.signature(handle).parameters)[2:]))
+            clash = sorted(_DISPATCH_ARGUMENTS & set(list(signature(handle).parameters)[2:]))
             if clash:
                 raise ConfigurationError(
                     f"{cls.__name__}.handle cannot take {', '.join(clash)}: dispatch() uses those names"

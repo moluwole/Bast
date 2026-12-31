@@ -101,8 +101,10 @@ def _check_action_entry(entry: object) -> None:
             f"action middleware {entry!r} is not an async function (or an object with an async __call__)"
         )
     assert callable(function)
+    from bast._annotations import signature  # on use: the kernel takes no feature module at import
+
     try:
-        inspect.signature(function).bind(None, None)
+        signature(function).bind(None, None)
     except (TypeError, ValueError):
         raise ConfigurationError(
             f"action middleware {_name(entry)} must accept two positional arguments: (call, call_next)"

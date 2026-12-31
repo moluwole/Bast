@@ -817,6 +817,17 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Fixed
 
+- **Python 3.14 is supported, and tested in CI** (17tnw2bwxrd). In `2.0.0a1` a model had no fields there, with no error, and `import bast.auth` failed. A
+  model may also name a class declared further down with no quotes, as Python 3.14 allows: `notebook: Notebook | None`. A page,
+  a queued event handler, an after-action, an action middleware or an override's hook may name a type that is imported only for
+  type checking. A field or a method named after a type can hide that type on 3.14: see
+  [Common mistakes](https://bast.readthedocs.io/en/latest/orm/fields/#common-mistakes). Use 3.14.5 or newer in production:
+  see [Supported Python versions](https://bast.readthedocs.io/en/latest/project/stability/#supported-python-versions).
+- **A result whose annotation cannot be read is refused at start-up** (17tnw2bwxrd). The app started when a `NamedTuple`,
+  a `TypedDict` or a dataclass in an action's return type had a field whose type does not exist when the app runs, such as one
+  imported under `TYPE_CHECKING`, though Bast could not know what the result holds. The error names the action, the class and
+  the missing name. A `ClassVar` of a dataclass is no part of the result and does not count. See the
+  [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#a-result-whose-annotation-cannot-be-read-is-refused).
 - **What a savepoint did after a refusal is no longer stored** (17tnw2bx91h). In a `ctx.session.begin_nested()` block that caught
   a database refusal, a later `save()` or `delete()` raised `TransactionRolledBack`, yet the surrounding context wrote it when
   it committed. The end of the block now discards it, and any change made there without `save()`. A `save()` or `delete()`

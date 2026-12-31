@@ -70,7 +70,8 @@ def _sheet(**data: Any) -> KeySheet:
     return sheet
 
 
-UNHASHABLE = "TypeError: unhashable type: 'dict'"
+UNHASHABLE = r"TypeError: (cannot use '(dict|tuple)' as a dict key \()?unhashable type: 'dict'"
+"""Python 3.14 says first what was used as the key."""
 NO_KEY = "TypeError: Cannot serialize a dict key of type"
 MISMATCH = "ResultMismatch: The result does not match its declared type"
 REFUSED: dict[str, tuple[Any, Callable[[], Any], str]] = {
@@ -85,7 +86,7 @@ REFUSED: dict[str, tuple[Any, Callable[[], Any], str]] = {
     "record": (Out, lambda: Out(held={_sheet(): 1}), MISMATCH),
     "returned_by_a_serializer_that_says_so": (Annotated[str, PlainSerializer(_out)], lambda: "x", MISMATCH),
 }
-"""What `main` refuses: the return type, the result and the error in the log."""
+"""What `main` refuses: the return type, the result and a pattern of the error in the log."""
 SENT: dict[str, tuple[Any, Callable[[], Any]]] = {
     "object_in_a_dict": (dict[str, Any], lambda: {"held": Out(held={Card(): 1})}),
     "object_in_a_list": (list[Any], lambda: [Out(held={Row(): 1})]),

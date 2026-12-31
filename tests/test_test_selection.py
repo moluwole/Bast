@@ -19,11 +19,11 @@ from tests.support.selection import SERIAL, is_serial, parse_shard, shard_of
 
 ROOT = Path(__file__).resolve().parents[1]
 CI = ROOT / ".github" / "workflows" / "ci.yml"
-MATRIX_JOBS = {"test-sqlite-312": 3, "test-sqlite-313": 3, "test-mysql": 4, "test-mariadb": 2, "test-mssql": 3}
+MATRIX_JOBS = {"test-sqlite-312": 3, "test-sqlite-313": 3, "test-sqlite-314": 3, "test-mysql": 4, "test-mariadb": 2, "test-mssql": 3}
 """Sharded by a matrix, each into this many parts: enough that a slow run stays well inside its time limits. The parts are
 the same everywhere: a hash of the test id (tests/conftest.py's `--shard`). SQLite has a job per Python, each with a
 `<job>-passed` job that carries the required name (tests/test_ci_workflow.py)."""
-SPLIT_JOBS = ("test-postgres-312", "test-postgres-313")
+SPLIT_JOBS = ("test-postgres-312", "test-postgres-314")
 """The first of two shards, one job per Python, each under its required name; `<job>-2` is the second. Not a matrix: a
 job skipped by its `if` keeps its name (tests/test_ci_workflow.py)."""
 JSON_COST = "tests/test_json_cost.py"
@@ -166,7 +166,7 @@ def test_each_matrix_job_runs_its_shard_in_parallel_then_its_serial_tests(name: 
 
 @pytest.mark.parametrize("name", SPLIT_JOBS)
 def test_each_split_job_and_its_second_half_run_the_two_shards(name: str) -> None:
-    """Branch protection requires `test-postgres (3.12)` and `test-postgres (3.13)` by name: the first shard
+    """Branch protection requires `test-postgres (3.12)` and `test-postgres (3.14)` by name: the first shard
     carries the name, the second says it is one. The two are the same job but for the shard."""
     jobs = _ci_jobs()
     first, second = jobs[name], jobs[f"{name}-2"]
@@ -192,7 +192,7 @@ def test_each_split_job_and_its_second_half_run_the_two_shards(name: str) -> Non
 
 
 def test_the_json_cost_tests_run_once_per_python_and_in_no_database_job() -> None:
-    """Ignored only where a step would run it (the serial steps), and run whole, one test at a time, on both Pythons.
+    """Ignored only where a step would run it (the serial steps), and run whole, one test at a time, on every Python.
     No `if` and no `needs`: every pull request runs it."""
     jobs = _ci_jobs()
     for name, job in jobs.items():
@@ -206,6 +206,8 @@ def test_the_json_cost_tests_run_once_per_python_and_in_no_database_job() -> Non
         "uv sync --locked --extra dev --python 3.12",
         f"uv run pytest {JSON_COST}",
         "uv sync --locked --extra dev --python 3.13",
+        f"uv run pytest {JSON_COST}",
+        "uv sync --locked --extra dev --python 3.14",
         f"uv run pytest {JSON_COST}",
     ]
     assert is_serial(f"{JSON_COST}::test_x"), "still serial, so no parallel step runs it"

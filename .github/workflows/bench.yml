@@ -26,10 +26,7 @@ name: Bench
 # since the baseline (`UNBASELINED` in bench/ladder/report.py, now none) is noted, not gated, until a re-baseline.
 # Numbers behind the second attempt: "Noisy runners" in bench/RESULTS.md; behind the slow runners: "Slow runners".
 #
-# To re-baseline: run this workflow on the integration branch (workflow_dispatch), download the
-# `bench-results` artifact of that workflow_dispatch run (never of a pull request's run, whose numbers come
-# from the pull request's code) and commit its bench-results.json as bench/ladder/baseline.json, keeping the old
-# baseline's `meta.reference_rates` and their `meta.sources` entry (without them no runner counts as slow).
+# To re-baseline: follow 'To re-baseline' in bench/RESULTS.md.
 
 on:
   pull_request:

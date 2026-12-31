@@ -182,7 +182,7 @@ def test_the_smoke_job_runs_the_smoke_script_on_the_installed_wheel() -> None:
 def test_the_smoke_job_loops_over_every_python_ci_tests() -> None:
     """Each Python gets its own clean venv outside the checkout, its own install and its own smoke run."""
     pythons = _ci_plan_pythons()
-    assert pythons == ("3.12", "3.13")
+    assert pythons == ("3.12", "3.13", "3.14")
     script = "\n".join(s["run"] for s in _steps("smoke") if "run" in s)
     loop = re.search(r"for \w+ in ([\d. ]+)[;\n]", script)
     assert loop is not None

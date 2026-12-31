@@ -39,11 +39,11 @@ CI = ROOT / ".github" / "workflows" / "ci.yml"
 SCRIPT = ROOT / "scripts" / "ci_plan.py"
 
 REQUIRED = (
-    "test-sqlite (3.12)", "test-sqlite (3.13)", "test-postgres (3.12)", "test-postgres (3.13)", "typecheck", "json-cost",
-    "test-postgres (3.12, shard 2/2)", "test-postgres (3.13, shard 2/2)",
+    "test-sqlite (3.12)", "test-sqlite (3.13)", "test-sqlite (3.14)", "test-postgres (3.12)", "test-postgres (3.14)",
+    "test-postgres (3.12, shard 2/2)", "test-postgres (3.14, shard 2/2)", "typecheck", "json-cost",
 )
 """The checks main's branch protection requires: a name here that no job reports would hold up every pull request."""
-EXPLICIT = {"sqlite": ("test-sqlite-312", "test-sqlite-313"), "postgres": ("test-postgres-312", "test-postgres-313")}
+EXPLICIT = {"sqlite": ("test-sqlite-312", "test-sqlite-313", "test-sqlite-314"), "postgres": ("test-postgres-312", "test-postgres-314")}
 SECOND_HALVES = {"sqlite": (), "postgres": tuple(f"{key}-2" for key in EXPLICIT["postgres"])}
 """The second shard of a split leg: a job of its own, gated exactly as the first."""
 GATES = {f"{leg}-passed": leg for leg in EXPLICIT["sqlite"]}
@@ -180,7 +180,7 @@ def test_a_failed_plan_runs_everything() -> None:
     outputs = {key: "" for key in ci_plan.plan("push", None)}
     assert _running(outputs) == set(_jobs())
     for key in MATRIX_JOBS.values():
-        assert _pythons(_jobs()[key], outputs) == list(ci_plan.PYTHONS), key
+        assert _pythons(_jobs()[key], outputs) == list(ci_plan.SERVER_PYTHONS), key
 
 
 def test_a_docs_only_pull_request_reports_every_required_check() -> None:
@@ -227,15 +227,16 @@ def test_other_events_run_the_whole_matrix(event: str) -> None:
     outputs = ci_plan.plan(event, [])
     assert _running(outputs) == set(_jobs())
     for key in MATRIX_JOBS.values():
-        assert _pythons(_jobs()[key], outputs) == list(ci_plan.PYTHONS), key
+        assert _pythons(_jobs()[key], outputs) == list(ci_plan.SERVER_PYTHONS), key
 
 
 @pytest.mark.parametrize("database", sorted(EXPLICIT))
 def test_the_explicit_legs_match_pr_python(database: str) -> None:
-    """One leg per Python. The PR leg (`PR_PYTHON`) is gated on `postgres` (SQLite's not at all); the other on `full`."""
+    """SQLite has a leg for every Python, Postgres for the oldest and the newest. The PR leg (`PR_PYTHON`) is gated on
+    `postgres` (SQLite's not at all); the others on `full`."""
     jobs = _jobs()
     legs = {jobs[key]["env"]["PYTHON_VERSION"]: jobs[key] for key in EXPLICIT[database]}
-    assert sorted(legs) == sorted(ci_plan.PYTHONS)
+    assert sorted(legs) == sorted(ci_plan.PYTHONS if database == "sqlite" else ci_plan.SERVER_PYTHONS)
     for version, job in legs.items():
         part = ", shard ${{ matrix.shard }}/3" if database == "sqlite" else ""
         assert job["name"] == f"test-{database} ({version}{part})"
@@ -401,11 +402,11 @@ def test_only_the_reminder_and_the_image_cache_may_fail_quietly() -> None:
 
 
 @pytest.mark.parametrize("database", sorted(MATRIX_JOBS))
-def test_the_matrix_fallbacks_are_every_python(database: str) -> None:
+def test_the_matrix_fallbacks_are_the_oldest_and_the_newest_python(database: str) -> None:
     job = _jobs()[MATRIX_JOBS[database]]
     match = MATRIX_RE.fullmatch(job["strategy"]["matrix"]["python-version"])
     assert match and match.group(1) == database
-    assert json.loads(match.group(2)) == list(ci_plan.PYTHONS)
+    assert json.loads(match.group(2)) == list(ci_plan.SERVER_PYTHONS)
     assert job["if"] == SUITES_IF
 
 

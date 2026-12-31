@@ -51,8 +51,8 @@ SCOPE: Final[dict[str, Any]] = {
 
 
 RUNG_5_BUDGET: Final = 5640
-"""Python and C calls per rung 5 approve on SQLite: 5627 since 17tnw2bx7vp (5885 before it), the same on Python 3.12
-and 3.13, on Linux and macOS. Tight on purpose, as `BUDGET` is: the larger merges of the creep added 30 to 260."""
+"""Python and C calls per rung 5 approve on SQLite: 5635 on Python 3.12 and 3.13, and 5633 on 3.14 (about 5885 before
+17tnw2bx7vp). Tight on purpose, as `BUDGET` is: the larger merges of the creep added 30 to 260."""
 
 
 async def _one(app: Bast, scope: Mapping[str, Any] = SCOPE, body: bytes = BODY) -> int:
@@ -78,12 +78,18 @@ async def _one(app: Bast, scope: Mapping[str, Any] = SCOPE, body: bytes = BODY) 
 @contextmanager
 def _counting() -> Generator[list[int]]:
     """The Python and C calls made inside, in this thread, as the one item of the list. Without those of `selectors`, how
-    the event loop waits: Linux's makes 18 to 66 more in a rung 5 approve than macOS's, by Python version."""
+    the event loop waits: Linux's makes 18 to 66 more in a rung 5 approve than macOS's, by Python version. And without those
+    that `asyncio.events._ThreadSafeHandle._run` is and makes itself: Python 3.14 takes a lock there around each callback
+    from another thread, 54 calls in a rung 5 approve on SQLite. The callback, and all it calls, is counted."""
     counted = [0]
 
     def count(frame: FrameType, event: str, arg: object) -> None:
-        if event in ("call", "c_call") and frame.f_globals.get("__name__") != "selectors":
-            counted[0] += 1
+        if event not in ("call", "c_call"):
+            return
+        module = frame.f_globals.get("__name__")
+        if module == "selectors" or (module == "asyncio.events" and frame.f_code.co_qualname == "_ThreadSafeHandle._run"):
+            return
+        counted[0] += 1
 
     profile: Callable[[FrameType, str, object], None] = count
     sys.setprofile(profile)

@@ -1411,7 +1411,7 @@ def test_no_other_type_that_pydantic_offers_may_stand_beside_a_serializer() -> N
         "IsNotInfinite", "IsNotNan", "LowerCase", "UpperCase",
         # tuples of numbers
         "ColorTuple", "ColorType", "HslColorTuple",
-    }  # fmt: skip
+    } | ({"UnionType"} if sys.version_info >= (3, 14) else set())  # fmt: skip  # there it is `Union` itself
 
 
 @pytest.mark.parametrize(

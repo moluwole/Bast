@@ -29,6 +29,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, is_dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
+from dis import get_instructions
 import types
 import typing
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, cast
@@ -385,7 +386,9 @@ def json_only_serializer(core_schema: Any) -> str | None:
     `model_serializer`, `PlainSerializer` or `WrapSerializer` with `when_used="json"` or `"json-unless-none"`, or a
     `ser_json_*` setting other than the default in a model's, dataclass's or TypedDict's config. Named with the
     class it belongs to; None when there is none. The record hook (`Model.__get_pydantic_core_schema__`, a
-    record's output model in JSON mode) is Bast's own: `json_values` writes a record the same way."""
+    record's output model in JSON mode) is Bast's own: `json_values` writes a record the same way.
+
+    So too a serializer of the app whose own code looks at `info.mode`: it is told "python" (`_looks_at_the_mode`)."""
     seen: set[int] = set()
     pending: list[tuple[Any, str | None]] = [(core_schema, None)]
     while pending:
@@ -402,12 +405,14 @@ def json_only_serializer(core_schema: Any) -> str | None:
         kind = schema.get("type")
         if is_record(schema):
             continue  # its output model, in either mode
+        if kind == "union" and isinstance(schema.get("choices"), list):  # a member beside its `Tag` is a tuple
+            pending.extend((cast(Any, choice)[0], owner) for choice in cast(list[Any], schema["choices"]) if isinstance(choice, tuple))
         if kind in ("model", "dataclass", "typed-dict") and isinstance(schema.get("cls"), type):
             owner = cast(type, schema["cls"]).__qualname__
             config = cast(dict[str, Any], schema.get("config") or {})
             for key, default in _SER_JSON_DEFAULTS.items():
                 if config.get(key, default) != default:
-                    return f"{owner} sets {key}={config[key]!r}, which Pydantic applies in JSON mode only"
+                    return f"{owner} sets {key}={config[key]!r}, which Pydantic applies in JSON mode only{_NOT_APPLIED}"
         serialization = schema.get("serialization")
         if isinstance(serialization, dict):
             serializer = cast(dict[str, Any], serialization)
@@ -419,12 +424,55 @@ def json_only_serializer(core_schema: Any) -> str | None:
                 where = owner or type_label_of(core_schema)
                 return (
                     f"{where} has a serializer with when_used={serializer.get('when_used', 'json-unless-none')!r}, which Pydantic applies in "
-                    "JSON mode only"
+                    f"JSON mode only{_NOT_APPLIED}"
                 )
-        for item in schema.values():
+            if serializer.get("info_arg") and _looks_at_the_mode(serializer.get("function")):
+                function = serializer["function"]
+                named = getattr(function, "__qualname__", type(function).__qualname__)
+                return (
+                    f"{owner or type_label_of(core_schema)} has a serializer, {named}, that looks at the mode. "
+                    "In a typed result it is never told that the answer is JSON, so what it does for JSON would not apply. Let it do the "
+                    "same in every mode: to mask a value, mask it always"
+                )
+        for key, item in schema.items():
+            if key in ("default", "metadata") and isinstance(kind, str):
+                continue  # the app's own values, not schemas; `kind` is no string where the keys are field names
             if isinstance(item, dict | list):
                 pending.append((cast(Any, item), owner))
     return None
+
+
+_NOT_APPLIED: Final = (
+    "; a typed result is dumped in Python mode, so it would not apply. Use when_used='always' (or 'unless-none'), or the default setting"
+)
+
+
+def _looks_at_the_mode(function: Any) -> bool:
+    """Whether the own code of the serializer `function` reads `mode` or `mode_is_json` of its `info`, the last argument that Pydantic
+    gives it. False for Pydantic's own serializers, which write the same in both modes once `json_values` has run, and for a
+    callable without Python code of its own (a built-in, a `partial`). A helper that `function` calls is not seen."""
+    if not isinstance(function, types.FunctionType | types.MethodType):
+        function = getattr(cast(Any, type(function)), "__call__", None)  # an object of a class that writes its own
+    if isinstance(function, types.MethodType):
+        function = function.__func__
+    if not isinstance(function, types.FunctionType) or str(function.__globals__.get("__name__")).startswith("pydantic."):
+        return False
+    given = function.__code__.co_argcount - len(function.__defaults__ or ())
+    info = function.__code__.co_varnames[max(given - 1, 0) : given]  # its name, in a tuple; empty for a function without one
+    pending = [function.__code__]
+    loaded: Any = None
+    while pending:
+        code = pending.pop()
+        pending.extend(item for item in code.co_consts if isinstance(item, types.CodeType))  # a lambda or a generator in it
+        for step in get_instructions(code):
+            name: Any = step.argval
+            if name in ("mode", "mode_is_json") and step.opname == "LOAD_ATTR" and loaded in info:
+                return True
+            if step.opname == "LOAD_ATTR":
+                loaded = None  # `value.info` is not the argument `info`
+            elif step.opname != "EXTENDED_ARG":
+                loaded = cast(Any, name[-1] if isinstance(name, tuple) and name else name)  # one step can load two names from Python 3.13 on
+    return False
 
 
 def type_label_of(core_schema: Any) -> str:
@@ -1016,10 +1064,7 @@ class JsonRenderer:
         self.serializer = self.adapter.serializer
         refused = json_only_serializer(self.adapter.core_schema)
         if refused is not None:
-            raise ConfigurationError(
-                f"{refused}; a typed result is dumped in Python mode, so it would not apply. Use when_used='always' "
-                "(or 'unless-none'), or the default setting"
-            )
+            raise ConfigurationError(refused)
         self.check = shape_check(output_type)
         self.guarded = app_serializer(output_type)
         """Whether the result holds a serializer that only its type knows, and so is written by `writer`."""
@@ -1171,8 +1216,12 @@ def renderer_for(output_type: Any) -> Callable[[object], bytes]:
     the annotation mentions an object output class (a Pydantic model, a dataclass or a TypedDict; see
     `bast.output_types`), is a page of one (`typed_page`), holds a `BigInt` (`holds_bigint`: its base-10 string comes from its
     declared type) or holds a serializer of the app's own (`app_serializer`), else `dumps` itself, so every other result is
-    sent as it always was. A new `JsonRenderer` is built on each call: call it once per action."""
+    sent as it always was. A new `JsonRenderer` is built on each call: call it once per action. `ConfigurationError` when a
+    class in it has an annotation that cannot be read, or when a serializer in it would not apply."""
     from bast.masked_results import app_serializer  # on use: the kernel takes no feature module at import
+    from bast.output_types import refuse_unreadable
+
+    refuse_unreadable(output_type)
 
     # `app_serializer` first: it refuses a type in which a serializer would not apply.
     return JsonRenderer(output_type) if app_serializer(output_type) or always_typed(output_type) else dumps

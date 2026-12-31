@@ -67,6 +67,26 @@ REST, MCP and the WebSocket send the same keys and values as before.
 - **Code that calls `lookup_invitation` with `run_action`** gets the `details` of your hook as JSON values (dicts, strings), no
   longer the objects the hook returned.
 
+### A serializer that looks at the mode is refused in a typed result
+
+**Likelihood of impact: low.** It concerns an app with a Pydantic serializer that takes `info` and looks at `info.mode` or
+`info.mode_is_json()`, in a class or a type that an action's return type names.
+
+- **The app stops at start, and the error names the action, the class and the serializer.** Before, the app started, and the
+  serializer was told `python` although the answer is JSON. What it does for JSON, such as a mask, was skipped, and the value was
+  sent as it is.
+- **A serializer that a type adds with `__get_pydantic_core_schema__`** is refused too. It may have masked on REST, MCP and the
+  WebSocket, but GraphQL and pages still got the value.
+- **What to do:** let the serializer do the same in every mode. To mask a value, mask it always.
+- **A class from a library** can have such a serializer too, for example one that leaves out empty fields in JSON. Return the
+  values you need in a class of your own.
+- **Check your helpers and decorators yourself.** Bast sees only the serializer's own code. If the check on the mode is in a helper,
+  under a decorator or in a `functools.partial`, the app starts and the value is sent as it is, as before.
+- **A serializer with `when_used="json"` on a member of a union that has a `Tag`** is now refused too, as it already was
+  everywhere else.
+- Pydantic's own types, such as `SecretStr` and `HttpUrl`, work as before, and so does a serializer that takes `info` for something
+  else, such as `info.field_name`.
+
 ### A global model's links stay inside one organization
 
 **Likelihood of impact: medium** for an app with `organizations` that has a model with `Meta.global_model = True` and a
@@ -248,6 +268,30 @@ It raises `ConfigurationError`, because a cursor holds the values the page is so
 page = await User.query().order_by("internal_score").paginate(after=cursor)  # before
 page = await User.query().order_by("internal_score").page(number)  # after
 ```
+
+### A result whose annotation cannot be read is refused
+
+**Likelihood of impact: low.** Only for an action whose return type is or holds a `NamedTuple`, a `TypedDict` or a dataclass
+with a field whose type names something Python cannot find when the app runs: usually a class imported under
+`if TYPE_CHECKING:`. A field of a class it extends counts too, and so does an `InitVar` of a dataclass. A `ClassVar` of a
+dataclass does not count; one of a class that extends a `NamedTuple` does, because Pydantic cannot build that class. A method,
+a property or a constant of the class with the same name does not stand in for the missing type.
+
+The app used to start, though Bast could not know what the result holds. Now it does not start, and the error names the
+action, the class and the missing name. Import the name normally:
+
+```python
+if TYPE_CHECKING:
+    from shop.money import Money  # before
+```
+
+```python
+from shop.money import Money  # after
+```
+
+A class defined inside a function or inside another class is not found either when it is named in quotes, or with no quotes
+under `from __future__ import annotations`: define it at the top level of its module. A class that names itself
+(`next: "Chain | None"`) is fine.
 
 ### A `float` field is 64 bits on MySQL and MariaDB: run a migration
 

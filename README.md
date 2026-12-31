@@ -42,6 +42,8 @@ GraphQL. Then read the [concepts](https://bast.readthedocs.io/en/latest/concepts
 
 ## Versions
 
+Bast 2 runs on Python 3.12, 3.13 and 3.14.
+
 Bast follows [semantic versioning](https://semver.org) from 2.0.0: only a new major version (3.0) may break your
 application, and minor and patch releases are always safe to take. Until 2.0.0 is released, the
 alphas, betas and release candidates (`2.0.0a1`, `2.0.0b1`, `2.0.0rc1`) may change the public API: see the

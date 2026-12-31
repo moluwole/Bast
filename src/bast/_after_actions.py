@@ -55,6 +55,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Final, cast
 
+from bast._annotations import signature
 from bast._context import Actor, Context, Via, cancelling, finish, held_from_outside, open_context, write_entry
 from bast.errors import AUDITED_NAME_LENGTH, ConfigurationError
 from bast.hooks import AuditOutcome, audit_record, get_hooks
@@ -179,7 +180,7 @@ def _check_work(work: object) -> None:
         raise ConfigurationError(f"AfterAction work {work!r} is not an async function (or an object with an async __call__)")
     assert callable(function)
     try:
-        inspect.signature(function).bind(None, None)
+        signature(function).bind(None, None)
     except (TypeError, ValueError):
         raise ConfigurationError(f"AfterAction work {work!r} must accept two positional arguments: (ctx, finished)") from None
 

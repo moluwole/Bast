@@ -687,7 +687,8 @@ the machines are not.
   pass about 24% to be caught, and 18% to 22% on the other fast ones. On an EPYC 7763 only 4% to 12% of room is left, so if
   this row fails with no change to the jobs, look at the runner first.
 - **The other rows have less room on some runners too.** On an EPYC 9V45, rung 4's list reads about 0.94, 4% above its
-  limit, and rungs 5 and 6 leave 8% to 9% (two to four readings each). The second attempt, on another runner, covers this.
+  limit, and rungs 5 and 6 typically 8% to 9%, their lowest single readings 3% to 4% (two to four readings each). The
+  second attempt usually covers this; it can land on the same kind of runner.
 
 No reading of this commit falls below the new limits on any other row, except one of ten at rung 2 approve (0.585).
 
@@ -872,14 +873,20 @@ catch rate is lower: 12% / 15% / 20% caught 3% / 52% / 91% without the rule, 1% 
 **To re-baseline** (this is the full description; other places point here):
 1. **Where.** Dispatch bench.yml (`workflow_dispatch`) on main, or on a branch whose `src/bast` is the same as main's. A
    pull request that updates `uv.lock` takes its new baseline on its own branch, because main does not have the new versions
-   yet. Never use numbers of a branch that changes Bast: they would record its own slowdown as normal.
-2. **How many.** Several runs, nine for the present baseline, one after another: GitHub keeps one waiting run per branch, and a
-   newer one replaces it. Use each run's `bench-results.json` (the `bench-results` artifact), not the second attempts.
+   yet. Never use numbers of a branch that changes Bast: they would record its own slowdown as normal. If an update also
+   needs a change in Bast, merge that change first; when it cannot work with the old versions, the owner decides.
+2. **How many.** At least five runs, better nine, all of one commit and with the same `meta.versions`. Start them one after
+   another: GitHub keeps one waiting run per branch, and a newer one replaces it. Use each run's `bench-results.json` (the
+   `bench-results` artifact), not the second attempts.
 3. **Rows.** Per row (a rung and endpoint, or a jobs row), take the median of the runs' ratios and copy the row as is, both
-   apps, from the run closest to it. Check that no reading of the unchanged code falls below the new limit too often.
-4. **`meta`.** Work out `meta.reference_rates` again from the same runs: the median of the rival's rate per row. Name the run
-   behind each row, and the runs behind the rates, in `meta.sources`. A test fails when a rate is missing.
-5. **Around it.** Empty `UNBASELINED` when the new baseline has its rungs, and rewrite "The baseline" above.
+   apps, from the run closest to it. If more than one reading of this same code falls below a row's new limit, the row needs
+   another choice, with the reason written down (jobs at concurrency 4 above).
+4. **`meta`.** Take all of it (versions, commit, date, machine, settings) from one of the new runs, without `shards`. Work out
+   `meta.reference_rates` again from the same runs: the median of the rival's rate per row. Name the run behind each row, and
+   the runs behind the rates, in `meta.sources`. A test fails when a rate is missing.
+5. **Compare with the old baseline.** Set each row beside its old value. Where Bast fell, find out why (the versions, or
+   Bast's own code) and get the loss accepted by the owner: a new baseline makes it normal.
+6. **Around it.** Empty `UNBASELINED` when the new baseline has its rungs, and rewrite "The baseline" above, losses included.
 
 To re-take only some rows, do the same for those rows alone, and leave the others and their sources as they are.
 

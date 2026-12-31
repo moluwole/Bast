@@ -79,6 +79,19 @@ REST, MCP and the WebSocket send the same keys and values as before.
 - **Code that calls `lookup_invitation` with `run_action`** gets the `details` of your hook as JSON values (dicts, strings), no
     longer the objects the hook returned.
 
+### A serializer for extra fields is refused in a typed result
+
+**Likelihood of impact: low.** It concerns an app that returns a Pydantic model or a `TypedDict` that takes extra fields (`extra="allow"`,
+`extra_items=`) and has a `field_serializer` for `"*"` or for a name that the class does not declare.
+
+- **The app stops at start, and the error names the action, the class and the serializer.** Pydantic does not run such a serializer
+    on an extra field. Before, the app started and the field was sent as it is.
+- **What to do:** declare the field. Or name the declared fields in the serializer, and give the extra ones a type with a serializer:
+    `__pydantic_extra__: dict[str, Masked]` in a model, `extra_items=Masked` in a `TypedDict`.
+- **A serializer that masks nothing** is refused too, such as one that rounds every number: Bast cannot tell them apart.
+- **A child that the return type does not name is not checked.** See
+    [the limitations](../limitations.md#hidden-fields).
+
 ### A serializer that looks at the mode is refused in a typed result
 
 **Likelihood of impact: low.** It concerns an app with a Pydantic serializer that takes `info` and looks at `info.mode` or

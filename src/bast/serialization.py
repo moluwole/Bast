@@ -388,7 +388,8 @@ def json_only_serializer(core_schema: Any) -> str | None:
     class it belongs to; None when there is none. The record hook (`Model.__get_pydantic_core_schema__`, a
     record's output model in JSON mode) is Bast's own: `json_values` writes a record the same way.
 
-    So too a serializer of the app whose own code looks at `info.mode`: it is told "python" (`_looks_at_the_mode`)."""
+    So too a serializer of the app whose own code looks at `info.mode`: it is told "python" (`_looks_at_the_mode`), and one for a
+    value that the class does not declare: Pydantic runs it on no extra value (`_unused_on_extras`)."""
     seen: set[int] = set()
     pending: list[tuple[Any, str | None]] = [(core_schema, None)]
     while pending:
@@ -410,6 +411,10 @@ def json_only_serializer(core_schema: Any) -> str | None:
         if kind in ("model", "dataclass", "typed-dict") and isinstance(schema.get("cls"), type):
             owner = cast(type, schema["cls"]).__qualname__
             config = cast(dict[str, Any], schema.get("config") or {})
+            if kind != "dataclass" and schema.get("extra_behavior", config.get("extra_fields_behavior")) == "allow":
+                unused = _unused_on_extras(schema["cls"])
+                if unused is not None:
+                    return unused
             for key, default in _SER_JSON_DEFAULTS.items():
                 if config.get(key, default) != default:
                     return f"{owner} sets {key}={config[key]!r}, which Pydantic applies in JSON mode only{_NOT_APPLIED}"
@@ -445,6 +450,31 @@ def json_only_serializer(core_schema: Any) -> str | None:
 _NOT_APPLIED: Final = (
     "; a typed result is dumped in Python mode, so it would not apply. Use when_used='always' (or 'unless-none'), or the default setting"
 )
+
+
+def _unused_on_extras(cls: type) -> str | None:
+    """Why `cls`, a model or a `TypedDict` that takes extra values, is refused: its `field_serializer` is for every field (`"*"`) or
+    for a name it does not declare, and Pydantic sends an extra value without it. None when it has no such serializer, or
+    writes itself. (A dataclass's extra values are never sent.)"""
+    from bast.output_types import decorators_of, is_typeddict, serialized_fields
+
+    if serialized_fields(cls) is None:
+        return None
+    decorators = decorators_of(cls)
+    a_row: Any = cls if is_typeddict(cls) else None
+    fields = cast(Any, cls).model_fields if a_row is None else a_row.__required_keys__ | a_row.__optional_keys__
+    declared = {*fields, *decorators.computed_fields}
+    for name, serializer in decorators.field_serializers.items():
+        for field in serializer.info.fields:
+            if field not in declared:
+                named = "every field ('*')" if field == "*" else repr(field)
+                extras = "extra_items=..." if a_row is not None else "__pydantic_extra__: dict[str, ...]"
+                return (
+                    f"{cls.__qualname__} takes extra fields, and its serializer {name} is for {named}. Pydantic does not run it on an "
+                    "extra field, which would be sent as it is. Declare the field, or name the declared fields in the serializer "
+                    f"and give the extra ones a type that has a serializer ({extras})"
+                )
+    return None
 
 
 def _looks_at_the_mode(function: Any) -> bool:

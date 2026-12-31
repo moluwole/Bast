@@ -22,6 +22,9 @@ it is printed as a NOTE (`new_rungs`) and not ratio-gated until the next re-base
 more than 1% non-2xx responses from either app still breaks the run. Any other rung or endpoint missing from the
 baseline (one a re-baseline left out, a renamed endpoint) is a broken run.
 
+The bench installs the versions of uv.lock. When a run's versions differ from the baseline's, a NOTE names each
+(`version_notes`), so a drop that came with a lock update can be told from one of Bast's own; it never fails a run.
+
 Rung 7 (a signed-in HTML page) is an ordinary rung and endpoint; the table adds a line saying what it measures.
 
 Rung 6's job throughput sits under a top-level `jobs` key (absent when rung 6 did not run), one entry per
@@ -537,7 +540,7 @@ SLOW_RUNNER: Final = 0.75
 """An attempt of a row ran on a slow runner when its rival's median (FastAPI's requests/s, or Celery's jobs/s for a
 jobs row) is below this share of the row's reference rate (`meta.reference_rates` of the baseline: the rival's median
 across CI's runners). No pull request changes the rivals, so their rate measures the runner. On rung 1 a runner that
-slow (an EPYC 7763: 0.67 of the reference) reads Bast/FastAPI about 2.5% lower than the others; see "The CI gate" in
+slow (an EPYC 7763, 0.67 of the reference of December 2026) reads Bast/FastAPI about 2.5% lower than the others; see "The CI gate" in
 bench/RESULTS.md."""
 
 SLOW_RUNNER_DROP: Final = 0.15
@@ -546,13 +549,14 @@ runners' bias on rung 1 (2.6% at the median, at a runner 0.67 of the reference).
 
 SLOW_RUNNER_ROWS: Final[frozenset[str]] = frozenset({"rung 1 POST /api/quote"})
 """The rows a slow runner may excuse: those where slow runners read the ratio low. Elsewhere (rungs 2 to 6, the jobs
-rows) the ratio does not follow the runner's speed (correlation -0.24 to +0.27 over 82 CI runs), so a slow runner's
-reading is as good as any other's."""
+rows) it did not follow the runner's speed over 82 CI runs of December 2026 (correlation -0.24 to +0.27). With the locked
+libraries jobs at concurrency 4 do ("The baseline" in bench/RESULTS.md); that row's baseline allows for it instead."""
 
 STALE_SHARE: Final = 0.5
 """When this share or more of the first attempt's rows (those with a reference rate) ran below SLOW_RUNNER, the
 reference rates are stale (a slower FastAPI release, a slower harness), not one runner slow: nothing is excused. The
-first attempt spreads over five runners; over 82 CI runs at most 3 of its 12 rows (25%) were below. The second
+first attempt spreads over five runners; over 82 CI runs at most 3 of its 12 rows (25%) were below, and in one of the
+nine runs behind the present rates 6 of 13 (46%). The second
 attempt is one shard on one runner, where a slow CPU puts most rows near the line, so it is not judged."""
 
 
@@ -625,7 +629,7 @@ def _runner_note(data: Json, baseline: Json, key: tuple[str, str]) -> str:
     return f"{note}, on {machine}" if machine else note
 
 
-UNBASELINED: Final[frozenset[str]] = frozenset({"7"})
+UNBASELINED: Final[frozenset[str]] = frozenset()
 """Rungs added to the ladder since `baseline.json` was taken: measured and reported, not gated. Empty it when the
 baseline is re-taken with them. Any other rung missing from the baseline (one a re-baseline left out, the top one
 included) fails the run."""
@@ -660,6 +664,24 @@ def p99_notes(current: Json, baseline: Json) -> list[str]:
                 f"({now / then - 1:+.1%}; above +{P99_RATIO_RISE:.0%}, but p99 does not gate)"
             )
     return notes
+
+
+NOT_LIBRARIES: Final[frozenset[str]] = frozenset({"Bast", "Docker"})
+"""The entries of `meta.versions` that `version_notes` leaves out: what is measured, and the runner's own."""
+
+
+def version_notes(current: Json, baseline: Json) -> list[str]:
+    """What this run measured with in another version than the baseline (a changed uv.lock, or a newer Postgres, Redis
+    or Python image): printed, never gated. Nothing when either has no versions."""
+    now, then = (data.get("meta", {}).get("versions") for data in (current, baseline))
+    if not now or not then:
+        return []
+    changed = [
+        f"{name} {then.get(name, 'none')} -> {now.get(name, 'none')}"
+        for name in sorted((now.keys() | then.keys()) - NOT_LIBRARIES)
+        if now.get(name) != then.get(name)
+    ]
+    return [f"other versions than the baseline's, so a changed ratio may not be Bast's: {', '.join(changed)}"] if changed else []
 
 
 class MergeError(ValueError):
@@ -894,7 +916,7 @@ def main(argv: list[str] | None = None) -> int:
         _say(f"CLEARED {message}")
     for message in excused:
         _say(f"SLOW-RUNNER {message}")
-    for message in (*new_rungs(current, baseline), *p99_notes(current, baseline)):
+    for message in (*new_rungs(current, baseline), *version_notes(current, baseline), *p99_notes(current, baseline)):
         _say(f"NOTE {message}")
     if retry is not None and (slower or excused):
         for message in _slow_runner_notes(current, retry, baseline):

@@ -50,9 +50,11 @@ SCOPE: Final[dict[str, Any]] = {
 }
 
 
-RUNG_5_BUDGET: Final = 5640
+RUNG_5_BUDGET: Final = 5660
 """Python and C calls per rung 5 approve on SQLite: 5635 on Python 3.12 and 3.13, and 5633 on 3.14 (about 5885 before
-17tnw2bx7vp). Tight on purpose, as `BUDGET` is: the larger merges of the creep added 30 to 260."""
+17tnw2bx7vp). Room for 25 more (17tnw2bx7wk): since mid-December 2026 a merge added at most 13 calls here, or at least 27,
+so a small one passes and one of the creep's fails. Raise it only with a reason, as `BUDGET`, and when the count falls,
+lower it to the new count plus 25."""
 
 
 async def _one(app: Bast, scope: Mapping[str, Any] = SCOPE, body: bytes = BODY) -> int:

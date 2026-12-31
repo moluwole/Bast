@@ -549,3 +549,44 @@ def test_every_rung_app_environment_names_the_protections_it_leaves_off(monkeypa
         settings = Settings(_env_file=None)  # pyright: ignore[reportCallIssue]
         assert settings.app_env == "production"
         check_protections(settings, frozenset(AUTH_ACTIONS), frozenset(common.FEATURES[rung]))  # every action on
+
+
+# --- the libraries: the exact versions of uv.lock
+
+def _started(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """What `Bench.start` runs inside the app container, one item per shell command, without Docker."""
+    ran: list[str] = []
+
+    def sh(*cmd: str, check: bool = True, timeout: float | None = None) -> str:
+        if cmd[:2] == ("docker", "exec") and cmd[-3:-1] == ("sh", "-c"):
+            ran.extend(part.strip() for part in cmd[-1].split("&&"))
+        return "PONG"
+
+    def ready(*_: object, **__: object) -> argparse.Namespace:
+        return argparse.Namespace(returncode=0)
+
+    monkeypatch.setattr(run, "sh", sh)
+    monkeypatch.setattr("subprocess.run", ready)
+    run.Bench(1, 1, 1).start()
+    return ran
+
+
+def test_the_bench_installs_only_what_the_lock_names_with_hashes(monkeypatch: pytest.MonkeyPatch) -> None:
+    uv, export, libraries, bast = _started(monkeypatch)
+    # --locked: a lock behind pyproject.toml stops the run. The libraries come without Bast, which has no hash.
+    assert export.split() == ["uv", "export", "-q", "--locked", "--extra", "dev", "--no-emit-project", "-o", run.LOCKED]
+    assert libraries.startswith("pip install ") and "--require-hashes" in libraries and libraries.endswith(f"-r {run.LOCKED}")
+    # Nothing else may bring a library in: uv alone, by exact version, and Bast itself without its dependencies.
+    assert uv.startswith("pip install ") and uv.endswith(f" uv=={run.UV_VERSION}")
+    assert bast.startswith("pip install ") and bast.endswith(" --no-deps -e .")
+
+
+def test_the_lock_export_is_not_written_into_the_checkout() -> None:
+    assert Path(run.LOCKED).is_absolute() and not run.LOCKED.startswith("/work")  # else meta.commit reads "(dirty)"
+
+
+def test_the_bench_reads_the_lock_with_the_uv_that_ci_uses() -> None:
+    workflow = yaml.safe_load((run.ROOT / ".github" / "workflows" / "ci.yml").read_text())
+    steps = [step for job in workflow["jobs"].values() for step in job.get("steps", [])]
+    versions = {step["with"]["version"] for step in steps if step.get("uses", "").startswith("astral-sh/setup-uv@")}
+    assert versions == {run.UV_VERSION}

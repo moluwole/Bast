@@ -74,8 +74,13 @@ REST, MCP and the WebSocket send the same keys and values as before.
 
 - **The app stops at start, and the error names the action, the class and the serializer.** Pydantic does not run such a serializer
   on an extra field. Before, the app started and the field was sent as it is.
-- **What to do:** declare the field. Or name the declared fields in the serializer, and give the extra ones a type with a serializer:
-  `__pydantic_extra__: dict[str, Masked]` in a model, `extra_items=Masked` in a `TypedDict`.
+- **What to do for a name:** declare the field.
+- **What to do for `"*"`:** name the declared fields in the serializer, and give the extra ones a type with a serializer:
+  `__pydantic_extra__: dict[str, Masked]` in a model, `extra_items=Masked` in a `TypedDict` (from `typing_extensions` before Python 3.15).
+- **Then check each child class.** `"*"` also covered each field that a child adds, and a list of names does not. Give each of those
+  fields a mask of its own (`ssn: Masked`), or it is sent as it is.
+- **A class with `defer_build=True` is checked at start as any other is.** Before, a serializer that
+  would not apply was not found in one: this one, one with `when_used="json"`, and one that looks at the mode.
 - **A serializer that masks nothing** is refused too, such as one that rounds every number: Bast cannot tell them apart.
 - **A child that the return type does not name is not checked.** See
   [the limitations](docs/limitations.md#hidden-fields).

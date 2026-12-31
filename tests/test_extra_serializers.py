@@ -2,17 +2,17 @@
 one for `"*"` or for a name it does not declare is refused when the app starts (17tnw2bwkn5)."""
 
 import dataclasses
-from typing import Annotated, Any, Generic, NotRequired, TypedDict, TypeVar
+from typing import Annotated, Any, Generic, NamedTuple, NewType, NotRequired, TypedDict, TypeVar
 
 import pydantic
 import pytest
 import typing_extensions
-from pydantic import BaseModel, ConfigDict, PlainSerializer, TypeAdapter, computed_field, field_serializer, model_serializer, model_validator, with_config
+from pydantic import BaseModel, ConfigDict, PlainSerializer, RootModel, TypeAdapter, computed_field, field_serializer, model_serializer, model_validator, with_config
 
 from bast import Action, Bast, Context, Page, Settings
 from bast.actions import registry
 from bast.errors import ConfigurationError
-from bast.serialization import JsonRenderer, TemplateRenderer
+from bast.serialization import JsonRenderer, TemplateRenderer, renderer_for
 
 T = TypeVar("T")
 ALLOW = ConfigDict(extra="allow")
@@ -130,6 +130,34 @@ class OpenAround(BaseModel):
     row: PlainRow
 
 
+class NamedHook(NamedTuple):
+    held: ByStar
+
+
+class HookList(RootModel[list[ByStar]]):
+    pass
+
+
+class Deferred(ByStar):
+    model_config = ConfigDict(defer_build=True)
+
+
+class DeferredOpenAround(OpenAround):
+    model_config = ConfigDict(defer_build=True)
+
+
+@with_config(ConfigDict(extra="allow", defer_build=True))
+class DeferredRow(TypedDict):
+    value: int
+
+    @field_serializer("*")  # pyright: ignore[reportGeneralTypeIssues]
+    def mask(self, value: Any) -> str:
+        return "***"
+
+
+
+NewHook = NewType("NewHook", ByStar)
+
 REFUSED: dict[str, tuple[Any, str, str]] = {
     "star": (ByStar, "ByStar", "every field"),
     "star_that_wraps": (ByStarWrap, "ByStarWrap", "every field"),
@@ -148,6 +176,17 @@ REFUSED: dict[str, tuple[Any, str, str]] = {
     "in_a_dict": (dict[str, ByStar], "ByStar", "every field"),
     "optional": (ByStar | None, "ByStar", "every field"),
     "in_a_field": (pydantic.create_model("Holds", held=(ByStar, ...)), "ByStar", "every field"),
+    "named_tuple": (NamedHook, "ByStar", "every field"),
+    "list_of_named_tuples": (list[NamedHook], "ByStar", "every field"),
+    "new_type": (NewHook, "ByStar", "every field"),
+    "optional_new_type": (NewHook | None, "ByStar", "every field"),
+    "page_of_a_new_type": (Page[NewHook], "ByStar", "every field"),
+    "root_model": (RootModel[ByStar], "ByStar", "every field"),
+    "root_model_class": (HookList, "ByStar", "every field"),
+    "list_of_root_models": (list[RootModel[dict[str, ByStar]]], "ByStar", "every field"),
+    "deferred": (Deferred, "Deferred", "every field"),
+    "deferred_around_a_typed_dict": (DeferredOpenAround, "PlainRow", "every field"),
+    "deferred_typed_dict": (DeferredRow, "DeferredRow", "every field"),
 }
 
 
@@ -155,10 +194,35 @@ REFUSED: dict[str, tuple[Any, str, str]] = {
 def test_a_serializer_for_an_extra_value_is_refused_at_start(form: str) -> None:
     output, owner, named = REFUSED[form]
     with pytest.raises(ConfigurationError) as refused:
-        JsonRenderer(output)
+        renderer_for(output)
     message = str(refused.value)
-    assert message.startswith(f"{owner} takes extra fields, and its serializer ") and f" is for {named}" in message
-    assert "Declare the field" in message
+    a_row = owner in ("RowByStar", "RowByName", "RowWithItems", "PlainRow", "DeferredRow")
+    assert message.startswith(f"{owner} takes extra fields") and f" is for {named}" in message
+    assert ("Declare the field" in message) is (named == "'token'")
+    assert ("extra_items=..." if a_row else "__pydantic_extra__: dict[str, ...]") in message
+    assert ("the class around it" in message) is a_row
+    assert ("a field that a child class adds" in message) is (named == "every field")
+
+
+def test_a_deferred_class_is_checked_as_any_other() -> None:
+    """`defer_build=True` leaves its schema for the first use, so the start-up check had nothing to look at."""
+
+    class Row(BaseModel):
+        model_config = ConfigDict(defer_build=True)
+        token: Annotated[str, PlainSerializer(lambda value: "***", when_used="json")] = "LEAK"
+
+    with pytest.raises(ConfigurationError, match="when_used='json'"):
+        renderer_for(Row)
+
+
+def test_a_serializer_that_applies_behind_a_root_model_or_a_new_type_still_starts() -> None:
+    class Row(BaseModel):
+        model_config = ALLOW
+        token: Annotated[str, PlainSerializer(lambda value: "***", when_used="json")] = "LEAK"
+
+    Named = NewType("Named", Row)
+    assert renderer_for(RootModel[Row])(RootModel[Row](Row())) == b'{"token":"***"}'
+    assert renderer_for(Named)(Row()) == b'{"token":"***"}'
 
 
 def test_the_app_does_not_start_and_the_error_names_the_action(settings: Settings, fresh_process: None) -> None:
@@ -297,3 +361,38 @@ def test_a_child_that_the_type_does_not_name_is_not_seen_at_start() -> None:
             return "***"
 
     assert JsonRenderer(Parent)(Child.model_validate({"token": "LEAK"})) == b'{"token":"LEAK"}'
+
+
+def test_a_star_covers_a_childs_field_and_a_list_of_names_does_not() -> None:
+    """What the upgrade note says to check after the change that the error asks for."""
+
+    class ChildOfTyped(TypedExtras):
+        ssn: str = "LEAK"
+
+    class ChildWithItsOwn(TypedExtras):
+        ssn: Masked = "LEAK"
+
+    assert renderer_for(ChildOfTyped)(ChildOfTyped()) == b'{"value":"***","ssn":"LEAK"}'
+    assert renderer_for(ChildWithItsOwn)(ChildWithItsOwn()) == b'{"value":"***","ssn":"***"}'
+
+
+def test_a_child_of_a_parent_that_takes_extra_fields_is_not_seen_at_start() -> None:
+    """The same known limit: the parent's type is what masks an extra value there."""
+
+    class Parent(BaseModel):
+        model_config = ALLOW
+
+    class Child(Parent):
+        @field_serializer("*")
+        def mask(self, value: Any) -> str:
+            return "***"
+
+    class MaskingParent(BaseModel):
+        model_config = ALLOW
+        __pydantic_extra__: dict[str, Masked]  # pyright: ignore[reportIncompatibleVariableOverride]
+
+    class ItsChild(MaskingParent):
+        pass
+
+    assert renderer_for(Parent)(Child.model_validate({"token": "LEAK"})) == b'{"token":"LEAK"}'
+    assert renderer_for(MaskingParent)(ItsChild.model_validate({"token": "LEAK"})) == b'{"token":"***"}'

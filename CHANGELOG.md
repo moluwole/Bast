@@ -1001,7 +1001,8 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 - **Breaking: a serializer for extra fields is refused in a typed result when the app starts** (17tnw2bwkn5). It concerns a Pydantic
   model or a `TypedDict` that takes extra fields and has a `field_serializer` for `"*"` or for a name it does not declare. Pydantic does not
-  run it on an extra field, so the field was sent as it is. The error says what to write. See
+  run it on an extra field, so the field was sent as it is. The error says what to write. A class with
+  `defer_build=True` is now checked too, for this and for every other serializer that would not apply. See
   [REST, MCP and the WebSocket](https://bast.readthedocs.io/en/latest/how-to/rest-and-graphql/#rest-mcp-and-the-websocket).
 - **Breaking: a serializer that looks at `info.mode` is refused in a typed result when the app starts** (17tnw2bx7qb). It was
   told `python` although the answer is JSON, so a mask meant for JSON was skipped and the value was sent as it is. The error names

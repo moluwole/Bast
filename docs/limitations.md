@@ -125,9 +125,10 @@ a generic dataclass.
   serializer too: declare the field again in it (`item: Masked`). A class of your own based on a container (`class Names(list[Masked])`) loses it too:
   return `list[Masked]`.
 - **A serializer for extra fields is not seen in a child that the return type does not name.** A class that takes extra fields and has a
-  `field_serializer` for `"*"`, or for a name it does not declare, is refused when the app starts. Where the type names only its
-  parent, with `polymorphic_serialization=True` or `SerializeAsAny`, Bast cannot see the child at start, and its extra
-  fields are sent as they are. Declare the child as the type, or give its extra fields a masked type (`__pydantic_extra__: dict[str, Masked]`).
+  `field_serializer` for `"*"`, or for a name it does not declare, is refused when the app starts. Bast cannot see a child at start
+  where the type names only its parent. The child's extra fields are sent as they are where the parent takes extra fields too, or with
+  `polymorphic_serialization=True` or `SerializeAsAny`. Declare the child as the type. Or give the extra fields a masked type
+  (`__pydantic_extra__: dict[str, Masked]`): on the parent if it takes extra fields, on the child in the other two cases.
 - **A `model_dump()` that you override is not called where a result is written by its declared type:** a result class, a page of
   one, or a type that holds a serializer. A field it leaves out is sent. Declare the field with `Field(exclude=True)`, or write
   a `@model_serializer`.

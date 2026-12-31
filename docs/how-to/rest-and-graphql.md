@@ -554,9 +554,12 @@ or a return type has one, naming the action:
   result it is never told that the answer is JSON. Let it do the same in every mode: to mask a value, mask it always. If the class
   comes from a library, return the values you need in a class of your own;
 - a `field_serializer` for `"*"`, or for a name that the class does not declare, in a Pydantic model or a `TypedDict` that takes
-  extra fields (`extra="allow"`, `extra_items=`). Pydantic does not run it on an extra field. Declare the field. Or name the declared
-  fields in the serializer, and give the extra ones a type with a serializer: `__pydantic_extra__: dict[str, Masked]` in a
-  model, `extra_items=Masked` in a `TypedDict`.
+  extra fields (`extra="allow"`, `extra_items=`). Pydantic does not run it on an extra field. For a name, declare the
+  field. For `"*"`, name the declared fields in the serializer, and give the extra ones a type with a serializer:
+  `__pydantic_extra__: dict[str, Masked]` in a model, `extra_items=Masked` in a `TypedDict` (from `typing_extensions` before
+  Python 3.15). **`"*"` also covers each field that a child class adds, and a list of names does not:** give each of those a mask
+  of its own (`ssn: Masked`). A field with an alias takes only the alias: a value sent under the field's own name is an extra one, so give
+  the extra ones a mask there too.
 
 **Bast only sees a check written as `info.mode` or `info.mode_is_json()` in the serializer's own code**, whatever the argument
 is called. It does not see a check in a helper that the serializer calls, under a decorator, in a `functools.partial`, or written in

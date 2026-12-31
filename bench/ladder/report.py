@@ -628,7 +628,7 @@ def _runner_note(data: Json, baseline: Json, key: tuple[str, str]) -> str:
     return f"{note}, on {machine}" if machine else note
 
 
-UNBASELINED: Final[frozenset[str]] = frozenset({"7"})
+UNBASELINED: Final[frozenset[str]] = frozenset()
 """Rungs added to the ladder since `baseline.json` was taken: measured and reported, not gated. Empty it when the
 baseline is re-taken with them. Any other rung missing from the baseline (one a re-baseline left out, the top one
 included) fails the run."""

@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from bench.ladder import report
+from bench.ladder import common, report
 
 RESULTS_TEMPLATE = "intro text\n\n<!-- ladder:start -->\nold table\n<!-- ladder:end -->\n\nclosing text, untouched\n"
 
@@ -461,6 +461,12 @@ def test_rung_7_row_and_note() -> None:
     assert report.PAGE_NOTE not in report.render(fixture())
 
 
+@pytest.fixture
+def rung_7_is_new(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(report, "UNBASELINED", frozenset({"7"}))
+
+
+@pytest.mark.usefixtures("rung_7_is_new")
 def test_a_rung_new_since_the_baseline_is_noted_not_gated(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     baseline, current = fixture(), fixture()
     current["results"]["7"] = {"GET /orders": current["results"]["2"]["GET /api/orders?first=25"]}
@@ -513,6 +519,7 @@ def test_a_lower_rung_missing_from_the_baseline_still_fails() -> None:
     assert report.new_rungs(current, baseline) == []
 
 
+@pytest.mark.usefixtures("rung_7_is_new")
 def test_a_new_rung_answering_errors_fails() -> None:
     baseline, current = fixture(), fixture()
     current["results"]["7"] = {"GET /orders": current["results"]["2"]["GET /api/orders?first=25"]}
@@ -870,6 +877,7 @@ def test_check_prints_every_message_on_one_line(tmp_path: Path, capsys: pytest.C
     assert not any(line.startswith("::") for line in capsys.readouterr().out.splitlines())
 
 
+@pytest.mark.usefixtures("rung_7_is_new")
 def test_shard_check_of_a_shard_with_only_a_new_rung_passes(tmp_path: Path) -> None:
     baseline, current = tight(), tight()
     current["results"] = {"7": {"GET /orders": current["results"]["2"]["GET /api/orders?first=25"]}}
@@ -1027,6 +1035,7 @@ def test_a_slower_row_with_an_empty_retry_fails(tmp_path: Path, capsys: pytest.C
     assert "not measured again" in capsys.readouterr().out
 
 
+@pytest.mark.usefixtures("rung_7_is_new")
 def test_a_new_rung_in_the_retry_is_not_gated(tmp_path: Path) -> None:
     baseline = tight()
     current = _halve(tight(), *QUOTE)
@@ -1168,6 +1177,13 @@ def test_the_committed_baseline_has_a_reference_rate_for_every_row() -> None:
     why = "a re-baseline dropped meta.reference_rates: copy them, and their meta.sources entry, from the old baseline"
     assert rows and all(report.reference_rate(baseline, key) for key in rows), why
     assert set(baseline["meta"]["reference_rates"]) == {report._label(key) for key in rows}  # no stray or misspelt row
+
+
+def test_every_rung_is_in_the_committed_baseline_or_listed_as_new() -> None:
+    baseline = json.loads((Path(__file__).parents[2] / "bench" / "ladder" / "baseline.json").read_text())
+    measured = set(baseline["results"])
+    assert measured | report.UNBASELINED == {str(rung) for rung in common.RUNGS}
+    assert not measured & report.UNBASELINED, "in the baseline, so gated: take it out of UNBASELINED"
 
 
 # --- `triage`: which shards the `retry` job measures once more (bench.yml), by the same rule as `check --shard`'s exit 3

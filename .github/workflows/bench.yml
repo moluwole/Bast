@@ -23,7 +23,7 @@ name: Bench
 # its reference rate (`meta.reference_rates` in the baseline) in both attempts, and the drop is at most 15%, the row
 # is printed as SLOW-RUNNER, warned about, and not failed (SLOW_RUNNER in bench/ladder/report.py; the call-budget
 # test, tests/bench/test_ladder_call_budget.py, still holds Bast's Python work per request). A rung new
-# since the baseline (`UNBASELINED` in bench/ladder/report.py, now rung 7) is noted, not gated, until a re-baseline.
+# since the baseline (`UNBASELINED` in bench/ladder/report.py, now none) is noted, not gated, until a re-baseline.
 # Numbers behind the second attempt: "Noisy runners" in bench/RESULTS.md; behind the slow runners: "Slow runners".
 #
 # To re-baseline: run this workflow on the integration branch (workflow_dispatch), download the

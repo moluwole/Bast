@@ -4,6 +4,7 @@ These tests record a limit, they do not say how it should be: docs/limitations.m
 tests/apps/key_objects.py."""
 
 import logging
+import re
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, cast
@@ -38,7 +39,7 @@ async def test_where_an_object_as_a_key_is_refused_today(client: TestClient, via
         with caplog.at_level(logging.ERROR):
             answer = await client.call(f"refused_{name}", {}, via=via)
         assert answer.error == "internal_error", name
-        assert error in caplog.text, name
+        assert re.search(error, caplog.text), name
 
 
 @EVERY_DOOR

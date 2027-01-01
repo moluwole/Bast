@@ -62,7 +62,7 @@ def test_realtime_settings_have_safe_defaults() -> None:
     ],
 )
 def test_realtime_limits_must_be_positive(name: str) -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ConfigurationError, match=name.upper()):
         Settings.model_validate({name: 0})
 
 

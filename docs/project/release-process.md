@@ -22,11 +22,12 @@ else.
   On a tag it checks that the tag is `v` plus the package version and that the tagged commit is on
   `main`. It runs `twine check --strict` and prints the SHA-256 of each file.
 - **`smoke`** installs the built wheel with the `sqlite` and `testing` extras into a clean virtual
-  environment, on Python 3.12 and 3.13, outside the checkout, and runs
+  environment, on Python 3.12, 3.13 and 3.14 in turn (one job, a fresh environment for each), outside the
+  checkout, and runs
   [`scripts/smoke_wheel.py`](https://github.com/moluwole/Bast/blob/main/scripts/smoke_wheel.py): it
-  imports Bast at the expected version, runs `bast --help` and `panther --help`, makes a project with
-  `panther new`, runs that project's own test, then serves it with `panther run` and checks
-  `GET /health`.
+  imports Bast at the expected version, then `bast.search` and `bast.ai` from the same install, runs
+  `bast --help` and `panther --help`, makes a project with `panther new`, runs that project's own
+  test, then serves it with `panther run` and checks `GET /health`.
 - **`publish-testpypi`** and **`publish-pypi`** upload exactly the files `build` made and `smoke`
   tested. They check nothing out and run no repository code. They are the only jobs with
   `id-token: write`; every other job has a read-only token. The upload carries
@@ -130,10 +131,6 @@ If any is missing, fix it before you push a tag.
    `pyproject.toml` in step with the stage (`tests/release` fails if it is not). Merge it once CI passes,
    the `Release` dry run included.
 
-    For 2.0.0a1, the version, metadata and changelog entry are already on `main`. Its preparation pull
-    request only sets the changelog date to the tag date, moves anything added under `Unreleased` since
-    into the `2.0.0a1` section, and names the `Unreleased` section of the upgrade guide `2.0.0a1` (it lists
-    what changed since the development snapshots of `main`).
 2. **Rehearse on TestPyPI.** In Actions > Release, run the workflow on `main`. When it finishes,
    install from TestPyPI in a clean environment; TestPyPI does not have Bast's dependencies, so take
    them from PyPI:
@@ -157,7 +154,8 @@ If any is missing, fix it before you push a tag.
     ```
 
 4. **Approve the upload.** The run waits at `publish-pypi` for a `pypi` environment reviewer. Check
-   that `build` and `smoke` passed for this tag, then approve.
+   that `build` and `smoke` passed for this tag, then approve. Nothing is uploaded until a reviewer
+   approves, so the release is not on PyPI while the run shows as waiting.
 5. **Check the result.** Open `https://pypi.org/project/Bast/VERSION/`, then:
 
     ```sh
@@ -165,8 +163,15 @@ If any is missing, fix it before you push a tag.
     pip install "Bast==VERSION" && panther --help
     ```
 
+    PyPI's simple index, which pip reads, can take a minute or two to list a new upload after the
+    project page shows it. If pip says `No matching distribution found for Bast==VERSION` straight
+    after the upload, wait a couple of minutes and try again before treating it as a failure
+    (`pip install --no-cache-dir` rules out pip's own cache).
+
 6. **Write the GitHub release** for the tag, from the changelog section, marked as a pre-release for an
    `a`, `b` or `rc` version.
+7. **Record it in the docs.** In a pull request, update the **Released** row in [Releases](releases.md)
+   with the date and the PyPI and GitHub release links.
 
 ## Pre-releases and the 1.x series
 

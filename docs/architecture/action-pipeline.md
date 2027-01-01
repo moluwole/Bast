@@ -29,7 +29,8 @@ flowchart TD
     flush --> commit[Commit]
     commit --> aud[Audit: succeeded]
     aud --> rel[Release request session]
-    rel --> ev[Dispatch events]
+    rel --> aa[After-action hooks<br/>door calls only]
+    aa --> ev[Dispatch events]
     ev --> out([return result])
 
     handle -. any error .-> rb[Rollback]
@@ -116,7 +117,12 @@ REST passes a `render` function (the serializer) unless the response is `204`. T
 3. Takes the id of the returned record for the audit entry, but only after the render succeeded.
 
 A result that cannot be rendered fails the action like any error in `handle`: it is rolled back and
-audited as `failed`. GraphQL does not pass `render`: it builds its answer after `run_action` returns.
+audited as `failed`.
+
+For a mutation, GraphQL passes a `render` that builds its answer and checks each value the client selected, so
+[a result GraphQL cannot send](../how-to/rest-and-graphql.md#when-graphql-cannot-send-a-mutations-result) is rolled
+back too. Relation fields are loaded after the commit and are not part of the check. For a query it passes none and
+builds the answer after `run_action` returns.
 
 ## 8. Commit
 
@@ -137,6 +143,12 @@ feature, nothing is written.
 | `succeeded` | The action completed. |
 | `denied` | A `PolicyDenied`, at any point. |
 | `failed` | Any other exception, cancellation included. The error column holds the exception's class name. |
+| `unknown` | The call was cancelled while its transaction was being committed, and the database did not say in time whether it was saved. |
+
+A cancellation that arrives once the `COMMIT` is sent is held back until the database answers, 5 seconds at most. A commit
+that succeeds is audited `succeeded` and its events are dispatched, for 5 more seconds at most before they are left to
+finish on their own; then the cancellation propagates. An app that stops waits up to 10 seconds for what was left. See
+[cancelled during the commit](../features/database.md#cancelled-during-the-commit).
 
 An action is audited when it mutates (the default) or sets `audit_reads`. Two cases differ. A
 read-only action that tried to write is audited as `failed` anyway. A job's every attempt is audited,
@@ -155,10 +167,13 @@ as a consistency edge on the [transactions and events](transactions-and-events.m
 
 ### What an entry holds
 
-The entry records the actor, organization, action name, `via`, record id, outcome, error class and the
-inputs. The inputs are cleaned twice before the entry reaches any audit sink, the database sink or a
-custom one installed through `bast.hooks`. Both steps run in one internal kernel helper,
-`audit_inputs` in `_redaction.py`, which is not public API.
+The entry records the actor, organization, action name, `via`, record id, outcome, error class, the
+inputs and the client address. Every entry is built by `bast.hooks.audit_record`, which applies the app's
+policy before the entry reaches any audit sink, the database sink or a custom one installed through
+`bast.hooks`. The inputs are cleaned twice for secrets, in one internal kernel helper, `audit_inputs` in
+`_redaction.py`, which is not public API; then the app's personal-data keys
+([`audit_redaction`](../features/audit.md#personal-data)) are removed, masked or hashed, and the address is
+kept, shortened or dropped (`AUDIT_CLIENT_ADDRESS`).
 
 - **Hidden fields.** The value of every `field(hidden=True)` of the action's models is replaced by
   `[redacted]`. Bast finds them by name at any depth of the inputs, whatever the field is called
@@ -176,10 +191,21 @@ patterns reaches the audit sinks, and is stored in the audit log, as it was sent
 needed only for a generated create or update, or `Model.input_model()`, to accept the value, not for
 redaction. It also lets anyone allowed to update replace the value.
 
-## 10. Release, then events
+## 10. Release, after-action hooks, then events
 
-On success, `_release_request` returns the request session's connection to the pool. Only then are
-the events dispatched, so a slow event handler does not hold a database connection.
+On success, `_release_request` returns the request session's connection to the pool. Then, for a call a
+door served (`rest`, `graphql`, `tool`, `websocket`, `page`; never `internal` or `job`), the app's
+[after-action hooks](../actions.md#after-action-hooks) run, each in a writable context of its own. Only
+then are the events dispatched, the action's first and then the hooks', so a slow event handler does not
+hold a database connection.
+
+A hook is audited as a follow-up is: `succeeded` under its name if it wrote, nothing if it did not,
+`failed` with the error class if it raised. An ordinary exception in a hook is logged on the
+`bast.after_actions` logger, the next hook runs, and the action's result is returned unchanged. The hooks
+of one call share one time limit (5 seconds); the one running when it ends fails with `TimeoutError` and
+the rest are skipped. A cancellation is audited and propagates, after the events of the action and of the
+hooks that committed are dispatched. A read-only action audited `failed` for a write it caught runs no
+hooks.
 
 Plain events are in-process and run in registration order (a handler registered with `queued=True` is
 queued as a job instead, see [durable handlers](../features/events.md#durable-handlers)). A handler that
@@ -200,6 +226,7 @@ work that must happen.
 | Commit rejected | Rollback; a data error becomes `InvalidInput` | `failed` |
 | Time limit (jobs only) | Cancelled, rollback, `TimeoutError` | `failed` |
 | Cancellation | Rollback, `CancelledError` propagates | `failed`, shielded |
+| Cancellation during the commit | Waits for the database's answer, then `CancelledError` propagates ([details](../features/database.md#cancelled-during-the-commit)) | `succeeded`, `failed` or `unknown` |
 
 In every failure after validation, the request session is released after the audit step, whatever
 the audit write did. The "Audited" column applies when the action mutates or sets `audit_reads`.
@@ -226,6 +253,7 @@ points](extension-points.md#internal-may-change)). Facts that matter when you re
 - Each follow-up is audited: `succeeded` if it wrote, `failed` with the error class if it raised.
 - An ordinary exception in a follow-up is logged, and the next one runs. A cancellation is audited and
   propagates, and the remaining follow-ups are skipped and logged as skipped.
+- A follow-up or hook cancelled while it was being committed is audited as an action is: `succeeded`, `failed` or `unknown`.
 - The events that committed follow-ups emitted are dispatched, even when a later follow-up is
   cancelled.
 

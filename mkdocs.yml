@@ -31,6 +31,26 @@ nav:
       - 9. Attachments: tutorial/attachments.md
       - 10. Testing: tutorial/testing.md
       - 11. Shipping: tutorial/shipping.md
+  - Models and data:
+      - orm/index.md
+      - Your first models: orm/first-models.md
+      - Fields: orm/fields.md
+      - Table settings: orm/table-settings.md
+      - Saving and deleting: orm/saving.md
+      - Making queries: orm/queries.md
+      - Lookups: orm/lookups.md
+      - Long lists: orm/long-lists.md
+      - Counts and totals: orm/totals.md
+      - Relations: orm/relations.md
+      - Changing many rows, and locks: orm/bulk-and-locks.md
+      - "Contexts, transactions and errors": orm/contexts.md
+      - What a query leaves out: orm/hidden-rows.md
+      - Sharing and extending models: orm/extending.md
+      - Migrations and databases: orm/migrations.md
+      - Testing models: orm/testing.md
+      - Coming from Django: orm/coming-from-django.md
+      - "Reference: fields and Meta": orm/reference-fields.md
+      - "Reference: queries and records": orm/reference-queries.md
   - Features:
       - features/index.md
       - Database: features/database.md
@@ -48,6 +68,8 @@ nav:
       - Pages and templates: features/views.md
       - Cookie sign-in: features/sign-in.md
       - Reports: features/reports.md
+      - AI: features/ai.md
+      - Search: features/search.md
       - Middleware: features/middleware.md
       - MCP (AI tools): features/mcp.md
       - Personal MCP tokens: features/mcp-tokens.md
@@ -67,6 +89,9 @@ nav:
       - Protect an action: how-to/protect-an-action.md
       - One action, REST and GraphQL: how-to/rest-and-graphql.md
       - Add organizations to an existing app: how-to/add-organizations.md
+      - Soft delete and stamps: how-to/soft-delete-and-stamps.md
+      - Keep rows that never change: how-to/append-only.md
+      - Record changes in the change log: how-to/change-log.md
       - Write scripts and seeds: how-to/scripts-and-seeds.md
       - Send an email: how-to/send-email.md
       - Write a mail transport: how-to/mail-transport.md
@@ -77,6 +102,7 @@ nav:
       - Manage API keys and roles: how-to/api-keys-and-roles.md
       - Call Bast from a browser (CORS): how-to/cors.md
       - Refuse cross-site requests (CSRF): how-to/csrf.md
+      - Store and check money: how-to/money.md
       - Deploy with Docker: how-to/docker.md
   - Testing:
       - testing/index.md
@@ -91,6 +117,7 @@ nav:
       - Configuration and secrets: deployment/configuration.md
       - Reverse proxy and HTTPS: deployment/reverse-proxy.md
       - Observability: deployment/observability.md
+      - Error reporting: deployment/error-reporting.md
       - Production checklist: deployment/checklist.md
   - Architecture:
       - architecture/index.md
@@ -110,15 +137,19 @@ nav:
       - reference/index.md
       - The kernel: reference/bast.md
       - Errors: reference/errors.md
+      - Money and validation: reference/money-and-validation.md
       - Settings: reference/settings.md
       - Auth: reference/auth.md
       - Organizations: reference/organizations.md
+      - Soft delete: reference/soft-delete.md
       - Database: reference/database.md
       - Jobs: reference/jobs.md
       - Mail: reference/mail.md
+      - AI: reference/ai.md
       - Notifications: reference/notifications.md
       - Storage: reference/storage.md
       - Reports: reference/reports.md
+      - Search: reference/search.md
       - MCP: reference/mcp.md
       - Views: reference/views.md
       - Testing: reference/testing.md

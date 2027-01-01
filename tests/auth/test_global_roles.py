@@ -10,7 +10,7 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from bast import Bast, Settings
+from bast import Actor, Bast, Settings, policy
 from bast import context as bast_context
 from bast._context import system
 from bast.audit import AuditEntry
@@ -109,6 +109,9 @@ async def test_assign_role_is_for_managers_only(client: httpx.AsyncClient, grant
     assert ok.status_code == 200
     bad = await client.post("/api/auth/roles", json={"user_id": user_id, "role": "Bad Role"}, headers=headers)
     assert bad.status_code == 422
+    assert bad.json()["error"]["details"] == {
+        "role": [{"code": "not_a_role_name", "message": "Must be a role name: a letter, then letters, digits, '_' or '-' (at most 64)"}]
+    }
     missing = await client.post("/api/auth/roles", json={"user_id": 99999, "role": "editor"}, headers=headers)
     assert missing.status_code == 404
 
@@ -264,7 +267,7 @@ async def test_a_key_revoked_through_graphql_is_refused_over_rest(client: httpx.
 
     r = await client.post(
         "/graphql",
-        json={"query": "mutation ($id: Int!) { revokeApiKey(id: $id) }", "variables": {"id": key["id"]}},
+        json={"query": "mutation ($id: Int!) { revokeApiKey(id: $id) { ok } }", "variables": {"id": key["id"]}},
         headers=owner,
     )
     assert r.status_code == 200, r.text
@@ -329,9 +332,34 @@ async def test_missing_organization_name_is_a_validation_error_with_organization
             assert r.status_code == 422
             assert r.json()["error"]["code"] == "validation_error"
             details = r.json()["error"]["details"]
-            assert [(d["type"], d["loc"]) for d in details] == [("missing", ["organization_name"])]
+            assert details == {"organization_name": [{"code": "missing", "message": "Field required"}]}
     finally:
         async with engine.begin() as conn:
             await conn.run_sync(registry.metadata.drop_all)
         await engine.dispose()
         bast_db.reset()
+
+
+async def test_an_apps_own_assign_policy_still_grants_only_a_role_the_caller_holds(
+    client: httpx.AsyncClient, grant: Grant
+) -> None:
+    """`roles.assign` opened to a role below admin (17tnw2bwm43): `roles.grant` decides which roles it may give."""
+
+    @policy("roles.assign")
+    def leads(actor: Actor, record: object | None) -> bool:
+        return actor.has_role("team_lead")
+
+    lead_id, lead = await _register(client, "lead@example.com")
+    target_id, _ = await _register(client, "assignee@example.com")
+    await grant(lead_id, "team_lead")
+    for user_id in (lead_id, target_id):
+        for role in ("owner", "admin", "editor"):
+            r = await client.post("/api/auth/roles", json={"user_id": user_id, "role": role}, headers=lead)
+            assert r.status_code == 403, r.text
+    r = await client.post("/api/auth/roles", json={"user_id": target_id, "role": "team_lead"}, headers=lead)
+    assert r.status_code == 200, r.text
+    async with bast_context(actor=system("test"), org=None):
+        assert [(row.user_id, row.role) for row in await UserRole.query().order_by("id").get()] == [
+            (lead_id, "team_lead"),
+            (target_id, "team_lead"),
+        ]

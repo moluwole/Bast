@@ -12,13 +12,15 @@ parked as `MailExpired` and never sent: together they limit what replaying a cap
 """
 
 import logging
+from collections.abc import Mapping
 from typing import Any
 
 from bast._context import Actor, Context
-from bast.errors import ConfigurationError, InvalidInput
+from bast.errors import ConfigurationError, InvalidInput, logged
 from bast.jobs.job import Job
 from bast.jobs.runtime import running_envelope, runtime
 from bast.mail.message import Message
+from bast.mail.receipts import settle_json
 from bast.mail.sealed import unseal
 from bast.mail.sending import deliver
 from bast.mail.transport import MailExpired, using_idempotency_key
@@ -50,11 +52,18 @@ class SendMail(Job):
     """Its own cap, not `JOB_PAYLOAD_MAX_BYTES`: `send` already refuses more than 10 MiB of attachments
     (`MAX_QUEUED_ATTACHMENT_BYTES`), which travel base64-encoded twice (in the message, then sealed),
     about 18.7 MiB, and a refusal here would come after the commit, where it can only be logged."""
+    optional_inputs = frozenset({"receipt"})
+    """A mail sent without a receipt queues the envelope it always did."""
     mutates = False
     """It changes no data of the app, and a mutating action's inputs are written to the audit log: the
     message (a body that may hold a reset token, attachments) must not be, so its attempts are not audited."""
 
-    async def handle(self, ctx: Context, message: str, mailer: str | None) -> None:
+    @classmethod
+    async def settled(cls, inputs: Mapping[str, Any], succeeded: bool) -> None:
+        """The job's fate is final: settle the mail's receipt, when its sender asked for one (`bast.mail.receipts`)."""
+        await settle_json(inputs.get("receipt"), succeeded)
+
+    async def handle(self, ctx: Context, message: str, mailer: str | None, receipt: dict[str, Any] | None = None) -> None:
         envelope = running_envelope()
         if envelope is None:  # fail closed: without its envelope neither the age nor the key can be applied
             raise ConfigurationError("mail.send runs only as a queued job, run by a worker")
@@ -81,7 +90,10 @@ def _check_age(enqueued_at: float) -> None:
     age = runtime().clock() - enqueued_at
     limit = get_settings().mail_job_max_age
     if age > limit:
-        logger.error("A queued mail was not sent: it was queued %d s ago, more than MAIL_JOB_MAX_AGE (%d s)", int(age), limit)
+        logger.error(
+            "A queued mail was not sent: it was queued %d s ago, more than MAIL_JOB_MAX_AGE (%d s)", int(age), limit,
+            extra=logged("MailExpired", report=False),  # the job runner reports the failed job
+        )
         raise MailExpired(
             f"The mail was queued {int(age)} s ago, more than MAIL_JOB_MAX_AGE ({limit} s): not sent. "
             "`jobs:retry` keeps the time it was queued, so it expires again: send the mail again, or raise "

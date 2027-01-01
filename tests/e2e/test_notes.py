@@ -66,7 +66,7 @@ def notes(tmp_path_factory: pytest.TempPathFactory) -> Iterator[ModuleType]:
             if not _framework_action(spec):
                 del actions.registry[name]
         for name in list(policies._policies):  # pyright: ignore[reportPrivateUsage]
-            if name not in policies._BUILTINS:  # pyright: ignore[reportPrivateUsage]
+            if name not in policies._BUILTINS and name not in policies._DEFAULTS:  # pyright: ignore[reportPrivateUsage]
                 del policies._policies[name]  # pyright: ignore[reportPrivateUsage]
         policies._scopes.clear()  # pyright: ignore[reportPrivateUsage]
         events._handlers.clear()  # pyright: ignore[reportPrivateUsage]
@@ -175,7 +175,7 @@ async def test_validation_errors_carry_details(client: TestClient, door: Via) ->
     assert blank.failed_with("validation_error"), blank
     duplicate = await ada.call("create_note", {"notebook_id": notebook_id, "title": "Plan the week"}, via=door)
     assert duplicate.failed_with("validation_error"), duplicate
-    assert duplicate.details == {"title": "Already used in this notebook"}
+    assert duplicate.details == {"title": [{"code": "title_taken", "message": "Already used in this notebook"}]}
     missing = await ada.call("create_note", {"notebook_id": 999, "title": "x"}, via=door)
     assert missing.failed_with("not_found"), missing
 
@@ -192,7 +192,7 @@ async def test_a_notebook_holds_three_pinned_notes(client: TestClient, door: Via
     refused = await ada.call("pin_note", {"note_id": ids[3]}, via=door)
     assert refused.failed_with("validation_error"), refused
     assert refused.message == "A notebook can hold at most 3 pinned notes"
-    assert refused.details == {"note_id": "Unpin another note in this notebook first"}
+    assert refused.details == {"note_id": [{"code": "too_many_pinned", "message": "Unpin another note in this notebook first"}]}
     assert (await ada.call("get_note", {"note_id": ids[3]}, via=door)).ok()["pinned"] is False  # nothing was written
 
 

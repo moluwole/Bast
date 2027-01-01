@@ -74,7 +74,7 @@ def shop() -> Iterator[ModuleType]:
             if not _framework_action(spec):
                 del actions.registry[name]
         for name in list(policies._policies):  # pyright: ignore[reportPrivateUsage]
-            if name not in policies._BUILTINS:  # pyright: ignore[reportPrivateUsage]
+            if name not in policies._BUILTINS and name not in policies._DEFAULTS:  # pyright: ignore[reportPrivateUsage]
                 del policies._policies[name]  # pyright: ignore[reportPrivateUsage]
         policies._scopes.clear()  # pyright: ignore[reportPrivateUsage]
         events._handlers.clear()  # pyright: ignore[reportPrivateUsage]

@@ -87,10 +87,10 @@ async def test_ipv6_addresses_in_one_slash_64_share_a_counter(serve: Served) -> 
 
 async def test_email_refusal_does_not_consume_the_ip_limit() -> None:
     # The real login limits: 20/minute per address, 10/hour (burst 5) per email; a refused call charges neither.
-    limiter = Limiter(LimiterConfig({"login": BUILT_IN["login"]}, MemoryStore(clock=lambda: 1000.0), (), "open", None))
+    limiter = Limiter(LimiterConfig({"login": BUILT_IN["login"]}, MemoryStore(clock=lambda: 1000.0), "open", None))
 
     def login(email: str) -> CallInfo:
-        return CallInfo("login", "rest", ANONYMOUS, None, {}, "198.51.100.1", {"email": email}, True)
+        return CallInfo("login", "rest", ANONYMOUS, None, {}, "198.51.100.1", "198.51.100.1", {"email": email}, True)
 
     for _ in range(5):
         await limiter.check(login(EMAIL))

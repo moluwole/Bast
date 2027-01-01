@@ -19,6 +19,7 @@ import json
 import re
 import socket
 import time
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -51,6 +52,14 @@ class ClientDocument:
     client_id: str
     client_name: str
     redirect_uris: tuple[str, ...]
+
+    def lists(self, redirect_uri: str) -> bool:
+        """Whether the document lists `redirect_uri`: exactly, character for character, or, for `http` to a loopback
+        host, with any port (RFC 8252 section 7.3: an app on the person's machine listens on the port it was given)."""
+        if redirect_uri in self.redirect_uris:
+            return True
+        sent = _without_port(redirect_uri)
+        return sent is not None and any(_without_port(listed) == sent for listed in self.redirect_uris)
 
 
 class ClientRefused(Exception):
@@ -109,7 +118,7 @@ def is_public_address(address: str) -> bool:
     if isinstance(ip, ipaddress.IPv6Address):
         if ip.ipv4_mapped is not None:
             return is_public_address(str(ip.ipv4_mapped))
-        if ip.teredo is not None or ip.sixtofour is not None or ip in _IPV4_COMPATIBLE:
+        if ip.is_site_local or ip.teredo is not None or ip.sixtofour is not None or ip in _IPV4_COMPATIBLE:
             return False
         if ip in _NAT64:
             return is_public_address(str(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)))
@@ -252,12 +261,27 @@ _UNSAFE_URI: Final = re.compile(r"[\x00-\x20\x7f\\]|[^\x00-\x7f]")  # control, s
 _LABEL: Final = r"[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?"
 _HOST_NAME: Final = re.compile(rf"{_LABEL}(?:\.{_LABEL})*\.?")
 """A DNS name (an IPv4 address is one too, by its shape); `_` allowed, as browsers allow it."""
+_ENDS_IN_A_NUMBER: Final = re.compile(r"(?:.*\.)?(?:[0-9]+|0[xX][0-9A-Fa-f]*)\.?")
+"""A host browsers read as an IPv4 address, or refuse (the WHATWG URL standard, "ends in a number")."""
+_UNSHOWABLE: Final = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]")
+"""Control characters, line breaks, text-direction marks and lone surrogates: a name holding one is not shown as written."""
 _AUTHORITY: Final = re.compile(r"(?P<host>\[[0-9A-Fa-f:.]+\]|[^\[\]:]+)(?::(?P<port>[0-9]{1,5}))?")
+
+
+_BLANK: Final = frozenset("\u115f\u1160\u3164\uffa0\u2800")
+"""The Hangul fillers (letters) and the empty Braille cell (a symbol)."""
+
+
+def _visible(character: str) -> bool:
+    """A letter, digit, mark of punctuation or symbol, except those drawn as a blank."""
+    return unicodedata.category(character)[0] in "LNPS" and character not in _BLANK
 
 
 def _plain_authority(netloc: str) -> bool:
     """Whether `netloc` is exactly a host name, an IPv4 address or a bracketed IPv6 address, with an optional
-    port: no user name or password, no percent-encoding, nothing a browser could read as another host."""
+    port: no user name or password, no percent-encoding, nothing a browser could read as another host. An address
+    must be in its canonical form: a browser goes to 127.0.0.1 for `2130706433`, `127.1` and `0x7f.1`, which the
+    consent page would show as they are written."""
     match = _AUTHORITY.fullmatch(netloc)
     if match is None:
         return False
@@ -267,11 +291,26 @@ def _plain_authority(netloc: str) -> bool:
     host = match.group("host")
     if host.startswith("["):
         try:
-            ipaddress.IPv6Address(host[1:-1])
+            address = ipaddress.IPv6Address(host[1:-1])
         except ValueError:
             return False
-        return True
+        # An IPv4 address inside has two spellings, which Python versions and browsers choose between differently.
+        return address.ipv4_mapped is None and str(address) == host[1:-1]
+    if _ENDS_IN_A_NUMBER.fullmatch(host):
+        try:
+            return str(ipaddress.IPv4Address(host)) == host
+        except ValueError:
+            return False
     return len(host) <= 253 and _HOST_NAME.fullmatch(host) is not None
+
+
+_LOOPBACK_REDIRECT: Final = re.compile(r"(http://(?:localhost|127\.0\.0\.1|\[::1\]))(?::[0-9]{1,5})?([/?].*)?")
+
+
+def _without_port(value: str) -> tuple[str, str] | None:
+    """An `http` loopback redirect URI as (scheme and host, everything after the port); None for any other URI."""
+    match = _LOOPBACK_REDIRECT.fullmatch(value) if _allowed_redirect(value) else None
+    return None if match is None else (match[1], match[2] or "")
 
 
 def _allowed_redirect(value: str) -> bool:
@@ -303,6 +342,17 @@ def _allowed_redirect(value: str) -> bool:
     return "." in scheme
 
 
+def _signs_in_without_secret(doc: Mapping[str, Any]) -> bool:
+    """Whether the client may use `none` at the token endpoint, the one method Bast has. The list
+    `token_endpoint_auth_methods_supported` decides when there is one (ChatGPT prefers a signed assertion and lists
+    `none` beside it); else `token_endpoint_auth_method`; with neither it is `none`
+    (draft-ietf-oauth-client-id-metadata-document-03 section 5)."""
+    if "token_endpoint_auth_methods_supported" in doc:
+        methods = doc["token_endpoint_auth_methods_supported"]
+        return isinstance(methods, list) and "none" in cast(list[object], methods)
+    return doc.get("token_endpoint_auth_method", "none") == "none"
+
+
 def _parse(client_id: str, body: bytes) -> ClientDocument:
     if len(body) > MAX_DOCUMENT:
         raise ClientRefused("The client's metadata document is larger than 64 KiB.")
@@ -316,15 +366,17 @@ def _parse(client_id: str, body: bytes) -> ClientDocument:
     if doc.get("client_id") != client_id:
         raise ClientRefused("The client's metadata document names a different client_id.")
     name = doc.get("client_name")
-    if not isinstance(name, str) or not name.strip():
+    if not isinstance(name, str) or not any(_visible(character) for character in name):
         raise ClientRefused("The client's metadata document has no client_name.")
+    if _UNSHOWABLE.search(name):
+        raise ClientRefused("The client's metadata document has a client_name with control or text-direction characters.")
     uris = doc.get("redirect_uris")
     items: list[object] = cast(list[object], uris) if isinstance(uris, list) else []
     redirect_uris = tuple(u for u in items if isinstance(u, str) and _allowed_redirect(u))
     if not items or len(redirect_uris) != len(items):
         raise ClientRefused("The client's metadata document needs redirect_uris, a list of https URLs, http loopback URLs or reverse-domain app URLs.")
-    if doc.get("token_endpoint_auth_method", "none") != "none":
-        raise ClientRefused("The client's metadata document must use token_endpoint_auth_method none.")
+    if not _signs_in_without_secret(doc):
+        raise ClientRefused("The client's metadata document must allow none as a token endpoint authentication method.")
     return ClientDocument(client_id=client_id, client_name=name[:MAX_NAME], redirect_uris=redirect_uris)
 
 

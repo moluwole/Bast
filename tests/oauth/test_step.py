@@ -199,7 +199,9 @@ async def test_every_call_rechecks(shop: Bast, world: World, change: Any, expect
     else:
         assert (answer["code"], answer["message"]) == expected
     async with context(actor=SYSTEM, org=None):
-        assert await OAuthToken.where(connection_id=connected.connection_id).count() == 2  # a refusal deletes nothing
+        # A refusal deletes nothing; a connection's tokens go with it.
+        left = 0 if change is _disconnected else 2
+        assert await OAuthToken.where(connection_id=connected.connection_id).count() == left
 
 
 # --- other doors, other credentials ----------------------------------------------------------------------

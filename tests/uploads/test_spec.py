@@ -416,12 +416,20 @@ def test_optional_and_list_schemas_show_strings() -> None:
 
 
 def test_over_long_reference_gets_the_uniform_message() -> None:
+    from bast.errors import validation_details
+
     with pytest.raises(ValidationError) as caught:
         spec_for(ImportCsv).input_model.model_validate({"file": "x" * 4097})
     assert caught.value.errors()[0]["msg"] == "The upload reference is not valid"
+    assert validation_details(caught.value.errors(include_input=False), {"file": "x" * 4097}) == {
+        "file": [{"code": "upload_reference", "message": "The upload reference is not valid"}]
+    }
     with pytest.raises(ValidationError) as caught:
         spec_for(ImportCsv).input_model.model_validate({"file": 3})
     assert caught.value.errors()[0]["msg"] == "An upload must be an upload reference (a string)"
+    assert validation_details(caught.value.errors(include_input=False), {"file": 3}) == {
+        "file": [{"code": "upload", "message": "An upload must be an upload reference (a string)"}]
+    }
 
 
 @pytest.mark.parametrize(

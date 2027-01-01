@@ -127,9 +127,7 @@ async def test_invalid_input_raises_invalid_input_with_details(database: Databas
         await run_action(spec_for(ApproveOrder), {"order_id": "abc", "password": "hunter2"}, actor=MANAGER,
                          organization_id=None, via="internal")
     details = info.value.details
-    assert isinstance(details, list)
-    locs = {tuple(d["loc"]) for d in details}  # pyright: ignore[reportUnknownVariableType,reportUnknownArgumentType]
-    assert locs == {("order_id",), ("password",)}
+    assert details is not None and set(details) == {"order_id", "password"}
     assert "hunter2" not in repr(details)  # submitted values are not echoed back
     assert await audit_entries() == []
 

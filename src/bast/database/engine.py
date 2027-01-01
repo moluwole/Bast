@@ -2,9 +2,6 @@
 
 import logging
 import re
-import threading
-from collections.abc import Callable
-from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from functools import partial
 from typing import Any, Final, TypeVar
 
@@ -16,6 +13,8 @@ from sqlalchemy.orm import Session
 
 from bast._dialects import MYSQL_FAMILY
 from bast.database.dialect import _lock_timeout_statements, _require_server_settings  # pyright: ignore[reportPrivateUsage]
+from bast.database.odbc import OdbcThreads
+from bast.database.rolled_back import begin, guarded
 from bast.errors import ConfigurationError
 from bast.settings import Settings, get_settings
 
@@ -157,7 +156,13 @@ def create_engine(url: "str | URL", **options: Any) -> AsyncEngine:
     URL it cannot use refused as a ConfigurationError that names the scheme and what to change, never the URL.
 
     `hide_parameters` is on unless `options` says otherwise: SQLAlchemy then leaves statement parameters
-    (action inputs, hidden fields, hashes) out of its SQL log and out of the text of the errors it raises."""
+    (action inputs, hidden fields, hashes) out of its SQL log and out of the text of the errors it raises.
+
+    A `sqlite+aiosqlite` engine opens Bast's own connections (`bast.database.sqlite`), which release the database's
+    write lock when a statement is cancelled, unless `options` bring their own `creator`, `async_creator` or
+    `connect_args["async_creator_fn"]`. A `mssql+aioodbc` engine runs each connection's calls on a thread of its own
+    (`bast.database.odbc`), unless `connect_args` bring an `async_creator_fn`. A thread pool of your own
+    (`connect_args["executor"]`) is a ConfigurationError."""
     target = connection_url(url)
     scheme = target.drivername
     backend = target.get_backend_name()
@@ -169,6 +174,18 @@ def create_engine(url: "str | URL", **options: Any) -> AsyncEngine:
         )
     options.setdefault("hide_parameters", True)
     try:
+        if scheme == ASYNC_SCHEMES["sqlite"]:
+            from bast.database.sqlite import connect_sqlite  # needs aiosqlite
+
+            options["connect_args"] = {"async_creator_fn": connect_sqlite, **options.get("connect_args", {})}
+        elif scheme == ASYNC_SCHEMES["mssql"]:
+            given: dict[str, Any] = options.get("connect_args", {})
+            if "executor" in given and "async_creator_fn" not in given:
+                raise ConfigurationError(
+                    'connect_args["executor"]: Bast runs each SQL Server connection on a thread of its own, so it takes no '
+                    "thread pool. Remove it; the pool size and overflow decide how many threads there are"
+                )
+            options["connect_args"] = {"async_creator_fn": odbc_threads(options).connect, **options.get("connect_args", {})}
         return create_async_engine(target, **options)
     except NoSuchModuleError:
         package = DIALECT_PACKAGES.get(backend)
@@ -322,46 +339,27 @@ def engine_options(url: URL, settings: Settings) -> dict[str, Any]:
         "pool_timeout": settings.database_pool_timeout,
     }
     if _driver_name(url) == "aioodbc":
-        options["connect_args"] = {"executor": odbc_executor(settings)}
+        options["connect_args"] = {"async_creator_fn": odbc_threads(options).connect}
     return options
 
 
-ODBC_EXECUTOR_MARGIN: Final = 4
-"""Threads beyond the pool's connections: a connection being opened or closed outside the pool's count."""
+ODBC_THREADS_MARGIN: Final = 4
+"""Threads beyond the pool's connections: for a connection being opened or closed outside the pool's count, and for a few
+whose statement never ends."""
 
 
-class OdbcExecutor(Executor):
-    """A thread pool for one engine's ODBC calls (`odbc_executor`), started on first use and shut down with
-    the engine (`Database`): a dispose, reset or reconfiguration leaves no `bast-odbc` thread behind. Used
-    again after a shutdown (an engine reused after dispose), it starts fresh threads."""
-
-    def __init__(self, workers: int) -> None:
-        self.workers = workers
-        self._pool: ThreadPoolExecutor | None = None
-        self._lock = threading.Lock()
-
-    def submit(self, fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> Future[T]:
-        with self._lock:
-            if self._pool is None:
-                self._pool = ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="bast-odbc")
-            return self._pool.submit(fn, *args, **kwargs)
-
-    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
-        with self._lock:
-            pool, self._pool = self._pool, None
-        if pool is not None:
-            pool.shutdown(wait=wait, cancel_futures=cancel_futures)
-
-
-def odbc_executor(settings: Settings) -> OdbcExecutor:
-    """The threads an aioodbc engine runs its blocking ODBC calls on: one for every connection the pool can
-    have open (`DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW`), plus a margin.
+def odbc_threads(options: dict[str, Any]) -> OdbcThreads:
+    """The threads an aioodbc engine made with `options` runs its blocking calls on: one for every connection its pool can
+    have open, plus a margin.
 
     aioodbc otherwise uses the event loop's shared default executor (min(32, CPUs + 4) threads). A statement
     waiting on a row lock holds its thread for the whole wait, so a burst of requests queued on one lock (40
     parallel refreshes of one token) took every thread, the lock holder never got one to commit, and the
     app hung for good. With a thread per connection, the connection holding the lock can always run."""
-    return OdbcExecutor(settings.database_pool_size + settings.database_max_overflow + ODBC_EXECUTOR_MARGIN)
+    size, overflow = options.get("pool_size", 5), options.get("max_overflow", 10)  # SQLAlchemy's defaults
+    unlimited = "poolclass" in options or size == 0 or overflow < 0
+    limit = None if unlimited else size + overflow + ODBC_THREADS_MARGIN
+    return OdbcThreads(limit, wait=options.get("pool_timeout", 30.0))
 
 
 def _set_strict_sql_mode(dbapi_connection: Any, _record: Any) -> None:
@@ -396,7 +394,16 @@ class _LockTimeout:
 
 
 class BastSession(Session):
-    """The session class behind every Bast session; tenancy checks listen on its flushes."""
+    """The session class behind every Bast session; tenancy checks listen on its flushes. Once the database has refused
+    a statement, using it raises `TransactionRolledBack` (`bast.database.rolled_back`)."""
+
+    execute = guarded(Session.execute)
+    scalar = guarded(Session.scalar)
+    scalars = guarded(Session.scalars)
+    connection = guarded(Session.connection)
+    flush = guarded(Session.flush)
+    commit = guarded(Session.commit)
+    begin = guarded(begin)
 
 
 class Database:
@@ -416,10 +423,10 @@ class Database:
             raise ConfigurationError(_UNREADABLE_URL)
         options = engine_options(parsed, settings or get_settings())
         self.engine: AsyncEngine = create_engine(url, **options)
-        executor = options.get("connect_args", {}).get("executor")
-        self._executor: OdbcExecutor | None = executor if isinstance(executor, OdbcExecutor) else None
-        if self._executor is not None:
-            event.listen(self.engine.sync_engine, "engine_disposed", self._shut_executor)
+        threads = getattr(options.get("connect_args", {}).get("async_creator_fn"), "__self__", None)
+        self._odbc: OdbcThreads | None = threads if isinstance(threads, OdbcThreads) else None
+        if self._odbc is not None:
+            event.listen(self.engine.sync_engine, "engine_disposed", self._end_threads)
         if self.engine.dialect.name in MYSQL_FAMILY:
             event.listen(self.engine.sync_engine, "connect", _set_strict_sql_mode)
         timeout = (settings or get_settings()).database_lock_timeout
@@ -434,13 +441,13 @@ class Database:
             self.engine, expire_on_commit=False, sync_session_class=BastSession
         )
 
-    def _shut_executor(self, *_: Any) -> None:
-        self.close_executor()
+    def _end_threads(self, *_: Any) -> None:
+        self.end_threads()
 
-    def close_executor(self) -> None:
-        """Shut down the engine's own ODBC threads, if it has any (on dispose, reset or reconfiguration)."""
-        if self._executor is not None:
-            self._executor.shutdown(wait=False)
+    def end_threads(self) -> None:
+        """End the engine's own ODBC threads, if it has any (on dispose, reset or reconfiguration)."""
+        if self._odbc is not None:
+            self._odbc.shutdown()
 
     async def check_server(self) -> None:
         """Connect once now, where the engine checks the server's settings on its first connection (SQL
@@ -478,7 +485,7 @@ def configure(url: str, settings: Settings | None = None) -> Database:
     """
     global _database
     if _database is not None:
-        _database.close_executor()
+        _database.end_threads()
     _database = Database(url, settings)
     return _database
 
@@ -494,5 +501,5 @@ def reset() -> None:
     """Forget the configured database (used by tests)."""
     global _database
     if _database is not None:
-        _database.close_executor()
+        _database.end_threads()
     _database = None

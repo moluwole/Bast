@@ -91,9 +91,21 @@ tools per caller. Each tool has:
 - **hints** for the client, set only where Bast knows: `readOnlyHint: true` for an action with
   `mutates = False`, `destructiveHint: true` for a generated delete, `destructiveHint: false` for a
   generated create, and nothing for any other action. Hints are advice to the client; they enforce nothing.
+- an **output schema**, when the action is declared to return one object class: a Pydantic model (not a
+  Bast model), a dataclass or a `TypedDict`. It is the JSON Schema of the class as REST sends it, so a hidden
+  field is not in it. A tool that returns `X | None`, `list[X]`, a record, a `dict` or a scalar declares none.
+
+## What a tool returns
 
 A tool's **result** is one text item holding exactly the JSON REST would send (`null` when the action
-returns nothing).
+returns nothing). For a tool with an output schema, the result also carries `structuredContent`: the same
+JSON as the text item, as an object, so a client reads fields without parsing text. A tool without an output
+schema has text only.
+
+The JSON has the declared fields and nothing else. A Bast model inside the result is dumped through its
+output model, so a hidden field never leaves, and a key a `TypedDict` does not declare is dropped. A value
+that does not match the declared type (a `dict` returned where a model is declared) is a tool error with
+`internal_error`, and no structured content: see [typed results](../how-to/rest-and-graphql.md#typed-results-payloads-value-objects-and-read-models).
 
 ## Connecting a client
 
@@ -151,8 +163,10 @@ echo what the client sent:
 - A body that is a JSON-RPC envelope but malformed (not an object, a batch, a `method` that is not a string,
   an `id` that is not a string or integer, a `jsonrpc` other than `"2.0"`, `params` that are not an object)
   gets `400` with `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}`.
-- A body that is not parsable JSON (including JSON nested deeper than 1024 levels) gets `400` with
+- A body that is not parsable JSON gets `400` with
   `{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}`.
+- A body nested more than `REQUEST_MAX_JSON_DEPTH` arrays and objects deep (64) gets `400` before it is decoded, with
+  `{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error","data":{"code":"bad_request","max_depth":64}}}`.
 
 A body over `REQUEST_MAX_BYTES` (1 MiB by default) gets `413`, refused on its `Content-Length` before a
 byte is read or the moment it passes the cap, with
@@ -214,7 +228,7 @@ the door.
 | `MCP_TOKEN_DEFAULT_TTL_DAYS` | `90` | days a [personal MCP token](mcp-tokens.md) lasts when created without `expires_in_days` (`mcp` with `auth`); must be 1 to 3650 |
 | `MCP_TOKEN_MAX_PER_USER` | `25` | live tokens one user may hold, per organization with `organizations` (`mcp` with `auth`); must be 1 to 1000 |
 
-`OAUTH_CONSENT_URL` is the one setting of the [`oauth` feature](mcp-oauth.md#settings).
+`OAUTH_CONSENT_URL` and `OAUTH_CONNECTIONS_MAX_PER_USER` are the settings of the [`oauth` feature](mcp-oauth.md#settings).
 
 The path is fixed at `/mcp`. The door also reads `APP_URL` (for the `Origin` check) and, with
 `organizations` on, `ORGANIZATION_HEADER`.

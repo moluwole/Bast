@@ -684,7 +684,7 @@ def _recorded_worker(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
 
     monkeypatch.setattr(cli, "_queue_app", lambda ctx, what: ("jobapp:app", object()))
     monkeypatch.setattr(cli, "_serve", serve)
-    monkeypatch.setattr(cli, "_run_queue_command", lambda app, spec, work, what: asyncio.run(work))
+    monkeypatch.setattr(cli, "_run_queue_command", lambda app, spec, work, what, lasting: asyncio.run(work))
     return served
 
 

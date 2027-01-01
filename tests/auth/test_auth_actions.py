@@ -34,7 +34,7 @@ from bast.auth.actions import (
 )
 from bast._context import ANONYMOUS, Actor, Context, context, system
 from bast.database import Database
-from bast.errors import InvalidInput, PolicyDenied, Unauthenticated
+from bast.errors import DatabaseRefusal, InvalidInput, PolicyDenied, Unauthenticated
 from bast.hooks import get_hooks
 from bast.mail.mailers import Mailer, Mailers
 from bast.mail.message import Message
@@ -112,6 +112,58 @@ async def test_register_slug_is_unique_and_email_is_unique(database: Database) -
         assert (await Organization.find_or_fail(second["organization_id"])).slug == "acme-corp-2"
     with pytest.raises(InvalidInput):
         await register("A@EXAMPLE.COM", "Other")
+
+
+@pytest.mark.parametrize(
+    ("constraint", "answer"),
+    [
+        ("ck_users_email_lower", ("Invalid input", {"email": [{"code": "not_an_email", "message": "Must be an email address"}]})),
+        (None, ("An account with this email already exists", {"email": [{"code": "already_registered", "message": "Already registered"}]})),
+    ],
+    ids=["check-named", "unnamed"],
+)
+async def test_register_refused_by_the_lower_case_check_is_not_taken(
+    database: Database, monkeypatch: pytest.MonkeyPatch, constraint: str | None, answer: tuple[str, dict[str, list[str]]]
+) -> None:
+    """A refusal by `ck_users_email_lower` (the database's `lower()` folds a character Python's left) is not a
+    taken address: a 422 on `email` with the address's own message. A driver that does not name the constraint
+    gives no way to tell it from the unique key: still taken."""
+
+    async def refuse(self: User) -> None:
+        error = InvalidInput("refused")
+        error.database = DatabaseRefusal("IntegrityError", "23514", constraint)
+        raise error
+
+    monkeypatch.setattr(User, "save", refuse)
+    with pytest.raises(InvalidInput) as refused:
+        await register("ada@example.com")
+    assert (refused.value.message, refused.value.details) == answer
+    assert refused.value.database is not None and refused.value.database.constraint == constraint
+    assert [refused.value.__cause__, refused.value.__context__] == [None, None]  # not the save's refusal
+
+
+async def test_the_lower_case_check_s_real_refusal_is_answered_on_email(database: Database) -> None:
+    """The database's own refusal, past the doors' lower-casing (`_create_user` is handed the address as is), per
+    driver. PostgreSQL and SQLite name the constraint: the address's answer. MySQL and MariaDB raise a CHECK
+    violation as an `OperationalError`, not the unique key's `IntegrityError`: the save's own refusal, never
+    taken. SQL Server raises an `IntegrityError` naming no constraint, like the unique key's: taken."""
+    from bast.auth.actions import _create_user  # pyright: ignore[reportPrivateUsage]
+
+    with pytest.raises(InvalidInput) as refused:
+        async with context(actor=SYSTEM, org=None):
+            await _create_user("Ada@Example.com", PASSWORD, "Ada")
+    found = refused.value.database
+    assert found is not None
+    answer = (refused.value.message, refused.value.details)
+    dialect = database.engine.dialect.name
+    if dialect in ("postgresql", "sqlite"):
+        assert found.constraint == "ck_users_email_lower"
+        assert answer == ("Invalid input", {"email": [{"code": "not_an_email", "message": "Must be an email address"}]})
+    elif dialect in ("mysql", "mariadb"):
+        assert found.error == "OperationalError"
+        assert answer == ("This User conflicts with existing data or is missing a required value", None)
+    else:
+        assert answer == ("An account with this email already exists", {"email": [{"code": "already_registered", "message": "Already registered"}]})
 
 
 async def test_register_rejects_short_password_and_bad_email(database: Database) -> None:
@@ -307,13 +359,14 @@ async def test_accept_invitation_for_existing_user_and_existing_member(database:
     other_id = decode_access_token(other["access_token"])
     owner = user_actor(owner_id, "owner")
     await run(InviteMember, {"email": "other@example.com", "role": "admin"}, actor=owner, org=org_id)
-    await run(InviteMember, {"email": "owner@example.com", "role": "member"}, actor=owner, org=org_id)
-    to_other, to_owner = (token_in(m.text or "") for m in outbox())
+    # Already a member: refused before anything is saved (an invitation sent before the address joined another way
+    # still needs proof to accept: tests/auth/test_invitation_proof.py).
+    with pytest.raises(InvalidInput):
+        await run(InviteMember, {"email": "owner@example.com", "role": "member"}, actor=owner, org=org_id)
+    [to_other] = (token_in(m.text or "") for m in outbox())
 
     # An existing user proves control with the account's password; the name is ignored, the membership added.
     await run(AcceptInvitation, {"token": to_other, "password": PASSWORD, "name": "Ignored"})
-    # Already a member, signed in as that account: accepted, no duplicate membership, role unchanged.
-    await run(AcceptInvitation, {"token": to_owner}, actor=owner)
     async with context(actor=SYSTEM, org=None):
         assert (await Membership.where(user_id=other_id, organization_id=org_id).first_or_fail()).role == "admin"
         owner_memberships = await Membership.where(user_id=owner_id, organization_id=org_id).get()
@@ -558,8 +611,11 @@ async def test_console_mailer_never_logs_bodies(database: Database, caplog: pyte
 
 
 async def test_names_reject_control_characters(database: Database) -> None:
-    with pytest.raises(InvalidInput):
+    with pytest.raises(InvalidInput) as refused:
         await run(Register, {"email": "x@example.com", "password": PASSWORD, "name": "X", "organization_name": "Evil\nBcc: a@b.c"})
+    assert refused.value.details == {
+        "organization_name": [{"code": "not_printable", "message": "Must not contain control characters or line breaks"}]
+    }
     with pytest.raises(InvalidInput):
         await run(Register, {"email": "x@example.com", "password": PASSWORD, "name": "X\x00", "organization_name": "Fine"})
 

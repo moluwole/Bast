@@ -20,7 +20,7 @@ import httpx
 import pytest
 from botocore.session import get_session
 
-from bast.storage.base import Disk, UploadLink
+from bast.storage.base import Disk, FileChanged, UploadLink
 from bast.storage.disks import DiskView
 from bast.storage.s3 import S3Disk
 from bast.storage.testing import DiskContract
@@ -365,5 +365,97 @@ async def test_a_link_signed_for_the_public_endpoint_downloads(bucket: str) -> N
         async with httpx.AsyncClient() as http:
             got = await http.get(link)
         assert got.status_code == 200 and got.content == b"hello"
+    finally:
+        await disk.close()
+
+
+def _keys(bucket: str) -> list[str]:
+    client = _raw_client()
+    try:
+        return sorted(item["Key"] for item in client.list_objects_v2(Bucket=bucket).get("Contents", []))
+    finally:
+        client.close()
+
+
+async def test_s3_a_file_replaced_through_its_link_after_the_check_is_not_copied(bucket: str) -> None:
+    disk = S3Disk("s3", bucket=bucket, **_settings())
+    try:
+        link = await disk.upload_link("in/a.txt", content_type="text/plain", max_bytes=10)
+        async with httpx.AsyncClient() as http:
+            assert (await _post(http, link, b"good")).status_code in (200, 201, 204)
+            checked = await disk.info("in/a.txt")
+            assert await disk.read("in/a.txt", version=checked.version) == b"good"
+            await disk.copy("in/a.txt", "kept/1.txt", version=checked.version)
+            assert (await _post(http, link, b"evil")).status_code in (200, 201, 204)  # the link still works
+        with pytest.raises(FileChanged):
+            await disk.copy("in/a.txt", "kept/2.txt", version=checked.version)
+        assert await disk.read("kept/1.txt") == b"good"
+    finally:
+        await disk.close()
+    assert _keys(bucket) == ["in/a.txt", "kept/1.txt"]  # and no scratch file
+
+
+@pytest.mark.parametrize("pinned", [True, False])
+async def test_s3_the_server_itself_refuses_a_source_replaced_after_the_head(bucket: str, pinned: bool) -> None:
+    """The swap in the moment between the disk's last HEAD and its copy: the condition on the copy catches it.
+    A pinned copy fails; one without a version starts again, and takes the new file."""
+    disk = S3Disk("s3", bucket=bucket, **_settings())
+    real = disk._copy_object
+    answers: list[str] = []
+
+    async def swapped(source: str, key: str, etag: str, content_type: str, *, target: str) -> None:
+        if key == "kept.txt" and not answers:
+            await disk.put("in/a.txt", b"evil", content_type="text/html")
+        try:
+            await real(source, key, etag, content_type, target=target)
+        except FileChanged:
+            if key == "kept.txt":
+                answers.append("refused")
+            raise
+        answers.append("copied")
+
+    try:
+        await disk.put("in/a.txt", b"good", content_type="text/plain")
+        version = (await disk.info("in/a.txt")).version
+        disk._copy_object = swapped  # type: ignore[method-assign]
+        if pinned:
+            with pytest.raises(FileChanged):
+                await disk.copy("in/a.txt", "kept.txt", version=version)
+        else:
+            assert (await disk.copy("in/a.txt", "kept.txt")).content_type == "text/html"
+            assert await disk.read("kept.txt") == b"evil"
+    finally:
+        await disk.close()
+    assert answers == (["refused"] if pinned else ["refused", "copied"])
+    assert _keys(bucket) == (["in/a.txt"] if pinned else ["in/a.txt", "kept.txt"])
+
+
+async def test_s3_a_copy_drops_the_headers_the_uploader_chose(bucket: str) -> None:
+    disk = S3Disk("s3", bucket=bucket, presigned_post=False, **_settings())
+    try:
+        link = await disk.upload_link("in/pic.png", content_type="image/png", max_bytes=100, size=6)
+        extra = {"Cache-Control": "public, max-age=31536000", "Content-Encoding": "gzip", "Content-Disposition": "inline"}
+        async with httpx.AsyncClient() as http:
+            assert (await http.put(link.url, content=b"pixels", headers={**link.headers, **extra})).status_code == 200
+        await disk.copy("in/pic.png", "kept.png")
+    finally:
+        await disk.close()
+    client = _raw_client()
+    assert client.head_object(Bucket=bucket, Key="in/pic.png")["CacheControl"] == extra["Cache-Control"]
+    kept = client.head_object(Bucket=bucket, Key="kept.png")
+    client.close()
+    assert kept["ContentType"] == "image/png" and kept["ContentLength"] == 6
+    assert not {"CacheControl", "ContentEncoding", "ContentDisposition"} & kept.keys()
+
+
+async def test_s3_a_path_that_looks_like_a_copy_source_parameter_is_only_a_path(bucket: str) -> None:
+    disk = S3Disk("s3", bucket=bucket, **_settings())
+    try:
+        await disk.put("a.txt", b"plain")
+        with pytest.raises(FileNotFoundError):
+            await disk.copy("a.txt?versionId=1", "b.txt")
+        await disk.put("a.txt?versionId=1 \u00e9+%.txt", b"odd")
+        await disk.copy("a.txt?versionId=1 \u00e9+%.txt", "b \u00e9+?.txt")
+        assert await disk.read("b \u00e9+?.txt") == b"odd"
     finally:
         await disk.close()

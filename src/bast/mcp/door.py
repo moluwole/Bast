@@ -25,9 +25,9 @@ Before the SDK, in order, the door itself answers:
 - a request while the SDK's session manager is not running (the app served without its lifespan): 503
   `unavailable`, logged.
 - a body over `REQUEST_MAX_BYTES` (the app's body cap, `bast.body_limit`; 1 MiB by default): 413 with a
-  fixed JSON-RPC error, -32600 "Request body too large" with `{"code": "too_large", "max_bytes": N}` as its
-  data, refused on its `Content-Length` before a byte is read or the moment it passes the cap. A body that is not JSON: a fixed
-  -32700 "Parse error"; one that is not a single, well-formed JSON-RPC request or notification object: a
+  fixed JSON-RPC error, -32600 "Request body too large" with `{"code": "too_large", "max_bytes": N}` (the code
+  as `ERROR_CODES` shows it) as its data, refused on its `Content-Length` before a byte is read or the moment it
+  passes the cap. A body that is not JSON: a fixed -32700 "Parse error"; one that is not a single, well-formed JSON-RPC request or notification object: a
   fixed -32600 "Invalid Request" (both 400, echoing nothing: the SDK's legacy path quotes the input).
 
 The caller's headers reach the call handler on the SDK's per-request context (`ctx.request`, the HTTP
@@ -43,7 +43,6 @@ from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from typing import Any, Final, cast
 
-import orjson
 from mcp.server.context import ServerRequestContext
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPASGIApp, StreamableHTTPSessionManager
@@ -53,15 +52,16 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from bast import actions
+from bast import _json
 from bast.actions import ActionSpec, runs_with
 from bast.cors import url_origin
-from bast.doors import audit_refused_caller, error_details, resolve_caller, run_served
-from bast.errors import BastError, Busy, RateLimitUnavailable, TooLarge
+from bast.doors import audit_refused_caller, error_details, resolve_caller, retry_after, run_served
+from bast.errors import AiUnavailable, BastError, Busy, RateLimitUnavailable, TooLarge, logged, public_code
 from bast.hooks import get_hooks
-from bast.mcp.tools import tool_definitions
+from bast.json_depth import too_deep
+from bast.mcp.tools import declares_output_schema, tool_definitions
 from bast.rest import error_body, json_response
-from bast.serialization import dumps
+from bast.serialization import renderer_of
 from bast.settings import Settings
 
 logger = logging.getLogger("bast.mcp")
@@ -112,7 +112,11 @@ class McpDoor:
             if not isinstance(request, Request):
                 raise RuntimeError("The MCP door got a tool call without its HTTP request")
             client = request.client.host if request.client else None
-            return await call_tool(params.name, params.arguments, request.headers, settings, client)
+            arguments = params.arguments
+            exact = request.scope.get(_EXACT_ARGUMENTS)
+            if exact is not None and exact[0] == params.name:  # the same arguments, a decimal sent as a number exact
+                arguments = exact[1]
+            return await call_tool(params.name, arguments, request.headers, settings, client)
 
         # `get_tool_input_schema` answering None: the SDK never looks the schema up to check arguments.
         return Server(
@@ -147,7 +151,7 @@ class McpDoor:
         # The envelope check, then the SDK with the same bytes. The body is read under the app's body cap
         # (`bast.body_limit`, REQUEST_MAX_BYTES): past it, a 413 JSON-RPC error before the SDK sees anything.
         try:
-            await _checked(endpoint, scope, receive, send)
+            await _checked(endpoint, scope, receive, send, self._settings.request_max_json_depth)
         except TooLarge as exc:
             await json_response(_too_large(exc), 413)(scope, receive, send)
 
@@ -159,20 +163,34 @@ async def _needs_sign_in(scope: Scope) -> bool:
     return await needs_sign_in(Headers(scope=scope))
 
 
-async def _checked(endpoint: ASGIApp, scope: Scope, receive: Receive, send: Send) -> None:
-    """Read the whole body; answer a body that is not one JSON-RPC request or notification object with a
-    fixed error (the SDK's legacy path would echo the input, and its validator's version, back); hand
-    anything else to `endpoint` as it came."""
+async def _checked(endpoint: ASGIApp, scope: Scope, receive: Receive, send: Send, max_depth: int) -> None:
+    """Read the whole body; answer a body that is not one JSON-RPC request or notification object, or one
+    nested more than `max_depth` deep (`REQUEST_MAX_JSON_DEPTH`), with a fixed error (the SDK's legacy path
+    would echo the input, and its validator's version, back); hand anything else to `endpoint` as it came."""
     messages: list[Message] = []
     while True:
         message = await receive()
         messages.append(message)
         if message["type"] != "http.request" or not message.get("more_body", False):
             break
-    rejection = _envelope_rejection(b"".join(m.get("body", b"") for m in messages if m["type"] == "http.request"))
+    body = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.request")
+    rejection, message = _envelope(body, max_depth)
     if rejection is not None:
         await json_response(rejection, 400)(scope, receive, send)
         return
+    exact: tuple[str, Any] | None = None
+    refusal: dict[str, Any] | None = None
+    try:
+        exact = _exact_arguments(body, message)
+    except _json.JSONTooCostly:
+        refusal = _too_costly(message)
+    except _json.JSONDecodeError:  # never (it refuses what `loads` refuses, and `loads` read the body): no 500 if so
+        refusal = _PARSE_ERROR
+    if refusal is not None:  # outside the handler: the error is not kept
+        await json_response(refusal, 400)(scope, receive, send)
+        return
+    if exact is not None:
+        scope = {**scope, _EXACT_ARGUMENTS: exact}
     replay = deque(messages)
 
     async def replayed() -> Message:
@@ -186,28 +204,89 @@ def _too_large(exc: TooLarge) -> dict[str, Any]:
     return {
         "jsonrpc": "2.0",
         "id": None,
-        "error": {"code": -32600, "message": "Request body too large", "data": {"code": exc.code, "max_bytes": exc.max_bytes}},
+        "error": {
+            "code": -32600,
+            "message": "Request body too large",
+            "data": {"code": public_code(exc.code), "max_bytes": exc.max_bytes},
+        },
     }
 
 
-def _envelope_rejection(body: bytes) -> dict[str, Any] | None:
+def _too_costly(message: dict[str, object] | None) -> dict[str, Any]:
+    """The JSON-RPC error for arguments too costly to read exactly (`bast._json.JSONTooCostly`): Invalid params, its
+    data naming `validation_error`, under the request's id (the envelope check took it: a string or an integer)."""
+    return {
+        "jsonrpc": "2.0",
+        "id": None if message is None else message.get("id"),
+        "error": {
+            "code": -32602,
+            "message": _json.TOO_COSTLY_MESSAGE,
+            "data": {"code": public_code("validation_error")},
+        },
+    }
+
+
+def _too_deep(max_depth: int) -> dict[str, Any]:
+    """The JSON-RPC error for a body nested past the cap: Parse error, its data naming `bad_request` and the cap."""
+    return {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {
+            "code": -32700,
+            "message": "Parse error",
+            "data": {"code": public_code("bad_request"), "max_depth": max_depth},
+        },
+    }
+
+
+def _envelope(body: bytes, max_depth: int) -> tuple[dict[str, Any] | None, dict[str, object] | None]:
     """The fixed JSON-RPC error for a body that is not JSON (-32700) or not one well-formed request or
     notification object (-32600: a batch, a response, a method that is not a string, an id that is
-    neither a string nor an integer, params that are not an object); None for a body to serve."""
+    neither a string nor an integer, params that are not an object), or None and the message, for a body to
+    serve. A body nested past `max_depth` is refused before it is decoded (-32700, `_too_deep`)."""
+    if too_deep(body, max_depth):
+        return _too_deep(max_depth), None
     try:
-        decoded: object = orjson.loads(body)
-    except orjson.JSONDecodeError:
-        return _PARSE_ERROR
+        decoded: object = _json.loads(body)
+    except _json.JSONDecodeError:
+        return _PARSE_ERROR, None
     if not isinstance(decoded, dict):
-        return _INVALID_REQUEST
+        return _INVALID_REQUEST, None
     message = cast(dict[str, object], decoded)
     if message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
-        return _INVALID_REQUEST
+        return _INVALID_REQUEST, None
     if "id" in message and (isinstance(message["id"], bool) or not isinstance(message["id"], str | int)):
-        return _INVALID_REQUEST
+        return _INVALID_REQUEST, None
     if message.get("params") is not None and not isinstance(message["params"], dict):
-        return _INVALID_REQUEST
-    return None
+        return _INVALID_REQUEST, None
+    return None, message
+
+
+_EXACT_ARGUMENTS: Final = "bast.mcp.exact_arguments"
+"""The scope key under which a `tools/call` of a tool whose input holds a `Decimal` carries its tool's name and its
+arguments read exactly (`_exact_arguments`), for `on_call_tool`, which gets them from the SDK read through floats."""
+
+
+def _exact_arguments(body: bytes, message: dict[str, object] | None) -> tuple[str, Any] | None:
+    """For a `tools/call` of a tool whose input holds a `Decimal` (`ActionSpec.takes_decimal`), the tool's name and
+    its arguments, read again from `body` with each number's text kept and settled for the tool's input
+    (`bast._json.exact_input`), so a decimal sent as a number is exact; None for any other message, which pays
+    nothing more. `JSONTooCostly` for arguments too costly to read so (`bast._json._EXACT_MOST`): refused, never
+    read through a float."""
+    if message is None or message.get("method") != "tools/call":
+        return None
+    params = cast(dict[str, object], message.get("params") or {})
+    name = params.get("name")
+    if not isinstance(name, str):
+        return None
+    spec = _tool(name)
+    if spec is None or not spec.takes_decimal:
+        return None
+    exact: object = _json.loads(body, exact_fractions=True)  # refuses no body `loads` read, unless too costly
+    arguments = cast(dict[str, object], cast(dict[str, object], exact)["params"]).get("arguments")
+    if not isinstance(arguments, dict):
+        return None
+    return (name, cast(dict[str, Any], _json.exact_input(spec.input_model, arguments)))
 
 
 def build_mcp_app(specs: Sequence[ActionSpec], settings: Settings) -> McpDoor:
@@ -231,8 +310,8 @@ async def call_tool(
             return await _call(spec, arguments, headers, settings, client)
     except BastError as exc:
         return _bast_error(exc, spec.name)
-    except Exception:
-        logger.exception("Unhandled error in tool %s", spec.name)
+    except Exception as exc:
+        logger.exception("Unhandled error in tool %s", spec.name, extra=logged(exc, via="tool", action=spec.name))
         return _internal_error()
 
 
@@ -241,26 +320,30 @@ async def _call(
 ) -> CallToolResult:
     try:
         try:
-            caller = await resolve_caller(spec, headers, settings, steps=get_hooks().tool_callers)
+            caller = await resolve_caller(spec, headers, settings, steps=get_hooks().tool_callers, raw_input=arguments)
         except BastError as exc:
-            await audit_refused_caller(spec, headers, settings, exc, "tool")
+            await audit_refused_caller(spec, headers, settings, exc, "tool", raw_input=arguments, client=client)
             raise
         body: bytes = await run_served(
-            spec, arguments or {}, caller, via="tool", headers=headers, client=client, render=dumps
+            spec, arguments or {}, caller, via="tool", headers=headers, client=client, render=renderer_of(spec)
         )
-        return CallToolResult(content=[TextContent(type="text", text=body.decode())])
+        # (`loads_exact` keeps an int beyond 64 bits exact, where `loads` reads it as a float: the structured
+        # content is the same JSON as the text item)
+        structured = _json.loads_exact(body) if declares_output_schema(spec) else None
+        return CallToolResult(content=[TextContent(type="text", text=body.decode())], structured_content=structured)
     except BastError as exc:
         return _bast_error(exc, spec.name)
-    except Exception:
-        logger.exception("Unhandled error in tool %s", spec.name)
+    except Exception as exc:
+        logger.exception("Unhandled error in tool %s", spec.name, extra=logged(exc, via="tool", action=spec.name))
         return _internal_error()
 
 
 def _tool(name: str) -> ActionSpec | None:
-    """The marked action served as the tool `name`, if there is one (`check_tools` refused at startup
+    """The marked action served as the tool `name` (`Hooks.tools`: only what the app serves), if there is one (`check_tools` refused at startup
     every marked action the app cannot serve; an `internal` one is refused here again, in depth)."""
-    spec = actions.registry.get(name)
-    if spec is None or not spec.tool or spec.internal or not runs_with(spec, get_hooks().features):
+    hooks = get_hooks()
+    spec = hooks.tools.get(name)
+    if spec is None or not spec.tool or spec.internal or not runs_with(spec, hooks.features):
         return None
     return spec
 
@@ -269,11 +352,12 @@ def _bast_error(exc: BastError, tool: str) -> CallToolResult:
     """REST's error body for `exc` as a tool error: a server-side error never shows its message; Busy
     is answered as it is (the client may retry) and logged without a traceback."""
     if isinstance(exc, Busy):
-        if not isinstance(exc, RateLimitUnavailable):  # the limiter logs a store outage itself, once a minute
+        if not isinstance(exc, RateLimitUnavailable | AiUnavailable):  # the limiter and `bast.ai` log their own outages
             logger.warning("Tool %s: the database was busy (a lock wait or a statement timed out)", tool)
-        return _error(error_body(exc.code, exc.message, {"retry_after": exc.retry_after}))  # REST's Retry-After
+        wait = retry_after(exc)  # REST's Retry-After; none when a model outage did not say when
+        return _error(error_body(exc.code, exc.message, {"retry_after": wait} if wait is not None else None))
     if exc.status >= 500:
-        logger.error("Server error in tool %s", tool, exc_info=exc)
+        logger.error("Server error in tool %s", tool, exc_info=exc, extra=logged(exc, via="tool", action=tool))
         return _internal_error()
     return _error(error_body(exc.code, exc.message, error_details(exc)))
 
@@ -283,4 +367,4 @@ def _internal_error() -> CallToolResult:
 
 
 def _error(content: dict[str, Any]) -> CallToolResult:
-    return CallToolResult(is_error=True, content=[TextContent(type="text", text=orjson.dumps(content).decode())])
+    return CallToolResult(is_error=True, content=[TextContent(type="text", text=_json.dumps(content).decode())])

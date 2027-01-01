@@ -1,4 +1,4 @@
-"""The `audit` feature: one audit log entry for every mutating action."""
+"""The `audit` feature: one audit log entry for every mutating action, and the change log (`bast.change_log`)."""
 
 from typing import TYPE_CHECKING, Final, override
 
@@ -17,4 +17,4 @@ class AuditModule(Module):
         hooks.audit = DatabaseAuditSink()
 
 
-MODULE: Final = AuditModule(name="audit", requires=("database",), imports=("bast.audit",))
+MODULE: Final = AuditModule(name="audit", requires=("database",), imports=("bast.audit", "bast.change_log"))

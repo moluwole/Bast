@@ -2,23 +2,24 @@
 
 import hmac
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence, Set
 from contextlib import AbstractAsyncContextManager
+from dataclasses import replace
 from typing import Any, Final, cast
 
-from sqlalchemy import Executable, Row, select
+from sqlalchemy import ColumnElement, Executable, Join, Label, Row, Table, and_, select
 from starlette.datastructures import Headers as RequestHeaders
 
 from bast._context import ANONYMOUS, Actor, Context, current_context, open_context, shared_caller_lookup, system
 from bast.actions import ActionSpec
 from bast.actors import ActorRef, builtin_actor, check_organizations_enabled
-from bast.auth.models import ApiKey, User, UserRole
-from bast.auth.tokens import decode_access_claims, hash_token, parse_api_key
+from bast.auth.models import ApiKey, RefreshToken, User, UserRole, account_columns, account_live
+from bast.auth.tokens import AccessSubject, decode_access_session, hash_token, parse_api_key
 from bast.doors import API_KEY_HEADER, organizations_disabled, user_check_deferred
-from bast.errors import ConfigurationError, InvalidInput, Unauthenticated
-from bast.hooks import Caller, CallerDenied, get_hooks, user_confirmed
+from bast.errors import ConfigurationError, FieldError, InvalidInput, Unauthenticated
+from bast.hooks import Caller, CallerDenied, get_hooks, organization_refused, user_confirmed
 from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]  # the query API's error translation
-from bast.settings import Settings
+from bast.settings import Settings, get_settings
 
 _AUTH_ACTOR: Final = system("auth")
 STORED_ACTOR_LOOKUP_LABEL: Final = "jobs.resolve_actor"
@@ -35,6 +36,8 @@ __all__ = [
     "CallerDenied",
     "Headers",
     "STORED_ACTOR_LOOKUP_LABEL",
+    "account_columns",  # re-exported from bast.auth.models, beside account_usable
+    "account_live",
     "confirm_user",
     "invalid_access_token",
     "lookup",
@@ -103,7 +106,18 @@ async def resolve_request(headers: Headers, settings: Settings) -> tuple[Actor, 
 
     `headers` is a mapping or an iterable of `(name, value)` pairs. A mapping's `.items()` is
     iterated, so a multi-valued mapping (Starlette's `Headers`) shows every duplicate.
+
+    It runs Bast's own step only, never an app's `credential_steps`: in an app that turned Bast's own
+    step off (no `BUILTIN_CREDENTIALS` in its list) it is ConfigurationError, so it cannot accept tokens the
+    app refuses at every door.
     """
+    from bast.auth.credentials import AppCredentialSteps
+
+    if any(isinstance(step, AppCredentialSteps) and not step.includes_builtin for step in get_hooks().callers):
+        raise ConfigurationError(
+            "resolve_request runs Bast's own credential step, which this app's credential_steps leave out: "
+            "resolve callers through the doors, or add BUILTIN_CREDENTIALS"
+        )
     pairs = _pairs(headers)
     organization_header = settings.organization_header.lower()
     organizations = "organizations" in get_hooks().features
@@ -126,13 +140,13 @@ def _pairs(headers: Headers) -> list[tuple[str, str]]:
     return list(headers)
 
 
-def single_valued(headers: Headers, guarded: set[str]) -> dict[str, str]:
+def single_valued(headers: Headers, guarded: Set[str]) -> dict[str, str]:
     """`headers` by lower-cased name; InvalidInput if a `guarded` (lower-case) name appears twice."""
     lowered: dict[str, str] = {}
     for name, value in _pairs(headers):
         key = name.lower()
         if key in guarded and key in lowered:
-            raise InvalidInput(f"The {name} header must be sent only once", details={name: "Duplicate header"})
+            raise InvalidInput(f"The {name} header must be sent only once", details={name: FieldError(code="duplicate_header", message="Duplicate header")})
         lowered[key] = value
     return lowered
 
@@ -145,61 +159,127 @@ def _bearer_token(authorization: str) -> str:
 
 
 async def _resolve_user(token: str, *, defer_user_check: bool) -> Caller:
-    user_id, generation = decode_access_claims(token)
+    subject, generation, session = decode_access_session(token)
     if "organizations" in get_hooks().features:
         pending = Caller(
-            Actor(type="user", id=str(user_id)), None, pending_user_id=user_id, pending_generation=generation
+            pending_actor(subject), None, pending_user_id=subject, pending_generation=generation, pending_session=session
         )
         if defer_user_check:
             # The organizations step checks the account, with the membership when it needs one.
             return pending
         return await confirm_user(pending)
     async with lookup("auth.resolve"):
-        roles = await _active_user_roles(user_id, generation)
+        user_id, roles = await _active_user(subject, generation, session)
     return Caller(Actor(type="user", id=str(user_id), roles=roles), None)
 
 
-async def _active_user_roles(user_id: int, generation: int | None) -> frozenset[str]:
+def pending_actor(subject: AccessSubject) -> Actor:
+    """The actor of a caller pending its account check for the user `subject` names: its id is the primary key when
+    the token named the user by it, else None until the check reads the key (`Caller.pending_user_id`)."""
+    return Actor(type="user", id=str(subject) if isinstance(subject, int) else None)
+
+
+def user_condition(users: Table, subject: AccessSubject) -> ColumnElement[bool]:
+    """The condition that finds the user `subject` names: by primary key for an int, else by the User model's
+    public id (an access token's subject, `bast.auth.access_subject`)."""
+    if isinstance(subject, int):
+        return users.c.id == subject
+    public = User.__bast__.public_id
+    if public is None:
+        raise ConfigurationError("User has no public id: a user is named by the primary key")
+    return users.c[public] == subject
+
+
+SESSION_ROW: Final = "session_row"
+"""The column an account statement selects when it checks a token's session: the id of the session's unrevoked
+refresh token, NULL when there is none (`session_join`, `account_usable`)."""
+
+
+def session_join(users: Table, session: Any) -> tuple[Table, ColumnElement[bool], Label[Any]]:
+    """What an account statement adds to check an access token's session (`sid`) in its one query: the refresh-token
+    table, the condition to LEFT OUTER JOIN it on (the user's unrevoked refresh token of that session; `session` is
+    the value or a bound parameter), and the column to select (`SESSION_ROW`). Served by the
+    `(user_id, session_id)` index. A session ends only when it has no unrevoked refresh token (`Logout`, a sign-out
+    everywhere): an expired one does not end its access tokens, which end at their own expiry."""
+    tokens = RefreshToken.__table__
+    on = and_(tokens.c.user_id == users.c.id, tokens.c.session_id == session, tokens.c.revoked_at.is_(None))
+    return tokens, on, tokens.c.id.label(SESSION_ROW)
+
+
+def with_session(from_: Table | Join, users: Table, session: Any) -> tuple[Table | Join, tuple[Label[Any], ...]]:
+    """`from_` LEFT OUTER JOINed to the session's live refresh token, and the extra column to select; unchanged with
+    no session (`session` None)."""
+    if session is None:
+        return from_, ()
+    tokens, on, column = session_join(users, session)
+    return from_.outerjoin(tokens, on), (column,)
+
+
+async def _active_user_roles(user_id: AccessSubject, generation: int | None) -> frozenset[str]:
     """The user's app-wide roles (`UserRole`, organizations off), with the account checked in the
-    same query, in the current lookup: `Unauthenticated` if it is gone, inactive, or signed out of the
+    same query, in the current lookup: `Unauthenticated` if it is gone, inactive or soft-deleted, or signed out of the
     token's session generation."""
+    return (await _active_user(user_id, generation))[1]
+
+
+async def _active_user(
+    subject: AccessSubject, generation: int | None, session: str | None = None
+) -> tuple[int, frozenset[str]]:
+    """`_active_user_roles`, with the user's primary key, read in the same one query; with a token's `session`, also
+    refused once that sign-in has no unrevoked refresh token (`session_join`)."""
     users, user_roles = User.__table__, UserRole.__table__
+    from_, extra = with_session(users.outerjoin(user_roles, user_roles.c.user_id == users.c.id), users, session)
     statement = (
-        select(users.c.is_active, users.c.session_generation, user_roles.c.role)
-        .select_from(users.outerjoin(user_roles, user_roles.c.user_id == users.c.id))
-        .where(users.c.id == user_id)
+        select(*account_columns(users), users.c.id, users.c.session_generation, user_roles.c.role, *extra)
+        .select_from(from_)
+        .where(user_condition(users, subject))
     )
     rows = await lookup_rows(statement)
-    if not rows or not account_usable(rows[0], generation):
+    if not rows or not account_usable(rows[0], generation, session):
         raise invalid_access_token()
-    return frozenset(row.role for row in rows if row.role is not None)
+    return rows[0].id, frozenset(row.role for row in rows if row.role is not None)
 
 
-def account_usable(row: Any, generation: int | None) -> bool:
-    """Whether a user row (`is_active`, `session_generation`) may act with an access token of `generation`
-    (None: no access token, a stored actor such as a queued job's; only the account is checked)."""
-    return bool(row.is_active) and (generation is None or (row.session_generation or 0) == generation)
+def account_usable(row: Any, generation: int | None, session: str | None = None) -> bool:
+    """Whether a user row (`account_live`'s columns and `session_generation`) may act with an access token of
+    `generation` (None: no access token, a stored actor such as a queued job's; only the account is checked) and of
+    sign-in `session` (None: a token with no session; else the row carries `SESSION_ROW`, from `session_join`, which
+    must name an unrevoked refresh token of it)."""
+    return (
+        account_live(row)
+        and (generation is None or (row.session_generation or 0) == generation)
+        and (session is None or getattr(row, SESSION_ROW) is not None)
+    )
 
 
 async def confirm_user(caller: Caller) -> Caller:
     """`caller` with its pending user (`Caller.pending_user_id`) checked, in one query:
     `Unauthenticated` if the account is gone or inactive. A caller with none is returned as is."""
-    user_id = caller.pending_user_id
-    if user_id is None:
+    subject = caller.pending_user_id
+    if subject is None:
         return caller
     async with lookup("auth.resolve"):
-        await _check_account(user_id, caller.pending_generation)
-    user_confirmed(user_id, caller.pending_generation)
-    return Caller(caller.actor, caller.organization_id)
+        user_id = await _check_account(subject, caller.pending_generation, caller.pending_session)
+    user_confirmed(subject, caller.pending_generation, caller.pending_session)
+    actor = replace(caller.actor, id=str(user_id))
+    return Caller(actor, caller.organization_id, credential_id=caller.credential_id)
 
 
-async def _check_account(user_id: int, generation: int | None) -> None:
-    """In the current lookup, one query: `Unauthenticated` if the account is gone, inactive, or signed out of
-    the access token's session generation."""
+async def _check_account(subject: AccessSubject, generation: int | None, session: str | None = None) -> int:
+    """In the current lookup, one query: the user's primary key; `Unauthenticated` if the account is gone, inactive or
+    soft-deleted, signed out of the access token's session generation, or (with its `session`) logged out of it."""
     users = User.__table__
-    rows = await lookup_rows(select(users.c.is_active, users.c.session_generation).where(users.c.id == user_id))
-    if not rows or not account_usable(rows[0], generation):
+    from_, extra = with_session(users, users, session)
+    statement = (
+        select(*account_columns(users), users.c.id, users.c.session_generation, *extra)
+        .select_from(from_)
+        .where(user_condition(users, subject))
+    )
+    rows = await lookup_rows(statement)
+    if not rows or not account_usable(rows[0], generation, session):
         raise invalid_access_token()
+    user_id: int = rows[0].id
+    return user_id
 
 
 def invalid_access_token() -> Unauthenticated:
@@ -207,10 +287,10 @@ def invalid_access_token() -> Unauthenticated:
     return Unauthenticated("Invalid or expired access token")
 
 
-async def lookup_rows(statement: Executable) -> Sequence[Row[Any]]:
-    """The rows `statement` returns in the current lookup, with the query API's error translation
-    (a value the database rejects is InvalidInput)."""
-    return (await _execute(current_context().session, statement)).all()
+async def lookup_rows(statement: Executable, params: Mapping[str, Any] | None = None) -> Sequence[Row[Any]]:
+    """The rows `statement` returns (with `params` for its bound parameters) in the current lookup, with the
+    query API's error translation (a value the database rejects is InvalidInput)."""
+    return (await _execute(current_context().session, statement, params)).all()
 
 
 async def _resolve_api_key(value: str) -> Caller:
@@ -218,17 +298,40 @@ async def _resolve_api_key(value: str) -> Caller:
     if prefix is None:
         raise Unauthenticated("Invalid API key")
     async with lookup("auth.resolve"):
-        key = await ApiKey.where(prefix=prefix).first()
+        key, organization_deleted = await _api_key_with_organization(ApiKey.where(prefix=prefix))
     if key is None or not hmac.compare_digest(hash_token(value), key.secret_hash):
         raise Unauthenticated("Invalid API key")
-    return _api_key_caller(key)
+    return _api_key_caller(key, organization_deleted)
 
 
-def _api_key_caller(key: ApiKey) -> Caller:
-    """The key, with its role; with `organizations` in the organization it is bound to."""
+async def _api_key_with_organization(query: Any) -> tuple[ApiKey | None, bool]:
+    """The key `query` finds and, with `organizations`, whether its organization is soft-deleted (False without
+    the feature): one query, the key joined to its organization, in the current lookup."""
+    ctx = current_context()
+    statement = query.scoped_select(ctx).limit(1)
+    if "organizations" not in get_hooks().features:
+        return (await _execute(ctx.session, statement)).scalars().first(), False
+    from bast.models import registry
+
+    keys, organizations = ApiKey.__table__, registry.models["Organization"].__table__
+    statement = statement.add_columns(organizations.c.is_deleted).join(
+        organizations, organizations.c.id == keys.c.organization_id
+    )
+    row: Any = (await _execute(ctx.session, statement)).first()
+    return (None, False) if row is None else (row[0], bool(row[1]))
+
+
+def _api_key_caller(key: ApiKey, organization_deleted: bool = False) -> Caller:
+    """The key, with its role; with `organizations` in the organization it is bound to. A key whose organization
+    is soft-deleted is refused as one naming another organization is (`organization_refusal`): its secret matched,
+    so the refusal is the organization's, not the credential's. Restoring the organization brings it back as it
+    was: an organization's soft delete revokes nothing."""
     actor = Actor(type="api_key", id=str(key.id), roles=frozenset({key.role}))
     if "organizations" not in get_hooks().features:
         return Caller(actor, None)  # the key has no organization: its role applies app-wide
+    if organization_deleted:
+        hidden = get_settings().organization_refusal == "not_found"
+        raise organization_refused("This API key's organization has been deleted", actor, hidden)
     organization_id: int = getattr(key, "organization_id")  # noqa: B009  # only with `organizations`
     return Caller(actor, organization_id)
 
@@ -282,11 +385,15 @@ async def resolve_stored_user(user_id: int) -> Actor:
 
 async def resolve_stored_api_key(key_id: int) -> Caller:
     """The API key with its role, and (with `organizations`) the organization it is bound to;
-    `Unauthenticated` if the key no longer exists (a deleted key is a revoked one). One query."""
+    `Unauthenticated` if the key no longer exists (a deleted key is a revoked one), `CallerDenied` if its
+    organization is soft-deleted. One query."""
     async with stored_actor_lookup():
-        key = await ApiKey.where(id=key_id).first()
+        key, organization_deleted = await _api_key_with_organization(ApiKey.where(id=key_id))
     if key is None:
         raise Unauthenticated("Invalid API key")
+    if organization_deleted:
+        actor = Actor(type="api_key", id=str(key.id), roles=frozenset({key.role}))
+        raise CallerDenied("This API key's organization has been deleted", actor)
     return _api_key_caller(key)
 
 

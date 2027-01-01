@@ -221,6 +221,39 @@ written. Two things look like this and are not: a model that is not in `models/`
 imports it), and a table in the database that no model declares. Panther leaves that table alone
 unless you pass `--allow-drop-tables`.
 
+### The rollback of a dropped column can't be written
+
+```text
+Error: Cannot write the rollback of dropping legacy.photo: the database read its type back as no type SQLAlchemy knows, so no database could be given it back. Drop it in a revision you write yourself.
+```
+
+The revision drops a table or a column (here with `--allow-drop-tables`), and its downgrade would have to put
+back a column whose type the database did not say: SQLite reads back a column declared with no type with no type
+at all. The same refusal names a column that counts by itself but is not its table's key (a PostgreSQL `serial` or
+`bigserial`, a MySQL or MariaDB AUTO_INCREMENT), or a PostgreSQL column whose default draws on a sequence it owns
+(a `smallserial`): put back, it would no longer count, or would name a sequence dropped with it. Panther wrote no revision, so
+the other changes in your models wait too. See
+[Dropped tables and columns](commands.md#dropped-tables-and-columns).
+
+**Fix.** Drop that table or column in a revision you write yourself (`migrations/versions/`), with the downgrade
+your databases need. Or, in an earlier revision, change the column to a type SQLAlchemy knows, then run
+`migration:create` again.
+
+### This rollback was generated on another database
+
+```text
+$ panther migration:rollback
+Error: This rollback was generated on PostgreSQL and puts back columns as PostgreSQL stores them, so it runs only there. This database is SQLite.
+```
+
+The revision dropped a column with no form that works on every database (a native enum, say), and
+`migration:create` warned that its rollback puts it back as the database it was generated on stores it. Nothing
+was changed: the check runs before any of the rollback. The comments at the top of the revision's `downgrade()`
+list the columns. See [Dropped tables and columns](commands.md#dropped-tables-and-columns).
+
+**Fix.** Roll it back on the database it was generated on. To roll it back here, edit the revision's
+`downgrade()`: give those columns a type this database has, and remove the check.
+
 ### Can't locate revision
 
 ```text
@@ -236,11 +269,43 @@ Error: Turning on organizations for existing tables needs a backfill: run 'panth
 ```
 
 **Cause.** `organizations` is on, and `migration:create` would add `organization_id` to a table
-that already exists (it may hold rows, and the column cannot be empty).
+that already exists, and one of those tables, or `users` or `user_roles`, has a row. A row needs an organization, a
+user needs a membership, and an app-wide role would be lost. When all of them are empty, the command
+writes the ordinary revision instead.
 
 **Fix.** Run `panther organizations:backfill --name "Your organization"`, review the migration it
 writes and run `panther migration:run`. See
 [Add organizations to an existing app](../how-to/add-organizations.md). This exits with code 2.
+
+### The organizations revision finds rows
+
+```text
+Error: Tables with rows: customers. This revision turns organizations on for empty tables only. Delete it and run `panther organizations:backfill --name <organization name>` instead.
+```
+
+**Cause.** `migration:create` wrote the revision that turns `organizations` on while the tables were
+empty. The database it runs on now has rows in the tables it names: another database (staging,
+production), or rows added since. The upgrade checks before it changes anything, so on PostgreSQL,
+SQL Server and SQLite the database is as it was. `migration:run` exits with code 1.
+
+**Fix.** On any database where the revision already ran (development, CI), run
+`panther migration:rollback` first, while the file is still there. Then delete the revision from
+`migrations/versions/`, run
+`panther organizations:backfill --name "Your organization"`, and run `panther migration:run`. See
+[Add organizations to an existing app](../how-to/add-organizations.md).
+
+**On MySQL and MariaDB.** These commit each change on its own, so the check cannot lock the tables for
+the whole run: stop writes to the app while this migration runs. Each table is checked again right
+before its `organization_id` is added. If a row arrived after the first check, the run stops there and
+the message adds `On MySQL and MariaDB, the changes this revision made before this table stay`. A row
+written in the instant between that check and the column gets `organization_id = 0`, and the run stops
+at the foreign key with `Error: Migration failed: IntegrityError: ...`. Either way the database is
+part-way: the organizations tables exist and some tables have the column, but `alembic_version` still
+names the previous revision, so `panther migration:rollback` does not undo it. Restore the backup you
+took before the run. Without one, undo by hand what the upgrade did before it stopped: read the upgrade
+from the top to the line that stopped it, and reverse each step in reverse order (drop the
+`organization_id` columns and their indexes and foreign keys, then the tables it created). Then delete
+the revision and use the backfill, as above.
 
 ### Could not reach the database
 
@@ -337,11 +402,20 @@ Error: 'Public' would name its policy 'public', a built-in policy; pick another 
 Error: 'smtp' is a built-in transport name; pick another.
 ```
 
-**Fix.** Choose a different name. Built-in policies are `public`, `authenticated`,
-`members.invite`, `members.manage`, `api_keys.create`, `api_keys.manage`, `roles.assign`, `jobs.view`, `jobs.status`, `mail.send`,
-`mcp_tokens.manage` and `oauth.consent`;
+**Fix.** Choose a different name. Built-in policies are `public`, `authenticated`, `jobs.view`, `jobs.status`,
+`mail.send`, `mcp_tokens.manage` and `oauth.consent`;
 built-in mail transports are `console`, `memory`, `smtp`, `mailgun`, `resend`, `ses` and
 `failover`.
+
+### A policy name is one Bast already has
+
+```text
+Error: 'InviteMember' would name its policy 'members.invite', a policy Bast already has; pick another name. To replace Bast's rule with your own, write @policy("members.invite") in a file of policies/ yourself: a generated stub would let any signed-in caller through.
+```
+
+**Cause.** `members.invite`, `members.manage`, `api_keys.create`, `api_keys.manage`, `roles.assign` and `roles.grant`
+have a default (owner or admin). A stub would quietly replace it with "anyone signed in". **Fix.** Pick another name
+for your own action, or write the policy by hand: see [Replacing Bast's own policies](../policies.md#replacing-basts-own-policies).
 
 ### APP_KEY is already set
 

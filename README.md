@@ -23,6 +23,8 @@ every door enforces the same rules without you wiring them up again. It gives yo
 - [Notifications](https://bast.readthedocs.io/en/latest/features/notifications/) by mail and in an in-app list, with an API for the list.
 - [File storage](https://bast.readthedocs.io/en/latest/features/storage/) on local or S3-compatible disks, with expiring links.
 - [Rate limiting](https://bast.readthedocs.io/en/latest/features/rate-limiting/) per action, on every door, with sign-in and password reset limited out of the box.
+- [Search](https://bast.readthedocs.io/en/latest/features/search/): full-text search of your models on the app's own database (PostgreSQL, MySQL/MariaDB, SQL Server or SQLite), ranked, with snippets and facets, scoped to what the caller may list.
+- [AI](https://bast.readthedocs.io/en/latest/features/ai/): named language models called from your actions and jobs (`generate`, `extract`, `embed`), with a monthly spending limit, retries and usage records. Provider drivers come from packages for now.
 - [AI tools (MCP)](https://bast.readthedocs.io/en/latest/features/mcp/): the actions you mark, served to AI clients under the caller's own rights ([AI safety](https://bast.readthedocs.io/en/latest/ai-safety/)).
 - [Scripts, seeds and tests](https://bast.readthedocs.io/en/latest/concepts/#outside-actions-bastcontext) under the same rules.
 - [The `panther` command](https://bast.readthedocs.io/en/latest/cli/commands/) for projects, migrations, the server and workers.
@@ -39,6 +41,8 @@ GraphQL. Then read the [concepts](https://bast.readthedocs.io/en/latest/concepts
 [`bench/RESULTS.md`](https://github.com/moluwole/Bast/blob/main/bench/RESULTS.md) is a first performance baseline.
 
 ## Versions
+
+Bast 2 runs on Python 3.12, 3.13 and 3.14.
 
 Bast follows [semantic versioning](https://semver.org) from 2.0.0: only a new major version (3.0) may break your
 application, and minor and patch releases are always safe to take. Until 2.0.0 is released, the

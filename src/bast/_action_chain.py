@@ -10,18 +10,43 @@ successful `call_next()`, returning another value is logged and the action's own
 the action mutates (it has committed and been audited as succeeded); on a read (`mutates = False`,
 nothing committed) a `BastError` propagates, answered as a refusal, and any other `Exception` is logged
 and the result answered. A `BaseException` (a cancellation) always propagates.
+
+`PASSED` and `take_passed` are how the limiter (feature middleware) hands a `refuse="pass"` result to the action it is
+about to run: middleware cannot reach the `Context`, which `run_action` builds after the chain. The limiter sets
+`PASSED` around `call_next()`, naming the call it is for; `run_action` takes it as it builds that call's Context,
+clearing it. Any other call on the way (one an app middleware runs before `call_next()`, one the action runs from
+`handle`, an internal or job call) is not the named one, or comes after it was taken, and sees None. Here, in the
+kernel, because `bast.pipeline` reads it and the kernel loads no feature module.
 """
 
+import contextvars
 import inspect
 import logging
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any, Final
 
 from bast._context import Actor, Via
 from bast.errors import BastError, ConfigurationError
 
+if TYPE_CHECKING:
+    from bast.rate_limits.limits import RateLimitResult
+
 logger = logging.getLogger("bast.middleware")
+
+PASSED: Final[contextvars.ContextVar["tuple[str, str, RateLimitResult] | None"]] = contextvars.ContextVar(
+    "bast_rate_limited", default=None
+)
+"""(action name, door, result) for the call the limiter let through over a "pass" limit; None otherwise."""
+
+
+def take_passed(action: str, via: str) -> "RateLimitResult | None":
+    """The result handed to the call of `action` through `via`, cleared as it is read; None for any other call."""
+    handed = PASSED.get()
+    if handed is None or handed[:2] != (action, via):
+        return None
+    PASSED.set(None)
+    return handed[2]
 
 
 @dataclass(frozen=True)
@@ -37,9 +62,12 @@ class ActionCall:
     """The resolved caller: who, and in which organization."""
     headers: Mapping[str, str] = field(repr=False)
     """The request's headers, read-only, lower-case names (left out of `repr`: they carry credentials)."""
-    client: str | None
-    """The client's address as the ASGI server reported it (Bast reads no proxy header; the server may, as
-    configured); None when unknown."""
+    client: str | None = field(repr=False)
+    """The peer as the ASGI server reported it (behind a reverse proxy, the proxy); None when unknown. For
+    the client's address use `client_address`."""
+    client_address: str | None = field(repr=False)
+    """The client's address after `TRUSTED_PROXIES`: `client`, or when that is a trusted proxy the address it
+    forwarded (`TRUSTED_PROXY_HEADER`). What the action sees as `ctx.client_address` and rate limits count."""
     input: Mapping[str, Any] = field(repr=False)
     """The raw input as the door read it, read-only (nested values are not frozen: do not change them); left
     out of `repr`."""
@@ -73,8 +101,10 @@ def _check_action_entry(entry: object) -> None:
             f"action middleware {entry!r} is not an async function (or an object with an async __call__)"
         )
     assert callable(function)
+    from bast._annotations import signature  # on use: the kernel takes no feature module at import
+
     try:
-        inspect.signature(function).bind(None, None)
+        signature(function).bind(None, None)
     except (TypeError, ValueError):
         raise ConfigurationError(
             f"action middleware {_name(entry)} must accept two positional arguments: (call, call_next)"

@@ -162,6 +162,7 @@ def test_repr_hides_headers_and_input() -> None:
         organization_id=None,
         headers=MappingProxyType({"authorization": "Bearer tok-SECRET-123"}),
         client=None,
+        client_address=None,
         input=MappingProxyType({"password": "hunter2-SECRET"}),
     )
     shown = repr(call)
@@ -330,7 +331,7 @@ async def test_cancellation_after_success_propagates() -> None:
         return "done"
 
     call = ActionCall(
-        action="a", via="rest", actor=SYSTEM, organization_id=None, headers={}, client=None, input=MappingProxyType({})
+        action="a", via="rest", actor=SYSTEM, organization_id=None, headers={}, client=None, client_address=None, input=MappingProxyType({})
     )
     with pytest.raises(asyncio.CancelledError):
         await run_chain((cancelled,), call, action, mutates=True)

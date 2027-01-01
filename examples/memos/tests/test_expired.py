@@ -15,5 +15,5 @@ async def test_an_expired_token_is_refused(client: TestClient) -> None:
 
     refused = await ada.call("list_memos", via="rest")
 
-    assert refused.failed_with("unauthenticated")
-    assert refused.message == "Invalid or expired access token"
+    assert refused.failed_with("session_expired")
+    assert refused.message == "Your session has expired; sign in again"

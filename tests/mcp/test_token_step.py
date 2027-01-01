@@ -127,9 +127,11 @@ async def test_bad_tokens_are_unauthenticated(shop: Bast, world: World) -> None:
     expired = await make_token(
         world.ada, world.org_a, name="expired", expires_at=datetime.now(UTC) - timedelta(microseconds=1)
     )
-    for token in (unknown_prefix, wrong_secret, expired):
+    for token in (unknown_prefix, wrong_secret):
         refused = await quick(shop, bearer(token))
         assert (refused["code"], refused["message"]) == ("unauthenticated", "Invalid MCP token"), token
+    refused = await quick(shop, bearer(expired))  # its secret matched: it may be called expired
+    assert (refused["code"], refused["message"]) == ("session_expired", "Your MCP token has expired")
     later = await make_token(world.ada, world.org_a, name="later", expires_at=datetime.now(UTC) + timedelta(minutes=5))
     assert (await quick(shop, bearer(later)))["id"] == str(world.ada)
 
@@ -152,7 +154,7 @@ async def test_token_past_its_default_expiry_is_refused(
     assert (await quick(shop, bearer(token)))["id"] == str(world.ada)
     monkeypatch.setattr(mcp_tokens, "utcnow", lambda: start + timedelta(days=90, seconds=1))
     refused = await quick(shop, bearer(token))
-    assert (refused["code"], refused["message"]) == ("unauthenticated", "Invalid MCP token")
+    assert (refused["code"], refused["message"]) == ("session_expired", "Your MCP token has expired")
 
 
 async def test_bad_token_on_a_mutating_tool_is_audited_denied(shop: Bast, world: World) -> None:
@@ -321,7 +323,7 @@ async def test_without_organizations_an_expired_token_is_refused(roleshop: Bast)
         await ada.save()
     expired = await make_token(ada.id, None, expires_at=datetime.now(UTC) - timedelta(microseconds=1))
     refused = await quick(roleshop, bearer(expired))
-    assert (refused["code"], refused["message"]) == ("unauthenticated", "Invalid MCP token")
+    assert (refused["code"], refused["message"]) == ("session_expired", "Your MCP token has expired")
     later = await make_token(ada.id, None, name="later", expires_at=datetime.now(UTC) + timedelta(minutes=5))
     assert await quick(roleshop, bearer(later)) == as_user(ada.id, (), None)
 

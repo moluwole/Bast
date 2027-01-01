@@ -15,9 +15,20 @@ Source: [`database/session.py`](https://github.com/moluwole/Bast/blob/main/src/b
 
 An action runs in one `Context`. With the `database` feature on, the context holds one session and one
 transaction. It commits when `handle` (and the render step) finish without an error, and rolls back on
-any error, cancellation included. There is no nested transaction and no savepoint API: a `try` in
-`handle` that swallows a failed write does not undo it. The flush-time checks refuse a bad write and
-take it back from the session, so a caught refusal leaves nothing to commit.
+any error, cancellation included.
+
+A statement the database refuses finishes the transaction, whatever sent it and whichever database it is: the work
+before it is rolled back, and every later use of the session, its commit included, raises `TransactionRolledBack`.
+So a `try` in `handle` that swallows a refusal does not turn it into a success. The databases differ here if left alone:
+PostgreSQL fails the transaction and then answers its `COMMIT` with a silent rollback, the others drop only the
+statement, and a deadlock drops everything on all but PostgreSQL. A listener on the driver's errors marks the
+transaction, and the session rolls it back before it is used again
+([`database/rolled_back.py`](https://github.com/moluwole/Bast/blob/main/src/bast/database/rolled_back.py)).
+
+A savepoint, `async with ctx.session.begin_nested():`, takes a refusal for itself: only the block is undone, and a block that
+caught the refusal itself raises as it ends. Open it on
+the session, as here: one your code writes in SQL (`SAVEPOINT x`) is unknown to the session, and a refusal inside it
+finishes the whole transaction. A value that Bast's own check refuses never reaches the database, and finishes nothing.
 
 The one exception is a job that loops with [`ctx.chunks`](../features/jobs.md#chunked-commits): its
 context commits after each chunk, dispatches that chunk's events, and goes on in a new transaction on
@@ -37,7 +48,8 @@ Textual SQL is read fail-safe: only what is recognisably a read counts as one. T
 statement starting with `SELECT`, `WITH`, `VALUES`, `TABLE`, `SHOW`, `EXPLAIN` or a read-only SQLite
 `PRAGMA`, or a savepoint (`SAVEPOINT x`, `RELEASE x`, `ROLLBACK TO x`: how `begin_nested` works), with
 no write word anywhere outside its literals and comments. So `WITH x AS (INSERT ... RETURNING id) SELECT ...`,
-`EXPLAIN ANALYZE DELETE ...`, `SELECT ... INTO`, a row lock (`FOR UPDATE`, `FOR SHARE`) and
+`EXPLAIN ANALYZE DELETE ...`, `SELECT ... INTO`, a row lock (`FOR UPDATE`, `FOR SHARE`, or on SQL Server a hint that
+holds a lock until the transaction ends, such as `WITH (UPDLOCK)`) and
 `SELECT 1; CALL p()` are all writes. So is any other transaction control (`COMMIT`, a bare `ROLLBACK`,
 `BEGIN`, `START TRANSACTION`): a read-only context cannot end its own transaction and carry on outside
 it. On PostgreSQL, functions that change the session beyond the transaction or reach outside it
@@ -112,7 +124,35 @@ rolled back. A client may retry.
 
 Where Bast itself needs a row lock, it takes it explicitly. The built-in auth actions lock the user
 row (`FOR UPDATE`, or the table hint on SQL Server) before they issue or revoke tokens, in one fixed
-order, so they cannot deadlock each other. Your own actions take no locks unless you write them to.
+order, so they cannot deadlock each other. Your own actions take no locks unless you write them to: lock a
+model's rows with its query's [`for_update()`](../orm/bulk-and-locks.md#take-turns-with-a-lock), in a fixed order.
+
+The built-in actions follow two lock orders, which never cross:
+
+- **Invitations and members:** organization, then invitation, then user, then membership. `InviteMember`,
+  `ResendInvitation`, `EditInvitation`, `CancelInvitation` and the delivery of a held invitation lock the organization row (`FOR NO
+  KEY UPDATE` on PostgreSQL, so tenant rows that reference it are not blocked), then the invitation.
+  `SuspendMember` cancels the invitations the member sent (`cancel_invitations_sent_by`, which locks the organization
+  row itself) before it locks the membership.
+  `RemoveMember`, `SuspendMember` and `ReinstateMember` lock the organization row before the membership, so a
+  removal and an invitation in one organization take turns. `AcceptInvitation` locks the organization, the
+  invitation and an existing account's user row, then writes the membership. One exception: soft-deleting a user
+  locks the user, then the invitations they sent, without the organization.
+- **Sign-in:** refresh token, then user. `Refresh` locks the token, then the user; `ChangePassword` revokes the
+  tokens, then locks the user.
+
+Accepting an invitation is public, so it checks the token, and verifies or hashes the password, before it
+locks anything. An unknown, expired or cancelled token is refused there, without a lock. Under the locks it
+checks again what may have changed meanwhile: that the invitation is still open, that an existing account is
+still active, with the same address and password, and that nobody registered the address. It takes the locks
+in a new transaction, so that it sees what other requests saved while it waited. If a [password
+rule](../features/auth.md#password-policy) of yours wrote something first, the transaction stays the same, and
+the write is saved or undone with the accept.
+
+An invitation hook of your own runs with the organization and the invitation already locked. It may lock that
+organization again (with `key_share=True`), then rows that come later in the order (a membership, your own tables),
+never another organization or its invitations. See
+[what a hook may lock](../features/organizations.md#extending-the-invitation-flow).
 Bast gives you no optimistic-locking or version column. Two actions that read then write the same row
 race, and the last one wins.
 
@@ -144,8 +184,8 @@ What that means:
 - **A handler's failure is logged and swallowed** (logger `bast.events`). It does not change the
   response and does not stop the other handlers.
 - **Handlers have no context.** They run after the commit, with none open. A handler that needs the
-  database opens its own `bast.context(...)`. The payload may be a model from a closed session, with its
-  relationships not loaded.
+  database opens its own `bast.context(...)`. The payload may be a model from a closed session, with only the
+  relationships that the action's query loaded.
 - **Plain events are at most once** (a queued handler is a [durable handler](#durable-handlers)). If the process dies between the commit and the dispatch, or a handler
   is cancelled, the event is never delivered. Nothing records that it was pending.
 

@@ -18,6 +18,19 @@ See [building the app](build.md#3-importing-packages).
 
 Each one plugs into the [pipeline](action-pipeline.md) and gets REST and GraphQL for free.
 
+### Your own credential steps
+
+With the `auth` feature, `Bast(credential_steps=[...])` takes the app's own `bast.auth.CredentialStep`s:
+each turns a request's headers into a `Credential`, passes with None, or refuses with `Unauthenticated` or a
+`BastError` subclass of the app's. A `Credential` is a user id, the user's session generation when it was
+issued, and optionally the credential's own id, which actions read as `ctx.credential_id`. Bast still checks
+the account and its session generation and, with `organizations`, the membership and its role, so a step
+cannot skip a policy or tenancy. The same steps run on every door that resolves a caller
+from headers: REST, GraphQL, the MCP tool door (after personal MCP tokens) and the realtime WebSocket.
+Bast's own step (access tokens, API keys) runs only when the list ends with `BUILTIN_CREDENTIALS`. Checked when
+the app is built. See [your own credentials](../features/auth.md#your-own-credentials); the test proving
+every door is `tests/auth/test_credential_steps.py`.
+
 ### Custom mail transports
 
 A transport is an object with `async send(message, *, sender) -> Sent` and `async close()`. It raises
@@ -88,7 +101,9 @@ middleware ([CSRF](../how-to/csrf.md#where-it-runs)).
 
 `bast.database.dialect` has four helpers for your own queries, marked public in the module's
 docstring: `dialect_name`, `nulls_last`, `like_contains` and `for_update`. They exist so a query you
-write by hand works on every supported database. They are not in the API reference, and the rest of that
+write by hand works on every supported database. To lock a model's rows, use the model query's
+[`for_update()`](../orm/bulk-and-locks.md#take-turns-with-a-lock) instead: it keeps the organization filter and the actor's
+scopes, and on SQLite takes the database's write lock. They are not in the API reference, and the rest of that
 module is internal. Databases other than SQLite, PostgreSQL, MySQL, MariaDB and SQL Server (Oracle,
 CockroachDB, other SQLAlchemy async dialects) are **best-effort**: Bast builds the engine from your URL,
 but its own tests do not cover them.
@@ -106,7 +121,7 @@ yourself.
 | To change an action's input or result from outside it | Not from [action middleware](../features/middleware.md#action-middleware): its `call_next()` value is opaque. Do it in the action |
 | Middleware that uses the database | Not supported: action middleware runs while the request holds its connection |
 | Your own door (gRPC, GraphQL subscriptions, your own WebSocket routes) | Bast serves HTTP, and the `realtime` feature's WebSocket at `/realtime`. Other ASGI scopes are ignored |
-| Your own caller step (cookie sessions, OAuth) | It exists internally (`CallerStep`) but is not supported |
+| Your own caller step with roles or an organization of its own (`CallerStep`) | Internal. A [credential step](#your-own-credential-steps) gives the user; Bast gives the roles and the organization |
 | Your own queue driver | Drivers are `redis` and `memory` only |
 | Your own storage driver | Drivers are `local` and `s3` only |
 | Extra routes outside the pipeline | Internal only (`Hooks.routes`). Serve them from a separate app, or wrap the app ([below](#wrapping-the-asgi-app)) |
@@ -143,16 +158,17 @@ stability promise, and a minor release may change or remove them.
   and `Hooks.action_middleware`). The hooks are process-wide. A session provider of your own must
   implement every method of `SessionProvider`, including `commit(ctx)`, which commits a context's
   transaction mid-way (a job's [chunked commits](../features/jobs.md#chunked-commits) call it).
-- **`CallerStep`.** The protocol of a caller step, such as the `auth` and `organizations` ones. Writing
-  your own would give you a custom credential scheme, but you would have to install it into the hooks
-  yourself, after the features, and match the order and error rules the doors assume. The
-  [cross-site guard](../how-to/csrf.md#what-the-guard-checks) decides once, while `Bast(...)` builds the
+- **`CallerStep`.** The protocol of a caller step, such as the `auth` and `organizations` ones. For a
+  credential scheme of your own, use the supported [credential steps](#your-own-credential-steps) instead.
+  A raw caller step has to be installed into the hooks yourself, after the features, and has to match the
+  order and error rules the doors assume. The [cross-site guard](../how-to/csrf.md#what-the-guard-checks) decides once, while `Bast(...)` builds the
   app, whether a bearer token or an API key exempts a request: only when caller steps are installed by
   then. `Bast(...)` installs fresh hooks, so a step of your own can only be added after it. In an app with
   no other caller steps (no `auth` feature), bearer and API-key callers from browser pages on other
   origins then stay subject to the guard's `Origin` checks: list their origins in `CSRF_TRUSTED_ORIGINS`.
-- **`bast.events.register_builtin` and `bast.policies.register_builtin`.** How Bast's own features
-  register handlers and policies that must survive test snapshots.
+- **`bast.events.register_builtin`, `bast.policies.register_builtin` and `register_default`.** How Bast's own features
+  register handlers and policies that must survive test snapshots. To replace a policy registered as a default, use
+  `@policy` ([which ones](../policies.md#replacing-basts-own-policies)).
 - **`FollowUp` and `after_rollback`.** Work that must run after an action rolled back (used for
   refresh-token reuse detection). See the [pipeline](action-pipeline.md#follow-ups).
 - **Anything with a leading underscore,** such as `_context`, `_redaction`, `_lazy`, `_naming`,

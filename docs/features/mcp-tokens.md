@@ -44,7 +44,8 @@ organization (among all your own tokens with `organizations` off): a duplicate i
 `validation_error`. **The `token` is in this response only.** Bast stores a hash and
 the first eight characters (`prefix`), so a lost token cannot be shown again: revoke it and create another.
 Only a signed-in user can create tokens; an API key cannot (the policy is `mcp_tokens.manage`). The same
-action is a GraphQL mutation.
+action is a GraphQL mutation, `createMcpToken`, which
+[answers `CreateMcpTokenResult`](../how-to/rest-and-graphql.md#what-the-built-in-actions-answer).
 
 ### The cap on live tokens
 
@@ -104,16 +105,21 @@ with `expires_at: null` and they keep working. Revoke and re-create them to give
 
 ## What cuts a token off
 
-On the next call after any of: the token is revoked, it expires, the user is deactivated, or the user leaves
-the organization. Leaving means the `Membership` row is deleted: the rule below relies on that. The built-in
+On the next call after any of: the token is revoked, it expires, the user is deactivated, the user leaves
+the organization, or the membership is [suspended](organizations.md#suspending-members) (or your
+[membership check](organizations.md#your-own-membership-check) refuses it). A suspended member's token gets a
+non-member's answer, and works again once they are reinstated: suspension does not delete tokens. Leaving means the `Membership` row is deleted: the rule below relies on that. The built-in
 `POST /api/auth/members/remove` ([Members](organizations.md#members)) does it, and also deletes the person's
-tokens in that organization. An app that "removes" a member by changing their role or by soft-deleting
-the row leaves that person's tokens working. Leaving cuts a token off for good: a token counts only for a
+tokens in that organization. Soft-deleting the `Membership` row, or the user, deletes them as well (see
+[The built-in models](../how-to/soft-delete-and-stamps.md#the-built-in-models)). An app that "removes" a member
+by changing their role leaves that person's tokens working. Leaving cuts a token off for good: a token counts only for a
 membership no newer than the token, so when the user rejoins, their old tokens stay refused and they must
 create new ones. The caller then gets `unauthenticated` ("Invalid MCP token"; nothing says whether the token
-was unknown, expired or its user inactive). A member removed with `members/remove` gets that too, because
-their tokens are deleted. Only when an app deletes the `Membership` row itself, leaving the tokens, does a
-former member's token get `forbidden`.
+was unknown or its user inactive). A member removed with `members/remove` gets `unauthenticated` as well:
+their tokens are deleted, so each is an unknown token, never an expired one. Only an expired token whose
+secret matched is `session_expired` ("Your MCP token has expired"), so a client can tell the user to create a
+new one. Only when an app deletes the `Membership` row itself, leaving the tokens, does a former member's
+token get `forbidden`.
 
 **Signing out everywhere does not cut a token off**, by design: a password reset or refresh-token reuse
 invalidates the person's access and refresh tokens, but a personal token is a named, long-lived credential
@@ -164,7 +170,8 @@ log shows only the name. See [Audit](audit.md).
 
 The personal-token check is the MCP door's caller step, and an app can replace it:
 `Bast(..., mcp_caller_steps=[...])` gives the door your own steps, and personal tokens are then not accepted
-(Bast's own check is gone with them). With `organizations` on, Bast always runs an organization guard after
+(Bast's own check is gone with them, and so are the app's [own credential steps](auth.md#your-own-credentials),
+`credential_steps`, on this door). With `organizations` on, Bast always runs an organization guard after
 your steps, so a custom step cannot put a user in an organization they do not belong to:
 
 - A user acting in an organization must be an active member of it, and gets that membership's role. A
@@ -188,7 +195,7 @@ details matter for the audit log:
 - `CallerDenied` is a `PolicyDenied` for a caller whose credentials were valid. It takes the `actor` and an
   optional keyword `credential`, the name of the credential the caller presented.
 - `CredentialRefused` is an `Unauthenticated` for a named credential that was found and whose secret matched
-  but may not be used (expired, or its user inactive). It takes the credential's name. The client sees the
+  but may not be used (its user inactive). It takes the credential's name. The client sees the
   same message as for an unknown credential.
 
 Neither the actor nor the credential name reaches the client. A refusal with no credential name records none.

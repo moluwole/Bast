@@ -144,7 +144,7 @@ Which versions:
 | MySQL | 8.4 | 8.0.24 | the timestamp default is an expression (`DEFAULT (UTC_TIMESTAMP(6))`), new in 8.0.13; 8.0.13 to 8.0.23 reject `CREATE INDEX` on a table with an expression default (error 1067) |
 | MariaDB | 11.4 | 10.6 | `RETURNING` on inserts (10.5) and expression defaults; 10.6 is the oldest long-term release |
 | SQL Server | 2022 | 2017 | `_SC` collations, filtered indexes and `DATETIME2` need 2012; 2017 is the oldest Microsoft still supports |
-| SQLite | the one bundled with Python 3.12 and 3.13 | 3.35 | `RETURNING` and `DROP COLUMN` |
+| SQLite | the one bundled with Python 3.12, 3.13 and 3.14 | 3.35 | `RETURNING` and `DROP COLUMN` |
 
 Every pull request and every change to `main` runs the suite on the "Tested on" versions. A weekly
 workflow (`oldest-databases.yml`) runs the full suite on each oldest supported version, SQLite 3.35.5
@@ -188,6 +188,57 @@ A request whose lock wait times out (MySQL and MariaDB error 1205, PostgreSQL `l
 Server 1222, SQLite "database is locked") is rolled back and answered as `busy`: REST 503 with
 `Retry-After: 1`, GraphQL error code `busy`, message "The database is busy; try again in a moment". It is
 audited as failed (`Busy`) and logged as a warning, without a traceback. Clients may retry it.
+
+## Cancelled statements
+
+A request deadline, a job's time limit, a client that disconnects or your own `asyncio.timeout` can cancel a
+statement while it runs. Bast then closes that connection, the database rolls its transaction back, and the
+cancellation goes on to the caller. An audit entry that cannot be written at that point is logged and does not
+replace the `CancelledError`. A job's time limit reaches the audit step as a `TimeoutError`, an ordinary error: there,
+an audit entry that cannot be written still fails the job with the audit's own error.
+
+- **On SQLite**, nothing interrupts the statement running, so the caller gets the cancellation once it has ended. A
+  wait for the write lock ends within the busy timeout (`DATABASE_LOCK_TIMEOUT`, or 5 seconds); a slow query runs to
+  its end. A second cancellation returns at once, and the connection closes when the statement ends. A context that
+  had written, or an audited action, then writes its failure audit entry, which can wait for the lock as long again;
+  if it cannot be written, it is logged.
+- **During the commit**, the database may be storing the change already, so Bast waits for its answer: see
+  [below](#cancelled-during-the-commit).
+- **If you catch the cancellation inside a context** (an `asyncio.timeout` around one query), the context cannot
+  go on once a statement was cut off: its next use, or its commit, raises
+  [`TransactionRolledBack`](../reference/errors.md#after-a-refusal-the-context-is-finished).
+
+### Cancelled during the commit
+
+Once the `COMMIT` has been sent, only the database knows how it ends. Bast holds the cancellation back and waits up to
+5 seconds for the answer. The time is fixed, and an ordinary commit has no such limit.
+
+| The database | Audited as | Events | The caller |
+|---|---|---|---|
+| saved the change | `succeeded` | dispatched | gets the cancellation, after the audit entry and the events |
+| refused it | `failed` | dropped | gets the cancellation |
+| did not answer in time, or the connection was lost | `unknown` | dropped | gets the cancellation |
+
+- **`unknown` means the change may or may not be saved.** Look at the data before you repeat the work, or make it safe to
+  run twice. The entry has 5 seconds of its own; past that the caller goes on, and the entry is written as soon as the
+  database answers. One that cannot be written is logged as an error.
+- **A time limit** that ends during a commit counts as met when the change is saved: the job
+  succeeds. This is so for the commit that ends the job. A limit that ends during the commit of a
+  [chunk](jobs.md#chunked-commits), or of a context the job opened, still ends the attempt. Your own
+  `asyncio.timeout` around the call still raises `TimeoutError`, though the change is saved.
+- **After the commit**, the cancellation also waits for the audit entry and the event handlers, 5 seconds at most for both
+  together. Past that, or at a second cancellation, it goes on to the caller, and they finish on their own.
+- **An app that stops** waits up to 10 seconds for the entries and handlers still finishing on their own. A handler that
+  takes longer is cut off, as is everything when the process is killed. Bast logs an error naming what it stopped waiting
+  for. Give a handler that calls another service a time limit of its own (`asyncio.timeout`): Bast sets none.
+- **A context whose commit was `unknown`** cannot be used again: a later use raises
+  [`TransactionRolledBack`](../reference/errors.md#after-a-refusal-the-context-is-finished).
+- [After-action hooks](../actions.md#after-action-hooks) do not run for a call that was cancelled.
+
+On SQLite, Bast opens its own kind of connection, which releases the database's lock as it closes. An engine you
+make with `create_engine` and your own `creator`, `async_creator` or `connect_args["async_creator_fn"]` opens
+yours instead, and one with your own sqlite3 `factory` closes as sqlite3 does: a cancelled write can then keep the
+database locked until Python frees its cursor.
 
 ## Strings: types, collation and case
 
@@ -284,7 +335,12 @@ MySQL's `only_full_group_by` mode satisfied on every database.
 - **SQL Server runs its driver calls on threads of its own.** aioodbc blocks a thread for every call,
   a lock wait included. Each SQL Server engine has a thread for every connection the pool can open
   (`DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW`, plus 4), so requests queued on one row lock can never
-  take the thread the lock holder needs to finish.
+  take the thread the lock holder needs to finish. The calls of one connection run one after the other.
+  `create_engine` refuses a thread pool of your own (`connect_args={"executor": ...}`) with a `ConfigurationError`.
+- **SQL Server: a cancelled call stops its statement.** Bast asks the server to stop it and waits at most 5 seconds.
+  A server that does not answer in time costs the pool that connection: it is closed in the background and never used
+  again, a warning is logged, and until it is closed the statement may hold its locks and its thread. When every
+  thread is held that way, a new connection fails after `DATABASE_POOL_TIMEOUT` seconds with an error that says so.
 - **MySQL and MariaDB: DDL is not transactional.** Each `CREATE`, `ALTER` and `DROP` commits by
   itself, so a migration that fails part-way leaves a half-applied schema that Alembic cannot roll
   back. The same holds on Oracle. Back up first. On these databases `panther migration:run`,
@@ -299,10 +355,17 @@ MySQL's `only_full_group_by` mode satisfied on every database.
   table made by an older release keeps reusing ids until you rebuild it, and restoring an older backup
   rewinds the counters on any database: see
   [`UPGRADE.md`](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#sqlite-no-longer-hands-out-a-deleted-rows-id-again).
+- **SQLite keeps a decimal as a float.** It has no exact `NUMERIC` column, so a `Decimal` field is exact there
+  only up to about 15 significant digits; the other supported databases store every digit the field declares.
+  See [Decimal digits and places](../orm/reference-fields.md#decimal) (ticket 17tnw2bvrbh).
 - **CockroachDB (best-effort)** can end a transaction with a serialization error (SQLSTATE `40001`)
   that the client is expected to retry. Bast does not retry it for you: the request fails, so retry it
   from the client. Jobs go through the usual job retries.
 - **Oracle (best-effort)** has no row-lock or lock-timeout settings from Bast and no transactional DDL.
+- **Full-text search** (the [`search`](search.md) feature, a model's `Meta.search` and `Model.search()`) runs on
+  PostgreSQL, MySQL, MariaDB, SQL Server and SQLite, each with its own full-text index. SQL Server needs its
+  Full-Text Search component for it. What each database stems, skips and when it sees a change is on the
+  [search page](search.md#per-database).
 
 ## Refusals that leave work behind
 
@@ -312,12 +375,106 @@ follow-up) right after the rollback, in a transaction of its own. It is internal
 actions for now, not an API for yours. What it means for you:
 
 - **No extra connection.** On the REST door the follow-up runs on the request's own connection,
-  which the rollback has just freed. Size the pool for your requests, nothing more.
+  which the rollback has just freed. Size the pool for your requests, nothing more. On SQL Server it takes another when
+  the refused action's statement was cancelled and has not stopped yet.
 - **It has a time budget:** what is left of the action's time limit, but at least 5 seconds and at
   most 30.
-- **`JOB_VISIBILITY_MARGIN` must be at least 10** (the default is 30). A job past its limit may
-  still spend those 5 seconds on follow-ups and its audit entry before the queue hands it out again;
+- **`JOB_VISIBILITY_MARGIN` must be at least 20** (the default is 30). A job past its limit may
+  still spend those 5 seconds on follow-ups, 5 on the last one's commit, and 5 on its audit entry and event handlers. The
+  other 5 are for settling the job before the queue hands it out again;
   a lower value is refused at start-up.
+
+## Indexes, checks and triggers
+
+A model's `Meta` declares what the database itself keeps true, beyond one column's `unique` and `index`:
+
+```python
+from bast import Check, Index, Lower, Model, Trigger, field
+
+LIVE = {"postgresql": "is_deleted = false", "sqlite": "is_deleted = 0", "mssql": "is_deleted = 0"}
+
+
+class Product(Model):
+    name: str = field(max_length=200)
+    sku: str | None = field(max_length=40, default=None)
+    rate: int = 0
+    is_deleted: bool = False
+
+    class Meta:
+        indexes = [
+            Index(Lower("name"), unique=True, where=LIVE),  # one live product per name, any case
+            Index("sku", "name"),                            # a composite index for a query
+        ]
+        checks = [Check("rate >= 0 AND rate <= 100", name="rate_range")]
+        external = ["ix_products_name_trgm"]                 # made by hand in a migration
+```
+
+- **`Index(*columns, unique=False, where=None, name=None)`.** A column is a field name, or `Lower("field")`
+  for `lower(field)`, a case-insensitive key over a `str` field. `where` makes the index partial: only the
+  rows it matches are indexed, so a unique index is unique among them only (live rows, say, while deleted
+  ones keep their name). On a tenant model `organization_id` is put first by Bast, so a unique index is
+  unique within each organization; do not name it. The index is named `ix_<table>_<columns>` (`uq_` when
+  unique, `lower_<field>` for a `Lower`), or `name`. A name is at most 63 characters.
+- **`Check(sql, name)`** is a CHECK constraint named `ck_<table>_<name>`: the database refuses a row that
+  breaks it.
+- **`Trigger(name, create, drop)`** is a trigger, made by the `create` statements and removed by the `drop`
+  ones (a migration's downgrade). Each is one statement or a list of them. For rows that must never change, inherit
+  [`AppendOnly`](../how-to/append-only.md) instead of writing the triggers yourself.
+- **`external`** names indexes, constraints and triggers on the table that a migration made by hand.
+  `migration:create` never creates or drops them (without it, it writes a `drop_index` for an index the
+  models do not declare).
+
+SQL text (`where`, a check, a trigger's statements) is passed to the database as written. Give one string
+for every database, or a dict by database: `postgresql`, `sqlite`, `mysql`, `mariadb`, `mssql`. A
+database the dict leaves out is refused when the table or migration is created there, with the model and the
+object's name. Write boolean tests per database: PostgreSQL wants `is_deleted = false`, SQL Server
+`is_deleted = 0`, and SQLite, MySQL and MariaDB read either.
+
+Not every database has every form. Where one cannot, the table or migration is refused with the reason:
+
+| Form | PostgreSQL | SQLite | MySQL | MariaDB | SQL Server |
+|---|---|---|---|---|---|
+| composite, unique | yes | yes | yes | yes | yes (a nullable column is filtered `IS NOT NULL`, as for a unique field) |
+| partial (`where`) | yes | yes | indexes every row | indexes every row | yes (a filtered index) |
+| partial and unique | yes | yes | refused: "MySQL has no partial indexes" | refused | yes (a filtered index) |
+| `Lower(...)` | yes | yes (ASCII letters only) | yes (a functional key part) | refused: "MariaDB has no expression indexes" | refused: "SQL Server has no expression indexes" |
+| `Check` | yes | yes | yes | yes | yes |
+| `Trigger` | its SQL | its SQL | its SQL | its SQL | its SQL |
+
+SQL Server's filtered indexes take simple comparisons only (no `OR`, no functions); a `where` it does not
+accept fails when the index is created.
+
+**In migrations.** `migration:create` writes what the database lacks, by name: an index, a check or a trigger
+the table does not have yet. Run it again with no model change and it finds nothing. It drops a check named
+`ck_<table>_...` and an index named `uq_...` or `ix_...` that the models no longer declare (Alembic drops a
+plain index itself; SQLite and MySQL hide expression indexes from it, so Bast drops those, with a warning that
+names each one); it never drops a
+trigger of yours, or a name in `external`. The triggers Bast made for an [append-only](../how-to/append-only.md) model it
+drops, with a warning, once the model no longer is. It does not compare definitions: to change a `where`, a check's SQL or a
+trigger, give it a new name (and drop the old one by hand, for a trigger). The revision holds each database's
+SQL and picks the one it runs on, so it runs on another database than it was written against, and stops with
+the reason on one that cannot have the form. The one exception is the downgrade of a dropped check or index:
+it puts back what the database had, so it runs on that database only. A check or index name in the database
+that is not letters, digits and underscores is left alone, with a warning. On SQLite a check is added or
+dropped by rebuilding the table (SQLite has no `ALTER TABLE ... ADD CONSTRAINT`), and Alembic rebuilds a table
+to change a column; either way the revision notes the table's expression indexes and triggers first and puts
+back those the rebuild lost, on upgrade and on downgrade. `create_all` (tests, `bast.testing`) makes all of
+them, triggers included, and runs a trigger's `drop` before it drops the table. The app's `include_object`
+applies: a table it leaves out gets nothing.
+
+**Refused rows.** A row the database refuses for an index or a check is `InvalidInput` on every door (REST
+422 `validation_error`), like a unique field's. MySQL and MariaDB report a broken check as an error of another
+kind (3819, 4025); Bast reads it the same way. A trigger's own refusal is the database's error: on
+PostgreSQL raise it with `ERRCODE = 'restrict_violation'` (and on SQLite with `RAISE(ABORT, ...)`) to make it
+`InvalidInput` too. On MySQL and MariaDB, a `SIGNAL` with the error number of a broken constraint does the same, such as
+`SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO = 1451`. A `SIGNAL` without one, and SQL Server's `THROW`, come back as
+`internal_error`. See the example in
+[`Meta.triggers`](../orm/reference-fields.md#metatriggers).
+
+**Built-in models.** Bast's own models declare their composite keys, indexes and column defaults with
+private class attributes (`_bast_unique_together`, `_bast_indexes`, `_bast_server_defaults`). They are
+internal: their names are in existing databases, so they stay as they are. Use `Meta.indexes` in your
+models.
 
 ## Migrations
 
@@ -335,6 +492,17 @@ A unique field that can be null is a unique index rather than a unique constrain
 leave it empty, on every database. On SQL Server the index is filtered (`WHERE <column> IS NOT NULL`),
 because SQL Server otherwise treats NULL as one value. A tenant model's per-organization key on such a
 field works the same way.
+
+On SQL Server a column's database default is a constraint of its own, and SQL Server refuses to drop a column
+that has one (error 5074). So a migration that drops such a column writes
+`op.drop_column(..., mssql_drop_default=True)`, which drops the constraint first; the other databases ignore
+the flag. This comes from the `drop_tables_whole` hook in `migrations/env.py`: a project made by `panther new`
+has it, and an older project adds it as shown under "MySQL rollbacks of an old project" below.
+Revisions already written are not changed.
+
+On PostgreSQL, a revision that puts back a dropped unique constraint, or a dropped table that has one, says nothing
+about NULLs unless the constraint is `NULLS NOT DISTINCT`, which it keeps. That constraint needs PostgreSQL 15 or
+later; every other one rolls back on PostgreSQL 12 too. This comes from the same `drop_tables_whole` hook.
 
 **A database made before this release.** None of this is automatic, and `migration:create` writes nothing
 for it:
@@ -395,9 +563,9 @@ for it:
   line: a start-up error names the scheme, never the URL, and a `panther` command that cannot connect
   prints `Could not reach the database: ConnectionError (details withheld: they may contain the database URL)`
   (the class name varies). Put it in the environment or an untracked `.env`, not in code.
-- **Database errors never reach the caller.** A constraint or data error becomes `InvalidInput`
-  (`This Customer conflicts with existing data or is missing a required value`); the SQL and the
-  driver's message stay in the server's log.
+- **A constraint or data error never reaches the caller.** It becomes `InvalidInput` on every database
+  (`This Customer conflicts with existing data or is missing a required value`), with no SQL, no value and
+  no driver's message. Wrong values are refused before that, by [what `save()` checks](../models.md#what-save-checks).
 - **SQL Server: never use `TrustServerCertificate=yes` in production.** It turns off certificate
   verification, so the connection can be intercepted.
 - **Give the application's database user only what it needs.** `migration:*` needs rights to change
@@ -408,6 +576,8 @@ for it:
 ## Limitations
 
 - SQLite has one writer and a pool of its own: use it for development and tests, not for a busy app.
+- A `Decimal` on SQLite is exact to about 15 significant digits only (ticket 17tnw2bvrbh).
+- A `Decimal` field holds at most 38 digits and 30 places, what SQL Server and MySQL hold.
 - A string that is unique or indexed is at most 768 characters (766 on a tenant model).
 - Trailing spaces and, on SQL Server's non-key text, several Unicode variants compare equal; see the
   [table above](#strings-types-collation-and-case).
@@ -431,7 +601,11 @@ for it:
 | `SQL Server database <name> has READ_COMMITTED_SNAPSHOT off; Bast requires it on ...` | SQL Server without RCSI | run the `ALTER DATABASE` statement it prints, when the database is quiet |
 | `SQL Server's TLS certificate could not be verified ...` | ODBC Driver 18 does not trust the server's certificate | give the server a trusted certificate; for a local container only, `TrustServerCertificate=yes` |
 | REST 503 `busy`, GraphQL code `busy`: "The database is busy; try again in a moment" | a lock wait timed out, or the database stopped a statement at its time limit (its own `statement_timeout`, or the bound GraphQL subscription delivery sets) | retry; find the transaction that holds the lock, or the slow query |
-| `InvalidInput`: "This Customer conflicts with existing data or is missing a required value" | a unique, foreign-key or not-null constraint failed on save | send a value that satisfies the constraint |
+| `InvalidInput`: "This Customer conflicts with existing data or is missing a required value" | a unique, foreign-key, not-null or CHECK constraint failed on save | send a value that satisfies the constraint |
+| `InvalidInput`: "This Customer holds a value the database cannot store" | a value Bast does not check: inside a JSON field, from a SQL expression, or beyond [a limit of that database](../models.md#what-save-checks) | correct the value |
+| `Product.Meta.indexes: uq_products_organization_id_name: MySQL has no partial indexes, ...` | a partial unique index on MySQL or MariaDB | drop `where` (unique over every row), or keep the rule in the action |
+| `Product.Meta.indexes: ...: MariaDB has no expression indexes (Lower)` (or SQL Server) | `Lower(...)` on MariaDB or SQL Server | index the field itself; for a case-insensitive key, store the folded value in a field of its own |
+| `Product.Meta.checks: ck_products_rate_range: no SQL for mssql` | a per-database dict that leaves out the database in use | add that database's SQL |
 
 ## Settings
 
@@ -444,7 +618,7 @@ for it:
 | `DATABASE_POOL_PRE_PING` | `true` | test a connection before each use |
 | `DATABASE_POOL_TIMEOUT` | `30` | seconds to wait for a free connection |
 | `DATABASE_LOCK_TIMEOUT` | unset | seconds a statement may wait for a lock |
-| `JOB_VISIBILITY_MARGIN` | `30` | at least 10: leaves a job room for its follow-ups (see [Refusals that leave work behind](#refusals-that-leave-work-behind)) |
+| `JOB_VISIBILITY_MARGIN` | `30` | at least 20: leaves a job room for its commit and its follow-ups (see [Refusals that leave work behind](#refusals-that-leave-work-behind)) |
 
 Details of each pool setting are in [Connection settings](#connection-settings), and every setting
 in the [settings reference](../reference/settings.md).

@@ -139,8 +139,9 @@ async def test_create_needs_a_signed_in_member(shop: Bast, world: World) -> None
     anonymous = await create(shop, {})
     keyed = await create(shop, {"X-API-Key": world.key})
     no_org = await create(shop, user(world.ada, None))
-    for response in (anonymous, keyed, no_org):
+    for response in (anonymous, keyed):
         assert response.json()["error"]["code"] == "forbidden", response.text
+    assert no_org.json()["error"]["code"] == "organization_required", no_org.text
     assert await rows() == []
 
 
@@ -186,7 +187,13 @@ async def test_omitted_expiry_is_the_default(shop: Bast, world: World) -> None:
         assert about(made["expires_at"], 90), made
         [row] = await rows(id=made["id"])
         assert about(row.expires_at, 90)
-    assert all(about(item["expires_at"], 90) for item in await listed(shop, headers))
+    # Against what create returned, not the clock: a slow runner cannot fail it, and an extra token or a
+    # different expiry shows in the message.
+    made_expiry = {made["id"]: datetime.fromisoformat(made["expires_at"]) for made in (omitted, null)}
+    items = await listed(shop, headers)
+    listed_expiry = {item["id"]: datetime.fromisoformat(item["expires_at"]) for item in items}
+    created = [{"id": made["id"], "expires_at": made["expires_at"]} for made in (omitted, null)]
+    assert listed_expiry == made_expiry, f"listed {items}, created {created}"
 
 
 async def test_default_expiry_follows_the_setting(shop: Bast, world: World, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -203,7 +210,7 @@ async def test_token_names_are_unique_per_user_in_an_organization(shop: Bast, wo
     refused = await create(shop, ada_a)
     assert refused.status_code == 422, refused.text
     error = refused.json()["error"]
-    assert (error["code"], error["details"]) == ("validation_error", {"name": "You already have a token with this name"})
+    assert (error["code"], error["details"]) == ("validation_error", {"name": [{"code": "name_taken", "message": "You already have a token with this name"}]})
     assert [row.id for row in await rows(user_id=world.ada, name="laptop")] == [first["id"]]
     # The same name in another organization, and another user's, is fine.
     assert (await create(shop, ada_b)).status_code == 200
@@ -477,7 +484,7 @@ async def test_graphql_create_at_the_cap_is_refused(shop: Bast, world: World, mo
     await fill(shop, headers)
     async with client(shop) as http:
         response = await http.post(
-            "/graphql", json={"query": 'mutation { createMcpToken(name: "gql") }'}, headers=headers
+            "/graphql", json={"query": 'mutation { createMcpToken(name: "gql") { id } }'}, headers=headers
         )
     body = response.json()
     assert body["data"] is None or body["data"].get("createMcpToken") is None, body

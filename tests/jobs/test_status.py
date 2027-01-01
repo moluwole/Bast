@@ -21,7 +21,8 @@ from tests.jobs.conftest import SYSTEM, Build, both_drivers, make_user, shop
 ORGS = ("database", "auth", "organizations", "audit", "jobs")
 NO_AUTH = ("database", "audit", "jobs")
 FIELDS = {"id", "name", "state", "attempts", "done", "total", "note", "error", "created_at", "finished_at"}
-GRAPHQL = "query ($id: String!) { jobStatus(jobId: $id) }"
+# REST's keys, as aliases: the answer compares with the REST body as it is
+GRAPHQL = "query ($id: String!) { jobStatus(jobId: $id) { id name state attempts done total note error created_at: createdAt finished_at: finishedAt } }"
 
 
 @dataclass

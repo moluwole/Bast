@@ -6,18 +6,24 @@
     await empty_tables(engine)               # after each test: no rows, ids start again at 1
     await drop_tables(engine)                # at the end
 
+`DriverSuite` (`bast.testing.search`) reaches the database through the helpers below too: `table_names`,
+`drop_tables(engine, tables=...)`, `database_name`, `wait_for_full_text`, `full_text_installed`,
+`keep_configured_database` and `release_configured_database`.
+
 The tables are those of `bast.models.registry.metadata` as it is configured: building the app
 (`Bast(...)`) configures it for the app's features, so build the app first.
 
 Under pytest-xdist, `worker_database_url(url, worker)` gives each worker its own database on
-Postgres, MySQL and MariaDB (the pytest plugin does it itself). SQL Server is not supported under xdist yet: run its tests serially.
+Postgres, MySQL, MariaDB and SQL Server (the pytest plugin does it itself).
 
 SQLAlchemy and pytest are imported when a function needs them, so importing this module costs nothing.
 """
 
+import asyncio
 import contextlib
 import os
 import re
+from collections.abc import Generator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
@@ -26,14 +32,20 @@ from bast._dialects import MYSQL_FAMILY
 if TYPE_CHECKING:
     from sqlalchemy import Table
     from sqlalchemy.engine import URL, Connection
-    from sqlalchemy.ext.asyncio import AsyncEngine
+    from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
 __all__ = [
     "check_safe_to_empty",
     "create_tables",
+    "database_name",
     "drop_tables",
     "empty_tables",
+    "full_text_installed",
+    "keep_configured_database",
+    "release_configured_database",
+    "table_names",
     "test_database_url",
+    "wait_for_full_text",
     "worker_database_url",
 ]
 
@@ -135,15 +147,32 @@ async def create_tables(engine: "AsyncEngine") -> None:
         await conn.run_sync(registry.metadata.create_all)
 
 
-async def drop_tables(engine: "AsyncEngine", *, allowed_root: Path | None = None) -> None:
-    """Drop every table of the configured model registry, once the guard (`check_safe_to_empty`, with
-    `allowed_root`) allows it."""
+async def drop_tables(
+    engine: "AsyncEngine", *, allowed_root: Path | None = None, tables: "Sequence[Table] | None" = None
+) -> None:
+    """Drop every table of the configured model registry (only `tables`, when given), once the guard
+    (`check_safe_to_empty`, with `allowed_root`) allows it."""
     from bast.models import registry
 
     _check_safe(engine.url, allowed_root)
-
+    if tables is not None and not tables:
+        return
     async with engine.begin() as conn:
-        await conn.run_sync(registry.metadata.drop_all)
+        await conn.run_sync(lambda sync: registry.metadata.drop_all(sync, tables=tables))
+
+
+async def table_names(engine: "AsyncEngine") -> set[str]:
+    """The names of the tables in the database `engine` connects to."""
+    from sqlalchemy import inspect
+
+    async with engine.connect() as conn:
+        return set(await conn.run_sync(lambda sync: inspect(sync).get_table_names()))
+
+
+def database_name(url: str) -> str:
+    """The name of the database `url` names (empty when it names none); RuntimeError, without the URL, when
+    it cannot be read."""
+    return _parse(url).database or ""
 
 
 async def empty_tables(engine: "AsyncEngine", *, allowed_root: Path | None = None) -> None:
@@ -154,7 +183,11 @@ async def empty_tables(engine: "AsyncEngine", *, allowed_root: Path | None = Non
     - MySQL and MariaDB: `DELETE` and `AUTO_INCREMENT = 1` per table, foreign key checks off meanwhile.
     - SQL Server: `DELETE`, children first, then `DBCC CHECKIDENT (..., RESEED, 0)` for each identity
       that has been used (reseeding an unused one would make the next id 0).
-    - SQLite: `DELETE`, children first, and `sqlite_sequence` when it exists."""
+    - SQLite: `DELETE`, children first, and `sqlite_sequence` when it exists.
+
+    An append-only table (`bast.AppendOnly`, the change log's too) refuses `DELETE` by trigger: MySQL and MariaDB
+    `TRUNCATE` it, which no row trigger stops; SQL Server disables its triggers around the `DELETE` (it refuses to
+    truncate a table a foreign key references); and SQLite drops its triggers, deletes, then creates them again."""
     from bast.models import registry
 
     _check_safe(engine.url, allowed_root)
@@ -173,14 +206,25 @@ async def empty_tables(engine: "AsyncEngine", *, allowed_root: Path | None = Non
 def _empty(conn: "Connection", tables: "list[Table]") -> None:
     from sqlalchemy import text
 
+    from bast.models.append_only import guards_of
+
     backend = conn.dialect.name
     preparer = conn.dialect.identifier_preparer
     names = [preparer.format_table(table) for table in tables]
     if backend == "postgresql":
         conn.execute(text(f"TRUNCATE {', '.join(names)} RESTART IDENTITY CASCADE"))
         return
-    for name in names:
-        conn.execute(text(f"DELETE FROM {name}"))
+    for table, name in zip(tables, names, strict=True):
+        guards = guards_of(table)
+        if guards and backend == "mssql":
+            listed = ", ".join(preparer.quote(trigger.name) for trigger in guards)
+            conn.exec_driver_sql(f"ALTER TABLE {name} DISABLE TRIGGER {listed}")
+            conn.exec_driver_sql(f"DELETE FROM {name}")
+            conn.exec_driver_sql(f"ALTER TABLE {name} ENABLE TRIGGER {listed}")
+        elif guards and backend == "sqlite":
+            _delete_around_triggers(conn, table, name)
+        else:
+            conn.execute(text(f"DELETE FROM {name}"))
     if backend == "mssql":
         for table, name in zip(tables, names, strict=True):
             if table.autoincrement_column is None:
@@ -198,6 +242,21 @@ def _empty(conn: "Connection", tables: "list[Table]") -> None:
             conn.execute(text("DELETE FROM sqlite_sequence"))
 
 
+def _delete_around_triggers(conn: "Connection", table: "Table", name: str) -> None:
+    """SQLite: empty an append-only table with its triggers dropped, then create them again, in the same
+    transaction, from the SQL the database holds for them."""
+    from sqlalchemy import text
+
+    rows = conn.execute(
+        text("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = :table"), {"table": table.name}
+    ).all()
+    for trigger, _sql in rows:
+        conn.exec_driver_sql(f"DROP TRIGGER {conn.dialect.identifier_preparer.quote(trigger)}")
+    conn.exec_driver_sql(f"DELETE FROM {name}")
+    for _trigger, sql in rows:
+        conn.exec_driver_sql(sql)
+
+
 def _empty_mysql(conn: "Connection", tables: "list[Table]") -> None:
     """MySQL and MariaDB: `ALTER TABLE` commits as it goes, so the session's foreign key checks are
     turned off around the whole run, and on again before the connection goes back to the pool.
@@ -206,11 +265,16 @@ def _empty_mysql(conn: "Connection", tables: "list[Table]") -> None:
     dead) is invalidated so the pool never hands it out again, and the original error is raised."""
     from sqlalchemy import text
 
+    from bast.models.append_only import guards_of
+
     preparer = conn.dialect.identifier_preparer
     try:
         conn.execute(text("SET FOREIGN_KEY_CHECKS = 0"))
         for table in tables:
             name = preparer.format_table(table)
+            if guards_of(table):
+                conn.execute(text(f"TRUNCATE TABLE {name}"))  # resets AUTO_INCREMENT; no row trigger fires
+                continue
             conn.execute(text(f"DELETE FROM {name}"))
             conn.execute(text(f"ALTER TABLE {name} AUTO_INCREMENT = 1"))
         conn.execute(text("SET FOREIGN_KEY_CHECKS = 1"))
@@ -228,7 +292,8 @@ def worker_database_url(url: str, worker: str) -> str:
     - Postgres: the database `<name>_<worker>` on the same server, created when missing.
     - MySQL and MariaDB: the same, with `CREATE DATABASE IF NOT EXISTS`; the account needs the
       CREATE privilege, or a pytest.UsageError says so.
-    - SQL Server: not supported yet, a pytest.UsageError (run its tests without `-n`).
+    - SQL Server: the same, created from `master` with read committed snapshot isolation on (Bast
+      refuses SQL Server without it); the login needs CREATE DATABASE, or a pytest.UsageError says so.
     - SQLite and anything else: `url` (a SQLite file is per test already).
 
     The worker databases are kept between runs (a local server collects `<name>_gw0`, `_gw1`, ...)."""
@@ -238,17 +303,15 @@ def worker_database_url(url: str, worker: str) -> str:
 
     base = _parse(url)
     backend = base.get_backend_name()
-    if backend == "mssql":
-        raise pytest.UsageError(
-            "SQL Server test databases are not per xdist worker yet: run the tests without pytest -n (pytest-xdist)"
-        )
-    if backend != "postgresql" and backend not in MYSQL_FAMILY:
+    if backend not in ("postgresql", "mssql") and backend not in MYSQL_FAMILY:
         return url
     if not base.database:
         raise pytest.UsageError("The test database URL must name a database to run under pytest -n")
     name = f"{base.database}_{worker}"
     if backend == "postgresql":
         _create_postgres_database(base, name)
+    elif backend == "mssql":
+        _create_mssql_database(base, name)
     else:
         _create_mysql_database(base, name)
     return base.set(database=name).render_as_string(hide_password=False)
@@ -312,6 +375,54 @@ def _create_mysql_database(base: "URL", name: str) -> None:
         )
 
 
+def _create_mssql_database(base: "URL", name: str) -> None:
+    """Create `name` on the SQL Server `base` names, from `master` and outside a transaction (SQL Server runs
+    neither statement inside one), and turn read committed snapshot isolation on for it.
+
+    Both statements are no-ops on a database kept from an earlier run that has it on already. Another
+    process creating the same database meanwhile is fine: its "already exists" (error 1801) is ignored."""
+    import asyncio
+
+    import pytest
+    from sqlalchemy import text
+    from sqlalchemy.exc import DBAPIError
+
+    from bast.database.engine import create_engine
+
+    literal = name.replace("'", "''")
+
+    async def create() -> str | None:
+        engine = create_engine(base.set(database="master")).execution_options(isolation_level="AUTOCOMMIT")
+        try:
+            quoted = engine.dialect.identifier_preparer.quote_identifier(name)
+            async with engine.connect() as conn:
+                try:
+                    await conn.execute(text(f"IF DB_ID(N'{literal}') IS NULL CREATE DATABASE {quoted}"))
+                except DBAPIError as exc:
+                    if "1801" not in str(exc.orig):  # created by another process since the check
+                        raise
+                await conn.execute(
+                    text(
+                        "IF EXISTS (SELECT 1 FROM sys.databases WHERE name = N'"
+                        f"{literal}' AND is_read_committed_snapshot_on = 0) "
+                        f"ALTER DATABASE {quoted} SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE"
+                    )
+                )
+        except DBAPIError as exc:
+            return str(exc.orig)
+        finally:
+            await engine.dispose()
+        return None
+
+    failure = asyncio.run(create())
+    if failure is not None:
+        raise pytest.UsageError(
+            f"Could not create the test database {name!r} for this xdist worker ({failure}). Give the login "
+            "the CREATE DATABASE permission, create the database yourself (with READ_COMMITTED_SNAPSHOT ON), "
+            "or run the tests without pytest -n."
+        )
+
+
 def _parse(url: str) -> "URL":
     """`url` parsed; RuntimeError (without the URL, which may hold a password) when it cannot be."""
     from sqlalchemy.engine import make_url
@@ -325,3 +436,64 @@ def _parse(url: str) -> "URL":
     if parsed is None:  # raised outside the `except`, so the exception has no __context__ (the URL text)
         raise RuntimeError(_UNREADABLE_URL)
     return parsed
+
+
+FULL_TEXT_TIMEOUT: Final = 30.0
+"""How long `wait_for_full_text` waits, in seconds. A fresh full-text index usually fills in under a second, but on a
+busy CI runner SQL Server 2017 once took more than 10."""
+
+
+async def wait_for_full_text(session: "AsyncSession | AsyncConnection") -> None:
+    """On SQL Server, wait until its full-text index has taken in the committed rows (it fills in the
+    background, a short while after the commit); on every other database, and on SQL Server without the search
+    feature's full-text catalog (search off, or on the memory backend), return at once.
+
+    Raises `AssertionError` when the index is still filling after `FULL_TEXT_TIMEOUT` seconds."""
+    from sqlalchemy import text
+
+    from bast.database.dialect import dialect_name
+
+    if dialect_name(session) != "mssql":
+        return
+    for _ in range(int(FULL_TEXT_TIMEOUT / 0.1)):
+        await asyncio.sleep(0.1)  # change tracking starts after the commit: idle (0) right away is not yet "done"
+        status = await session.scalar(text("SELECT FULLTEXTCATALOGPROPERTY('bast_search', 'PopulateStatus')"))
+        if status is None or status == 0:  # NULL: there is no catalog, so nothing fills
+            return
+    raise AssertionError(f"SQL Server's full-text index was not filled within {FULL_TEXT_TIMEOUT:g} seconds")
+
+
+async def full_text_installed(engine: "AsyncEngine") -> bool:
+    """Whether SQL Server's Full-Text Search component is installed on the server `engine` connects to."""
+    from sqlalchemy import text
+
+    async with engine.connect() as conn:
+        return await conn.scalar(text("SELECT FULLTEXTSERVICEPROPERTY('IsFullTextInstalled')")) == 1
+
+
+@contextlib.contextmanager
+def keep_configured_database() -> Generator[None]:
+    """The database Bast has configured (`bast.database.get_database()`) put back as it was afterwards, whatever
+    was configured inside."""
+    from bast.database import engine as bast_db
+
+    saved = bast_db._database  # pyright: ignore[reportPrivateUsage]
+    try:
+        yield
+    finally:
+        bast_db._database = saved  # pyright: ignore[reportPrivateUsage]
+
+
+async def release_configured_database() -> None:
+    """Dispose of the database Bast has configured, if any, and forget it."""
+    from bast.database import engine as bast_db
+    from bast.errors import ConfigurationError
+
+    try:
+        database = bast_db.get_database()
+    except ConfigurationError:
+        return
+    try:
+        await database.engine.dispose()
+    finally:
+        bast_db.reset()

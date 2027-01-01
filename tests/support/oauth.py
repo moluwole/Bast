@@ -134,7 +134,7 @@ async def connect(
     from bast.oauth.material import new_access_token, new_refresh_token
     from bast.oauth.models import OAuthConnection, OAuthToken
 
-    async with context(actor=system("test"), org=None):
+    async with context(actor=system("test"), org=organization_id):
         connection = OAuthConnection(user_id=user_id, client_id=client_id, client_name=client_name)
         if organization_id is not None:
             connection.organization_id = organization_id  # pyright: ignore[reportAttributeAccessIssue]

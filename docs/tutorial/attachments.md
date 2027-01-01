@@ -153,12 +153,12 @@ Make a file to upload, then ask for a link for note 1:
 
     ```sh
     curl -s localhost:8000/graphql "${AUTH[@]}" \
-      -d '{"query":"mutation { attachFile(noteId: 1, filename: \"agenda.txt\", contentType: \"text/plain\") }"}'
+      -d '{"query":"mutation { attachFile(noteId: 1, filename: \"agenda.txt\", contentType: \"text/plain\") { fileId url method headers expiresAt } }"}'
     ```
 
-    The result is one JSON value with the same five keys as the REST body: `file_id`, `url`,
-    `method`, `headers` and `expires_at`. (An action that returns a model object lets GraphQL select
-    its fields. One that returns a plain object, as this one does, returns it whole.)
+    `UploadTicket` is a Pydantic model, so it is an object type and you select its fields. They are the
+    five keys of the REST body in camelCase: `fileId`, `url`, `method`, `headers` and `expiresAt`. (`headers`
+    is a `dict`, so it is the `JSON` scalar and comes back whole.)
 
 The link is signed for this one path, this one content type and this size limit, and it is good for
 ten minutes. Now upload the bytes. This is plain HTTP, not an API call, so there is no token and no
@@ -204,11 +204,11 @@ Ask for a download link. The file is Ada's, so she gets one:
 === "GraphQL"
 
     ```sh
-    curl -s localhost:8000/graphql "${AUTH[@]}" -d '{"query":"{ downloadFile(noteFileId: 1) }"}'
+    curl -s localhost:8000/graphql "${AUTH[@]}" -d '{"query":"{ downloadFile(noteFileId: 1) { url expiresIn } }"}'
     ```
 
     ```json
-    {"data":{"downloadFile":{"url":"http://127.0.0.1:8000/storage/local/org-1/notes/1/e2308aec4b68b7b6?expires=1796428583&filename=agenda.txt&signature=a1ykbADPt2gdJ23qj1G-mga91US1th7YO3g4o7c9nP4","expires_in":300}}}
+    {"data":{"downloadFile":{"url":"http://127.0.0.1:8000/storage/local/org-1/notes/1/e2308aec4b68b7b6?expires=1796428583&filename=agenda.txt&signature=a1ykbADPt2gdJ23qj1G-mga91US1th7YO3g4o7c9nP4","expiresIn":300}}}
     ```
 
 The route is `/api/note-files/{id}/download-file`: the plural in a URL is the model's name with a

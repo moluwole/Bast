@@ -27,6 +27,13 @@ Three rules for production:
    you find out when you deploy, not at the first request. See
    [troubleshooting](../cli/troubleshooting.md#features-and-settings).
 
+A blank variable (empty, or only spaces) means the setting's default, so a platform that passes a declared but
+unset variable as an empty string, as Coolify and docker-compose do, gets the default rather than a refusal. A
+blank real variable still hides `.env`'s value, so a `.env` left in an image by mistake does not fill it. To mean
+an empty list, write `[]`. And a setting Bast refuses never shows its value: the start-up error names the variable
+and the rule it broke, so a password in `DATABASE_URL` or `REDIS_URL` does not reach your logs. See
+[how settings are loaded](../reference/settings.md#how-settings-are-loaded).
+
 `APP_MODULE` is the exception to the `.env` rule. The `panther` command reads it from the real
 environment only, because it needs it before the app (and its settings) is loaded. Set it as an
 environment variable or pass `--app`. See [The Panther CLI](../cli/index.md#how-panther-finds-your-app).
@@ -42,11 +49,14 @@ environment variable or pass `--app`. See [The Panther CLI](../cli/index.md#how-
 | `RATE_LIMIT_STORE`, `RATE_LIMIT_FAIL`, `TRUSTED_PROXIES` | With `rate_limits`: `redis` (the default; `memory` counts per process, so each worker has its own allowance), the same `REDIS_URL` as `jobs` (a single Redis or Valkey server, not Cluster, when rate limiting uses it; a Redis database of its own per app, since the limiter's key prefix is fixed), and the proxy addresses in `TRUSTED_PROXIES` so limits count clients, not the proxy. See [Rate limiting](../features/rate-limiting.md). |
 | `CACHE_STORE`, `CACHE_PREFIX`, `CACHE_MAX_VALUE_BYTES`, `CACHE_TIMEOUT`, `CACHE_LOCK_TIMEOUT`, `CACHE_MEMORY_MAX_ENTRIES` | With `cache`: `redis` (the default; `memory` is one process, so each worker has its own entries and invalidations), and the same `REDIS_URL`. [Cache](../features/cache.md) |
 | `STORAGE_ALLOW_HTTP_ENDPOINT` | Leave it unset. It allows a plain-http S3 endpoint to any host, for a development Compose stack, and the app refuses to start with it unless `DEBUG=true`. Production endpoints are `https`. See [Storage](../features/storage.md#a-server-in-a-compose-network). |
-| `APP_URL` | With the `storage` feature on a local disk: the public address, such as `https://api.example.com`. Bast warns at start-up while it is still the default. |
+| `APP_URL` | With the `storage` feature on a local disk: the public address, such as `https://api.example.com`. Bast warns at start-up while it is still the default. With `oauth`: the public https origin, with no path. |
+| `OAUTH_CONSENT_URL` | With the `oauth` feature: the page of your front end where a person approves an MCP client. |
 | `CORS_ALLOWED_ORIGINS` | If a browser app on another origin calls the API: its exact origins. Empty means closed. Avoid `*` unless the API is public: `*` makes it public over the internet even when only a private network can reach it. See [Call Bast from a browser](../how-to/cors.md). |
 | `CSRF_PROTECTION`, `CSRF_TRUSTED_ORIGINS` | Leave `CSRF_PROTECTION` on (the default). If a page on another origin (a sibling subdomain included) calls public actions without credentials, list its origin in `CSRF_TRUSTED_ORIGINS`. Set `APP_URL` to the address the app is served at: its origin is trusted. See [Refuse cross-site requests (CSRF)](../how-to/csrf.md). |
 | `MAIL_MAILER`, `MAIL_FROM_ADDRESS` | With `mail`: a real mailer. The default, `console`, only logs messages. |
 | `READY_TIMEOUT` | With `observability`: seconds `GET /ready` waits for each check, `2` by default. Raise it if a healthy database sometimes answers slower than that; see [`READY_TIMEOUT`](#ready_timeout). |
+| `LOG_EXCEPTION_MESSAGES` | Leave it unset (`false`): Bast's log formatters then write an exception's class and frames, never its message, which can quote a row, an address or a token. See [Exception messages](observability.md#exception-messages). |
+| `SENTRY_DSN`, `SENTRY_RELEASE` | To send errors to Sentry or a tool that takes its events: the project's DSN, and the version you deploy. For an OpenTelemetry backend, set `ERROR_REPORTERS=otel` instead. Leave `ERROR_REPORTS_INCLUDE` unset unless you have decided that the values it adds may go to that tool. See [Error reporting](error-reporting.md). |
 | `DEBUG`, `GRAPHQL_IDE` | Leave `DEBUG` unset and `GRAPHQL_IDE` unset or `false`. See [`DEBUG`](#debug) and [`GRAPHQL_IDE`](#graphql_ide). |
 
 Everything else (pool sizes, token lifetimes, page sizes, GraphQL limits, upload size) has a default
@@ -312,6 +322,56 @@ keys from the environment, so run them with the same settings as your workers.
     system actor, which holds every role. Keep Redis private and password-protected, and set an
     `APP_KEY`. See [Deploying](../deploying.md#workers).
 
+## Database roles for the change log
+
+The `audit` feature's change log (`bast_changes`, see [Record changes in the change log](../how-to/change-log.md)) is
+append-only: Bast refuses to change or delete an entry, and two triggers refuse a raw `UPDATE` or `DELETE`. That
+protects the log from the app, not from whoever administers the database: `TRUNCATE`, `DROP TABLE` and
+`DROP TRIGGER` skip the triggers. Run the app as a role that cannot do those:
+
+- **The runtime role** (the user in `DATABASE_URL`) gets `SELECT` and `INSERT` on `bast_changes`, and must not own
+  it. It must not have `TRIGGER`, `ALTER`, `DROP` or `TRUNCATE` on it either: each one lets a role get past the
+  triggers.
+- **The migration role** owns the tables and runs `panther migration:run`. Bast has one `DATABASE_URL`, so run the
+  migration step with `DATABASE_URL` set to the migration role's URL, and the app with the runtime role's. Give the
+  migration role to your deploy step only.
+- **SQLite** has no roles: whoever can write the database file can change the log. Keep the file readable and
+  writable by the app's user alone.
+- **MySQL and MariaDB with binary logging on**: creating the triggers needs `log_bin_trust_function_creators=1`,
+  or a migration user with `SUPER`.
+
+Each database grants differently:
+
+- **PostgreSQL.** Grant `SELECT` and `INSERT`, and `USAGE` on the id sequence. Check that no
+  `ALTER DEFAULT PRIVILEGES ... GRANT ALL` gives the runtime role `TRUNCATE` on new tables, and never run the app as
+  a superuser: a superuser can turn every trigger off for its session.
+
+    ```sql
+    REVOKE ALL ON bast_changes FROM app_runtime;
+    GRANT SELECT, INSERT ON bast_changes TO app_runtime;
+    GRANT USAGE ON SEQUENCE bast_changes_id_seq TO app_runtime;
+    ```
+
+- **MySQL and MariaDB.** There is no table owner: a user with `TRIGGER` on the table can drop its triggers, and one
+  with `DROP` can `TRUNCATE` it. The usual `GRANT ALL ON app.* TO app` gives both, so grant the runtime user the
+  other tables by name, and this one only:
+
+    ```sql
+    GRANT SELECT, INSERT ON app.bast_changes TO 'app_runtime'@'%';
+    ```
+
+- **SQL Server.** `ALTER` on the table allows `DISABLE TRIGGER` and `TRUNCATE TABLE`. The runtime user must not be
+  in `db_owner` or `db_ddladmin`, and gets only:
+
+    ```sql
+    GRANT SELECT, INSERT ON dbo.bast_changes TO app_runtime;
+    ```
+
+A model of your own that is [append-only](../how-to/append-only.md) is protected the same way: grant the runtime role only
+`SELECT` and `INSERT` on its table too.
+
+To trim or erase entries, see [Retention and erasure](../how-to/change-log.md#retention-and-erasure).
+
 ## `READY_TIMEOUT`
 
 `READY_TIMEOUT` applies to the `observability` feature (install the `otel` extra: `pip install "Bast[otel]"`). `GET /ready` runs the database check and, with `jobs` on Redis, the Redis check, and gives each this many seconds. A check that has not answered by then counts as failed and `/ready` answers `503`. The setting is checked for every app, with or without the feature: `READY_TIMEOUT=0` stops an app from starting even when `observability` is off. It is a number of seconds above 0 and the default is `2`; `0`, a negative number, `nan` and `inf` stop the app from starting. Keep it below your readiness probe's own timeout, so `/ready` answers before the probe gives up. See [Observability](observability.md#the-health-and-ready-endpoints).
@@ -367,6 +427,7 @@ QUEUE_DRIVER=redis
 REDIS_URL=redis://:change-me@redis.internal:6379/0
 RATE_LIMIT_STORE=redis
 TRUSTED_PROXIES=10.0.0.0/8
+# TRUSTED_PROXY_HEADER=forwarded   # only if your proxy writes Forwarded, not X-Forwarded-For
 APP_URL=https://api.example.com
 MAIL_MAILER=smtp
 MAIL_HOST=smtp.example.com

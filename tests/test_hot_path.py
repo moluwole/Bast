@@ -13,13 +13,12 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Final
 
-import orjson
 import pytest
 from pydantic import BaseModel
 from starlette.requests import ClientDisconnect, Request
 from starlette.types import Message
 
-from bast import Action, Bast, Context, Settings, run_action
+from bast import Action, Bast, Context, Settings, run_action, _json
 from bast._context import Actor, job_context, system
 from bast.actions import spec_for
 from bast.body_limit import BodyLimit, _RequestLimit  # pyright: ignore[reportPrivateUsage]
@@ -100,7 +99,7 @@ async def test_a_client_that_leaves_mid_body_gets_the_incomplete_body_answer(app
     }
     await app(scope, receive, send)
     assert answer["status"] == 400
-    assert orjson.loads(answer["body"])["error"]["message"] == INCOMPLETE_BODY
+    assert _json.loads(answer["body"])["error"]["message"] == INCOMPLETE_BODY
 
 
 async def test_messages_other_than_the_body_are_skipped_while_reading_it(app: Bast) -> None:
@@ -130,7 +129,7 @@ async def test_messages_other_than_the_body_are_skipped_while_reading_it(app: Ba
     }
     await app(scope, receive, send)
     assert statuses == [200]
-    assert orjson.loads(b"".join(bodies)) == {"symbol": "AB", "total": "10.00"}
+    assert _json.loads(b"".join(bodies)) == {"symbol": "AB", "total": "10.00"}
 
 
 # --- run_action: a job's own context and its time limit --------------------------------------------
@@ -197,8 +196,8 @@ def test_dumps_of_a_pydantic_result_is_byte_for_byte_what_to_jsonable_gives() ->
     value = _Outer(
         name="é ✓  ", price=Decimal("12.50"), inner=_Inner(at=datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC), tags=["a"])
     )
-    assert dumps(value) == orjson.dumps(to_jsonable(value))
-    assert dumps([value, {"k": value}]) == orjson.dumps(to_jsonable([value, {"k": value}]))
+    assert dumps(value) == _json.dumps(to_jsonable(value))
+    assert dumps([value, {"k": value}]) == _json.dumps(to_jsonable([value, {"k": value}]))
 
 
 # --- policies: bool and awaitable results -----------------------------------------------------------

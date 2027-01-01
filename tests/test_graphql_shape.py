@@ -9,10 +9,10 @@ import httpx
 import pytest
 from graphql import Source, build_schema, get_introspection_query, parse, specified_rules
 from graphql.language.parser import Parser
-from pydantic import ValidationError
 
 from bast import Bast, Settings
 from bast._graphql_shape import IndexedSource, shape_error, validate_document
+from bast.errors import ConfigurationError
 from tests.support.crafted_documents import crafted
 from tests.support.validations import Validations
 
@@ -30,10 +30,15 @@ def overlaps_error(query: str, limit: int) -> str | None:
     return shape_error(parse(query), max_selections=WIDE, max_overlaps=limit)
 
 
-def cpu_seconds(run: Callable[[], object]) -> float:
-    """The best of three runs of `run`, in CPU time of this thread: a busy machine slows one run, not the cost."""
+# On a CI runner under `pytest -n auto`, one document's thread CPU time spreads up to 2x from run to run (the
+# workers share cores and caches), so a bound near the cost is read from the best of many runs (17tnw2btbzh).
+BEST_OF: Final = 10
+
+
+def cpu_seconds(run: Callable[[], object], runs: int = 3) -> float:
+    """The best of `runs` runs of `run`, in CPU time of this thread: a busy machine slows a run, not the cost."""
     best = float("inf")
-    for _ in range(3):
+    for _ in range(runs):
         started = time.thread_time()
         run()
         best = min(best, time.thread_time() - started)
@@ -215,8 +220,8 @@ async def http(fresh_process: None) -> AsyncIterator[httpx.AsyncClient]:
         yield client
 
 
-async def post(client: httpx.AsyncClient, query: str) -> dict[str, Any]:
-    response = await client.post("/graphql", json={"query": query})
+async def post(client: httpx.AsyncClient, query: str, operation_name: str | None = None) -> dict[str, Any]:
+    response = await client.post("/graphql", json={"query": query, "operationName": operation_name})
     assert response.status_code == 200, response.text
     body: dict[str, Any] = response.json()
     return body
@@ -327,9 +332,11 @@ def quantities(count: int) -> str:
     return 'quote(symbol: "TEA", quantity: [' + ",".join("1" for _ in range(count)) + "])"
 
 
-async def test_documents_at_the_bounds_are_validated_quickly(http: httpx.AsyncClient, validations: Validations) -> None:
-    """Each document is within the default bounds and close to one of them; the first is the slowest found (about
-    7 ms on an Apple M-series laptop)."""
+@pytest.mark.serial  # times validation against a bound: run it with the CPU to itself
+async def test_documents_at_the_bounds_are_validated_quickly(fresh_process: None, validations: Validations) -> None:
+    """Each document is within the default shape bounds and close to one of them; the first is the slowest found
+    (about 7 ms on an Apple M-series laptop). `GRAPHQL_MAX_DOCUMENT_LINES` is raised: the documents padded with
+    newlines are over its default, and show that locating an error costs no more in a long document."""
     chained = "{ " + type_chain(98) + " " + quantities(186) + " }"  # 599 selections, 995 tokens
     wide = "{ " + " ".join(f"x{i}: __typename" for i in range(331)) + " }"  # 4 + 331 selections, 995 tokens
     repeated = "{ " + " ".join("x: __typename" for _ in range(45)) + " }"  # 990 pairs
@@ -338,18 +345,23 @@ async def test_documents_at_the_bounds_are_validated_quickly(http: httpx.AsyncCl
     # Up to 100 errors, each located in the document: newlines are not tokens, and unused fragments are cheap ones.
     padded = "{ " + "\n" * 60000 + " ".join(f"n{i}" for i in range(110)) + " }"
     unused = "\n" * 50000 + " ".join(f"fragment F{i} on Query {{ a }}" for i in range(118)) + " { __typename }"
-    # errors at two nodes each (a name defined twice), located by `get_locations`
+    # errors at two nodes each (a name defined twice), located by `get_locations`; named, or it is refused unvalidated
     operations = "\n" * 50000 + " ".join("query Q { __typename }" for _ in range(119))  # 595 selections
     directives = "{ __typename" + "\n" * 60000 + " @skip(if: false)" * 140 + " }"  # 983 tokens
-    expected = ("root fields", "Int cannot", "Cannot query field", "error limit reached", "only one", "can only be used")
-    for query in (chained, wide, repeated, merged, literals, padded, unused, operations, directives):
-        assert shape_error(parse(query, max_tokens=1000), max_selections=600, max_overlaps=1000) is None
-        validations.seconds.clear()
-        for _ in range(3):  # the best of three: a busy machine slows one run, not the cost
-            body = await post(http, query)
-            assert all(any(text in e["message"] for text in expected) for e in body.get("errors", []))
-        assert len(validations.seconds) == 3
-        assert min(validations.seconds) < 0.05, validations.seconds
+    expected = (
+        "root fields", "Int is a whole number", "Cannot query field", "error limit reached", "only one", "can only be used",
+        "must have a selection of subfields",  # `quote` answers a `QuoteOut` object: no tokens are left to select into it
+    )
+    transport = httpx.ASGITransport(app=bare(graphql_max_document_lines=65536))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+        for query in (chained, wide, repeated, merged, literals, padded, unused, operations, directives):
+            assert shape_error(parse(query, max_tokens=1000), max_selections=600, max_overlaps=1000) is None
+            validations.seconds.clear()
+            for _ in range(BEST_OF):  # a busy machine slows a run, not the cost
+                body = await post(http, query, "Q" if query is operations else None)
+                assert all(any(text in e["message"] for text in expected) for e in body.get("errors", []))
+            assert len(validations.seconds) == BEST_OF
+            assert min(validations.seconds) < 0.05, validations.seconds
 
 
 async def test_an_error_is_located_as_graphql_core_locates_it(http: httpx.AsyncClient) -> None:
@@ -372,11 +384,60 @@ async def test_suggestions_are_given_only_with_debug_on(fresh_process: None, deb
     assert ("Did you mean 'quote'?" in error["message"]) is debug
 
 
+def near_misses(count: int) -> str:
+    """`count` unknown fields, each a near miss of every field of a 100-field type."""
+    return "{ " + " ".join(f"fieldnumbe{i}" for i in range(count)) + " }"
+
+
+@pytest.mark.serial  # times validation against a bound: run it with the CPU to itself
 def test_many_near_misses_on_a_wide_type_are_validated_quickly() -> None:
+    """The most near misses the default bounds let reach validation: one more is refused before it."""
+    fields = Settings.model_fields
+    tokens, selections, overlaps = (
+        fields[f"graphql_max_{bound}"].default for bound in ("tokens", "selections", "overlaps")
+    )
+    # each near miss is one token and one selection; `{ }` is two tokens, and the operation counts four selections
+    count = min(tokens - 2, selections - 4)
+
+    def refusal(query: str) -> str | None:
+        document = parse(query, max_tokens=tokens)
+        return shape_error(document, max_selections=selections, max_overlaps=overlaps)
+
+    assert refusal(near_misses(count)) is None
+    assert refusal(near_misses(count + 1)) is not None
     schema = build_schema("type Query { " + " ".join(f"field_number_{i}: Int" for i in range(100)) + " }")
-    document = parse("{ " + " ".join(f"fieldnumbe{i}" for i in range(999)) + " }")  # near every field
-    seconds = cpu_seconds(lambda: validate_document(schema, document, tuple(specified_rules), hide_suggestions=True))
-    assert seconds < 0.05, seconds
+    document = parse(near_misses(count))
+    rules = tuple(specified_rules)
+    seconds = cpu_seconds(lambda: validate_document(schema, document, rules, hide_suggestions=True), runs=BEST_OF)
+    assert seconds < 0.05, seconds  # with suggestions computed, it is several times over
+
+
+@pytest.mark.parametrize("hidden", [True, False])
+def test_hidden_suggestions_are_never_computed(monkeypatch: pytest.MonkeyPatch, hidden: bool) -> None:
+    """Counted, not timed: with suggestions hidden, nothing compares a name with the names it could have meant.
+    Shown, every place graphql-core suggests from is reached, so no count is empty because its place was missed."""
+    from importlib import import_module
+
+    rules = ("fields_on_correct_type", "known_argument_names", "known_type_names")
+    names = (*(f"graphql.validation.rules.{rule}" for rule in rules), "graphql.utilities.validate_input_value")
+    places = tuple(import_module(name) for name in (*names, "graphql.type.definition"))
+    calls: dict[str, list[str]] = {place.__name__: [] for place in places}
+    for place in places:
+        original = place.suggestion_list
+
+        def counted(name: str, options: Any, seen: list[str] = calls[place.__name__], original: Any = original) -> Any:
+            seen.append(name)
+            return original(name, options)
+
+        monkeypatch.setattr(place, "suggestion_list", counted)
+    schema = build_schema("input Limit { most: Int } enum Colour { RED } type Query { f(limit: Limit, colour: Colour): Int }")
+    # an unknown field, argument, type, input field and enum value, each a near miss
+    document = parse("{ g f(limt: null) ...on Quer { f } f(limit: { mots: 1 }) f(colour: RDE) }")
+    validate_document(schema, document, tuple(specified_rules), hide_suggestions=hidden)
+    if hidden:
+        assert all(seen == [] for seen in calls.values()), calls
+    else:
+        assert all(seen != [] for seen in calls.values()), calls
 
 
 async def test_a_lone_surrogate_is_a_syntax_error(http: httpx.AsyncClient) -> None:
@@ -417,7 +478,7 @@ def test_errors_at_several_nodes_are_located_as_graphql_core_locates_them() -> N
 
 
 async def test_ordinary_documents_are_served(http: httpx.AsyncClient, validations: Validations) -> None:
-    body = await post(http, '{ quote(symbol: "TEA", quantity: 2) }')
+    body = await post(http, '{ quote(symbol: "TEA", quantity: 2) { symbol total } }')
     assert body == {"data": {"quote": {"symbol": "TEA", "total": "5.00"}}}
     full = get_introspection_query(
         descriptions=True, specified_by_url=True, directive_is_repeatable=True, schema_description=True,
@@ -465,5 +526,5 @@ async def test_raised_bounds_let_the_crafted_case_through_to_validation(
 )
 def test_each_bound_has_a_floor(setting: str, lowest: int) -> None:
     assert getattr(Settings(**{setting: lowest}), setting) == lowest
-    with pytest.raises(ValidationError):
+    with pytest.raises(ConfigurationError):
         Settings(**{setting: lowest - 1})

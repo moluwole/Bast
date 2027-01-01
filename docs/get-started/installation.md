@@ -125,6 +125,11 @@ checkout of the repository instead. Get the code and make a virtual environment,
 
 `-e` means editable: the installed `bast` is the code in your checkout, so a `git pull` updates it.
 
+Where Bast came from decides where a project from `panther new` takes it. Installed from a package index
+such as PyPI, the project depends on that same release, `Bast[sqlite]==2.0.0a1`. Installed from a checkout
+(or from git, or a wheel file), the project takes Bast from the GitHub repository instead, with a
+`[tool.uv.sources]` entry: such a Bast may hold code that no release has. See [`panther new`](../cli/commands.md#new).
+
 !!! note "How these steps were checked"
     The checkout steps with `venv` and `uv` were run on macOS. The PyPI steps were run against the
     2.0.0a1 wheel the release workflow builds, installed from the file; every release also installs its
@@ -153,18 +158,25 @@ These are the extras `pyproject.toml` defines:
 | `ses` | httpx and aiobotocore | The Amazon SES mail transport |
 | `storage` | python-multipart | Actions that take an `Upload` from a multipart request body |
 | `s3` | `storage` and aiobotocore | The S3 storage disk (S3, Spaces, R2, MinIO) |
-| `otel` | opentelemetry-api | The `observability` feature. Your app picks the SDK and exporter |
+| `otel` | opentelemetry-api | The `observability` feature, and [error reporting through OpenTelemetry](../deployment/error-reporting.md#send-errors-through-opentelemetry). Your app picks the SDK and exporter |
+| `sentry` | sentry-sdk | [Error reporting](../deployment/error-reporting.md) to Sentry, or a tool that takes its events |
 | `mcp` | mcp (the official MCP SDK) | The `mcp` feature: the MCP tool door for AI clients |
 | `oauth` | `auth`, `mcp` and httpx | The `oauth` feature: sign-in for MCP clients |
 | `cache` | redis | The `cache` feature with Redis (the default store) |
 | `rate-limits` | redis | The `rate_limits` feature with Redis (the default store) |
 | `realtime` | redis | The `realtime` feature with Redis (the default broker), across processes |
 | `views` | Jinja2 | The `views` feature: server-rendered pages, templates and cookie sign-in |
-| `all` | `postgres`, `sqlite`, `mysql`, `auth`, `jobs`, `rate-limits`, `realtime`, `cache`, `mailgun`, `resend`, `ses`, `storage`, `s3`, `otel`, `mcp`, `oauth`, `views` | Everything a deployment might need (not `mssql` or `oracle`) |
+| `all` | `postgres`, `sqlite`, `mysql`, `auth`, `jobs`, `rate-limits`, `realtime`, `cache`, `mailgun`, `resend`, `ses`, `storage`, `s3`, `otel`, `sentry`, `mcp`, `oauth`, `views` | Everything a deployment might need (not `mssql` or `oracle`) |
 | `testing` | httpx, pytest and pytest-asyncio | `bast.testing`: the test client, fakes and pytest plugin. See [Testing](../testing/index.md) |
 | `bench` | FastAPI, Celery, psycopg2 | The benchmark apps, for contributors |
 | `docs` | Zensical, mkdocstrings, sybil | Building this documentation site |
 | `dev` | `all`, `bench`, `docs`, pytest, httpx, pyright and more | Working on Bast itself |
+
+Some features have no extra of their own (the [features table](../features/index.md) lists what each needs).
+`organizations`, `audit`, `notifications`, `reports` and `search` need only what `database` or `auth`
+installs. `ai` needs nothing more: it keeps its usage in the database with `database` on, or in Redis
+through the `jobs` extra. Its provider drivers come from packages, which bring their own dependencies. A
+search backend from a package seals its cursors with `cryptography` (in `jobs` and `mysql`).
 
 For this documentation's tutorial you need `sqlite` and `auth` first. The tutorial tells you when to
 add `jobs` (chapter 8). Choosing a database driver is covered in

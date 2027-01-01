@@ -130,3 +130,36 @@ def test_subclass_inherits_rate_limits():
     finally:
         registry.pop("parent", None)
         registry.pop("child", None)
+
+
+def test_refuse_defaults_to_raise():
+    assert RateLimit("1/second").refuse == "raise"
+    assert RateLimit("1/second", refuse="pass").refuse == "pass"
+
+
+def test_bad_refuse_refused():
+    with pytest.raises(ConfigurationError, match=r"refuse must be one of \('raise', 'pass'\)"):
+        RateLimit("1/second", refuse="drop")  # type: ignore[arg-type]
+
+
+def test_rate_limit_result_is_public():
+    import bast
+    from bast.rate_limits.limits import RateLimitResult
+
+    assert bast.RateLimitResult is RateLimitResult
+    assert "RateLimitResult" in bast.__all__
+
+
+def test_scope_defaults_to_none():
+    assert RateLimit("1/minute").scope is None
+
+
+@pytest.mark.parametrize("scope", ["onboarding", "a", "A.b-c_9", "x" * 64])
+def test_scope_accepted(scope: str):
+    assert RateLimit("1/minute", scope=scope).scope == scope
+
+
+@pytest.mark.parametrize("scope", ["", "x" * 65, "on boarding", "on:boarding", "ünïcode", "a/b", 5, ("a",)])
+def test_bad_scope_refused(scope: object):
+    with pytest.raises(ConfigurationError, match="RateLimit scope"):
+        RateLimit("1/minute", scope=scope)  # pyright: ignore[reportArgumentType]

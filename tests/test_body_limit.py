@@ -3,13 +3,12 @@ the startup check of its settings."""
 
 from typing import Any
 
-import orjson
 import pytest
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import Message, Receive, Scope, Send
 
-from bast import Settings
+from bast import Settings, _json
 from bast.body_limit import BodyLimit, RequestBodyLimit, allow_body, body_limits
 from bast.errors import ConfigurationError, TooLarge
 
@@ -51,7 +50,7 @@ class Client:
 
     @property
     def body(self) -> Any:
-        return orjson.loads(b"".join(m.get("body", b"") for m in self.sent if m["type"] == "http.response.body"))
+        return _json.loads(b"".join(m.get("body", b"") for m in self.sent if m["type"] == "http.response.body"))
 
 
 async def echo_length(scope: Scope, receive: Receive, send: Send) -> None:

@@ -21,7 +21,6 @@ their place (`split_inputs`), and the real inputs are sealed with a key from APP
 (ConfigurationError) and nothing is queued. A secret that is None is no secret: nothing is sealed.
 """
 
-import inspect
 import ipaddress
 import json
 import math
@@ -37,17 +36,18 @@ from typing import Any, ClassVar, Final, cast
 from uuid import UUID
 
 from pydantic import BaseModel, RootModel, Secret, SecretBytes, SecretStr, ValidationError
-from pydantic_core import PydanticSerializationError, to_jsonable_python
+from pydantic_core import ErrorDetails, PydanticSerializationError, to_jsonable_python
 
 from bast import policies
+from bast._annotations import signature
 from bast._context import Actor, Context, current_context, system
 from bast._redaction import (
     REDACTED, InputPlan, hidden_names_of_class, input_plan, serialized_fields, serialized_model,
 )  # fmt: skip
 from bast.actions import Action, ActionSpec, runs_with, spec_for
 from bast.actors import ActorRef, check_organizations_enabled, ref_of
-from bast.errors import ConfigurationError, InvalidInput, MissingContextError
-from bast.hooks import get_hooks
+from bast.errors import ConfigurationError, InvalidInput, MissingContextError, input_names, validation_details
+from bast.hooks import OrganizationNotFound, get_hooks
 from bast.jobs.envelope import Envelope, sign
 from bast.jobs.runtime import QUEUE_EVENT, runtime
 from bast.jobs.sealed import KEY_LABEL, seal
@@ -80,11 +80,14 @@ class Job(Action, abstract=True):
     backoff: ClassVar[float] = 5.0
     timeout: ClassVar[float] = 300.0
     payload_max_bytes: ClassVar[int | None] = None
+    optional_inputs: ClassVar[frozenset[str]] = frozenset()
+    """Inputs left out of the envelope when they are None (their default), so a job can gain an optional input and
+    still queue the envelopes it queued before: a worker on the version before takes them, as they were."""
 
     def __init_subclass__(cls, *, abstract: bool = False, **kwargs: Any) -> None:
         handle = getattr(cls, "handle", None)
         if handle is not None:
-            clash = sorted(_DISPATCH_ARGUMENTS & set(list(inspect.signature(handle).parameters)[2:]))
+            clash = sorted(_DISPATCH_ARGUMENTS & set(list(signature(handle).parameters)[2:]))
             if clash:
                 raise ConfigurationError(
                     f"{cls.__name__}.handle cannot take {', '.join(clash)}: dispatch() uses those names"
@@ -99,6 +102,13 @@ class Job(Action, abstract=True):
         super().__init_subclass__(abstract=abstract, **kwargs)
 
     @classmethod
+    async def settled(cls, inputs: Mapping[str, Any], succeeded: bool) -> None:
+        """Called by the runner once a queued job's fate is final, after the run's own context has ended: `succeeded`
+        True once it is acknowledged, False once it is parked (by whichever path parks it); never on a retry, nor for
+        an envelope whose signature did not check. `inputs` are the envelope's public inputs (a secret is
+        "[redacted]"). Nothing by default; an error raised here is logged by type and changes nothing."""
+
+    @classmethod
     async def dispatch(cls, *, delay: float = 0, actor: Actor | None = None, **inputs: Any) -> str:
         """Queue the job to run in `delay` seconds; return its id.
 
@@ -110,7 +120,8 @@ class Job(Action, abstract=True):
         `bast.context()`), a read-only one (an action declared `mutates = False`) cannot queue a job
         that mutates: ConfigurationError, refused like a write, and nothing is queued. The job's
         policy is checked now for the context's actor (with its record parameters loaded in the
-        context): PolicyDenied here, and nothing is queued. It
+        context): PolicyDenied here, and nothing is queued. A job taking its organization from an argument
+        (`organization_argument`) must name the organization it will run in: `OrganizationNotFound` otherwise. It
         will run as that actor, in that organization, and is queued only once the context commits:
         if it rolls back, the job never existed. Outside any context it is queued at once, to run
         as `actor` (a system actor, "dispatch", by default) in no organization; its policy is
@@ -137,6 +148,12 @@ class Job(Action, abstract=True):
         else:
             ref = ref_of(actor if actor is not None else system("dispatch"), None)
 
+        if spec.organization_argument is not None and not await _names_organization(
+            getattr(validated, spec.organization_argument), ref.organization_id
+        ):
+            # It would run in `ref`'s organization, which the pipeline refuses: refused now, and nothing is queued.
+            refused = ctx.actor if ctx is not None else actor if actor is not None else system("dispatch")
+            raise OrganizationNotFound(refused)
         _check_upload_organizations(spec, validated, ref)
         envelope = _envelope(cls, spec, full, public, ref, delay)  # refuses secret inputs without APP_KEY
         if ctx is not None:
@@ -198,14 +215,14 @@ def _prepare(
     if spec.upload_params:
         inputs = _stored_uploads(spec, inputs)
     validated: BaseModel | None = None
-    details: list[Any] = []
+    errors: list[ErrorDetails] = []
     try:
         # The stored form of an upload is allowed here, as in the worker (`bast.uploads.upload.JOB_CONTEXT`).
         validated = spec.input_model.model_validate(inputs, context={JOB_CONTEXT: True} if spec.upload_params else None)
     except ValidationError as exc:
-        details = exc.errors(include_url=False, include_context=False, include_input=False)
+        errors = exc.errors(include_url=False, include_input=False)  # `ctx` only for the schema's side of a rule
     if validated is None:  # raised outside the `except`, so the exception has no __context__ (the input values)
-        raise InvalidInput(details=details)
+        raise InvalidInput(details=validation_details(errors, inputs, declared=input_names(spec.input_model)))
     full, public = envelope_inputs(spec, validated)  # InvalidInput for secret inputs that cannot be queued
     size = len(json.dumps(full, separators=(",", ":"), ensure_ascii=False).encode())
     own = job.payload_max_bytes
@@ -242,6 +259,17 @@ def _stored_form(name: str, value: Any) -> dict[str, Any]:
             "or anything else: no door serves a job"
         )
     return value._job_form()  # pyright: ignore[reportPrivateUsage]
+
+
+async def _names_organization(claimed: Any, organization_id: int | None) -> bool:
+    """Whether an organization argument's validated value names `organization_id`: the same primary key, or
+    (with public ids) the public id of that organization (`Hooks.organization_claims`)."""
+    if claimed == organization_id:
+        return True
+    if isinstance(claimed, int) or organization_id is None:
+        return False
+    claims = get_hooks().organization_claims
+    return claims is not None and await claims.primary_key(claimed) == organization_id
 
 
 def _check_upload_organizations(spec: ActionSpec, validated: BaseModel, ref: ActorRef) -> None:
@@ -294,8 +322,13 @@ def _envelope(
 def envelope_inputs(spec: ActionSpec, validated: BaseModel) -> tuple[dict[str, Any], dict[str, Any]]:
     """`split_inputs`, with each upload input put back as its stored form (`{disk, path,
     organization_id}`, never a token or bytes) in both copies: it dumps as "[upload]", and where its
-    file is is not a secret."""
+    file is is not a secret. A job's `optional_inputs` that are None are left out of both."""
     full, public = split_inputs(spec, validated)
+    for name in getattr(spec.action_cls, "optional_inputs", frozenset[str]()):
+        if name in full and full[name] is None:
+            del full[name]
+            if public is not full:
+                public.pop(name, None)
     for field in spec.upload_params:
         stored: Any = getattr(validated, field)
         form = [dict(item) for item in cast(list[dict[str, Any]], stored)] if isinstance(stored, list) else stored

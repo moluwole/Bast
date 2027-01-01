@@ -10,11 +10,10 @@ from tempfile import SpooledTemporaryFile
 from typing import Any
 
 import httpx
-import orjson
 import pytest
 from pydantic import SecretStr
 
-from bast import Bast, Settings
+from bast import Bast, Settings, _json
 from bast.graphql import GraphQLApp
 from bast.hooks import get_hooks
 from bast.storage.disks import Disks
@@ -99,8 +98,8 @@ def stored(tmp_path: Path) -> list[str]:
 def form(query: str, variables: dict[str, Any], paths: dict[str, list[str]]) -> dict[str, str]:
     """The `operations` and `map` fields of a multipart request."""
     return {
-        "operations": orjson.dumps({"query": query, "variables": variables}).decode(),
-        "map": orjson.dumps(paths).decode(),
+        "operations": _json.dumps({"query": query, "variables": variables}).decode(),
+        "map": _json.dumps(paths).decode(),
     }
 
 
@@ -189,7 +188,7 @@ async def test_graphql_multipart_over_cap_413(app: Bast, client: httpx.AsyncClie
 
     await app(_scope(b"multipart/form-data; boundary=x", CAP + 1), receive, send)
     assert sent[0]["status"] == 413
-    assert orjson.loads(sent[1]["body"]) == TOO_LARGE
+    assert _json.loads(sent[1]["body"]) == TOO_LARGE
     assert received == []
     assert stored(tmp_path) == []
 
@@ -306,7 +305,7 @@ async def test_graphql_bad_part_content_type_invalid(client: httpx.AsyncClient) 
     )
     body = response.json()
     assert codes(body) == ["validation_error"], response.text
-    assert body["errors"][0]["extensions"]["details"] == {"files": "Not a valid content type"}
+    assert body["errors"][0]["extensions"]["details"] == {"files": [{"code": "invalid_content_type", "message": "Not a valid content type"}]}
 
 
 async def test_graphql_empty_file_input_counts_as_not_sent(
@@ -335,7 +334,7 @@ async def test_graphql_file_outside_an_upload_argument_refused(client: httpx.Asy
     )
     body = response.json()
     assert codes(body) == ["validation_error"], response.text
-    assert body["errors"][0]["extensions"]["details"] == {"data": "Not an upload field"}
+    assert body["errors"][0]["extensions"]["details"] == {"data": [{"code": "not_an_upload_field", "message": "Not an upload field"}]}
 
 
 async def test_graphql_file_in_a_typed_argument_is_a_bad_request(client: httpx.AsyncClient) -> None:
@@ -394,7 +393,7 @@ async def test_graphql_disconnect_mid_part_closes_spools_quietly(
     assert len(spools) == 1 and spools[0].closed
     assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
     assert sent[0]["status"] == 400
-    assert orjson.loads(sent[1]["body"])["error"]["code"] == "bad_request"
+    assert _json.loads(sent[1]["body"])["error"]["code"] == "bad_request"
 
 
 def test_model_named_upload_clashes_with_the_scalar() -> None:
@@ -459,7 +458,7 @@ async def test_graphql_file_mapped_outside_variables_bad_request(client: httpx.A
 
 @pytest.mark.parametrize("paths", ['["variables.file"]', '"variables.file"', "5", "null"])
 async def test_graphql_map_not_an_object_bad_request(client: httpx.AsyncClient, paths: str) -> None:
-    fields = {"operations": orjson.dumps({"query": STORE_FILE, "variables": {"file": None}}).decode(), "map": paths}
+    fields = {"operations": _json.dumps({"query": STORE_FILE, "variables": {"file": None}}).decode(), "map": paths}
     response = await client.post("/graphql", data=fields, files={"0": ("a.txt", b"a", "text/plain")})
     assert response.status_code == 400, response.text
     assert response.json()["error"]["code"] == "bad_request"
@@ -476,7 +475,7 @@ async def test_graphql_map_path_of_bare_variables_bad_request(client: httpx.Asyn
 
 
 async def test_graphql_map_sent_as_a_file_part_bad_request(client: httpx.AsyncClient) -> None:
-    operations = orjson.dumps({"query": STORE_FILE, "variables": {"file": None}}).decode()
+    operations = _json.dumps({"query": STORE_FILE, "variables": {"file": None}}).decode()
     response = await client.post(
         "/graphql",
         data={"operations": operations},
@@ -507,3 +506,21 @@ async def test_graphql_one_file_read_by_concurrent_fields_gives_each_the_right_b
             )
             assert response.status_code == 200, response.text
             assert response.json() == {"data": {"a": expected, "b": expected, "c": expected}}
+
+
+@pytest.mark.parametrize("field", ["operations", "map"])
+async def test_operations_or_map_nested_past_the_json_depth_cap_is_400(
+    client: httpx.AsyncClient, field: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """`REQUEST_MAX_JSON_DEPTH` (64): the form's JSON is measured before it is decoded, as a JSON body is."""
+    fields = form(STORE_FILE, {"file": None}, {"0": ["variables.file"]})
+    deep = "[" * 1000 + "]" * 1000
+    fields[field] = fields[field][:-1] + ', "deep": ' + deep + "}"
+    with caplog.at_level(logging.ERROR):
+        response = await client.post("/graphql", data=fields, files={"0": ("people.csv", CSV, "text/csv")})
+    assert response.status_code == 400, response.text
+    if field == "operations":
+        assert response.json() == {
+            "error": {"code": "bad_request", "message": "The JSON is nested more deeply than allowed (64 levels)", "details": None}
+        }
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]

@@ -9,6 +9,7 @@ import pytest
 from bast import Bast
 from bast._context import context
 from bast.audit import AuditEntry
+from bast.views import pages as pages_module
 from tests.support import shop_actions as _shop_actions  # noqa: F401  # registers once, outside any snapshot
 from tests.views.support import (
     SYSTEM,
@@ -17,6 +18,7 @@ from tests.views.support import (
     browser,
     built_app,
     csrf_from,
+    listed_customers,
     make_world,
     post_form,
     sign_in,
@@ -67,15 +69,16 @@ async def test_txt_template_is_served_as_text(app: Bast) -> None:
     assert response.headers["x-content-type-options"] == "nosniff"
 
 
-async def test_a_signed_in_page_runs_actions_as_the_user(app: Bast, world: World) -> None:
+async def test_a_signed_in_page_runs_actions_as_the_user(app: Bast, world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     async with browser(app) as client:
         signed_in = await sign_in(client, "solo@x.io", next_path="/customers")
         assert signed_in.status_code == 303
         assert signed_in.headers["location"] == "/customers"
+        monkeypatch.setattr(pages_module, "mask", lambda secret: "pgGrace6zEuokDJQ")  # a token that spells a name
         response = await client.get("/customers")
     assert response.status_code == 200
-    assert "<li>Ada</li>" in response.text
-    assert "Grace" not in response.text
+    assert csrf_from(response.text) == "pgGrace6zEuokDJQ"
+    assert listed_customers(response.text) == ["Ada"]
     assert response.headers["cache-control"] == "no-store"
 
 
@@ -227,3 +230,15 @@ async def test_a_form_over_the_apps_request_cap_is_413(tmp_path: Path) -> None:
         async with browser(app) as client:
             response = await client.post("/sign-in", data={"email": "a" * 500, "password": "x"})
         assert response.status_code == 413
+
+
+async def test_a_refused_change_password_form_names_the_input_check_s_message(app: Bast, world: World) -> None:
+    async with browser(app) as client:  # `details` is field to messages (17tnw2bv6up): the page shows the first
+        await sign_in(client, "solo@x.io")
+        token = csrf_from((await client.get("/change-password")).text)
+        response = await client.post(
+            "/change-password", data={"current_password": "", "new_password": "a long new passphrase", "_csrf": token}
+        )
+    assert response.status_code == 422
+    assert "String should have at least 1 character" in response.text
+    assert "Check the form and try again" not in response.text

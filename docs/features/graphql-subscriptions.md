@@ -125,6 +125,11 @@ For a model `Order` (plural `orders`) with all three changes, and the events dec
 | `alertsRaised` | none | `JSON` | `alerts.read`, with no record | `alerts.raised` is raised |
 
 - Field names are the model's class name in camelCase plus the change: `OrderItem` gives `orderItemCreated`.
+- **With [public ids](../models.md#public-ids)** the `id` argument is `ID` (the record's public id) on
+  `orderUpdated` and `orderDeleted`, and `orderDeleted` answers that public id. An integer, a public id of
+  another organization's record and an unknown one all end the subscription with `not_found`.
+  `connection_ack` names the actor and the organization by their public ids, and `connection_init`'s
+  `organization` must be the organization's public id.
 - **`orderDeleted` needs `id`.** A deleted row cannot be read again, so the subscriber is checked, when it
   subscribes, for that record. The event is the id alone, and once it is sent the subscription ends: the server
   sends `complete` and the slot is free. While it waits, it also watches that record's updates (sending none
@@ -271,7 +276,8 @@ and receives:
 {"type": "pong"}
 ```
 
-- `id` is a string of 1 to 64 characters you choose. `operationName` may name the operation to run.
+- `id` is a string of 1 to 64 characters you choose. `operationName` names the operation to run: a document
+  of one operation needs none, and one of several without it is answered `error` (`bad_request`), nothing run.
 - `complete` from the client ends a subscription; the server answers nothing. A `complete` for an id that is
   not running is ignored. The server sends `complete` when a subscription ends on its own (after a refused
   subscribe check, below, once `orderDeleted` has sent its id, or when the order an `orderUpdated(id:)` watches
@@ -283,13 +289,13 @@ and receives:
 ## Errors
 
 Errors have the shape a query's have: a `message`, and the same `extensions.code` (`forbidden`, `not_found`,
-`unauthenticated`, `bad_request`, `rate_limited`, `busy`, `internal_error`). How one reaches the client depends on
+`unauthenticated`, `session_expired`, `bad_request`, `rate_limited`, `busy`, `internal_error`). How one reaches the client depends on
 when it happens:
 
 | What | Sent | Then |
 |---|---|---|
 | The document is refused before anything runs: a syntax error, an unknown field, wrong variables, past `GRAPHQL_MAX_DEPTH`, more than one root field, not a subscription | `error`, a list of errors with code `bad_request` | the subscription never started; the id is free |
-| The document (`query`) is over `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` (8 KiB): refused before it is parsed or validated | `error`, code `bad_request` | as above |
+| The document (`query`) is over `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` (8 KiB) or `GRAPHQL_MAX_DOCUMENT_LINES` (5000): refused before it is parsed or validated | `error`, code `bad_request` | as above |
 | The document is over `GRAPHQL_MAX_TOKENS`, `GRAPHQL_MAX_SELECTIONS` or `GRAPHQL_MAX_OVERLAPS`: refused before it is validated | `error`, code `bad_request` | as above |
 | More than `GRAPHQL_MAX_SUBSCRIPTIONS` subscriptions at once | `error`, code `bad_request` | as above |
 | `subscribe` sent faster than the connection's pace (a burst of 20, then 5 a second, as on `/realtime`) | `error`, code `rate_limited` | as above; send it again later |
@@ -330,7 +336,9 @@ These are the guarantees of a query, held for the life of the subscription:
   event, to the organization of the context that made it. A change made in no organization reaches only
   connections that have none. So a global model's change made by a job or a system context with no
   organization reaches only connections authenticated with no organization, not the subscribers in
-  organizations; made in an organization, it reaches only that organization's subscribers.
+  organizations; made in an organization, it reaches only that organization's subscribers. When the model's rows
+  [belong to an organization](../actions.md#records-that-belong-to-an-organization), a change to another
+  organization's row is skipped, whichever organization it was made in.
 - **The connection's credential is held as on `/realtime`.** An access token's expiry closes `4440` at `exp`; a
   revoked key or a sign-out everywhere closes `4441`; a removed member closes `4442`; every subscription ends
   with its connection. See [How a connection learns it must end](realtime.md#how-a-connection-learns-it-must-end).
@@ -447,6 +455,7 @@ and TLS: see [Security](../project/security.md#what-bast-leaves-to-you).
 |---|---|---|
 | Subscriptions per connection | `GRAPHQL_MAX_SUBSCRIPTIONS` (20) | the `subscribe` is answered `error`, `bad_request` |
 | Size of a subscription's document (the `query` string, in UTF-8 bytes) | `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` (8192) | the `subscribe` is answered `error`, `bad_request`, before the document is parsed or validated |
+| Lines in a subscription's document | `GRAPHQL_MAX_DOCUMENT_LINES` (5000) | the `subscribe` is answered `error`, `bad_request`, before the document is parsed or validated |
 | Tokens in a subscription's document | `GRAPHQL_MAX_TOKENS` (1000) | the `subscribe` is answered `error`, `bad_request`, when parsing reaches the first token over |
 | Selections once fragments are expanded | `GRAPHQL_MAX_SELECTIONS` (600) | the `subscribe` is answered `error`, `bad_request`, before the document is validated |
 | Overlapping pairs (two fields with one response name, two fragment spreads, or a field and a fragment spread, at one place) | `GRAPHQL_MAX_OVERLAPS` (1000) | the `subscribe` is answered `error`, `bad_request`, before the document is validated |
@@ -458,6 +467,7 @@ and TLS: see [Security](../project/security.md#what-bast-leaves-to-you).
 | Events waiting to be run, per subscription | `REALTIME_SEND_QUEUE` (256); a waiting `updated` of the same record is replaced, not added | the connection is closed `1013`, as a slow reader is |
 | Messages waiting to be written | `REALTIME_SEND_QUEUE` (256) | closed `1013` |
 | Connections per caller | `REALTIME_MAX_CONNECTIONS_PER_USER` (10), counted with `/realtime` connections, per process | the new connection is closed `4429` |
+| JSON nesting (arrays and objects from the message's root; a variable's value sits three levels down) | `REQUEST_MAX_JSON_DEPTH` (64) | closed `4400`, before the message is decoded |
 | Message size, silence, time to `connection_init`, connections waiting for it | `REALTIME_MAX_MESSAGE_BYTES`, `REALTIME_IDLE_TIMEOUT`, `REALTIME_AUTH_TIMEOUT`, `REALTIME_MAX_PENDING_PER_ADDRESS`, `REALTIME_MAX_PENDING` | as on [`/realtime`](realtime.md#limits) |
 
 `GRAPHQL_MAX_SUBSCRIPTIONS` and `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` are the two settings of their own (each at
@@ -468,7 +478,7 @@ loop, in time that grows with its size and faster still with its shape: without 
 for seconds. A refused document still spends its subscribe from the pace. Raise it only as far as your largest
 real subscription needs; whichever of it and `REALTIME_MAX_MESSAGE_BYTES` is smaller applies.
 
-The size cap bounds how much there is to parse. What bounds validation is the document's shape, checked after
+The size cap, and `GRAPHQL_MAX_DOCUMENT_LINES`, shared with HTTP, bound how much there is to parse. What bounds validation is the document's shape, checked after
 parsing and before validation, as on `POST /graphql`: `GRAPHQL_MAX_TOKENS`, `GRAPHQL_MAX_SELECTIONS` and
 `GRAPHQL_MAX_OVERLAPS`, kernel settings shared by both doors and explained with the [GraphQL door's
 limits](../architecture/doors.md#limits). Validation's slowest rule compares every pair of fields sharing a
@@ -582,7 +592,7 @@ The codes of [`/realtime`](realtime.md#ending-connections), with three of the pr
 | `1011` | an unexpected error, or the database was unavailable at `connection_init` | yes, after a pause |
 | `1013` | the client read too slowly, or a subscription had `REALTIME_SEND_QUEUE` events waiting | yes, and keep up |
 | `4400` | a message the door cannot read (not JSON, an unknown `type`, a `subscribe` without `id` or `query`, a binary frame), or a `connection_init` payload it cannot use | fix the client |
-| `4401` | the credential in `connection_init` is refused, or a `subscribe` or `complete` arrived before `connection_ack` | sign in again |
+| `4401` | the credential in `connection_init` is refused (no frame is sent first: the close reason is the refusal's message, such as "Your session has expired; sign in again"), or a `subscribe` or `complete` arrived before `connection_ack` | sign in again |
 | `4403` | the caller may not act in the organization `connection_init` named | no |
 | `4406` | the client did not offer `graphql-transport-ws` (accepted, then closed at once) | fix the client |
 | `4408` | no `connection_init` within `REALTIME_AUTH_TIMEOUT`, or nothing from the client for `REALTIME_IDLE_TIMEOUT` | yes |
@@ -703,6 +713,7 @@ reference](../reference/testing.md#graphql-subscriptions).
   "Subscriptions are served over WebSocket at /graphql."
 - **No `subscriptions-transport-ws`** (the older protocol, subprotocol `graphql-ws`). Only
   `graphql-transport-ws`.
+- **No actions, so no `ctx`.** The GraphQL WebSocket runs subscriptions only; actions are not called over it. Its connection limit counts the client address after `TRUSTED_PROXIES`, as the other doors do.
 - **No credential in the URL or the handshake headers.** Only `connection_init` carries one.
 
 ## Common errors

@@ -4,17 +4,19 @@ A token is shown once, in the response that creates it; only its prefix and sha2
 Everyone manages only their own tokens. Revoking deletes the row. No `mcp` SDK code is imported here.
 """
 
-from datetime import timedelta
-from typing import Annotated, Any
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING, Annotated, Any, NotRequired, TypedDict
 
 from pydantic import Field
 
 from bast._context import Actor, Context
 from bast.actions import Action
 from bast.auth.actions import Name, require_organization, utcnow
-from bast.errors import InvalidInput, NotFound
+from bast.auth.results import OkResult, ShownOrganizationId
+from bast.errors import FieldError, InvalidInput, NotFound
 from bast.hooks import get_hooks
 from bast.mcp.tokens import McpToken, new_mcp_token
+from bast.models.ids import key_of, model_ref, shown_id, shown_key, shown_ref
 from bast.policies import register_builtin
 from bast.settings import get_settings
 
@@ -25,6 +27,43 @@ def _is_user(actor: Actor, record: Any | None = None) -> bool:
 
 
 register_builtin("mcp_tokens.manage", _is_user)
+
+if TYPE_CHECKING:
+    McpTokenId = Any
+else:
+    McpTokenId = model_ref("McpToken")
+"""A personal token's id as a client sends it: its primary key, or its public id with public ids on."""
+
+if TYPE_CHECKING:
+    ShownMcpTokenId = Any
+else:
+    ShownMcpTokenId = shown_ref("McpToken")
+
+
+class _InOrganization(TypedDict):
+    """The organization a token is bound to: absent without the `organizations` feature."""
+
+    organization_id: NotRequired[ShownOrganizationId]
+
+
+class CreateMcpTokenResult(_InOrganization):
+    """A new personal token. `token` is the token itself, shown only here."""
+
+    id: ShownMcpTokenId
+    name: str
+    prefix: str
+    expires_at: datetime
+    token: str
+
+
+class McpTokenOut(TypedDict):
+    """A personal token as its owner sees it, without the token. `expires_at` is null for one that never expires."""
+
+    id: ShownMcpTokenId
+    name: str
+    prefix: str
+    created_at: datetime
+    expires_at: datetime | None
 
 
 def _own(ctx: Context) -> dict[str, Any]:
@@ -54,13 +93,13 @@ class CreateMcpToken(Action):
 
     async def handle(
         self, ctx: Context, name: Name, expires_in_days: Annotated[int, Field(ge=1, le=3650)] | None = None
-    ) -> dict[str, Any]:
+    ) -> CreateMcpTokenResult:
         now = utcnow()
         for expired in await McpToken.where(**_own(ctx), expires_at__lte=now).get():
             await expired.delete()
         if await McpToken.where(**_own(ctx), name=name).first() is not None:
             raise InvalidInput(
-                "You already have a token with this name", details={"name": "You already have a token with this name"}
+                "You already have a token with this name", details={"name": FieldError(code="name_taken", message="You already have a token with this name")}
             )
         cap = get_settings().mcp_token_max_per_user
         live = await McpToken.where(**_own(ctx), expires_at__isnull=True).count()
@@ -73,11 +112,14 @@ class CreateMcpToken(Action):
         token = McpToken(
             user_id=int(ctx.actor.id or 0), name=name, prefix=prefix, secret_hash=secret_hash, expires_at=expires_at
         )
-        result: dict[str, Any] = {}
+        bound: _InOrganization = {}
         if "organizations" in get_hooks().features:
-            token.organization_id = result["organization_id"] = require_organization(ctx)  # pyright: ignore[reportAttributeAccessIssue]
+            from bast.models import registry
+
+            token.organization_id = organization_id = require_organization(ctx)  # pyright: ignore[reportAttributeAccessIssue]
+            bound["organization_id"] = await shown_key(registry.models["Organization"], organization_id)
         await token.save()
-        return {"id": token.id, "name": name, "prefix": prefix, "expires_at": expires_at, **result, "token": plaintext}
+        return {"id": shown_id(token), "name": name, "prefix": prefix, "expires_at": expires_at, **bound, "token": plaintext}
 
 
 class ListMcpTokens(Action):
@@ -88,10 +130,10 @@ class ListMcpTokens(Action):
     path = "/auth/mcp-tokens/list"
     mutates = False
 
-    async def handle(self, ctx: Context) -> list[dict[str, Any]]:
+    async def handle(self, ctx: Context) -> list[McpTokenOut]:
         tokens = await McpToken.where(**_own(ctx)).order_by("id").get()
         return [
-            {"id": t.id, "name": t.name, "prefix": t.prefix, "created_at": t.created_at, "expires_at": t.expires_at}
+            {"id": shown_id(t), "name": t.name, "prefix": t.prefix, "created_at": t.created_at, "expires_at": t.expires_at}
             for t in tokens
         ]
 
@@ -103,8 +145,9 @@ class RevokeMcpToken(Action):
     requires = ("auth", "mcp")
     path = "/auth/mcp-tokens/revoke"
 
-    async def handle(self, ctx: Context, id: int) -> dict[str, Any]:  # `id`, not `token_id`: audit redacts keys containing "token"
-        token = await McpToken.where(id=id, **_own(ctx)).first()
+    async def handle(self, ctx: Context, id: McpTokenId) -> OkResult:  # `id`, not `token_id`: audit redacts keys containing "token"
+        key = await key_of(McpToken, id)
+        token = None if key is None else await McpToken.where(id=key, **_own(ctx)).first()
         if token is None:
             raise NotFound("Token not found")
         await token.delete()

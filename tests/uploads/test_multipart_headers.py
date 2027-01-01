@@ -6,11 +6,10 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import httpx
-import orjson
 import pytest
 from pydantic import SecretStr
 
-from bast import Bast, Settings
+from bast import Bast, Settings, _json
 from tests.uploads.support import APP_KEY
 
 APP = "tests.apps.uploaddoor"
@@ -39,8 +38,8 @@ def _body(*parts: bytes) -> bytes:
 
 
 def _graphql_body(file_part: bytes) -> bytes:
-    operations = orjson.dumps({"query": STORE_OPTIONAL, "variables": {"file": None}}).decode()
-    fields = {"operations": operations, "map": orjson.dumps({"0": ["variables.file"]}).decode()}
+    operations = _json.dumps({"query": STORE_OPTIONAL, "variables": {"file": None}}).decode()
+    fields = {"operations": operations, "map": _json.dumps({"0": ["variables.file"]}).decode()}
     text = [_part(f'form-data; name="{name}"', value.encode(), None) for name, value in fields.items()]
     return _body(*text, file_part)
 
@@ -78,6 +77,7 @@ async def test_file_named_only_by_filename_star_refused_on_both_doors(client: ht
     rest = await _rest(client, _part(disposition.format("file")))
     assert rest.status_code == 422, rest.text
     assert rest.json()["error"]["message"] == "'file' names its file only with filename*: send filename"
+    assert rest.json()["error"]["details"] == {"file": [{"code": "filename_required", "message": "Send filename, not only filename*"}]}
     graphql = await _graphql(client, _part(disposition.format("0")))
     assert graphql.status_code == 400, graphql.text
     assert graphql.json()["error"]["message"] == "The multipart request's map names a part that is not a file"
@@ -88,10 +88,10 @@ async def test_long_filename_refused_on_both_doors(client: httpx.AsyncClient) ->
     disposition = 'form-data; name="{}"; filename="' + long_name + '"'
     rest = await _rest(client, _part(disposition.format("file")))
     assert rest.status_code == 422, rest.text
-    assert rest.json()["error"]["details"] == {"file": "Filename too long"}
+    assert rest.json()["error"]["details"] == {"file": [{"code": "filename_too_long", "message": "Filename too long"}]}
     graphql = await _graphql(client, _part(disposition.format("0")))
     assert graphql.status_code == 200, graphql.text
-    assert graphql.json()["errors"][0]["extensions"]["details"] == {"file": "Filename too long"}
+    assert graphql.json()["errors"][0]["extensions"]["details"] == {"file": [{"code": "filename_too_long", "message": "Filename too long"}]}
 
 
 async def test_filename_at_the_limit_kept_on_both_doors(client: httpx.AsyncClient) -> None:

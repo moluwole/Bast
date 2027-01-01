@@ -31,7 +31,14 @@ class AuthModule(Module):
                 "add 'mail' to features in config/app.py or set EMAIL_VERIFICATION=off"
             )
 
-        hooks.callers = (*hooks.callers, AuthStep(app.settings))
+        builtin = AuthStep(app.settings)
+        steps = getattr(app, "credential_steps", None)  # None: Bast's own step alone
+        if steps is None:
+            hooks.callers = (*hooks.callers, builtin)
+        else:  # the app's own steps (Bast(credential_steps=...)), with Bast's where it put BUILTIN_CREDENTIALS
+            from bast.auth.credentials import AppCredentialSteps
+
+            hooks.callers = (*hooks.callers, AppCredentialSteps(steps, builtin))
         hooks.actors = AuthActorResolver()
 
 

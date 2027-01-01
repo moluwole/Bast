@@ -28,12 +28,13 @@ export APP_KEY=change-me-to-at-least-32-random-bytes
 export QUEUE_DRIVER=memory                # or redis with REDIS_URL: see Background jobs below
 export REALTIME_BROKER=memory             # the WebSocket door, one process; redis with REDIS_URL for more
 export APP_MODULE=examples.shop.app:app
+export APP_ENV=local                      # your machine: skips the sign-in protections check deployments get
 panther migration:create -m initial
 panther migration:run
 panther run
 ```
 
-(Or copy `.env.example` to `.env` and run `panther generate:key`.)
+(Or copy `.env.example` to `.env`, add `APP_ENV=local` to it, and run `panther generate:key`.)
 
 `examples.shop.app:create_app` works wherever `:app` does (the CLI builds the app by calling it).
 
@@ -90,7 +91,7 @@ guard individual fields of a generated create or update.
 | `Checkout`     | `POST /api/checkout`                   | `checkout(customerId: Int!, items: [CheckoutItemInput!]!): Order` |
 | `OrderInvoiceLink` | `POST /api/orders/{id}/invoice-link` | query `orderInvoiceLink(orderId: Int!): JSON` (`mutates = False`) |
 | `QueueCustomerImport` | `POST /api/customers/import`    | `queueCustomerImport(customers: [NewCustomerInput!]!): JSON` |
-| `job_status`   | `POST /api/jobs/status`                | `jobStatus(jobId: String!): JSON`               |
+| `job_status`   | `POST /api/jobs/status`                | `jobStatus(jobId: String!): JobStatusOut`       |
 
 `Checkout` takes a customer and 1 to 100 lines (`{"sku": "TEA", "quantity": 3, "unit_price":
 "4.50"}`; quantity above 0, price at least 0 with two decimals). In one transaction it creates the

@@ -8,6 +8,10 @@ Import these from `bast.storage` (the `storage` feature).
 
 ::: bast.storage.base.StoredFile
 
+::: bast.storage.base.FileInfo
+
+::: bast.storage.base.FileChanged
+
 ::: bast.storage.base.UploadLink
 
 ::: bast.uploads.upload.Upload

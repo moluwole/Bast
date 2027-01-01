@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from pydantic import ValidationError
+import sqlalchemy as sa
 
 from bast import settings as bast_settings
 from bast._context import ANONYMOUS, Actor, Context, context
@@ -39,12 +39,12 @@ def test_settings_defaults(settings: Settings) -> None:
 
 
 def test_url_without_token_placeholder_refused(settings: Settings) -> None:
-    with pytest.raises(ValidationError):
+    with pytest.raises(ConfigurationError):
         Settings(email_verification_url="https://app.example.com/verify")
 
 
 def test_url_with_two_placeholders_refused(settings: Settings) -> None:
-    with pytest.raises(ValidationError):
+    with pytest.raises(ConfigurationError):
         Settings(email_verification_url="https://a.example.com/{token}?t={token}")
 
 
@@ -61,7 +61,7 @@ def test_url_with_one_placeholder_accepted(settings: Settings) -> None:
     "url", ["javascript:alert('{token}')", "http://example.com/verify?t={token}", "/verify?t={token}", "verify/{token}"]
 )
 def test_url_not_absolute_https_refused(settings: Settings, url: str) -> None:
-    with pytest.raises(ValidationError, match="https"):
+    with pytest.raises(ConfigurationError, match="EMAIL_VERIFICATION_URL: .*https"):
         Settings(email_verification_url=url)
 
 
@@ -79,13 +79,13 @@ def test_url_https_or_local_http_accepted(settings: Settings, url: str) -> None:
 
 
 def test_ttl_below_60_refused(settings: Settings) -> None:
-    with pytest.raises(ValidationError):
+    with pytest.raises(ConfigurationError):
         Settings(email_verification_ttl=59)
     assert Settings(email_verification_ttl=60).email_verification_ttl == 60
 
 
 def test_unknown_mode_refused(settings: Settings) -> None:
-    with pytest.raises(ValidationError):
+    with pytest.raises(ConfigurationError):
         Settings(email_verification="strict")  # type: ignore[arg-type]
 
 
@@ -271,7 +271,7 @@ async def _refused(token: str) -> None:
     with pytest.raises(InvalidInput) as refused:
         await run(ConfirmEmail, {"token": token})
     assert refused.value.message == BAD_TOKEN
-    assert refused.value.details == {"token": "Invalid or expired"}
+    assert refused.value.details == {"token": [{"code": "invalid_or_expired", "message": "Invalid or expired"}]}
 
 
 async def test_confirm_twice_refused(database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -444,6 +444,24 @@ async def test_resend_mail_failure_still_ok(
     assert await run(ConfirmEmail, {"token": first}) == {"ok": True}
 
 
+async def test_resend_a_statement_the_database_refuses_still_ok(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The refusal finishes the transaction, and the answer must not say so: only an account gets this far."""
+    _, first = await _registered_token(settings, monkeypatch)
+
+    async def refused(ctx: Context, *args: Any, **kwargs: Any) -> None:
+        await ctx.session.execute(sa.text("SELECT * FROM no_such_table_ev"))
+
+    monkeypatch.setattr(verification, "_spend_unused", refused)
+    with caplog.at_level(logging.ERROR, logger="bast.auth"):
+        assert await run(RequestEmailVerification, {"email": "owner@example.com"}) == {"ok": True}
+    assert "Could not queue the verification mail" in caplog.text
+    monkeypatch.undo()
+    use(settings, monkeypatch, email_verification="optional")
+    assert await run(ConfirmEmail, {"token": first}) == {"ok": True}
+
+
 async def test_resend_for_null_user_sends_nothing(
     database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -581,7 +599,7 @@ async def test_change_wrong_password_refused(database: Database) -> None:
     with pytest.raises(InvalidInput) as refused:
         await _change(password="not the password at all")
     assert refused.value.message == "Incorrect password"
-    assert refused.value.details == {"password": "Incorrect password"}
+    assert refused.value.details == {"password": [{"code": "wrong_password", "message": "Incorrect password"}]}
     assert outbox() == []
     assert await _rows((await _stored()).id) == []
 
@@ -591,7 +609,7 @@ async def test_change_to_same_address_refused(database: Database) -> None:
     with pytest.raises(InvalidInput) as refused:
         await _change(" OWNER@example.com")
     assert refused.value.message == "This is already the account's email"
-    assert refused.value.details == {"new_email": "Unchanged"}
+    assert refused.value.details == {"new_email": [{"code": "unchanged", "message": "Unchanged"}]}
     assert outbox() == []
     assert await _rows((await _stored()).id) == []
 
@@ -698,7 +716,7 @@ async def _refused_as_taken(token: str) -> None:
     with pytest.raises(InvalidInput) as refused:
         await run(ConfirmEmail, {"token": token})
     assert refused.value.message == "An account with this email already exists"
-    assert refused.value.details == {"email": "Already registered"}
+    assert refused.value.details == {"email": [{"code": "already_registered", "message": "Already registered"}]}
     assert [refused.value.__cause__, refused.value.__context__] == [None, None]  # not the save's refusal
 
 
@@ -728,6 +746,46 @@ async def test_confirm_change_unique_violation_refused_as_taken(
 
     monkeypatch.setattr(verification, "user_by_email", nobody)
     await _refused_as_taken(token)
+    await _assert_nothing_changed(before, registered["refresh_token"], token)
+
+
+@pytest.mark.parametrize(
+    ("constraint", "answer"),
+    [
+        ("ck_users_email_lower", ("Invalid input", {"email": [{"code": "not_an_email", "message": "Must be an email address"}]})),
+        (None, ("An account with this email already exists", {"email": [{"code": "already_registered", "message": "Already registered"}]})),
+    ],
+    ids=["check-named", "unnamed"],
+)
+async def test_confirm_change_refused_by_the_lower_case_check_is_not_taken(
+    database: Database,
+    monkeypatch: pytest.MonkeyPatch,
+    constraint: str | None,
+    answer: tuple[str, dict[str, str]],
+) -> None:
+    """A refusal by `ck_users_email_lower` (the database's `lower()` folds a character Python's left) is not a
+    taken address: a 422 on `email` with the address's own message. A driver that does not name the constraint
+    gives no way to tell it from the unique key: still taken."""
+    registered = await register()
+    before = await _stored()
+    token = await _change_token()
+    save = User.save
+
+    async def refuse(self: User) -> None:
+        if self.email == NEW_EMAIL:
+            error = InvalidInput("refused")
+            error.database = DatabaseRefusal("IntegrityError", "23514", constraint)
+            raise error
+        await save(self)
+
+    monkeypatch.setattr(User, "save", refuse)
+    with pytest.raises(InvalidInput) as refused:
+        await run(ConfirmEmail, {"token": token})
+    assert (refused.value.message, refused.value.details) == answer
+    if constraint is not None:  # named, as `save` names it (the taken answer is Register's word for word, unnamed)
+        assert refused.value.database is not None and refused.value.database.constraint == constraint
+    assert [refused.value.__cause__, refused.value.__context__] == [None, None]  # not the save's refusal
+    monkeypatch.setattr(User, "save", save)
     await _assert_nothing_changed(before, registered["refresh_token"], token)
 
 

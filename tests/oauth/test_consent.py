@@ -1,5 +1,6 @@
 """The consent actions the app's frontend calls: read a pending sign-in request, approve it, deny it."""
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
@@ -11,11 +12,12 @@ import httpx
 import pytest
 
 from bast import Bast
-from bast._context import context, system
+from bast._context import Context, context, system
 from bast.audit import AuditEntry
 from bast.auth import User, hash_password
 from bast.auth.tokens import hash_token
 from bast.oauth import CODE_TTL, OAuthRequest
+from bast.oauth import consent as consent_module
 from bast.oauth.material import new_request_key
 from tests.support.oauth import APP_URL, FEATURES, PASSWORD, World, built, make_world, oauth_app
 
@@ -211,8 +213,7 @@ async def test_refusals(client: httpx.AsyncClient, world: World, case: str) -> N
         r = await _approve(client, ada, new_request_key(), world.org_a)
     else:
         r = await _approve(client, bo, key, world.org_b)
-        assert r.status_code == 403, r.text
-        assert "You are not a member of this organization" in r.text
+        assert (r.status_code, r.json()["error"]["code"]) == (404, "organization_not_found"), r.text
         row = await _row(key)
         assert row.code_hash is None and row.decided_at is None and row.user_id is None
         # Still pending: Bo can approve it for an organization Bo is in.
@@ -222,6 +223,43 @@ async def test_refusals(client: httpx.AsyncClient, world: World, case: str) -> N
     assert NOT_FOUND in r.text
     if case in ("approve_after_deny", "approve_after_expiry"):
         assert (await _row(key)).code_hash is None
+
+
+@pytest.mark.parametrize("second", ["approve", "deny"])
+async def test_racing_decisions_have_one_winner(
+    client: httpx.AsyncClient, world: World, monkeypatch: pytest.MonkeyPatch, second: str
+) -> None:
+    """Both found the request undecided before either claims it."""
+    ada, key = await _login(client, "ada@x.io"), await _pending()
+    barrier = asyncio.Barrier(2)
+    found = consent_module._pending  # pyright: ignore[reportPrivateUsage]
+
+    async def find_then_wait(ctx: Context, key: str) -> OAuthRequest:
+        row = await found(ctx, key)
+        await asyncio.wait_for(barrier.wait(), timeout=10)
+        return row
+
+    monkeypatch.setattr(consent_module, "_pending", find_then_wait)
+    monkeypatch.setattr(consent_module, "locked_user_first", _no_lock)
+    if second == "approve":
+        other = _approve(client, ada, key, world.org_b)
+    else:
+        other = client.post("/api/oauth/requests/deny", json={"request": key}, headers=ada)
+    answers = await asyncio.gather(_approve(client, ada, key, world.org_a), other)
+    assert sorted(a.status_code for a in answers) == [200, 404], [a.text for a in answers]
+    # The row is the winner's: its code, or a denial without one.
+    winner = _query(next(a for a in answers if a.status_code == 200).json()["redirect_to"])
+    row = await _row(key)
+    if "code" in winner:
+        assert row.code_hash == hash_token(winner["code"][0])
+        assert row.organization_id == (world.org_a if answers[0].status_code == 200 else world.org_b)
+    else:
+        assert winner["error"] == ["access_denied"] and row.code_hash is None and row.user_id is None
+
+
+async def _no_lock(ctx: Context, user_id: int) -> bool:
+    """The two approvals run together up to the claim."""
+    return True
 
 
 async def test_unknown_expired_and_decided_read_alike(client: httpx.AsyncClient, world: World) -> None:
@@ -270,6 +308,7 @@ async def test_approve_is_audited(client: httpx.AsyncClient, world: World) -> No
     assert len(entries) == 1
     entry = entries[0]
     assert entry.outcome == "succeeded" and entry.actor_type == "user" and entry.actor_id == str(world.ada)
+    assert entry.organization_id == world.org_a  # where the owners of the chosen organization see it
     assert code not in json.dumps(entry.inputs)
     assert code not in json.dumps([e.inputs for e in await _all_entries()])
 
@@ -282,21 +321,24 @@ async def _all_entries() -> list[AuditEntry]:
 async def test_served_over_graphql(client: httpx.AsyncClient, world: World) -> None:
     ada = await _login(client, "ada@x.io")
     key = await _pending()
-    query = "query($k: String!) { readAuthorization(request: $k) }"
+    query = "query($k: String!) { readAuthorization(request: $k) { clientName organizations { id name } } }"
     read = await client.post("/graphql", json={"query": query, "variables": {"k": key}}, headers=ada)
     assert read.status_code == 200, read.text
     assert "errors" not in read.json(), read.json()
-    assert read.json()["data"]["readAuthorization"]["client_name"] == "Example client"
+    assert read.json()["data"]["readAuthorization"] == {
+        "clientName": "Example client",
+        "organizations": [{"id": world.org_a, "name": "A"}, {"id": world.org_b, "name": "B"}],
+    }
     approve = await client.post(
         "/graphql",
         json={
-            "query": "mutation($k: String!, $o: Int!) { approveAuthorization(request: $k, organizationId: $o) }",
+            "query": "mutation($k: String!, $o: Int!) { approveAuthorization(request: $k, organizationId: $o) { redirectTo } }",
             "variables": {"k": key, "o": world.org_a},
         },
         headers=ada,
     )
     assert "errors" not in approve.json(), approve.json()
-    assert "code" in _query(approve.json()["data"]["approveAuthorization"]["redirect_to"])
+    assert "code" in _query(approve.json()["data"]["approveAuthorization"]["redirectTo"])
 
 
 async def test_not_offered_as_tools() -> None:

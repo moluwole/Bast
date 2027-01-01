@@ -1,21 +1,26 @@
 """The realtime door's message format: what a client may send, and how it is refused."""
 
-import orjson
 import pytest
 
+from bast import _json
 from bast.realtime.protocol import (
     MAX_ID_LENGTH,
     Auth,
     Call,
+    ClientMessage,
     Ping,
     ProtocolError,
     Subscribe,
     Unsubscribe,
     error,
     message,
-    parse,
+    parse as parse_message,
     result,
 )
+
+
+def parse(text: str | bytes) -> ClientMessage:
+    return parse_message(text, max_depth=64)
 
 
 def test_auth_with_a_token_and_an_organization() -> None:
@@ -89,17 +94,30 @@ def test_a_refusal_keeps_the_id_it_could_read() -> None:
 
 
 def test_ids_are_bounded() -> None:
-    parse(orjson.dumps({"type": "ping", "id": "x" * MAX_ID_LENGTH}).decode())
+    parse(_json.dumps({"type": "ping", "id": "x" * MAX_ID_LENGTH}).decode())
     with pytest.raises(ProtocolError, match="id"):
-        parse(orjson.dumps({"type": "ping", "id": "x" * (MAX_ID_LENGTH + 1)}).decode())
+        parse(_json.dumps({"type": "ping", "id": "x" * (MAX_ID_LENGTH + 1)}).decode())
 
 
 def test_server_messages_are_json_text() -> None:
-    assert orjson.loads(message("pong", id="p")) == {"type": "pong", "id": "p"}
-    assert orjson.loads(result("c1", b'{"a":1}')) == {"type": "result", "id": "c1", "data": {"a": 1}}
-    assert orjson.loads(result("c1", None)) == {"type": "result", "id": "c1", "data": None}
-    assert orjson.loads(error("c1", "forbidden", "No", None)) == {
+    assert _json.loads(message("pong", id="p")) == {"type": "pong", "id": "p"}
+    assert _json.loads(result("c1", b'{"a":1}')) == {"type": "result", "id": "c1", "data": {"a": 1}}
+    assert _json.loads(result("c1", None)) == {"type": "result", "id": "c1", "data": None}
+    assert _json.loads(error("c1", "forbidden", "No", None)) == {
         "type": "error",
         "id": "c1",
         "error": {"code": "forbidden", "message": "No", "details": None},
     }
+
+
+@pytest.mark.parametrize("depth", [3, 1025, 100_000])
+def test_a_message_nested_past_the_cap_is_refused_before_it_is_decoded(depth: int) -> None:
+    text = '{"type": "call", "id": "c1", "action": "a", "input": {"x": ' + "[" * depth + "]" * depth + "}}"
+    with pytest.raises(ProtocolError) as caught:
+        parse_message(text, max_depth=4)
+    assert caught.value.message == "The JSON is nested more deeply than allowed (4 levels)"
+
+
+def test_a_message_at_the_cap_is_parsed() -> None:
+    text = '{"type": "call", "id": "c1", "action": "a", "input": {"x": [[]]}}'
+    assert parse_message(text, max_depth=4) == Call(id="c1", action="a", input={"x": [[]]})

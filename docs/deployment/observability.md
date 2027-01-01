@@ -83,7 +83,8 @@ configures them all, and you can set one subtree (`bast.jobs`) on its own.
 | `bast.mail` | A message that could not be sent, and (with the `console` mailer) each message it would have sent, at `INFO`. |
 | `bast.storage` | The start-up warning that `APP_URL` is still the default, and a disk that failed to close. |
 | `bast.health` | With `observability`: a `/ready` check that failed, as `Readiness check database failed: OperationalError` (the check's name and the exception's class, at `WARNING`). |
-| `bast.jobs` | Worker and scheduler trouble: a job that could not be reserved or reported, a schedule entry that was skipped or not queued, a job handed out again. |
+| `bast.jobs` | Worker and scheduler trouble: a job that could not be reserved or reported, a schedule entry that was skipped or not queued, a job handed out again. Every failed attempt, and every job parked as `failed`, has an `ERROR` line with the class of its error. |
+| `bast.error_reports` | With [error reporting](error-reporting.md): a tool that could not be reached, and events dropped because it is too slow. Errors your code hands to `bast.report_error` are on `bast.error_reports.app`. |
 
 The clients never see these details. A server error is answered with the fixed message
 `Internal server error` (code `internal_error`) and the real error goes to `bast.rest` or
@@ -93,8 +94,10 @@ The clients never see these details. A server error is answered with the fixed m
     A logged traceback can name your tables, paths and values. A database integrity error can echo
     the value that conflicted, such as a customer's email address. A driver or HTTP client error can
     echo a URL that carries credentials or a token. JSON logs are often shipped to a third-party
-    log service. Keep application logs somewhere only your team can read, and send them to a third
-    party only after you have thought about what is in them.
+    log service. Bast's own formatters leave every exception's message out by default (see
+    [Exception messages](#exception-messages)), but a traceback still names your files and functions,
+    and a formatter that is not Bast's writes the message. Keep application logs somewhere only your
+    team can read, and send them to a third party only after you have thought about what is in them.
 
 ### Error reporters and frame locals
 
@@ -108,47 +111,13 @@ A database refusal's `database` names its class, the driver's code and the const
 (see [Errors](../reference/errors.md#a-database-refusal)). A mail error's message names smtplib's
 class and the SMTP reply code.
 
-An error reporter can still find those values in another place: the local variables of each frame of
+A tool that collects errors by itself can still find those values in another place: the local variables of each frame of
 a traceback. While the error was handled, the row, the statement's parameters and the recipient list
-were local variables. A reporter that captures frame locals sends them with the report.
-Sentry captures them by default. Turn that off, together with the request bodies, the SQL parameters
-on database spans, GraphQL variables and personal data. The option names changed in Sentry's SDK 3.0,
-and an option an SDK does not know stops `sentry_sdk.init` with a `TypeError`, so use the block for
-your version:
+were local variables, and Sentry's SDK captures them by default, with request bodies and SQL parameters.
 
-=== "sentry-sdk 3.x"
-
-    ```python title="app.py"
-    import sentry_sdk
-
-    sentry_sdk.init(
-        dsn="...",
-        max_request_body_size="never",  # request bodies: passwords, tokens, form values
-        data_collection={
-            "stack_frame_variables": False,  # frame locals: the rows, inputs and addresses being handled
-            "database_query_data": False,  # the SQL parameters on database spans: the row's values
-            "http_bodies": [],  # request and response bodies
-            "graphql": {"variables": False},  # GraphQL variables: a mutation's inputs, passwords included
-            "user_info": False,  # the user's IP address and identity
-        },
-    )
-    ```
-
-=== "sentry-sdk 2.x"
-
-    ```python title="app.py"
-    import sentry_sdk
-
-    sentry_sdk.init(
-        dsn="...",
-        include_local_variables=False,  # frame locals: the rows, inputs and addresses being handled
-        max_request_body_size="never",  # request bodies: passwords, tokens, form values
-        send_default_pii=False,  # the 2.x default: no cookies, user IPs or SQL parameters on spans
-    )
-    ```
-
-Other reporters have the same switch under another name. Look for "local variables", "frame locals"
-or "capture locals" in their settings, and turn it off.
+Use Bast's own [error reporting](error-reporting.md) instead of `sentry_sdk.init`: it sends none of these, and has no
+switch that would. If you set up another tool yourself, look for "local variables", "frame locals" or "capture locals"
+in its settings, and turn it off.
 
 ## Configure logging
 
@@ -172,7 +141,10 @@ logging.config.dictConfig(
         # Keep Granian's own loggers: it prints the "[INFO] Listening at" lines.
         "disable_existing_loggers": False,
         "formatters": {
-            "plain": {"format": "%(asctime)s %(levelname)s %(name)s %(message)s"},
+            "plain": {
+                "()": "bast.logging.TextFormatter",
+                "format": "%(asctime)s %(levelname)s %(name)s %(message)s",
+            },
         },
         "handlers": {
             "stderr": {"class": "logging.StreamHandler", "formatter": "plain"},
@@ -186,13 +158,18 @@ logging.config.dictConfig(
 app = Bast(modules=["models", "policies", "actions"])
 ```
 
-With that in place, a server error looks like this in the output of `panther run` (the traceback that
-follows the first line is cut here):
+`bast.logging.TextFormatter` is the standard `logging.Formatter`, with the same arguments and the same
+output, except that it writes an exception without its message (see
+[Exception messages](#exception-messages)). With that in place, a server error looks like this in the
+output of `panther run` (the frames between are cut here):
 
 ```text
 2026-12-05 00:47:42,780 ERROR bast.rest Unhandled error in action login
 Traceback (most recent call last):
+  File ".../bast/rest.py", line 197, in endpoint
   ...
+  File ".../app/actions/login.py", line 31, in handle
+RuntimeError
 ```
 
 The client received `{"error":{"code":"internal_error","message":"Internal server error","details":null}}`
@@ -275,7 +252,9 @@ On a line logged inside a span, with an SDK set up, the last two look like this:
 {"time": "2026-12-05T10:44:08.707Z", "level": "INFO", "logger": "bast.demo", "message": "inside a span", "trace_id": "9b738d22b7429ccf28d8277fec2b2b9b", "span_id": "3c81fa9663122f59"}
 ```
 
-A record logged with an exception also gets `exc_type` (the exception's class name) and `traceback`.
+A record logged with an exception also gets `exc_type` (the exception's class name) and `traceback`
+(without the exception's message unless you turn messages on; see
+[Exception messages](#exception-messages)).
 A record logged with `stack_info=True` gets a `stack` field with the stack text.
 Any other key you pass in `extra=` is written as given; a value JSON cannot hold is written as its
 `str()`. Newlines in values are escaped, so a line is always one line. If a record cannot be
@@ -289,9 +268,9 @@ contents, exception messages or URLs with credentials. The `ERROR` lines Bast wr
 class, and `/ready` failures log only the check's name and the class. Three things are yours to keep
 safe:
 
-- **`traceback` and `stack` are standard Python text**, and they can include exception messages and
-  values. They are as sensitive as the tracebacks in the "Tracebacks are sensitive" warning above.
-  Keep these logs private.
+- **`traceback` and `stack` name your files and functions.** `traceback` holds no exception message
+  while `LOG_EXCEPTION_MESSAGES` is off (the default), but turned on it holds every message in the
+  chain, which can quote values. Keep these logs private.
 - **Values you pass in `extra=` are written as given.** Never pass inputs, headers, tokens or emails
   there.
 - **`actor_id` is `Actor.id` as it is.** Anything that builds an `Actor` (your caller steps, an actor
@@ -306,6 +285,110 @@ is kept only when the context has no value for it, so do not use them in `extra=
 the worker prints one line to standard output for each job it finishes
 (`<name> <id> <state> attempts=<n>`, never the inputs) and the scheduler one line for each job it
 queues. Keep that output; it is your record of what ran.
+
+## Exception messages
+
+An exception's message can hold what the code was handling: a database error quotes the row that
+failed, an SMTP error the recipient's address, an HTTP client error a URL with a token in it. So by
+default Bast's two formatters, `JsonFormatter` and `TextFormatter`, write each exception as its
+qualified class and its frames, and never its message. This holds for every record they format: the
+REST, GraphQL, MCP, views and realtime doors, the job runner, event handlers, mail and your own
+`log.exception(...)` calls alike, because it is done in the formatter, not where the record is logged.
+
+The setting is `LOG_EXCEPTION_MESSAGES` (`false` by default). With it off, a traceback:
+
+- keeps every frame as its file, line and function (`File "app/actions/login.py", line 31, in handle`),
+  but not the frame's source line, since a literal in the code can be a value too;
+- writes each exception's line as its class alone, with its module (`RuntimeError`,
+  `sqlalchemy.exc.IntegrityError`, `app.errors.QuotaExceeded`), with no message and no notes
+  (`add_note`); a `SyntaxError` loses the source text it quotes;
+- keeps the chain: a `raise ... from` cause, an exception raised while another was handled, and the
+  members of an exception group, each written the same way, with Python's own sentences between them
+  ("The above exception was the direct cause of the following exception:") and a group's members
+  laid out much as Python lays them out;
+- cuts a frame repeated in a row (deep recursion) to three and a count, as Python does
+  (`[Previous line repeated 197 more times]`).
+
+A failed attempt of a job whose `handle` raised `RuntimeError("card declined for ada@example.com")` is
+logged as this JSON line (the paths are shortened):
+
+```text
+{"time": "2026-12-16T03:09:32.341Z", "level": "ERROR", "logger": "bast.jobs", "message": "Job charge_card (id 3GFvNvhgzg3amTJK8DH6lw) attempt 1 failed: RuntimeError", "exc_type": "RuntimeError", "traceback": "Traceback (most recent call last):\n  File \".../bast/jobs/runner.py\", line 139, in run_one\n  File \".../bast/pipeline.py\", line 195, in run_action\n  File \".../app/jobs/charge.py\", line 18, in handle\nRuntimeError"}
+```
+
+Set `LOG_EXCEPTION_MESSAGES=true` for local development, where the message is usually what you need
+and the data is your own. In production, keep it off and find the values another way: the action's
+[audit entry](../features/audit.md), the frame that raised, or a reproduction.
+
+To decide per handler instead, give the formatter `exception_messages`: `True` keeps messages and
+`False` leaves them out, whatever the setting says. Left out (`None`), the formatter follows the setting,
+read each time it formats a record with an exception (so `Bast(settings=...)` counts, even though logging
+was set up first). If the settings cannot be read, the message is left out. For example, a file only your
+team can read that keeps messages, beside standard error, which does not:
+
+<!-- skip: next "replaces the process's logging setup and writes to /var/log/app" -->
+```python
+logging.config.dictConfig(
+    {
+        "version": 1,
+        "disable_existing_loggers": False,
+        "formatters": {
+            "json": {"()": "bast.logging.JsonFormatter"},
+            "json_with_messages": {"()": "bast.logging.JsonFormatter", "exception_messages": True},
+        },
+        "handlers": {
+            "stderr": {"class": "logging.StreamHandler", "formatter": "json"},
+            "private": {"class": "logging.FileHandler", "filename": "/var/log/app/errors.log",
+                        "formatter": "json_with_messages", "level": "ERROR"},
+        },
+        "loggers": {"bast": {"level": "INFO", "handlers": ["stderr", "private"], "propagate": False}},
+    }
+)
+```
+
+### What the setting does not cover
+
+It changes what Bast's formatters write, and nothing else. The record itself still carries the
+exception, message and all, for anything else that reads it.
+
+**A formatter that is not Bast's.** Python's `logging.Formatter` (the default when a handler has none,
+and the one `logging.basicConfig` uses) and formatters from other libraries write the message. Put
+`TextFormatter` or `JsonFormatter` on every handler. That includes a `QueueHandler` and a
+`SocketHandler`: they format the record before they send it on (a `QueueHandler` sends only the text,
+traceback included), so with no formatter of their own they use Python's, and the message is in what they
+send. `TextFormatter` does not reuse the traceback text that a standard formatter on another handler
+caches on the record (`exc_text`), and does not leave its own. It never raises either: a log call whose
+arguments do not fit its message is written as its template and the withheld traceback, where Python's
+formatter would raise and `Handler.handleError` would print the logged exception, message and all, to
+standard error.
+
+**Messages Bast writes itself.** The `message` field is the log call's own text. Bast's log calls never
+put an exception's message there: they pass the class (the job runner writes `failed: RuntimeError`), and a
+test checks that no log call in Bast's source writes a caught exception as text. Your own
+`log.error("failed: %s", exc)` writes `str(exc)` into it, and the setting cannot see that: log the class
+(`type(exc).__qualname__`) and pass `exc_info=exc` instead.
+
+**Error reporting.** The events Bast sends to Sentry, OpenTelemetry or another tool have a setting of their own, off by default:
+`exception_messages` in [`ERROR_REPORTS_INCLUDE`](error-reporting.md#what-an-event-holds). `LOG_EXCEPTION_MESSAGES`
+does not change them. A tool you set up yourself reads the exception, message and all.
+
+**OpenTelemetry.** Bast's own spans never record an exception (see [Spans](#spans)), so they carry no
+message. Two other things can:
+
+- OpenTelemetry's logging handler (`LoggingHandler`, which logging auto-instrumentation installs for you;
+  where it is imported from has moved between SDK versions) reads the record's exception itself and
+  sends `exception.message` and an `exception.stacktrace` that holds every message in the chain. It does
+  not use your formatter. To send logs to an OpenTelemetry backend without messages, write JSON lines with
+  `JsonFormatter` and have the collector read them (its `filelog` receiver) instead. To send only the errors, without
+  messages, use the [`otel` error reporter](error-reporting.md#send-errors-through-opentelemetry), and keep this
+  handler off errors.
+- Instrumentation you add yourself (an ASGI, HTTP client or database instrumentor), and any span you
+  start with `start_as_current_span` (which records an exception that leaves it by default), may call
+  `record_exception` and set the span's status. `record_exception` puts the message in the span event's
+  `exception.message` attribute and every message in the chain in its `exception.stacktrace`; the status
+  description is `ExcType: message`. Bast's own spans turn both off. For the rest, remove those two
+  attributes and the status description before export, in the collector (its `transform` processor), or
+  start your own spans with `record_exception=False, set_status_on_exception=False`.
 
 ## Where the middleware sits
 
@@ -607,6 +690,7 @@ check with no options asks its own `/health`. See
 | The app process is up | `GET /health` from the load balancer or an uptime monitor | A dead or hung process. |
 | The app can reach its dependencies | `GET /ready` (with `observability`), as a readiness probe | The database or Redis is down or too slow. `bast.health` warnings name which. |
 | Server errors | The 5xx rate at your proxy, `http.server.request.duration` by `http.response.status_code` (with `observability`), and `ERROR` records from `bast.rest` and `bast.graphql` | A bug, or a dependency (database, Redis) that is down. |
+| Errors, with where they happened | [Error reporting](error-reporting.md) to Sentry, your OpenTelemetry backend or another tool | One place for the errors of the app, the workers and the scheduler, which can alert you. |
 | Slow requests and actions | The `http.server.request.duration` and `bast.action.duration` histograms (with `observability` and an SDK), by route and by action | A slow route or action. Open a slow request's trace to see which action it ran. |
 | One failing request | Its `X-Request-ID` response header, searched in your logs (the `request_id` field), or its `trace_id` | Finding the log lines and the trace of the request a user reports. |
 | 503 responses | The proxy's 503 count; `bast.rest` warnings about a busy database; `bast.rate_limits` warnings that the rate-limit store is unavailable | The database is holding locks longer than `DATABASE_LOCK_TIMEOUT`, or the [rate-limit store](../features/rate-limiting.md) is unreachable and a limit fails closed (the built-in sign-in limits do). Both carry a `Retry-After` header. The store outage is logged at most once a minute, not per request. |
@@ -619,7 +703,8 @@ check with no options asks its own `/health`. See
 ### Failed jobs
 
 A job that fails for good, or whose policy refuses it, is parked. It is not retried, and nothing
-tells you unless you look. `panther jobs:failed` lists the parked jobs (it reads Redis, so it needs
+tells you unless you look, or have [error reporting](error-reporting.md) on, which sends an event for each job that
+failed for good. `panther jobs:failed` lists the parked jobs (it reads Redis, so it needs
 `QUEUE_DRIVER=redis` and the same settings as the app):
 
 ```sh
@@ -643,7 +728,7 @@ rest), fix it, and run `panther jobs:retry JOB_ID`. See [Jobs](../features/jobs.
 
 ### What Bast does not watch for you
 
-Bast has no queue-depth command and no alerting. With `observability` it records
+Bast has no queue-depth command and no alerting of its own. With `observability` it records
 [request, action and job metrics](#metrics), but nothing reads them for you. A job's status can be read
 with the `job_status` action (see [Jobs](../features/jobs.md)); statuses are kept for
 `JOB_STATUS_RETENTION` seconds (seven days by default). For queue depth, use Redis's own tools.

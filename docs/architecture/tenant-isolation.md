@@ -16,7 +16,7 @@ each organization its own database or schema.
 
 ```mermaid
 flowchart TD
-    req[Request with X-Organization] --> step["organization step<br/>user is a member? API key's own org?"]
+    req[Request with X-Organization] --> step["organization step<br/>user an active member? app's check?<br/>API key's own org?"]
     step -->|no| deny[403 forbidden]
     step -->|yes| ctx["Context<br/>organization_id fixed"]
     ctx --> read["Reads: query gets<br/>organization_id = ctx.organization_id<br/>after the scopes"]
@@ -53,15 +53,48 @@ When the context has no organization, the condition is `false`: the query return
 `system` actor opened with `org=None` sees no tenant rows. It must name an organization to work on
 tenant data.
 
+A call that came through a door is refused at that point instead: `403` `organization_required`, or `401` for a
+signed-out caller. Finding nothing is safe, but it hides the client's mistake. An action with
+`needs_organization = False` finds nothing, as a script does. See
+[A call that names no organization](../features/organizations.md#a-call-that-names-no-organization).
+
 ### Other organizations' records are `not_found`
 
 A record outside the organization is invisible to the query, so loading it is `NotFound`
 (`404 not_found`), exactly as for an id that never existed. A client cannot tell the two apart. That
 is deliberate: a `403` would confirm the record exists.
 
-The one `403` in this area is the organization step: a **user** who sends an organization header
-naming an organization they are not a member of gets `403 forbidden`. That reveals that the
-organization exists, but nothing in it, and only to someone holding a valid account.
+A `403` in this area never depends on a record. A call that names no organization gets `organization_required`,
+whether or not the record exists. And in the organization step, a **user** who sends an organization header
+naming an organization they are not a member of gets `403 forbidden`. An organization that does not
+exist answers the same, so it reveals nothing about which organizations exist, and nothing in one.
+`ORGANIZATION_REFUSAL=not_found` makes it `404` `organization_not_found`, "Organization not found", instead.
+
+### A suspended member is a non-member
+
+Only an **active** membership counts. The status is a condition of the join in the one query that reads
+the membership, so a suspended membership comes back exactly as no membership does, and from there the
+caller takes the non-member's path: the same error, message, status code and audit entry, at the same
+cost of one query. The app's own check (`Bast(membership_check=...)`) runs after that query, only for an
+active membership, and a refusal takes the same path. Every place that resolves a membership does this:
+the organization step and its rules for custom MCP steps, personal MCP tokens, page sessions and switching
+organization, and a job's stored actor. See
+[suspending members](../features/organizations.md#suspending-members).
+
+### The organization from an argument
+
+An action declaring `organization_argument` (see
+[the organizations guide](../features/organizations.md#the-organization-as-an-argument)) takes the
+organization from that input field. The safety rules:
+
+- **The pipeline opens the context, never app code.** The doors read the argument before the caller
+  steps run and give it to them as the organization header. The same steps (membership and role, an API
+  key's or token's own organization) decide, so a custom step is not bypassed.
+- **One source.** A header that names another organization is refused; the argument is the
+  organization of the call, and its value must equal the context's (the pipeline checks it again after
+  validation, so a page, a job or code passing another is refused).
+- **One answer.** An unknown organization, a non-member, a suspended member and another organization's
+  key all get the same `404`, from the same single query, audited as `denied`.
 
 ## Writes: the flush check
 
@@ -72,9 +105,16 @@ without `save()` and then autoflushed or committed, a cascade, `session.add`. Th
 - A new tenant row takes the context's organization. With none in the context: `PolicyDenied`.
 - `organization_id` never changes, and must equal the context's organization, for inserts, updates and
   deletes alike. Else `PolicyDenied`.
-- Every new or changed belongs-to id that points at a tenant model must exist in the context's
-  organization. Else `InvalidInput` naming the field. With no organization in the context, such a
-  reference is `PolicyDenied`.
+- **A link stays inside one organization.** This covers every new or changed belongs-to id that points at a tenant
+  model, or at a global model whose rows each belong to one organization: one that declares an `organization_id` or a
+  belongs-to `Organization`, such as `Membership` and `Invitation`. The row it points at must be of the same organization as
+  the row that holds the link, and not soft-deleted. Else `InvalidInput` naming the field.
+    - A tenant row is of the context's organization.
+    - A global row that belongs to an organization is of its own, whatever the context's. If it links to a tenant model, the
+      context must be in that organization too.
+    - A global row of no organization follows the context's. With none in the context, the link is `PolicyDenied`.
+- When a global row moves to another organization, every link it keeps is checked again. The rows that link to it are not.
+- `Query.update()` checks the links it sets in the same way (`bast.models.bulk`), for the organizations of the rows it finds.
 - Nothing at all is written in a read-only context (`ConfigurationError`).
 
 `save()` and `delete()` also pre-check the organization rule without I/O, so a foreign instance is
@@ -86,10 +126,25 @@ at a foreign notebook. The check refuses it.
 
 ## Global models
 
-A model with `Meta.global_model = True` has no `organization_id` and is shared by every organization.
-The filter and the flush check do not apply. Use it for data that is the same for everyone, such as
-the built-in `User` (an account belongs to no single organization). What a global model returns is
+A model with `Meta.global_model = True` gets no automatic `organization_id` and is shared by every organization.
+The filter does not apply, and the flush checks its links only. Use it for data that is the same for everyone, such as
+the built-in `User` (an account belongs to no single organization). What such a model returns is
 limited only by its scopes and the policies of the actions that expose it.
+
+Some global models still have an owner per row: they declare an `organization_id` or a belongs-to
+`Organization`, as `Membership` and `Invitation` do. Queries on them in your own code are not filtered. **The generated
+`list` and a search are** (`in_organization` in `bast.models.ids`): they hold the rows of the context's organization, never a
+row of none. A call that names no organization is refused, and a script with none finds nothing. A search takes
+`across_organizations=True` to find every organization's rows. **A record a client names is held too:**
+`load_record` (`bast.models.ids`) adds the organization to the same one query, so another organization's row, a row of none, and any row in a call with no organization are the
+`NotFound` of an unknown id. It loads every record parameter (on each door, at a job's dispatch and at its run) and
+checks a subscription to one record; `find_by_key` does the same when realtime re-reads a changed record for a
+subscriber. An action opts a parameter out with
+[`across_organizations`](../actions.md#records-that-belong-to-an-organization).
+
+The generated `create` sets that column from the context, and refuses a call with no organization, as for a tenant model.
+Neither it nor the generated `update` takes the column as an input (`ModelInfo.never_inputs`, `is_input` in
+`bast.models.schema`). A `save()` in your own code may still write any organization, and the row's links must be of that one.
 
 ## Files
 
@@ -107,8 +162,8 @@ explicit ways out are `disk(unscoped=True)` (the whole disk, paths as given) and
 ## Jobs
 
 A queued job keeps who queued it as an `ActorRef`: type, id and organization, never the roles. When the
-job runs, the actor is looked up again, so a user removed from the organization, or deactivated, is
-refused. The job then runs in the organization it was queued in, so its queries, writes and disk
+job runs, the actor is looked up again, so a user removed from or suspended in the organization, or
+deactivated, is refused. The job then runs in the organization it was queued in, so its queries, writes and disk
 are scoped like the request that queued it. A schedule entry with `per_organization` queues one job in
 each organization. See [jobs](jobs.md).
 
@@ -119,11 +174,11 @@ bypasses that API.
 
 | You do | Result |
 |---|---|
-| Run raw SQL, or build a SQLAlchemy `select` yourself | No filter and no flush check. You must add `organization_id` yourself |
-| Run an `update()` or `delete()` statement on `ctx.session` yourself (Bast's query API has no bulk update or delete) | The flush check sees ORM objects in the session, not these statements |
+| Run raw SQL, or build a SQLAlchemy `select` yourself | No filter and no flush check. You must add `organization_id` yourself. To lock rows, use the query's [`for_update()`](../orm/bulk-and-locks.md#take-turns-with-a-lock), which keeps the filter |
+| Run an `update()` or `delete()` statement on `ctx.session` yourself, instead of the query API's [`update()`](../orm/bulk-and-locks.md#change-every-match) | The flush check sees ORM objects in the session, not these statements |
 | Use a system actor with a context that names the wrong organization | The filter applies faithfully to that organization. System actors have every role |
-| Take an organization id from request input to open a context or a disk view | You have replaced the header's membership check with whatever you read. Never do it |
-| Declare a model global when it holds customer data | Every organization can read it, subject only to scopes and policies |
+| Take an organization id from request input to open a context or a disk view | You have replaced the header's membership check with whatever you read. Never do it: declare `organization_argument` instead, which the pipeline checks as it checks the header |
+| Declare a model global when it holds customer data | Your own queries on it read every organization's rows, subject only to scopes. With no `organization_id` or belongs-to `Organization`, so do its generated actions |
 | Use `disk(unscoped=True)` with a path from client input | The whole disk is open to that path |
 | Queue a job from a request that has no organization, then use paths from client input in it | The job runs without an organization: its disk is unscoped |
 | Write a policy that ignores the record | The record was found under the filter, so the record is in the caller's organization. The policy only decides on top of that |

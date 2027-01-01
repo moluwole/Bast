@@ -69,13 +69,13 @@ Start the app and a worker, queue an import, then ask for its status:
     ```
 
     ```graphql
-    { jobStatus(jobId: "jgV5kzFGRye3akBMyVMy7w") }
+    { jobStatus(jobId: "jgV5kzFGRye3akBMyVMy7w") { id name state attempts done total note error createdAt finishedAt } }
     ```
 
 The worker prints one line when the job finishes: `import_customers jgV5kzFGRye3akBMyVMy7w succeeded attempts=1`.
 With `QUEUE_DRIVER=memory` and no worker, the status of a queued job comes back as
 `{"id": "...", "name": "import_customers", "state": "queued", "attempts": 0, "done": null, "total": null, "note": null, "error": null, "created_at": "...", "finished_at": null}`,
-over REST and, as one JSON value, over GraphQL (checked against the shop). The `succeeded` line above
+over REST. Over GraphQL it is the same values under camelCase names (`createdAt`, `finishedAt`). The `succeeded` line above
 is the one the shop's README shows for a worker on Redis.
 
 ## A job
@@ -127,7 +127,8 @@ dispatching outside a context`).
 
 ### The size cap on inputs
 
-A job's inputs are stored whole: in the queue while it waits, and in the audit log on every attempt.
+A job's inputs are stored whole in the queue while it waits, and every attempt reads them again to audit them (the audit
+log keeps only [a limited part](audit.md#large-values) of a large one).
 So `dispatch` and `queue_as` refuse inputs larger than `JOB_PAYLOAD_MAX_BYTES`, **1 MiB (1,048,576
 bytes) by default**. Inputs are measured once, after validation, as compact JSON in UTF-8 bytes (so
 `"é"` counts as two). Past the cap, `dispatch` raises
@@ -185,6 +186,16 @@ Run as many workers as you like, on as many hosts as you like: a job is handed t
 time. A job handed to a worker that dies or hangs is handed out again once its `timeout` plus
 `JOB_VISIBILITY_MARGIN` has passed.
 
+<a id="slow-event-handlers"></a>
+**Slow event handlers need a larger margin.** A job's time limit covers its `handle`, not the event handlers that run after
+it, and Bast puts no limit on those when nobody cancels the job. If the handlers are still running once the margin has
+passed, another worker runs the job again. Set `JOB_VISIBILITY_MARGIN` above the time your slowest handlers take together,
+or let the handler queue a job of its own.
+
+On SQL Server, when the time limit cuts off the rollback of an error that has
+[work for after it](database.md#refusals-that-leave-work-behind), Bast does not wait for that rollback to end. The work
+may then wait a moment for a row that is still locked, and is audited as failed when its own 5 seconds end first.
+
 Before each run, the worker looks the actor up again. If the user was deleted, deactivated or has
 left the organization, the job does not run.
 
@@ -196,6 +207,7 @@ left the organization, the job does not run.
 | it raises an error (a timeout too) | `retrying`, then `failed` once the retries are used | yes, with backoff |
 | its policy refuses the actor, or the actor is gone | `denied` | no |
 | its inputs no longer validate, or a record it names is gone | `failed` | no |
+| it catches a [database refusal](../reference/errors.md#after-a-refusal-the-context-is-finished) and goes on | `retrying`, then `failed` (`TransactionRolledBack`); nothing since its last committed chunk is stored | yes, with backoff |
 | it hits a configuration error (for example a job that is `mutates = False` writes), or the actor cannot be looked up in this app | `failed` (`ConfigurationError`) | no: retrying cannot fix configuration |
 | a feature it `requires` is off in the worker's app | `failed` (`ConfigurationError`), never run; audited as the system actor `jobs` | no: retrying cannot fix configuration |
 | its signature is missing or wrong | `failed` (`EnvelopeRejected`) | no, and it is never run |
@@ -232,7 +244,7 @@ Anyone who may read a job can ask for its status with its id:
 === "GraphQL"
 
     ```graphql
-    { jobStatus(jobId: "7rQ2xk0V3m9uYb1HcPzE_A") }
+    { jobStatus(jobId: "7rQ2xk0V3m9uYb1HcPzE_A") { id name state attempts done total note error createdAt finishedAt } }
     ```
 
 ```json
@@ -242,8 +254,8 @@ Anyone who may read a job can ask for its status with its id:
 ```
 
 `state` is `queued`, `running`, `retrying`, `succeeded`, `failed` or `denied`. The status never
-shows the job's inputs, its queue or who queued it. Over GraphQL the whole status comes back as one
-JSON value.
+shows the job's inputs, its queue or who queued it. Over GraphQL `jobStatus` is the object type
+`JobStatusOut`: select the fields you want (`createdAt` for `created_at`).
 
 Who may read it:
 
@@ -297,6 +309,9 @@ or ends, the batch the job just handled is **committed as a chunk**, in this ord
    stays whatever the status already had, such as a total you reported with `ctx.progress` before the
    loop, or `null`.
 
+With the [`search`](search.md) feature on a backend that keeps its own index (`memory`), each chunk's search
+changes reach that index as the chunk commits; a chunk that rolls back sends none.
+
 An error in the loop body rolls back only the chunk not yet committed, and the job is retried as
 usual. The retry **resumes**: the loop skips the rows already committed, so the job must give the
 **same rows in the same order** on every attempt. A list (any sequence) resumes at once, by index,
@@ -305,6 +320,48 @@ For a very large source, pass a sequence (a list of ids, say) or read it in keys
 generator over every row. Read them in a fixed order, as `order_by("id")` does above, and do not read rows that the job
 itself changes (such as "customers not yet imported"), or the retry skips the wrong ones.
 `panther jobs:retry` of a parked job resumes too.
+
+**Rows that resume themselves.** Rows that know where they stand can keep their own checkpoint instead of a
+count of rows: implement `bast.jobs.Resumable`, with a `position` (a whole number of 0 or more, such as the last
+id handed out), a `total` (or `None`), and `resume(checkpoint)`, which gives the rows after a checkpoint. Iterating
+them is `resume(0)`. The loop then stores `position` as each chunk commits, and a retry starts at
+`resume(checkpoint)`: it neither reads the committed rows again nor counts them, so rows deleted between attempts
+shift nothing. A keyset read over ids is the usual case: [search's reindex](search.md) reads its records this way.
+`done` still counts the rows committed, over every attempt, and `total` is the rows' own.
+
+```python
+import asyncio
+from collections.abc import AsyncIterator
+
+from bast.jobs import Resumable
+
+
+class EvenIds:
+    """The ids 2, 4, ... up to `last`, resuming after the last one handed out."""
+
+    def __init__(self, last: int) -> None:
+        self.last = last
+        self.position = 0
+        self.total: int | None = last // 2
+
+    def __aiter__(self) -> AsyncIterator[int]:
+        return self.resume(0)
+
+    async def resume(self, checkpoint: int) -> AsyncIterator[int]:
+        for record_id in range(checkpoint + 1, self.last + 1):
+            if record_id % 2 == 0:
+                self.position = record_id
+                yield record_id
+
+
+async def main() -> None:
+    rows = EvenIds(10)
+    assert isinstance(rows, Resumable)
+    assert [record_id async for record_id in rows.resume(6)] == [8, 10]  # what a retry after 6 reads
+
+
+asyncio.run(main())
+```
 
 The loop writes `done` itself, and its `done` counts committed rows only, so you do not need
 `ctx.progress` inside it. If you call it there, that is your own report: it holds until the next chunk
@@ -331,6 +388,9 @@ What a chunk does not change:
   is written, so a worker that dies between a chunk's commit and its checkpoint does that chunk again
   on the retry, and queues that chunk's jobs again. Write the loop body so a repeated chunk is safe, as
   for any job.
+- **A cancelled chunk waits 5 seconds for its events.** When the job is cancelled or reaches its time limit, handlers that
+  take longer finish on their own, and the retry goes on after that chunk. If the process stops before they finish, those
+  events are lost: see [cancelled during the commit](database.md#cancelled-during-the-commit).
 - **The time limit covers the whole attempt.** Set `timeout` long enough for every chunk: resuming is
   for failures, not a way to split a job across time limits.
 - **One loop per attempt, in the job itself.** `ctx.chunks` works only in the running job's own
@@ -510,11 +570,16 @@ plus `JOB_VISIBILITY_MARGIN`, and that counts too: past the limit the job is par
 with the error `AttemptsExhausted`, without running (see `panther jobs:failed`), and audited once:
 a worker that hung on it and wakes after another worker parked it writes nothing. A failing run is
 logged with its traceback at ERROR on the `bast.jobs` logger (the traceback can hold values, as
-in the REST log; the job's inputs are never logged by Bast itself).
+in the REST log; the job's inputs are never logged by Bast itself). A job parked as `failed` without a retry has an ERROR
+line too, with the class of its error alone. With [error reporting](../deployment/error-reporting.md) on, a job
+sends one event, when it is parked as `failed`; an attempt that will be retried sends none.
 
-Delivery is at least once, so write jobs that can safely run twice. In particular, a job cancelled
-at its time limit while its transaction is committing may already have committed: its attempt is
-recorded as failed and the job is retried.
+Delivery is at least once, so write jobs that can safely run twice. In particular, when a job
+reaches its time limit while its transaction is committing, and the database does not say within 5 seconds how the commit
+ended, the attempt is audited as `unknown` and the job is retried. The retry may repeat work that was saved. When
+the database confirms the commit that ends the job, the job succeeded and is not run again. A limit that ends during a
+chunk's commit still ends the attempt: the chunk is counted, and the retry goes on after it. See
+[cancelled during the commit](database.md#cancelled-during-the-commit).
 
 To fail a job at once instead of retrying (a file that will never be there, a format you cannot
 read), raise an error that is `NotRetryable`: `class Unreadable(Exception, NotRetryable)` from
@@ -536,8 +601,8 @@ read), raise an error that is `NotRetryable`: `class Unreadable(Exception, NotRe
 ## Security considerations
 
 - **Inputs are capped** at `JOB_PAYLOAD_MAX_BYTES` (1 MiB by default), and so are queued event
-  payloads (when they are emitted), so one call cannot make the queue and the audit log store an
-  unbounded value on every attempt ([the size cap](#the-size-cap-on-inputs)). Queued mail has its own
+  payloads (when they are emitted), so one call cannot make the queue store an
+  unbounded value ([the size cap](#the-size-cap-on-inputs)). Queued mail has its own
   32 MiB cap.
 - **Keep Redis private**, and set `APP_KEY` so jobs are signed (see above). Anyone who can write to
   an unsigned queue can run any job as a system actor.
@@ -597,7 +662,7 @@ read), raise an error that is `NotRetryable`: `class Unreadable(Exception, NotRe
 | `Job ID is parked, but its entry is not a job envelope: it cannot be retried ...` | `panther jobs:retry` | the stored entry is unreadable; there is no job to run |
 | `Job ID is no longer parked: someone else already queued it again ...` | `panther jobs:retry` | another command queued it first; check `panther jobs:failed` |
 | `JOB_STATUS_RETENTION must be at least 3600 seconds ...` | start-up | only with a schedule; raise it ([scheduling](scheduling.md)) |
-| `JOB_VISIBILITY_MARGIN` below 10 | start-up | it must be at least 10 |
+| `JOB_VISIBILITY_MARGIN` below 20 | start-up | it must be at least 20 |
 | `NAME cannot be queued: its inputs are N bytes as JSON, over JOB_PAYLOAD_MAX_BYTES (LIMIT) ...` | `dispatch`, `queue_as` | pass an id instead of the data, or raise the cap ([the size cap](#the-size-cap-on-inputs)) |
 | `JOB_PAYLOAD_MAX_BYTES` below 1024 | start-up | it must be at least 1024 |
 | `NAME.payload_max_bytes must be a positive whole number of bytes or None` | import | fix the attribute |
@@ -609,7 +674,7 @@ read), raise an error that is `NotRetryable`: `class Unreadable(Exception, NotRe
 | `QUEUE_DRIVER` | `redis` | `redis` (shared by the app and its workers) or `memory` (this process only; nothing runs the jobs except `run_pending`) |
 | `REDIS_URL` | none | for example `redis://localhost:6379/0`; kept secret in logs and errors |
 | `JOB_STATUS_RETENTION` | `604800` | seconds a finished job's status can be read (seven days); at least `3600` when `config/schedule.py` has entries (startup refuses less) |
-| `JOB_VISIBILITY_MARGIN` | `30` | seconds added to a job's time limit before a job nobody settled is handed out again. At least 10 |
+| `JOB_VISIBILITY_MARGIN` | `30` | seconds added to a job's time limit before a job nobody settled is handed out again. At least 20; more for jobs with slow event handlers ([why](#slow-event-handlers)) |
 | `JOB_PAYLOAD_MAX_BYTES` | `1048576` | the largest a job's inputs may be, as compact UTF-8 JSON (1 MiB); larger is refused at `dispatch`. At least 1024. A job's own `payload_max_bytes` replaces it |
 
 ## Related

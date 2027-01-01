@@ -20,7 +20,7 @@ result = await client.call("write_memo", {"text": "Order paper"}, via="graphql")
   string or JSON body for REST, camelCase arguments and `id` for GraphQL, the tool's arguments for
   the tool door. Values may be Python ones (`Decimal`, `datetime`, `UUID`): they are sent the way JSON
   carries them.
-- `via` is `"rest"` (the default), `"graphql"`, `"tool"`, `"websocket"` or `"internal"`. `bast.testing.ALL_DOORS`
+- `via` is `"rest"` (the default; `"graphql"` in an app that [turns the REST door off](../architecture/doors.md#turning-a-door-off)), `"graphql"`, `"tool"`, `"websocket"` or `"internal"`. `bast.testing.ALL_DOORS`
   lists all five.
 
 A test that runs through every door:
@@ -34,7 +34,9 @@ parametrized runs makes the call through a different door and checks the same tw
 
 ## The same data through every door
 
-`data` is the same whichever door answered: the dict REST's JSON body would be.
+`data` is the same whichever door answered: the dict REST's JSON body would be. One difference: a key
+that an action leaves out of its `TypedDict` result (`NotRequired`), such as `ok` when `register` answers tokens, is
+absent there and `None` through GraphQL.
 
 ```python title="examples/memos/tests/test_doors.py"
 --8<-- "examples/memos/tests/test_doors.py:same-data"
@@ -45,9 +47,12 @@ What the client does so that holds:
 - **GraphQL answers in the schema's own names** (`author_id`), which are REST's keys, not the camelCase
   of the query (`authorId`). Values inside a JSON scalar are the action's own and are left as they are.
   By default it selects the scalar and enum fields of the action's return type, through a page's
-  `items`, and no relations.
+  `items`, and no relations. A [typed result](../how-to/rest-and-graphql.md#typed-results-payloads-value-objects-and-read-models)
+  is selected down through its object fields (a type already on the path is only `__typename`), and its
+  fields are mapped back to the keys REST sends. A union field is skipped: pass `select=` to read one.
 - **A delete gives `data` of `None`** through every door (REST answers 204 with no body).
-- **A list gives a page**: `{"items": [...], "next_cursor": ...}`.
+- **A list gives a page**: `{"items": [...], "next_cursor": ...}`, or for a numbered list (`Meta.pagination =
+  "offset"`) `{"items": [...], "total_count": ..., "page": ..., "page_size": ..., "has_next_page": ...}`.
 - **The internal door** runs the same pipeline in the process and renders the result as the other doors
   do.
 
@@ -57,7 +62,7 @@ What the client does so that holds:
 |---|---|
 | `data` | The answer, on success. |
 | `error`, `message`, `details` | On a failure: the error `code` (`forbidden`, `not_found`, `validation_error`, ...), its message, and its `details`. |
-| `status` | The HTTP status for REST. `200` for the others, which carry an error in the body. |
+| `status` | The HTTP status for REST. `200` for GraphQL and the realtime door, which carry an error in the body. For a tool call, the status of the error's code (see below). For `internal`, the error's own status. |
 | `raw` | The `httpx.Response`, for the doors that have one (not `internal`). |
 | `via` | The door that answered. |
 | `ok()` | The `data`, or an `AssertionError` that names the error code and message. |
@@ -67,6 +72,13 @@ What the client does so that holds:
 `failed_with` checks the status the door really uses. Over REST the status must be the code's own:
 `not_found` with a 500 is not `failed_with("not_found")`. GraphQL always answers `200`, and so do
 tool calls, so there the code in the body is what counts.
+
+A tool call's `status` is not one the server sent: it is inferred from the code
+(`bast.testing.result.status_for`). Under an [`ERROR_CODES`](../reference/errors.md) mapping that shows
+several of Bast's codes as one, or shows one of Bast's codes as another of Bast's (`forbidden` as
+`not_found`), that inference is ambiguous: it answers the status of the first of Bast's codes shown that way.
+Do not assert a tool call's `status` under such a mapping; assert its code, or check the status is among
+`bast.testing.result.statuses_for(code)`, every status that code may come with.
 
 ```python title="examples/memos/tests/test_doors.py"
 --8<-- "examples/memos/tests/test_doors.py:status"
@@ -91,7 +103,7 @@ but a mistake in the test raises instead of returning:
 
 | Raises | When |
 |---|---|
-| `LookupError` | The app has no such action, or the door does not serve it: an internal-only action (call it with `via="internal"`), an action that is not a tool, an app without `mcp` (or `realtime`, for `via="websocket"`), an action with no REST route. |
+| `LookupError` | The app has no such action, or the door does not serve it: an internal-only action (call it with `via="internal"`), an action that is not a tool, an app without `mcp` (or `realtime`, for `via="websocket"`), a door the app turns off (`Bast(doors=...)`), an action with no REST route. |
 | `ValueError` | `via` is not one of the five, `select=` without `via="graphql"`, or a REST call missing the input that fills its URL. |
 | `RuntimeError` | The client is not running (`async with TestClient(app)`, or the `client` fixture). |
 

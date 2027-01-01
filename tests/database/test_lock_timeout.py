@@ -10,12 +10,13 @@ import os
 from pathlib import Path
 
 import pytest
-from pydantic import SecretStr, ValidationError
+from pydantic import SecretStr
 from sqlalchemy import text
 
 from bast.database import engine as bast_engine
 from bast.database.dialect import _lock_timeout_statements  # pyright: ignore[reportPrivateUsage]
 from bast.database.engine import Database
+from bast.errors import ConfigurationError
 from bast.settings import MAX_LOCK_TIMEOUT, Settings
 
 
@@ -48,7 +49,7 @@ def test_off_by_default_and_read_from_the_environment(monkeypatch: pytest.Monkey
 def test_refused_values(value: float) -> None:
     """Positive, finite, and no longer than every supported database accepts (SQL Server's LOCK_TIMEOUT
     and Postgres' lock_timeout are 32-bit milliseconds)."""
-    with pytest.raises(ValidationError, match=r"DATABASE_LOCK_TIMEOUT must be a finite number of seconds above 0 and at most 2147483"):
+    with pytest.raises(ConfigurationError, match=r"DATABASE_LOCK_TIMEOUT must be a finite number of seconds above 0 and at most 2147483"):
         Settings(database_lock_timeout=value)
 
 

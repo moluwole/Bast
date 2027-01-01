@@ -15,15 +15,16 @@ from alembic.autogenerate import compare_metadata, render_python_code
 from alembic.migration import MigrationContext
 from alembic.operations import ops
 from sqlalchemy.dialects import mssql, mysql, postgresql, sqlite
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.schema import CreateIndex
 
 from bast import Model, field
 from bast._context import context, system
 from bast.database import Database
+from bast.errors import InvalidInput
 from bast.models import registry
 from bast.models.migrate import compare_type, render_item
 from bast.organizations import Organization
+from tests.support.refusals import assert_unique_refusal
 from tests.conftest import ALL_FEATURES
 
 pytestmark = pytest.mark.filterwarnings("ignore:This declarative base already contains a class")
@@ -75,12 +76,14 @@ async def test_two_nulls_and_a_duplicate_value(database: Database, tables: Any) 
         ctx.session.add_all([tenant_gadget(), tenant_gadget(), tenant_gadget(serial="X")])
     async with context(actor=SYSTEM, org=None):
         assert len(await gadget.query().get()) == 3
-    with pytest.raises(IntegrityError):
+    with pytest.raises(InvalidInput) as duplicate:
         async with context(actor=SYSTEM, org=None) as ctx:
             ctx.session.add(gadget(name="d", serial="X"))
-    with pytest.raises(IntegrityError):
+    assert_unique_refusal(duplicate.value, "serial")
+    with pytest.raises(InvalidInput) as duplicate:
         async with context(actor=SYSTEM, org=organization.id) as ctx:
             ctx.session.add(tenant_gadget(serial="X"))
+    assert_unique_refusal(duplicate.value, "serial")
 
 
 async def test_the_live_database_matches_the_models(database: Database, tables: Any) -> None:

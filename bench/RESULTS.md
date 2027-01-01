@@ -17,7 +17,7 @@ leave the same rows behind.
 | 4 | + organizations | the same, `X-Organization`, membership roles, clerk scope |
 | 5 | + audit | the same, an audit row and the `order.approved` event |
 | 6 | + jobs | the same, and `POST /api/orders/{id}/approve` also queues `notify_customer` |
-| 7 | rung 5's + views | `GET /orders`: a signed-in HTML page (session cookie) of the first 25 orders; not yet measured |
+| 7 | rung 5's + views | `GET /orders`: a signed-in HTML page (session cookie) of the first 25 orders |
 
 ## Results
 
@@ -480,8 +480,9 @@ that is not shown to be the subscriber's cost.
 
 ## Rung 7: a signed-in page
 
-**Not yet measured.** No run of rung 7 has been made; there are no numbers for it here or in
-`bench/ladder/baseline.json`.
+**Bast serves 0.62 times FastAPI's requests per second** (median of nine CI runs, 0.595 to 0.673; "The baseline" below). In
+the run closest to it: Bast 332 requests/s (p50 198 ms, p99 503 ms), FastAPI 533 (p50 110 ms, p99 598 ms). Where the
+difference goes has not been profiled.
 
 Rung 7 is rung 5's features (database, auth, organizations, audit; no jobs) plus `views`. It measures one
 endpoint, `GET /orders`: a server-rendered HTML page of the first 25 orders of the manager's organization, signed in
@@ -508,11 +509,9 @@ has `auto_reload` off, as Bast's has outside `DEBUG`). The parity test compares 
 whole (but for Bast's kept trailing newline), the redirect to `/sign-in?next=...` without a cookie, the cleared cookie
 for an unknown or ended session, the last-seen write and the 403 of a user no longer in the organization.
 
-The CI gate runs every rung, rung 7 included, and its `bench-results` artifact has rung 7's numbers. Until a run
-with rung 7 is committed as `bench/ladder/baseline.json`, `report check` prints `NOTE rung 7: new since the
-baseline, so not gated`: a rung listed in `UNBASELINED` (in `bench/ladder/report.py`; empty it in the re-baseline
-commit) is reported, not ratio-gated, though more than 1% non-2xx responses from either app still fails the run. Any
-other rung missing from the baseline (one a re-baseline left out, the top one included), or an endpoint missing from
+The CI gate runs every rung, and rung 7 is gated since the baseline of 17tnw2bx7wk. A rung added after a baseline is
+listed in `UNBASELINED` (in `bench/ladder/report.py`; empty it in the re-baseline commit): `report check` prints a `NOTE`
+and does not gate its ratio, though more than 1% non-2xx responses from either app still fails the run. Any other rung missing from the baseline (one a re-baseline left out, the top one included), or an endpoint missing from
 a rung the baseline has, fails the run.
 
 ## The cache rung: cached against uncached (Bast against Bast)
@@ -602,7 +601,7 @@ runner printed `--rungs`, `--jobs` and `--stretch`; regenerating it from a JSON 
 
 - **Where it runs.** The development machine is macOS, so the run happens inside Docker Desktop's Linux VM (10 CPUs,
   10.7 GiB). One user-defined Docker network holds Postgres 16, one `python:3.12` container with this checkout mounted
-  and installed (`pip install -e ".[dev]"`) that runs each app under Granian (1 worker), and the oha container
+  and installed, with the exact library versions of `uv.lock` (`INSTALL` in `bench/ladder/run.py`), that runs each app under Granian (1 worker), and the oha container
   (`ghcr.io/hatoo/oha:1.17.0`). `--network host` does not exist on Docker Desktop, so the shared network is used on
   Linux too (CI): one code path. Load generator, Postgres and the app share the VM's CPUs, so **absolute numbers are
   a laptop VM's; the comparison between the apps, run on the same data in the same VM, is the point.**
@@ -636,11 +635,86 @@ printed as a `NOTE` and does not fail. A broken run (a rung and endpoint missing
 either app's share of non-2xx responses up by more than a point) fails as before. The report's "Run on" line names the
 runner's CPU model, so absolute numbers can be compared like with like by hand.
 
-**The baseline** is the `bench-results` artifact of bench.yml run
-[47636681660](https://github.com/moluwole/Bast/actions/runs/47636681660) (2026-12-06, commit `253c64c`, all six
-rungs, `--jobs 10000`, an AMD EPYC 7763 runner with 4 CPUs), committed as is: it has no `provisional` flag, so slower
-ratios fail the build. That job took **47 minutes** of its 90 (rungs 1 to 5 alone take 21 to 23), so `--jobs 10000`
-stays. Its requests/s ratios are within 4% of the median of the seven CI runs below at every row.
+**The baseline** (17tnw2bx7wk, 2026-12-31) comes from nine `workflow_dispatch` runs of commit `ccdb796`, with the
+library versions of `uv.lock` (FastAPI 0.165.1, Granian 2.8.9): Bast's code is main's at `e8ab5d1`. Each row is copied as
+is from the run whose ratio was closest to that row's median of the nine, first attempts only; one row differs, below.
+Before, most rows came from a single run, whose reading is often several percent off, and sometimes 12% or far more. `meta.sources` names the run behind each
+row. `meta.machine` and `meta.versions` are run [52926987743](https://github.com/moluwole/Bast/actions/runs/52926987743)'s; the versions are the same in all nine,
+the machines are not.
+
+| Row | Before | Now | Change | The nine readings |
+|---|---:|---:|---:|---|
+| 1, quote | 1.057 | **1.251** | +18.4% | 1.222 to 1.353 |
+| 2, list | 0.827 | **0.790** | -4.4% | 0.781 to 0.817 |
+| 2, approve | 0.814 | **0.827** | +1.6% | 0.585 to 0.885 |
+| 3, list | 0.974 | **0.929** | -4.7% | 0.870 to 0.965 |
+| 3, approve | 0.973 | **0.969** | -0.5% | 0.866 to 1.012 |
+| 4, list | 1.044 | **1.021** | -2.2% | 0.931 to 1.042 |
+| 4, approve | 1.053 | **1.021** | -3.1% | 0.947 to 1.130 |
+| 5, list | 0.943 | **0.960** | +1.9% | 0.872 to 1.007 |
+| 5, approve | 0.920 | **0.856** | -7.0% | 0.788 to 0.940 |
+| 6, approve | 0.983 | **0.915** | -6.9% | 0.888 to 1.011 |
+| 7, signed-in page | none | **0.623** | new | 0.595 to 0.673 |
+| Jobs/s, concurrency 1 | 0.708 | **0.701** | -0.9% | 0.683 to 0.787 |
+| Jobs/s, concurrency 4 | 0.736 | **0.810** | +10.0% | 0.768 to 0.945 |
+
+- **Approve got slower, and it is Bast.** Rungs 5 and 6 fell 7%. The owner accepted today's speed as the baseline, so that
+  the check stops failing pull requests that changed nothing; the loss is written down here instead. Run
+  [52915536544](https://github.com/moluwole/Bast/actions/runs/52915536544) split it: nine machines each measured rungs 5 and 6 with Bast of 17 December (`ed94c5a`)
+  and of today, both with the locked libraries, and main with the newest libraries.
+
+  | Row | Bast, 17 December to 31 December | The newest libraries against the locked ones |
+  |---|---|---|
+  | 5, approve | **-11.1%** (95%: -13.4 to -8.8) | -4.4% (-10.4 to +2.1) |
+  | 6, approve | **-10.8%** (-14.8 to -6.6) | -0.5% (-2.8 to +1.9) |
+  | 5, list | **-7.2%** (-9.3 to -5.1) | -5.2% (-10.7 to +0.6) |
+
+  Bast was slower on all nine machines in every row. What the libraries cost an approve cannot be told from nothing: one
+  machine makes most of it (without it, -1.7% at rung 5 and +0.1% at rung 6). For the list it may be real: eight of nine
+  machines read lower, -3.0% (-6.2 to +0.2) without that machine. Bast's loss is larger than the fall in the table above,
+  because the old baselines sat below what the December code reads here; they were taken with other library versions, from
+  one run (rung 5) or three (rung 6).
+- **Rung 1 rose because of the locked libraries, not Bast.** With the newest ones (FastAPI 0.170, Granian 3.0), five
+  pull request runs of 30 and 31 December read 0.980 to 1.092 (six readings; runs [52748047261](https://github.com/moluwole/Bast/actions/runs/52748047261),
+  [52840975071](https://github.com/moluwole/Bast/actions/runs/52840975071), [52841519897](https://github.com/moluwole/Bast/actions/runs/52841519897),
+  [52860689707](https://github.com/moluwole/Bast/actions/runs/52860689707) and [52872910987](https://github.com/moluwole/Bast/actions/runs/52872910987)).
+  Rung 1's limit is now 1.101. So **a `uv.lock` update to those versions needs a new baseline**: without one it will most
+  likely fail rung 1. "To re-baseline" below says how; the run's NOTE on versions names what changed.
+- **Jobs at concurrency 4 follow the runner's CPU**: 0.74 to 0.83 on an EPYC 7763, EPYC 9V74 or Xeon 8370C, 0.87 to 0.95 on
+  the faster ones. The median of the nine, 0.894, was a fast runner's, and its limit would fail 7 of the 18 readings of this
+  commit (the nine and the split run's nine). So this row is the run of the nine closest to the median of all 18 (0.807):
+  none of them falls below its limit of 0.713. The cost: on the fastest runners (Xeon 6975P-C) a slowdown of the jobs must
+  pass about 24% to be caught, and 18% to 22% on the other fast ones. On an EPYC 7763 only 4% to 12% of room is left, so if
+  this row fails with no change to the jobs, look at the runner first.
+- **The other rows have less room on some runners too.** On an EPYC 9V45, rung 4's list reads about 0.94, 4% above its
+  limit, and rungs 5 and 6 typically 8% to 9%, rung 5's lowest single readings 3% to 4% (two to four readings each). The
+  second attempt usually covers this; it can land on the same kind of runner.
+
+No reading of this commit falls below the new limits on any other row, except one of ten at rung 2 approve (0.585).
+
+**The approve misses of December (17tnw2bug9n).** PRs #144, #145 (bench files only) and #147 (docs only) failed the
+gate on `POST /api/orders/{id}/approve` at rungs 3, 4, 5 or 6 by 12% to 16%, and re-runs passed. Over 300 bench.yml
+runs (2026-12-05 to 2026-12-16):
+- **No single merge caused it.** Grouped by the main commit each run measured, the approve ratio (rungs 3 to 6, each
+  over its median) drifts from 1.03-1.04 on 2026-12-05/06 to 0.98-0.99 on 2026-12-11/14 and 0.94-0.96 on 2026-12-15/16.
+  It recovers to 1.00-1.02 after #183 (the membership query built once). No merge moves it more than the noise, #143
+  and #144 included. The list ratio drifts the same way, so the cost sits on the shared request path, and the drift
+  shows on every CPU model alike (EPYC 7763 rung 3 approve 1.057 to about 1.00).
+- **On Bast's side.** On EPYC 7763 between 2026-12-05/07 and 2026-12-13 on, Bast's median requests/s fell 6% at rung 3
+  approve and 3% at rung 4, against FastAPI -1.4% and +0.3% (Vera). That fits the many feature merges of that week
+  on the shared path, but it is a hypothesis, not a bisect.
+- **The approve baselines sat high.** Against the readings since 2026-12-13, the 2026-12-06 baseline was 6.5% to 8.2%
+  above the median at rungs 2, 3, 4 and 6 approve. So the gate tripped about 5% below where the code sat, not 12%.
+  With main's baselines, 30% of those 114 runs tripped somewhere on rungs 2 to 6. With #185's rung 2 and rung 6
+  values, 18% would trip; with rungs 3 and 4 re-taken as well, 6%. The rest is the tail noise that the second
+  attempt deals with ("A second attempt on a fresh runner").
+- **FastAPI was not pinned.** Until 17tnw2bx7wk the ladder installed `.[dev]` with pip, so the rival's version moved
+  under the ratio (it now installs `uv.lock`'s versions):
+  FastAPI 0.165.2 to 2026-12-08, 0.167.0 and 0.168.0 from 2026-12-11, and 0.168.1 from 2026-12-14. The per-run
+  `meta.versions` record it.
+
+The data (one row per run, shard and endpoint, with CPU model and commit) and the scripts behind these numbers are
+kept with the ticket.
 
 **Why a ratio and not absolute numbers.** Seven bench.yml runs on 2026-12-06 (runs 47628259521, 47629248492,
 47630703962, 47632090645, 47633248200, 47636681660, 47638035812) landed on three CPU models, and the CPU alone moves
@@ -714,21 +788,108 @@ EPYC 7763, EPYC 9V45, Xeon Platinum 8370C) with no shard retried.
 rung 6 approve 0.99 (0.99 in run 47704903306), jobs/s at concurrency 1 0.66 (0.66) and at 4 0.73 (0.74). The baseline
 was not re-taken for the split.
 
-**Noisy runners.** Each run now lands on four runners, so it meets a noisy one more often. In the first three
+**Noisy runners.** Each run now lands on five runners, so it meets a noisy one more often. In the first three
 sharded runs every shard on an AMD EPYC 9V74 was noisy, and two of them failed the gate on one row each (rung 5
-approve -24%, rung 6 approve -27%) while the other shards, on EPYC 7763, EPYC 9V45 and Intel runners, gave tight
-runs. The failing rows' runs spread by 37% to 56% (max minus min over the median, Bast 150, 166, 220 requests/s
-and 153, 179, 252), every healthy row by 19% at most. So `check` calls a too-slow row whose runs spread by more
-than **30%** for either app `NOISY` (it still fails, and the line names the spreads), prints the runners' CPU
-models first, and exits 3 when every failure is a noisy row. Each shard checks its own rows (`check --shard`)
-and on exit 3 measures once more on the same runner, keeping the first attempt as `noisy-attempt.json` in its
-artifact; a regression on steady runs is not retried. A clean run costs nothing more; a retried shard about
-doubles its time (about 30 minutes for the longest). The cost: on a noisy runner a real regression gets a second
-draw, and only the second counts; but a 12% drop on a runner whose runs move by 37-56% was never resolvable there.
+approve -24%, rung 6 approve -27%), with runs spreading by 37% to 56% (max minus min over the median). `check` still
+labels a too-slow row whose runs spread by more than **30%** for either app `NOISY`, but the label no longer decides
+anything: the tails are wider than one draw can tell from a regression, on steady runs as well as spread ones (below).
 
-To re-baseline: run bench.yml on the integration branch (`workflow_dispatch`), download the `bench-results` artifact
-of that run (never of a pull request's run, whose numbers come from the pull request's code) and commit its
-`bench-results.json` as `bench/ladder/baseline.json`.
+**A second attempt on a fresh runner.** Since 17tnw2bug9n, `check --shard` exits **3** when too-slow rows are all
+that is wrong with a shard (1 when anything is broken), and the `retry` job then measures that shard once more on a
+runner of its own. Since 17tnw2bujpq a `triage` job picks those shards first (`report triage`, by the same rule) and
+`retry` runs a leg for each of them only, so a clean run takes 7 jobs (5 shards, triage, ladder) instead of 11; the `ladder` job joins the second attempts apart (`retry-attempts.json` in the `bench-results`
+artifact, next to the first attempts) and runs `check --retry`. **A row fails only when it is too slow in both
+attempts**, or when its shard was not measured again. A row too slow only in the second attempt does not fail (its
+first reading was within the limit). A broken shard (partial, rungs missing, a rise of non-2xx responses) is never
+re-measured; it fails, and so does a second attempt that fails or is partial. The check's lines, both ratios of each
+tripped row included, go to the job summary. Before this, a shard was measured again only when every too-slow row
+was NOISY, on the same runner, and only the second draw counted.
+
+Why, in numbers (300 bench.yml runs, 2026-12-05 to 2026-12-16; 114 since 2026-12-13, on rungs 2 to 6):
+- **Single readings have heavy tails.** Since 2026-12-13 a row's readings sit within 2.3-3.5% (median absolute
+  deviation) of its median, but its lowest fall 14% to 36% below. A run of PR #185 (baseline data only, no code
+  change) read rung 4 approve 0.806 and rung 5 approve 1.221. With every row baselined at its own median, **8% of runs
+  would still trip** somewhere.
+- **The same runner is a poor second draw.** Of 8 same-runner retries whose first attempt tripped an approve or list
+  row, 4 came back clean, while full re-runs (fresh runners) usually passed.
+- **Simulated on those readings** (rows at their medians; a shard re-drawn from the readings of other runs):
+  | rule | false alarm per run | catches a 12% / 15% / 20% drop of one row |
+  |---|---|---|
+  | one draw (before) | 8.7% | 53% / 86% / 96% |
+  | the second draw counts | 0.4% | 26% / 73% / 91% |
+  | geometric mean of the two | 1.6% | 41% / 80% / 94% |
+  With each baseline 3% too high (a single dispatch run's error), the false alarms become 19.3%, 1.6% and 4.1%.
+  Too slow in both attempts, per row, is the second rule applied row by row: the same catch rate. It was chosen over
+  the geometric mean because it holds up better against baseline error and against one -36% reading (Vera,
+  17tnw2bug9n). The cost: a drop of exactly 12% is caught about a quarter of the time. A real regression shows on
+  every push to the pull request, while a tail reading does not.
+- **The cost in time.** A clean shard costs nothing more since `triage` (17tnw2bujpq); before it, each spent about a
+  minute in a `retry` leg of its own. A shard that trips is measured twice, 10 to 15 minutes more, at about the trip rate: 6% of runs with the baselines below, so 3% more runner time.
+
+**Slow runners (17tnw2bujpq).** In December rung 1 (`POST /api/quote`) failed the gate on slow runners for every
+branch: PR #198 failed both attempts, at 1.036 on an EPYC 7763 and 1.034 on an EPYC 9V74, against a baseline of 1.178
+(the limit 1.037). Over 82 bench.yml runs (2026-12-16 to 2026-12-18, every shard):
+- **Most of it was a stale baseline.** Rung 1's ratio stepped down on 2026-12-16, between about 09:00 and 13:00 UTC,
+  on every CPU model: median 1.151 over 23 runs before, 1.077 over 43 runs from 21:00 on (Bast's absolute rate fell
+  about 8%, FastAPI's about 3%). Main merged #179 and #181 in that window; it is not bisected. The 2026-12-06 baseline
+  sat 9% above main, leaving the 12% limit about 3% of room. Rung 1 was then re-taken at 1.057. The
+  dispatch runs of 2026-12-18 read a little lower again (Vera: about -1%, from the merges since), not bisected either.
+- **A slow runner reads rung 1 a little low.** FastAPI's own rate measures the runner: rung 1's medians by CPU are
+  3,450 requests/s on an EPYC 7763, 4,590 on a Xeon Platinum 8573C, 5,090 on an EPYC 9V74, 5,710 on a Xeon 6973P-C,
+  7,520 on a Xeon 6975P-C and 7,890 on an EPYC 9V45. Since the step, runners below 0.75 of the median read a ratio of
+  1.060 (13 runs, lowest 1.036), the others 1.088 (30 runs, lowest 1.038): about 2.5% lower.
+- **Elsewhere slow runners are not the tail.** At rungs 2 to 6 and the jobs rows few runners fall below 0.75 of the
+  median (0 to 9 of 82), and their ratios sit within a few percent of the median. The heavy tails (-13% to -40%) come
+  from runners at normal speed, which the second attempt handles.
+
+So **a slow runner cannot fail rung 1 on its own** (`SLOW_RUNNER` in bench/ladder/report.py). An attempt of rung 1
+ran on a slow runner when FastAPI's median there is below **0.75** of its reference rate, and the ratio is at most
+**15%** below the baseline (the limit plus about the slow runners' bias). The reference rates are `meta.reference_rates`
+in the baseline: each row's rival median (FastAPI's requests/s, Celery's jobs/s), over those 82 runs then and over the
+nine runs of the baseline since 17tnw2bx7wk (FastAPI's rung 1 is slower at its locked version: 4,169 against 5,131).
+Nine runs are a weaker reference than 82, and none of them measured rung 1 on an EPYC 7763. Rung 1 too slow in both attempts, both on slow runners, prints `SLOW-RUNNER`, gets a warning annotation on the
+run, and does not fail. One normal-speed attempt that is too slow, or a drop beyond 15%, still fails. Only rung 1 is
+excused, because only there did the ratio follow the runner's speed over those 82 runs (correlation 0.73 with the log of FastAPI's
+rate; -0.24 to +0.27 on the other rows). With the locked libraries jobs at concurrency 4 follow it as well; their baseline
+allows for that instead ("The baseline" above). Nothing is excused when half or more of the first attempt's rows ran below 0.75 of
+their reference (at most 3 of 12 did in those 82 runs, and 6 of 13 in run 52926987743 against the present rates, one row short of half;
+one slow runner on the rungs 1-3 shard can account for up to 5): the rates, not the runners, moved (a slower FastAPI release
+in `uv.lock`, or a slower harness), and a NOTE says to re-take them. Without `reference_rates`,
+no runner counts as slow and the gate is as strict as before. Every too-slow line names the rival's rate, its share of
+the reference and the runner's CPU model. `tests/bench/test_ladder_call_budget.py`, which counts Bast's Python calls
+per request and so cannot be moved by a runner, is still the backstop.
+
+What it costs and buys (Vera, 17tnw2bujpq), resampled from rung 1's 43 readings since the step, as two independent
+runners per run, against a baseline at their median of 1.077 (against the re-taken 1.057, which sits below them, every
+catch rate is lower: 12% / 15% / 20% caught 3% / 52% / 91% without the rule, 1% / 48% / 91% with it):
+- **False alarms: none either way.** The limit was 0.948 and the lowest reading 1.036; slow runners read 1.060 (sd about
+  0.014). With rung 1 re-baselined then, the rule had nothing left to clear, and it would not have saved #198 either: that
+  run's second attempt was on an EPYC 9V74 at 0.97 of the reference, a normal runner. It is insurance against the next
+  stale or high baseline pick, which is what failed rung 1 in December.
+- **Catch rate on rung 1:** a drop of 12% is caught 17% of the time against 24% without it; 15% and beyond, 78% and
+  100% either way. Elsewhere nothing changes. If the second attempt's runner tends to share the first's speed class
+  (the data has too few pairs to say), the loss at 12% grows: about 14% against 28% at a correlation of 0.5.
+
+**To re-baseline** (this is the full description; other places point here):
+1. **Where.** Dispatch bench.yml (`workflow_dispatch`) on main, or on a branch whose `src/bast` is the same as main's. A
+   pull request that updates `uv.lock` takes its new baseline on its own branch, because main does not have the new versions
+   yet. Never use numbers of a branch that changes Bast: they would record its own slowdown as normal. If an update also
+   needs a change in Bast, merge that change first; when it cannot work with the old versions, the owner decides.
+2. **How many.** At least five runs, better nine, all of one commit and with the same `meta.versions`. Start them one after
+   another: GitHub keeps one waiting run per branch, and a newer one replaces it. Use each run's `bench-results.json` (the
+   `bench-results` artifact), not the second attempts.
+3. **Rows.** Per row (a rung and endpoint, or a jobs row), take the median of the runs' ratios and copy the row as is, both
+   apps, from the run closest to it. If more than one reading of this same code falls below a row's new limit, the row needs
+   another choice, with the reason written down (jobs at concurrency 4 above).
+4. **`meta`.** Take all of it (versions, commit, date, machine, settings) from one of the new runs, without `shards`. Work out
+   `meta.reference_rates` again from the same runs: the median of the rival's rate per row. Name the run behind each row, and
+   the runs behind the rates, in `meta.sources`. A test fails when a rate is missing.
+5. **Compare with the old baseline.** Set each row beside its old value. Where Bast fell, find out why (the versions, or
+   Bast's own code) and get the loss accepted by the owner: a new baseline makes it normal.
+6. **Around it.** Empty `UNBASELINED` when the new baseline has its rungs, and rewrite "The baseline" above, losses included.
+
+To re-take only some rows, with the versions unchanged: replace those rows, their reference rates and their sources, and leave
+the rest of the file as it is. A `uv.lock` update that changes a version the bench records needs all rows re-taken.
 
 A failed run is not lost: the results gathered so far are written next to `--out` as `<name>.partial.json` (for
 example `bench/ladder/results.partial.json`), marked `"partial": true` with the error in `meta`, and `--out` is left
@@ -1266,7 +1427,7 @@ SQLAlchemy's default connection pool on asyncpg.
 
 What the FastAPI side does **not** do: no generic pipeline or registry lookups, no per-request
 Context or contextvars, no ORM identity map or unit of work (SQLAlchemy Core rows only), no event
-bus, no pydantic response validation (it writes JSON directly with orjson, as Bast does), no
+bus, no pydantic response validation (it writes JSON directly, with orjson until 17tnw2bu3tw and with pydantic_core's `to_json` since, as Bast does), no
 GraphQL door, no `via`/actor bookkeeping beyond the audit columns it writes, and no input redaction
 in the audit `inputs`. It is the fastest straightforward way we know to do the same work by
 hand, and a team would normally write less of it carefully. What Bast does not do that a

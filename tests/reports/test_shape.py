@@ -115,6 +115,9 @@ def test_a_hidden_field_of_a_model_row_is_refused() -> None:
         ("decimal", Decimal("1.50"), "1.50"),
         ("decimal", "2.75", "2.75"),
         ("decimal", 0.1, "0.1"),
+        ("decimal", Decimal("1E+3"), "1000"),  # a response never carries an exponent
+        ("decimal", "1E+3", "1000"),
+        ("decimal", Decimal("0E-10"), "0.0000000000"),
         ("boolean", True, True),
         ("boolean", 0, False),
         ("boolean", 1, True),

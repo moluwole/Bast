@@ -231,3 +231,345 @@ def test_filter_never_raises_without_app() -> None:
         [sys.executable, "-c", code], check=False, capture_output=True, text=True, cwd=REPO, env=env
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+# --- LOG_EXCEPTION_MESSAGES: an exception's class and frames, never its message -------------------------
+
+SECRET = "marker-ada@example.com-tok_123"
+
+
+class Withheld(Exception):
+    """An app exception: logged as `tests.test_logging.Withheld`."""
+
+
+def _raise_chained() -> None:
+    try:
+        try:
+            raise KeyError(SECRET + "-inner")
+        except KeyError as exc:
+            raise ValueError(SECRET + "-context") from exc
+    except ValueError:
+        raise Withheld(SECRET + "-outer")  # noqa: B904  # an implicit __context__, on purpose
+
+
+def _exc_info(fn: Any) -> Any:
+    try:
+        fn()
+    except BaseException:  # noqa: BLE001
+        return sys.exc_info()
+    raise AssertionError("did not raise")
+
+
+def _record(exc_info: Any) -> logging.LogRecord:
+    return logging.LogRecord("bast.rest", logging.ERROR, __file__, 1, "Unhandled error", None, exc_info)
+
+
+@pytest.fixture
+def settings_messages() -> Iterator[Any]:
+    """Set `LOG_EXCEPTION_MESSAGES` for one test, putting the settings back after."""
+    from bast.settings import Settings, configure_settings
+    import bast.settings as module
+
+    before = module._settings  # pyright: ignore[reportPrivateUsage]
+
+    def set_(on: bool) -> None:
+        configure_settings(Settings(log_exception_messages=on))
+
+    yield set_
+    module._settings = before  # pyright: ignore[reportPrivateUsage]
+
+
+def test_the_setting_defaults_to_withholding_messages(monkeypatch: pytest.MonkeyPatch) -> None:
+    from bast.settings import Settings
+
+    monkeypatch.delenv("LOG_EXCEPTION_MESSAGES", raising=False)
+    assert Settings(_env_file=None).log_exception_messages is False  # pyright: ignore[reportCallIssue]
+    monkeypatch.setenv("LOG_EXCEPTION_MESSAGES", "true")
+    assert Settings(_env_file=None).log_exception_messages is True  # pyright: ignore[reportCallIssue]
+
+
+@pytest.mark.parametrize("formatter", ["json", "text"])
+def test_withheld_exception_keeps_class_and_frames_but_no_message(formatter: str, settings_messages: Any) -> None:
+    from bast.logging import TextFormatter
+
+    settings_messages(False)
+    record = _record(_exc_info(_raise_chained))
+    out = JsonFormatter().format(record) if formatter == "json" else TextFormatter().format(record)
+    assert SECRET not in out
+    text = json.loads(out)["traceback"] if formatter == "json" else out
+    assert "tests.test_logging.Withheld" in text  # the qualified class
+    assert "ValueError" in text and "KeyError" in text  # the chain, both links
+    assert "The above exception was the direct cause of the following exception:" in text
+    assert "During handling of the above exception, another exception occurred:" in text
+    assert "_raise_chained" in text and 'File "' in text and "line " in text  # the raising frame
+    assert text.startswith("Traceback (most recent call last):") or "\nTraceback (most recent call last):" in text
+    if formatter == "json":
+        assert json.loads(out)["exc_type"] == "Withheld"
+
+
+@pytest.mark.parametrize("formatter", ["json", "text"])
+def test_messages_are_kept_when_the_setting_is_on(formatter: str, settings_messages: Any) -> None:
+    from bast.logging import TextFormatter
+
+    settings_messages(True)
+    record = _record(_exc_info(_raise_chained))
+    out = JsonFormatter().format(record) if formatter == "json" else TextFormatter().format(record)
+    assert SECRET + "-outer" in out and SECRET + "-inner" in out
+
+
+def test_formatter_argument_overrides_the_setting(settings_messages: Any) -> None:
+    from bast.logging import TextFormatter
+
+    settings_messages(True)
+    record = _record(_exc_info(_raise_chained))
+    assert SECRET not in JsonFormatter(exception_messages=False).format(record)
+    assert SECRET not in TextFormatter(exception_messages=False).format(record)
+    settings_messages(False)
+    assert SECRET in JsonFormatter(exception_messages=True).format(record)
+    assert SECRET in TextFormatter(exception_messages=True).format(record)
+
+
+def test_text_formatter_ignores_a_cached_traceback_with_the_message(settings_messages: Any) -> None:
+    """A stdlib formatter on another handler caches `exc_text` (message included) on the record first."""
+    from bast.logging import TextFormatter
+
+    settings_messages(False)
+    record = _record(_exc_info(_raise_chained))
+    assert SECRET in logging.Formatter().format(record)  # fills record.exc_text
+    cached = record.exc_text
+    out = TextFormatter("%(levelname)s %(name)s %(message)s").format(record)
+    assert SECRET not in out
+    assert out.startswith("ERROR bast.rest Unhandled error\nTraceback (most recent call last):")
+    assert record.exc_text == cached  # the other handler's cache is left as it was
+
+
+def test_notes_groups_and_syntax_errors_are_withheld(settings_messages: Any) -> None:
+    from bast.logging import TextFormatter
+
+    settings_messages(False)
+
+    def group() -> None:
+        noted = RuntimeError(SECRET + "-member")
+        noted.add_note(SECRET + "-note")
+        raise ExceptionGroup(SECRET + "-group", [noted, ExceptionGroup("nested", [OSError(SECRET + "-os")])])
+
+    def syntax() -> None:
+        compile(f"x = '{SECRET}' +", "<input>", "exec")
+
+    for fn, expected in ((group, ("ExceptionGroup", "RuntimeError", "OSError")), (syntax, ("SyntaxError",))):
+        record = _record(_exc_info(fn))
+        for out in (json.loads(JsonFormatter().format(record))["traceback"], TextFormatter().format(record)):
+            assert SECRET not in out
+            for name in expected:
+                assert name in out, out
+
+
+def test_a_cycle_in_the_chain_is_rendered_once(settings_messages: Any) -> None:
+    settings_messages(False)
+    a, b = ValueError(SECRET), KeyError(SECRET)
+    a.__context__, b.__context__ = b, a
+    out = JsonFormatter().format(_record((ValueError, a, None)))
+    assert SECRET not in out
+    assert json.loads(out)["traceback"].count("KeyError") == 1
+
+
+def test_unreadable_settings_withhold_the_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    import bast.logging as module
+    import bast.settings
+
+    def broken() -> Any:
+        raise RuntimeError("settings unreadable")
+
+    monkeypatch.setattr(bast.settings, "get_settings", broken)
+    record = _record(_exc_info(_raise_chained))
+    assert SECRET not in JsonFormatter().format(record)
+    assert SECRET not in module.TextFormatter().format(record)
+
+
+def test_suppressed_context_is_left_out(settings_messages: Any) -> None:
+    settings_messages(False)
+
+    def from_none() -> None:
+        try:
+            raise KeyError(SECRET)
+        except KeyError:
+            raise Withheld(SECRET) from None
+
+    out = json.loads(JsonFormatter().format(_record(_exc_info(from_none))))["traceback"]
+    assert "KeyError" not in out and "During handling" not in out
+    assert out.endswith("tests.test_logging.Withheld")
+
+
+def test_wide_and_deep_groups_are_capped(settings_messages: Any) -> None:
+    settings_messages(False)
+    wide = ExceptionGroup(SECRET, [ValueError(f"{SECRET}{n}") for n in range(20)])
+    out = json.loads(JsonFormatter().format(_record((ExceptionGroup, wide, None))))["traceback"]
+    assert out.count("ValueError") == 15 and "and 5 more exceptions" in out
+    deep: BaseException = OSError(SECRET)
+    for _ in range(12):
+        deep = ExceptionGroup(SECRET, [deep])
+    out = json.loads(JsonFormatter().format(_record((ExceptionGroup, deep, None))))["traceback"]
+    assert "OSError" not in out and "max_group_depth is 10" in out
+    assert SECRET not in out
+
+
+def test_deep_recursion_collapses_repeated_frames(settings_messages: Any) -> None:
+    settings_messages(False)
+
+    def down(n: int) -> None:
+        if n == 0:
+            raise Withheld(SECRET)
+        down(n - 1)
+
+    out = json.loads(JsonFormatter().format(_record(_exc_info(lambda: down(200)))))["traceback"]
+    assert out.count("in down") == 4  # as the standard library: the recursive call three times, then the raise
+    assert "[Previous line repeated 197 more times]" in out
+    assert SECRET not in out
+
+
+@pytest.mark.parametrize("formatter", ["json", "text"])
+def test_logger_exception_and_empty_exc_info(formatter: str, settings_messages: Any) -> None:
+    from bast.logging import TextFormatter
+
+    settings_messages(False)
+    stream = StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(JsonFormatter() if formatter == "json" else TextFormatter("%(message)s"))
+    logger = logging.getLogger("tests.bast_logging.exc_info")
+    logger.addHandler(handler)
+    logger.propagate = False
+    try:
+        try:
+            raise Withheld(SECRET)
+        except Withheld:
+            logger.exception("caught")  # exc_info=True
+        logger.error("outside", exc_info=True)  # no exception being handled: (None, None, None)
+    finally:
+        logger.removeHandler(handler)
+    lines = stream.getvalue()
+    assert SECRET not in lines and "tests.test_logging.Withheld" in lines
+    assert "NoneType" not in lines
+    if formatter == "text":
+        assert lines.endswith("tests.test_logging.Withheld\noutside\n")
+
+
+def _shows_exception(node: Any, names: set[str]) -> bool:
+    """Whether a log call's argument writes one of `names` (an exception) as text: bare, through `str`, `repr` or
+    `format`, in an f-string, or %- or `.format`-ed into a template. `type(exc)`, `exc.attr` and `exc_info=` do not."""
+    import ast
+
+    if isinstance(node, ast.Name):
+        return node.id in names
+    if isinstance(node, ast.JoinedStr):
+        return any(
+            isinstance(part, ast.FormattedValue) and _shows_exception(part.value, names) for part in node.values
+        )
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        values = node.right.elts if isinstance(node.right, ast.Tuple) else [node.right]
+        return any(_shows_exception(value, names) for value in values)
+    if isinstance(node, ast.Call):
+        func = ast.unparse(node.func)
+        if func in ("str", "repr", "format") or func.endswith(".format"):
+            return any(_shows_exception(arg, names) for arg in node.args)
+    return False
+
+
+@pytest.mark.parametrize(
+    ("call", "shows"),
+    [
+        ('log.error("failed: %s", exc)', True),
+        ("log.error(exc)", True),
+        ('log.error(f"failed: {exc}")', True),
+        ('log.error(f"failed: {exc!r}")', True),
+        ('log.error("failed: %s" % exc)', True),
+        ('log.error("failed: %s %s" % (name, exc))', True),
+        ('log.error("failed: {}".format(exc))', True),
+        ('log.error("failed: %s", str(exc))', True),
+        ('log.log(40, "failed: %s", exc)', True),
+        ('log.error("failed: %s", type(exc).__name__, exc_info=exc)', False),
+        ('log.error(f"failed: {type(exc).__name__}")', False),
+        ('log.error("failed: %s", exc.code)', False),
+    ],
+)
+def test_the_log_call_scan_sees_every_way_of_writing_an_exception(call: str, shows: bool) -> None:
+    import ast
+
+    node = ast.parse(call).body[0].value  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+    args = node.args[2:] if node.func.attr == "log" else node.args  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    assert any(_shows_exception(arg, {"exc"}) for arg in args) is shows  # pyright: ignore[reportUnknownVariableType]
+
+
+def test_no_bast_log_call_formats_an_exception_into_its_message() -> None:
+    """The formatters can withhold only the traceback: an exception passed as a %-argument is in the message
+    itself. Bast's log calls pass the class (`type(exc).__name__`) and `exc_info=` instead."""
+    import ast
+
+    found: list[str] = []
+    for path in sorted((REPO / "src" / "bast").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for scope in ast.walk(tree):
+            names: set[str] = set()
+            if isinstance(scope, ast.ExceptHandler) and scope.name:
+                names.add(scope.name)
+            if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for arg in [*scope.args.args, *scope.args.kwonlyargs]:
+                    annotation = ast.unparse(arg.annotation) if arg.annotation else ""
+                    if "Exception" in annotation or "Error" in annotation or "Unavailable" in annotation:
+                        names.add(arg.arg)
+            if not names:
+                continue
+            for call in ast.walk(scope):
+                if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)):
+                    continue
+                levels = ("debug", "info", "warning", "error", "exception", "critical")
+                if call.func.attr not in (*levels, "log"):
+                    continue
+                for arg in call.args[2:] if call.func.attr == "log" else call.args:
+                    if _shows_exception(arg, names):
+                        found.append(f"{path.relative_to(REPO)}:{call.lineno}: {ast.unparse(arg)}")
+    assert not found, sorted(set(found))
+
+
+def test_a_malformed_log_call_neither_raises_nor_leaks_through_handle_error(
+    settings_messages: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A %-format with the wrong arguments makes the standard formatter raise; `Handler.handleError` then prints
+    the error to stderr with its context, the logged exception and its message. `TextFormatter` writes the line
+    with its template and the withheld traceback instead."""
+    from bast.logging import TextFormatter
+
+    settings_messages(False)
+    stream = StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(TextFormatter("%(levelname)s %(message)s"))
+    logger = logging.getLogger("tests.bast_logging.malformed")
+    logger.addHandler(handler)
+    logger.propagate = False
+    try:
+        try:
+            raise Withheld(SECRET)
+        except Withheld:
+            logger.exception("failed %s %s", "only-one")
+    finally:
+        logger.removeHandler(handler)
+    assert SECRET not in capsys.readouterr().err
+    out = stream.getvalue()
+    assert SECRET not in out
+    assert "failed %s %s" in out and "tests.test_logging.Withheld" in out
+
+
+def test_a_queue_handler_with_text_formatter_sends_no_message(settings_messages: Any) -> None:
+    """`QueueHandler.prepare` formats the record and keeps only the text: give it Bast's formatter."""
+    import queue
+    from logging.handlers import QueueHandler
+
+    from bast.logging import TextFormatter
+
+    settings_messages(False)
+    q: queue.SimpleQueue[logging.LogRecord] = queue.SimpleQueue()
+    handler = QueueHandler(q)
+    handler.setFormatter(TextFormatter())
+    handler.handle(_record(_exc_info(_raise_chained)))
+    sent = q.get_nowait()
+    assert SECRET not in sent.getMessage() and sent.exc_info is None
+    assert "tests.test_logging.Withheld" in sent.getMessage()

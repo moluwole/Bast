@@ -17,6 +17,12 @@ zero-argument factory returning one. The current directory is importable, as wit
 - `panther organizations:backfill --name NAME [--slug SLUG]`: writes the migration that moves every
   existing row and user into one organization, for a project turning `organizations` on with data
   (`migration:create` refuses to add `organization_id` to existing tables and points here).
+- `panther search:migration [--language NAME]`: writes the migration that creates the search tables and each
+  database's full-text DDL (`bast.search.migration`); written again it is refused, unless `--language` names another
+  language, when it writes one that moves the full-text index to it.
+- `panther search:reindex [MODEL] [--organization ID]`: rebuilds search entries from the records (`bast.search.reindex`):
+  queued as the `search.reindex` job with `jobs` on a queue a worker sees (`QUEUE_DRIVER=redis`; the job waits in the
+  `search` queue), otherwise run in the command with progress lines.
 - `panther worker [--queue NAME ...] [--concurrency N]`: runs queued jobs (the `jobs` feature, on
   `QUEUE_DRIVER=redis`) from the `default` and `mail` queues (`--queue` replaces both) until SIGTERM or SIGINT, then lets the running ones finish and exits 0; prints
   one line per job finished (`<name> <id> <state> attempts=<n>`), never its inputs.
@@ -60,7 +66,7 @@ zero-argument factory returning one. The current directory is importable, as wit
   did): the startup check that refuses a mail notification while `mail` is off only sees the app's own modules.
 
 Commands that need a feature the app has off (`migration:*` need `database`, `users:grant`
-needs `auth`, `organizations:backfill` needs `organizations`, `worker`, `scheduler`, `jobs:*`, `key:status` and `key:reseal` need `jobs`, `views:check` needs `views`, `sessions:purge` needs `views` and `auth`) exit with code 2 and say which
+needs `auth`, `organizations:backfill` needs `organizations`, `search:migration` and `search:reindex` need `search`, `worker`, `scheduler`, `jobs:*`, `key:status` and `key:reseal` need `jobs`, `views:check` needs `views`, `sessions:purge` needs `views` and `auth`) exit with code 2 and say which
 feature to add to `config/app.py`.
 
 Alembic's configuration is built in memory; no `alembic.ini` is written.
@@ -77,6 +83,7 @@ import keyword
 import os
 import re
 import secrets
+import shlex
 import signal
 import stat
 import sys
@@ -94,10 +101,11 @@ from granian import Granian
 from granian.constants import Interfaces
 from pydantic import TypeAdapter, ValidationError
 
+from bast._context import finish_left_behind
 from bast._naming import pluralize, slugify, snake_case
 from bast.app import Bast
 from bast.config import load_features
-from bast.errors import ConfigurationError
+from bast.errors import ConfigurationError, InvalidInput
 from bast.graphql import PATH as GRAPHQL_PATH
 
 if TYPE_CHECKING:  # the database extra (alembic, SQLAlchemy) is imported only by the commands that use it
@@ -372,7 +380,7 @@ def main(ctx: click.Context, app_spec: str | None) -> None:
 @click.pass_context
 def migration_create(ctx: click.Context, message: str | None, allow_drop_tables: bool) -> None:
     """Write a migration for the changes in your models."""
-    spec, _ = _database_app(ctx)
+    spec, app = _database_app(ctx)
     from alembic import command
     from alembic.util.exc import CommandError
     from sqlalchemy.exc import SQLAlchemyError
@@ -380,8 +388,43 @@ def migration_create(ctx: click.Context, message: str | None, allow_drop_tables:
     directory = Path.cwd() / MIGRATIONS_DIR
     _scaffold(directory)
     config = _alembic_config(spec, skip_empty=True, allow_drop_tables=allow_drop_tables)
+    from bast.models import registry
+    from bast.models.append_only import guards_of
+    from bast.models.migrate import (
+        RollbackFallback,
+        fallback_warning,
+        guard_organization_columns,
+        owned_sequences,
+        portable_rollbacks,
+        unfilled_columns,
+    )
+
+    unfilled: list[str] = []
+    fallbacks: list[RollbackFallback] = []
+    generated_on: list[str] = []
+
+    def find_unfilled(context: Any, revision: Any, directives: list[Any]) -> None:
+        # Alembic runs this before env.py's own hook, so every project gets these, whatever its env.py: tables
+        # gaining `organization_id` must be empty (else the backfill), the warning about unfilled columns, and
+        # Bast's own types in the downgrade of a dropped table or column (a rollback that works on every database).
+        if "organizations" in app.features and guard_organization_columns(context.connection, directives):
+            raise BackfillNeeded()
+        unfilled[:] = unfilled_columns(directives)
+        # Last: it retypes, in place, the reflected columns the revision's drops share with their downgrade.
+        dialect = "mariadb" if getattr(context.dialect, "is_mariadb", False) else context.dialect.name
+        generated_on[:] = [dialect]
+        fallbacks[:] = portable_rollbacks(
+            directives,
+            features=frozenset(app.features),
+            public_ids=registry.configured_public_ids(),
+            dialect=dialect,
+            owned_sequences=owned_sequences(context.connection),
+        )
+
     try:
-        revisions = command.revision(config, message=message, autogenerate=True)
+        revisions = command.revision(
+            config, message=message, autogenerate=True, process_revision_directives=find_unfilled
+        )
     except CommandError as exc:
         raise _command_error(exc) from exc
     except SQLAlchemyError as exc:
@@ -396,6 +439,19 @@ def migration_create(ctx: click.Context, message: str | None, allow_drop_tables:
     if drops:
         click.echo("WARNING: this migration drops data: " + ", ".join(drops), err=True)
         click.echo("Review it before running `panther migration:run`.", err=True)
+    if fallbacks:
+        for fallback in fallbacks:
+            click.echo(fallback_warning(fallback, generated_on[0]), err=True)
+        click.echo("See 'Dropped tables and columns' in the migration:create docs.", err=True)
+    # An env.py that kept the `_unfilled` hook of an earlier build reports the same columns: each is said once.
+    for column in dict.fromkeys([*unfilled, *config.attributes.get("unfilled", [])]):
+        table = registry.metadata.tables.get(column.removeprefix("column ").rpartition(".")[0])
+        lifted = "" if table is None or not guards_of(table) else ", inside append_only_lifted (its rows are append-only)"
+        click.echo(
+            f"WARNING: existing rows need a value for {column}: give it a database default or fill it in the "
+            f"revision{lifted}",
+            err=True,
+        )
 
 
 def _run_migration(spec: str, step: Callable[["Config"], None], what: str) -> None:
@@ -490,6 +546,124 @@ def organizations_backfill(ctx: click.Context, name: str, slug: str | None) -> N
     if warning:
         click.echo(warning, err=True)
     click.echo("Review it, then run `panther migration:run`.")
+
+
+_OWNER_ROLE: Final = (
+    "run it as the role that owns the tables (DATABASE_URL), not the app's own INSERT and SELECT role: "
+    "docs/deployment/configuration.md#database-roles-for-the-change-log"
+)
+
+
+@main.command("audit:prune")
+@click.option("--older-than", "older_than", type=click.IntRange(min=1), default=None, metavar="DAYS",
+              help="Delete entries older than DAYS (default: AUDIT_RETENTION_DAYS, or CHANGE_LOG_RETENTION_DAYS).")
+@click.option("--change-log", "change_log", is_flag=True, help="Prune the change log (bast_changes), not the audit log.")
+@click.option("--dry-run", "dry_run", is_flag=True, help="Count the entries that would go; delete nothing.")
+@click.option("--yes", "yes", is_flag=True, help="MySQL and MariaDB: accept that the change log is unguarded while each batch runs.")
+@click.pass_context
+def audit_prune(ctx: click.Context, older_than: int | None, change_log: bool, dry_run: bool, yes: bool) -> None:
+    """Delete audit log (or, with --change-log, change log) entries older than the retention.
+
+    Pruning happens only when this command runs: schedule it (cron) as the role that owns the tables.
+    """
+    spec, app = _database_app(ctx)
+    _require_feature(app, "audit")
+    setting, days = (
+        ("CHANGE_LOG_RETENTION_DAYS", app.settings.change_log_retention_days)
+        if change_log
+        else ("AUDIT_RETENTION_DAYS", app.settings.audit_retention_days)
+    )
+    if older_than is not None:
+        days = older_than
+    elif days == 0:
+        raise click.UsageError(f"Entries are kept for ever ({setting}=0): pass --older-than DAYS to prune.")
+    import sqlalchemy as sa
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from bast.audit import AuditEntry
+    from bast.change_log import APPEND_ONLY, ChangeEntry
+    from bast.database import retention
+
+    if change_log:
+        table: sa.Table = ChangeEntry.__table__  # pyright: ignore[reportAttributeAccessIssue]
+        work = retention.prune(table, older_than_days=days, triggers=APPEND_ONLY, dry_run=dry_run, confirm_unguarded=yes)
+    else:
+        table = AuditEntry.__table__  # pyright: ignore[reportAttributeAccessIssue]
+        work = retention.prune(table, older_than_days=days, dry_run=dry_run)
+    try:
+        pruned = asyncio.run(_closing(app, work))
+    except retention.PruneRefused as exc:
+        raise click.UsageError(str(exc)) from None
+    except SQLAlchemyError as exc:
+        raise _failed(exc, spec, f"The prune failed ({_OWNER_ROLE})") from None
+    what = "change log" if change_log else "audit log"
+    noun = "entry" if pruned.deleted == 1 else "entries"
+    verb = "Would delete" if dry_run else "Deleted"
+    click.echo(f"{verb} {pruned.deleted} {what} {noun} older than {pruned.cutoff.isoformat()}.")
+
+
+@main.command("search:migration")
+@click.option("--language", default=None, help="The text-search language (default: the one in config/search.py).")
+@click.pass_context
+def search_migration(ctx: click.Context, language: str | None) -> None:
+    """Write the migration that creates the search tables (or moves them to another language)."""
+    spec, app = _database_app(ctx)
+    _require_feature(app, "search")
+    from alembic.util.exc import CommandError
+
+    from bast.search import runtime
+    from bast.search.migration import write_search_migration
+
+    _scaffold(Path.cwd() / MIGRATIONS_DIR)
+    try:
+        path = write_search_migration(_alembic_config(spec), language or runtime().language)
+    except CommandError as exc:
+        raise _command_error(exc) from exc
+    except ConfigurationError as exc:  # an unknown language
+        raise click.UsageError(str(exc)) from exc
+    click.echo(f"Created {path.relative_to(Path.cwd())}")
+    warning = _ddl_warning(app.settings.database_url)
+    if warning:
+        click.echo(warning, err=True)
+    if "_search_language_" in path.name:  # every entry is kept: nothing to reindex
+        click.echo("Review it, then run `panther migration:run`.")
+    else:
+        click.echo("Review it, then run `panther migration:run`, then `panther search:reindex` for records saved before.")
+
+
+@main.command("search:reindex")
+@click.argument("model", required=False)
+@click.option("--organization", "organization", type=int, default=None, metavar="ID", help="Only this organization's records.")
+@click.pass_context
+def search_reindex(ctx: click.Context, model: str | None, organization: int | None) -> None:
+    """Rebuild the search entries of MODEL (default: every searchable model), from the records."""
+    spec, app = _database_app(ctx)
+    _require_feature(app, "search")
+    from bast.search.reindex import ReindexRefused, resolve_models
+
+    try:
+        resolve_models(model, organization)
+    except ReindexRefused as exc:
+        raise click.UsageError(exc.message) from None
+    if "jobs" in app.features and app.settings.queue_driver != "memory":
+        spec, app = _queue_app(ctx, what=_MEMORY_COMMAND)
+        job_id = _run_queue_command(app, spec, _queue_reindex(model, organization), "Could not queue the reindex")
+        click.echo(f"Queued search.reindex {job_id}: a worker serving the 'search' queue runs it (panther worker --queue search)")
+        return
+    _run_queue_command(app, spec, _reindex_inline(model, organization), "The reindex failed")
+
+
+async def _queue_reindex(model: str | None, organization: int | None) -> str:
+    from bast.search.reindex import queue_reindex
+
+    await _check_queue()
+    return await queue_reindex(model, organization)
+
+
+async def _reindex_inline(model: str | None, organization: int | None) -> int:
+    from bast.search.reindex import reindex_inline
+
+    return await reindex_inline(model, organization, echo=click.echo)
 
 
 def _ddl_warning(database_url: str | None) -> str | None:
@@ -826,12 +1000,57 @@ def _bast_commit() -> str | None:
     return commit if isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit) else None
 
 
-def _bast_source() -> str:
-    """The uv source for Bast in a new project's pyproject.toml. Bast is not on PyPI (the name there
-    is the old 1.x), so it comes from git: `_bast_commit()`, else `main`."""
+# A public release version in the normal form PyPI publishes: no dev segment (`.dev3`), no local one (`+g1a2b`).
+_RELEASE_VERSION = re.compile(r"[0-9]+(?:\.[0-9]+)*(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?")
+
+
+def _bast_release() -> str | None:
+    """The running Bast's version when it is a release from a package index, which a new project can take
+    from PyPI; None for a development build, which it takes from git (`_bast_source`).
+
+    It is a release when all of these hold: the installed distribution has no `direct_url.json` (it was
+    installed from an index, not from git, a local path, a wheel file or an editable checkout, any of which
+    can carry a release's version on other code); its version is a public release in normal form, with no
+    dev or local segment; and the `bast` module running is that distribution's own files, at that version
+    (not a checkout on `sys.path` in front of it, which may say the same version)."""
+    import bast
+
+    try:
+        distribution = importlib.metadata.distribution("Bast")
+        if distribution.read_text("direct_url.json") is not None:
+            return None
+        version = distribution.version or ""  # None when the metadata has no Version
+        installed = Path(str(distribution.locate_file("bast"))).resolve()
+        running = Path(bast.__file__).resolve().parent
+    except (importlib.metadata.PackageNotFoundError, ValueError, OSError, TypeError):
+        return None
+    if running != installed or not _RELEASE_VERSION.fullmatch(version) or version != bast.__version__:
+        return None
+    return version
+
+
+def _bast_requirement(extras: str, release: str | None) -> str:
+    """The Bast requirement for these extras: pinned to `release` (an exact pin, as uv and pip take a
+    pre-release only when the requirement names one), or bare for a development build."""
+    return f"Bast[{extras}]=={release}" if release else f"Bast[{extras}]"
+
+
+def _bast_git_reference() -> str:
+    """Bast's git URL as a requirement's direct reference, at `_bast_commit()` or else `main`."""
+    return f"git+{_BAST_REPOSITORY}@{_bast_commit() or 'main'}"
+
+
+def _bast_source(release: str | None) -> str:
+    """The `[tool.uv.sources]` table for Bast in a new project's pyproject.toml, as lines to append: empty
+    for a `release` (`_bast_release`), whose Bast comes from PyPI; for a development build, git, at
+    `_bast_commit()` when it was installed from a commit of the Bast repository, else following `main`."""
+    if release:
+        return ""
     if commit := _bast_commit():
-        return f'{{ git = "{_BAST_REPOSITORY}", rev = "{commit}" }}'
-    return f'{{ git = "{_BAST_REPOSITORY}", branch = "main" }}  # follows main: pin a commit with rev = "<sha>"'
+        source = f'{{ git = "{_BAST_REPOSITORY}", rev = "{commit}" }}'
+    else:
+        source = f'{{ git = "{_BAST_REPOSITORY}", branch = "main" }}  # follows main: pin a commit with rev = "<sha>"'
+    return f"\n[tool.uv.sources]\nbast = {source}\n"
 
 
 _PROJECT_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?")
@@ -867,10 +1086,14 @@ def _check_project_name(name: str) -> None:
 
 
 def _development_env(example: str) -> str:
-    """The new project's own .env: `.env.example` with DEBUG on, since it is the developer's local file."""
+    """The new project's own .env: `.env.example` with DEBUG on and APP_ENV=local, since it is the developer's
+    local file."""
     env, count = re.subn(r"^# DEBUG=false$", "DEBUG=true", example, count=1, flags=re.M)
     if count != 1:  # the template is ours: a test keeps the line there
         raise RuntimeError("the project template's .env.example has no '# DEBUG=false' line")
+    env, count = re.subn(r"^# APP_ENV=production$", "APP_ENV=local", env, count=1, flags=re.M)
+    if count != 1:
+        raise RuntimeError("the project template's .env.example has no '# APP_ENV=production' line")
     return env
 
 
@@ -896,7 +1119,7 @@ def _with_pages(root: Path, *, sign_in: bool) -> None:
     _replace_once(root / "config" / "app.py", "features: list[str] = []", f"features: list[str] = {features}")
     _replace_once(root / "app.py", '"actions", "notifications"]', '"actions", "notifications", "views"]')
     extras = "sqlite,auth,views" if sign_in else "sqlite,views"
-    _replace_once(root / "pyproject.toml", '"Bast[sqlite]"', f'"Bast[{extras}]"')
+    _replace_once(root / "pyproject.toml", '"Bast[sqlite]', f'"Bast[{extras}]')  # keeps a release's pin
     if sign_in:
         _replace_once(root / ".env", "# DATABASE_URL=", f"DATABASE_URL={_DEVELOPMENT_DATABASE}")
 
@@ -906,6 +1129,13 @@ def _replace_once(path: Path, old: str, new: str) -> None:
     if text.count(old) != 1:  # the templates are ours: tests/test_scaffold.py keeps them in step
         raise RuntimeError(f"the project template {path.name} has no single {old!r}")
     path.write_text(text.replace(old, new), encoding="utf-8")
+
+
+def _pip_line(extras: str, release: str | None) -> str:
+    """The quoted requirement `pip install` needs for these extras: the release from PyPI, or for a
+    development build Bast from git (a bare `Bast[...]` would get the old 1.x from PyPI)."""
+    requirement = _bast_requirement(extras, release)
+    return shlex.quote(requirement if release else f"{requirement} @ {_bast_git_reference()}")
 
 
 def _distribution_name(name: str) -> str:
@@ -933,12 +1163,17 @@ def new(name: str, pages: bool, sign_in: bool) -> None:
     if root.exists() and (not root.is_dir() or any(root.iterdir())):
         raise click.ClickException(f"{name} already exists and is not an empty directory.")
     root.mkdir(parents=True, exist_ok=True)
+    release = _bast_release()
     for source, target in _PROJECT_FILES:
         destination = root / target
         destination.parent.mkdir(parents=True, exist_ok=True)
         text = _template("project", *source.split("/"))
         if target == "pyproject.toml":
-            text = Template(text).substitute(name=_distribution_name(name), bast_source=_bast_source())
+            text = Template(text).substitute(
+                name=_distribution_name(name),
+                bast_requirement=_bast_requirement("sqlite", release),
+                bast_source=_bast_source(release),
+            )
         destination.write_text(text, encoding="utf-8")
     env = root / ".env"
     env.touch(mode=0o600)
@@ -948,13 +1183,13 @@ def new(name: str, pages: bool, sign_in: bool) -> None:
         _with_pages(root, sign_in=sign_in)
     click.echo(f"Created {name}/ with a new APP_KEY in {name}/.env")
     if sign_in:
-        click.echo("It needs: pip install 'Bast[views,auth,sqlite]'")
+        click.echo(f"It needs: pip install {_pip_line('views,auth,sqlite', release)}")
         click.echo(
             f"Next: cd {name} && panther migration:create -m init && panther migration:run && panther run   "
             "(register a user with POST /api/auth/register, then sign in at /sign-in)"
         )
     elif pages:
-        click.echo("It needs: pip install 'Bast[views]'")
+        click.echo(f"It needs: pip install {_pip_line('views', release)}")
         click.echo(f"Next: cd {name} && panther run   (the home page is views/home.py)")
     else:
         click.echo(f"Next: cd {name} && panther run   (features are chosen in config/app.py)")
@@ -1018,9 +1253,11 @@ def _check_writable(files: dict[str, str], *, force: bool) -> None:
 
 
 def _extras_advice(features: tuple[str, ...], database: "Database") -> None:
-    """Say which Bast extras pyproject.toml lacks for the features, as the `uv add` line that adds them; the
-    line also gives the git source when pyproject.toml has none (Bast on PyPI is the old 1.x)."""
-    from bast.docker import bast_extras, has_bast_source, missing_extras, required_extras
+    """Say which Bast extras pyproject.toml lacks for the features, as the `uv add` line that adds them. The
+    line keeps the requirement's own version or reference; when it has none and there is no
+    `[tool.uv.sources]` entry (PyPI would give the old 1.x), it pins the running release
+    (`_bast_release`), or for a development build gives the git reference. It is quoted for a shell."""
+    from bast.docker import bast_extras, bast_specifier, has_bast_source, missing_extras, required_extras
 
     path = Path("pyproject.toml")
     if not path.is_file():
@@ -1037,19 +1274,53 @@ def _extras_advice(features: tuple[str, ...], database: "Database") -> None:
         click.echo(f"WARNING: pyproject.toml could not be read ({exc}), so its Bast extras were not checked.", err=True)
         return
     missing = missing_extras(text, required_extras(features, database))
-    sourced = has_bast_source(text)
+    specifier = bast_specifier(text)
+    sourced = specifier is not None or has_bast_source(text)
     if not missing and sourced:
         return
     extras = ",".join(sorted(missing | (asked or set())))
-    line = f"uv add 'Bast[{extras}]'" if extras else "uv add Bast"
-    if not sourced:
-        commit = _bast_commit()
-        line += f" --git {_BAST_REPOSITORY} " + (f"--rev {commit}" if commit else "--branch main")
+    requirement = f"Bast[{extras}]" if extras else "Bast"
+    arguments: list[str] = []
+    if specifier is not None:
+        requirement += f" {specifier}" if specifier.startswith("@") else specifier
+    elif not sourced:
+        if release := _bast_release():
+            requirement += f"=={release}"
+        else:  # uv turns a git reference with --rev/--branch into the [tool.uv.sources] entry `panther new` writes
+            commit = _bast_commit()
+            requirement += f" @ git+{_BAST_REPOSITORY}"
+            arguments = ["--rev", commit] if commit else ["--branch", "main"]
+    # Quoted for a shell: the extras and the specifier are the project's own text.
+    line = shlex.join(["uv", "add", requirement, *arguments])
     reasons = [
         *(["its Bast lacks extras these features need"] if missing else []),
-        *([] if sourced else ["it has no [tool.uv.sources] entry for Bast, which would come from PyPI (the old 1.x)"]),
+        *(
+            []
+            if sourced
+            else ["its Bast asks for no version and has no [tool.uv.sources] entry, so PyPI would give the old 1.x"]
+        ),
     ]
     click.echo(f"pyproject.toml: {'; '.join(reasons)}. Fix it with:\n  {line}")
+
+
+def _docker_needs_git() -> bool:
+    """Whether the image's build stage needs git (`bast.docker.needs_git`): yes when pyproject.toml is
+    missing or unreadable, so the Dockerfile still builds a project whose Bast comes from git."""
+    from bast.docker import needs_git
+
+    try:
+        pyproject = Path("pyproject.toml").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return True
+    lock = Path("uv.lock")
+    try:
+        lock_text = lock.read_text(encoding="utf-8") if lock.is_file() else None
+    except (OSError, UnicodeDecodeError):
+        return True
+    try:
+        return needs_git(pyproject, lock_text)
+    except tomllib.TOMLDecodeError:
+        return True
 
 
 @main.command("docker")
@@ -1095,6 +1366,7 @@ def docker(database: str | None, force: bool) -> None:
         has_storage_config=has_storage_config,
         has_cache_config=has_cache_config,
         project=_project_name(),
+        git=_docker_needs_git(),
     )
     _check_writable(files, force=force)
     for name, text in files.items():
@@ -1148,17 +1420,14 @@ def _pascal_case(name: str, reserved: frozenset[str] | set[str] = frozenset(_TEM
     return pascal
 
 
-# Every built-in policy (bast.policies._BUILTINS once every feature is imported), listed here because the
-# CLI must not import the features; tests/test_scaffold.py fails if the two ever differ.
+# Every built-in policy (bast.policies._BUILTINS once every feature is imported), and below it every one an app may
+# replace (`_DEFAULTS`), listed here because the CLI must not import the features; tests/test_scaffold.py fails if
+# they ever differ.
 _BUILT_IN_POLICIES = frozenset(
     {
         "public",
         "authenticated",
-        "members.invite",
-        "members.manage",
-        "api_keys.create",
-        "api_keys.manage",
-        "roles.assign",
+        "invitations.deliver",
         "email.verified",
         "jobs.view",
         "jobs.status",
@@ -1167,6 +1436,19 @@ _BUILT_IN_POLICIES = frozenset(
         "mcp_tokens.manage",
         "notifications.own",
         "oauth.consent",
+        "search.reindex",
+    }
+)
+# Not generated either: the stub lets any signed-in caller through, and would replace Bast's rule with that.
+_REPLACEABLE_POLICIES = frozenset(
+    {
+        "members.invite",
+        "members.manage",
+        "members.act_on",
+        "api_keys.create",
+        "api_keys.manage",
+        "roles.assign",
+        "roles.grant",
     }
 )
 _CRUD_OPERATIONS = ("list", "get", "create", "update", "delete")
@@ -1193,6 +1475,12 @@ def _create(kind: str, name: str, *, keep_existing: bool = False) -> None:
     policy_name = "" if kind == "model" else _policy_name(snake)  # a model has no one policy
     if policy_name in _BUILT_IN_POLICIES:
         raise click.UsageError(f"{name!r} would name its policy {policy_name!r}, a built-in policy; pick another name.")
+    if policy_name in _REPLACEABLE_POLICIES:
+        raise click.UsageError(
+            f"{name!r} would name its policy {policy_name!r}, a policy Bast already has; pick another name. To replace "
+            f"Bast's rule with your own, write @policy(\"{policy_name}\") in a file of policies/ yourself: a generated "
+            "stub would let any signed-in caller through."
+        )
     directory = Path.cwd() / _CREATE_DIRECTORIES[kind]
     target = directory / f"{snake}.py"
     relative = target.relative_to(Path.cwd())
@@ -1252,9 +1540,10 @@ def create_action(name: str) -> None:
     "orders.list" (a last word ending in -s, other than -ss, -us or -is, is taken as already plural;
     a model named like a plural, such as Series, needs Meta.plural set to match). A one-word NAME has no
     noun and names the policy after itself: Ping is "ping". A name that would be a built-in policy's
-    (public, authenticated, members.invite, members.manage, api_keys.create, api_keys.manage, roles.assign, jobs.view,
-    jobs.status, mail.send, mcp_tokens.manage, oauth.consent) is refused, and a name that is also a model
-    operation's policy (orders.list) is pointed out.
+    (public, authenticated, jobs.view, jobs.status, mail.send, mcp_tokens.manage, oauth.consent) is refused, and so is one of
+    those an app may replace (members.invite, members.manage, api_keys.create, api_keys.manage, roles.assign,
+    roles.grant): write that policy yourself, as the stub lets any signed-in caller through. A name that is also
+    a model operation's policy (orders.list) is pointed out.
     """
     _create("action", name)
     _create("policy", name, keep_existing=True)
@@ -1270,9 +1559,10 @@ def create_policy(name: str) -> None:
     "orders.list" (a last word ending in -s, other than -ss, -us or -is, is taken as already plural;
     a model named like a plural, such as Series, needs Meta.plural set to match). A one-word NAME has no
     noun and names the policy after itself: Ping is "ping". A name that would be a built-in policy's
-    (public, authenticated, members.invite, members.manage, api_keys.create, api_keys.manage, roles.assign, jobs.view,
-    jobs.status, mail.send, mcp_tokens.manage, oauth.consent) is refused, and a name that is also a model
-    operation's policy (orders.list) is pointed out.
+    (public, authenticated, jobs.view, jobs.status, mail.send, mcp_tokens.manage, oauth.consent) is refused, and so is one of
+    those an app may replace (members.invite, members.manage, api_keys.create, api_keys.manage, roles.assign,
+    roles.grant): write that policy yourself, as the stub lets any signed-in caller through. A name that is also
+    a model operation's policy (orders.list) is pointed out.
     """
     _create("policy", name)
 
@@ -1378,26 +1668,16 @@ def sessions_purge(ctx: click.Context) -> None:
         click.echo("SESSION_STORE is redis: each session expires on its own, so there is nothing to purge.")
         return
     try:
-        count = asyncio.run(_purge_sessions(app))
+        count = asyncio.run(_closing(app, _purge_sessions(app)))
     except _database_errors() as exc:
         raise click.ClickException(_mask(f"Could not purge the sessions: {type(exc).__name__}", spec)) from None
     click.echo(f"Deleted {count} ended session{'' if count == 1 else 's'}.")
 
 
 async def _purge_sessions(app: Bast) -> int:
-    from bast.hooks import get_hooks
     from bast.views.sessions import purge
 
-    try:
-        return await purge(app.settings)
-    finally:
-        for callback in reversed(get_hooks().shutdown):
-            try:
-                await callback()
-            except Exception:  # closing never hides the result
-                pass
-        if "database" in app.features:
-            await app.database.engine.dispose()
+    return await purge(app.settings)
 
 
 _NOTIFICATION_NAMES = {"Notification", "InAppContent", "MailContent", "User", "TYPE_CHECKING"}
@@ -1467,9 +1747,11 @@ def users_grant(ctx: click.Context, email: str, role: str, organization: str | N
         raise click.ClickException(f"Invalid role: {exc.errors()[0]['msg'].removeprefix('Value error, ')}") from None
     email = email.strip().lower()
     try:
-        message = asyncio.run(_grant(app, email, role, organization))
+        message = asyncio.run(_closing(app, _grant(app, email, role, organization)))
     except GrantError as exc:
         raise click.ClickException(str(exc)) from None
+    except InvalidInput as exc:  # a refused membership: a second owner with ORGANIZATION_OWNERS=one
+        raise click.ClickException(f"Could not grant the role: {exc}") from None
     except _database_errors() as exc:
         raise click.ClickException(_mask(f"Could not grant the role: {type(exc).__name__}", spec)) from None
     click.echo(message)
@@ -1492,15 +1774,16 @@ async def _grant(app: Bast, email: str, role: str, organization: str | None) -> 
                 if await UserRole.where(user_id=user.id, role=role).first() is None:
                     await UserRole(user_id=user.id, role=role).save()
                 return f"Granted {role} to {email}"
-            from bast.organizations.models import Membership, Organization
+            from bast.organizations.models import Organization
 
             org = await Organization.where(slug=organization).first()
             if org is None:
                 raise GrantError(f"No organization with the slug {organization}")
-            membership = await Membership.where(user_id=user.id, organization_id=org.id).first()
-            if membership is None:
-                await Membership(user_id=user.id, organization_id=org.id, role=role).save()
-            else:
+            from bast.organizations.actions import add_member
+
+            # A removed member's soft-deleted row is restored (with `role`, active, joined now), as a fresh add.
+            membership, added = await add_member(user.id, org.id, role)
+            if not added:
                 membership.role = role
                 await membership.save()
             return f"Granted {role} to {email} in {organization}"
@@ -1548,16 +1831,25 @@ async def _check_database_server(app: Bast) -> None:
         raise click.ClickException(exc.message) from None
 
 
-async def _closing(app: Bast, work: Awaitable[Any]) -> Any:
-    """Await `work`, then run the app's shutdown callbacks (the queue's connection among them)."""
+async def _closing(app: Bast, work: Awaitable[Any], *, lasting: bool = False) -> Any:
+    """Await `work`, then run the app's shutdown callbacks (the queue's connection among them). `lasting`: the command
+    runs until it is stopped, as a server does (the worker, the scheduler)."""
     from bast.hooks import get_hooks
 
     try:
+        if get_hooks().error_reports is not None:
+            from bast.error_reports.handler import serving
+
+            try:
+                serving(lasting=lasting)  # as the server does: the app may have set its logging up since it was built
+            except ConfigurationError as exc:
+                raise click.ClickException(exc.message) from None
         await _check_database_server(app)  # SQL Server without RCSI (or TLS refused): stop before serving
         return await work
     finally:
         if inspect.iscoroutine(work) and inspect.getcoroutinestate(work) == inspect.CORO_CREATED:
             work.close()  # an early exit: it never started (and never warns that it was not awaited)
+        await finish_left_behind()  # an audit entry a stopped job left, before what it needs is closed
         for callback in reversed(get_hooks().shutdown):
             try:
                 await callback()
@@ -1567,9 +1859,9 @@ async def _closing(app: Bast, work: Awaitable[Any]) -> Any:
             await app.database.engine.dispose()
 
 
-def _run_queue_command(app: Bast, spec: str, work: Awaitable[Any], what: str) -> Any:
+def _run_queue_command(app: Bast, spec: str, work: Awaitable[Any], what: str, *, lasting: bool = False) -> Any:
     try:
-        return asyncio.run(_closing(app, work))
+        return asyncio.run(_closing(app, work, lasting=lasting))
     except click.ClickException:
         raise
     except Exception as exc:
@@ -1635,7 +1927,7 @@ def worker(ctx: click.Context, queues: tuple[str, ...], concurrency: int, heartb
     names = tuple(dict.fromkeys(name.strip() for name in queues)) or DEFAULT_QUEUES
     if not all(names):
         raise click.UsageError("--queue needs a name.")
-    _run_queue_command(app, spec, _serve(names, concurrency, heartbeat), "The worker stopped")
+    _run_queue_command(app, spec, _serve(names, concurrency, heartbeat), "The worker stopped", lasting=True)
 
 
 def _stop_on_signals(stop: asyncio.Event, message: str) -> None:
@@ -1715,7 +2007,7 @@ def scheduler(ctx: click.Context, heartbeat: Path | None) -> None:
                 "config_package (pass config_package to Bast to read a schedule)"
             )
         raise click.ClickException("config/schedule.py has no entries: nothing to schedule")
-    _run_queue_command(app, spec, _run_scheduler(heartbeat), "The scheduler stopped")
+    _run_queue_command(app, spec, _run_scheduler(heartbeat), "The scheduler stopped", lasting=True)
 
 
 async def _run_scheduler(heartbeat: Path | None) -> None:
@@ -1749,7 +2041,7 @@ async def _schedule(stop: asyncio.Event) -> None:
 
 
 def _clean_field(text: str | None) -> str:
-    from bast.jobs.worker import clean
+    from bast.jobs.envelope import clean
 
     return "-" if not text else clean(text)
 
@@ -1910,7 +2202,7 @@ def _stdin_is_terminal() -> bool:
 def _shown_value(value: str) -> str:
     """An input's value for one line, whole: control characters and whitespace but plain spaces as "?".
     Never cut short: the operator re-signs exactly what is shown, so nothing may hide past a cut."""
-    from bast.jobs.worker import clean
+    from bast.jobs.envelope import clean
 
     return " ".join(clean(word, whole=True) for word in value.split(" "))
 
@@ -2069,7 +2361,7 @@ def _clean_words(text: str | None) -> str:
     control characters still become "?"."""
     if not text:
         return "-"
-    from bast.jobs.worker import clean
+    from bast.jobs.envelope import clean
 
     return " ".join(clean(word) for word in text.split(" "))[:200]
 
@@ -2188,7 +2480,7 @@ def run(ctx: click.Context, host: str, port: int, reload: bool) -> None:
                 await app.database.engine.dispose()
 
         asyncio.run(check())
-    if app.settings.graphql_ide_enabled:
+    if app.settings.graphql_ide_enabled and "graphql" in app.doors:  # no playground with the GraphQL door off
         click.echo(f"GraphiQL playground: {_playground_url(host, port)}")
     Granian(
         spec,

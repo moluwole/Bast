@@ -42,9 +42,9 @@ def _slow_resolve(monkeypatch: pytest.MonkeyPatch) -> None:
     found = runtime()
     original = found.resolve
 
-    async def slow(*args: Any) -> Any:
+    async def slow(*args: Any, **kwargs: Any) -> Any:
         await asyncio.sleep(_RESOLVE_DELAY)
-        return await original(*args)
+        return await original(*args, **kwargs)
 
     monkeypatch.setattr(found, "resolve", slow)
 
@@ -293,7 +293,7 @@ async def test_a_stalled_re_check_holds_delivery_up_once_and_costs_only_its_conn
             monkeypatch.setattr(found, "event_timeout", bound)
             never = asyncio.Event()
 
-            async def hang(*args: Any) -> Any:
+            async def hang(*args: Any, **kwargs: Any) -> Any:
                 await never.wait()  # every try of the re-check runs past its bound
 
             monkeypatch.setattr(found, "resolve", hang)
@@ -324,7 +324,7 @@ async def test_a_re_check_that_errors_costs_its_connection_publications_until_on
             found = runtime()
             original = found.resolve
 
-            async def broken(*args: Any) -> Any:
+            async def broken(*args: Any, **kwargs: Any) -> Any:
                 raise RuntimeError("caller step bug")
 
             monkeypatch.setattr(found, "resolve", broken)
@@ -352,7 +352,7 @@ async def test_a_connection_whose_re_check_ended_unresolved_is_forgotten_when_it
         membership = await _membership(member)
         found = runtime()
 
-        async def broken(*args: Any) -> Any:
+        async def broken(*args: Any, **kwargs: Any) -> Any:
             raise RuntimeError("caller step bug")
 
         async with client.as_user(member).websocket() as ws:
@@ -392,7 +392,7 @@ async def test_another_change_does_not_push_a_running_re_checks_bound_back(
             monkeypatch.setattr(found, "event_timeout", bound)
             never = asyncio.Event()
 
-            async def hang(*args: Any) -> Any:
+            async def hang(*args: Any, **kwargs: Any) -> Any:
                 await never.wait()
 
             monkeypatch.setattr(found, "resolve", hang)

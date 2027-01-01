@@ -56,6 +56,12 @@ JOB_CONTEXT: Final = "bast_job"
 """The pydantic validation-context key only the job runner sets: it allows the stored form."""
 
 
+def media_type(content_type: str) -> str:
+    """`type/subtype` of a content type, lower-cased, without parameters (`Text/CSV; charset=utf-8`
+    is `text/csv`): what the doors and `Accept` compare."""
+    return content_type.split(";", 1)[0].strip().lower()
+
+
 @dataclass
 class SpooledPart:
     """A multipart file part, spooled to a temp file by a door. JSON cannot express one, so a client

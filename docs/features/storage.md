@@ -1,7 +1,7 @@
 # Storage
 
-The `storage` feature gives you **files on named disks**. You put a file, read it, stream it, delete
-it, and hand a client an expiring link to download a file or to upload one straight to the disk. There
+The `storage` feature gives you **files on named disks**. You put a file, read it, stream it, copy it,
+delete it, and hand a client an expiring link to download a file or to upload one straight to the disk. There
 are two kinds of disk: `local` (a directory, for development and small apps) and `s3` (AWS S3,
 DigitalOcean Spaces, Cloudflare R2, MinIO). Your code asks for a disk by name and never cares which
 kind it got. Inside an organization, a disk only sees that organization's files.
@@ -84,7 +84,8 @@ async for chunk in disk().stream("reports/q1.csv"):  # in chunks of at most 64 K
     ...
 await disk().exists("reports/q1.csv")                # True or False
 await disk().size("reports/q1.csv")                  # bytes
-await disk().info("reports/q1.csv")                  # a StoredFile: size and content type
+await disk().info("reports/q1.csv")                  # a FileInfo: size, content type and version
+await disk().copy("reports/q1.csv", "kept/q1.csv")   # on the same disk; see Copying a file
 await disk().delete("reports/q1.csv")                # a missing file is not an error
 
 url = await disk().download_link("reports/q1.csv", expires_in=timedelta(minutes=5), filename="q1.csv")
@@ -100,7 +101,7 @@ in-progress writes), with `ValueError`, on every disk.
 
 Run in organization 7 on the local disk, these calls gave
 `StoredFile(disk='local', path='reports/q1.csv', size=8, content_type='text/csv')` for the put,
-the content for `read`, `True`, `8`, the same `StoredFile` for `info`, and the stream came back as one
+the content for `read`, `True`, `8`, the same values and a `version` for `info`, and the stream came back as one
 chunk. `disk().upload_link(...)` on a local disk returned a `PUT` link with `{'Content-Type':
 'image/png'}` as its headers and no fields.
 
@@ -109,9 +110,60 @@ is the `disk()` function (so `from bast.storage import disk` gives you the funct
 `from bast.storage.base import Disk` the type). Your own disk can prove itself with
 `bast.storage.testing.DiskContract`, the test suite the built-in disks pass.
 
+### Copying a file
+
+`copy(source, target)` copies a file to another path on the same disk and returns the copy's `StoredFile`.
+The source stays. On an S3 disk the provider does the copying, so the bytes never pass through your app.
+
+<!-- skip: next "the body of an action's handle: needs a built app" -->
+```python
+info = await disk().info("incoming/7.pdf")
+data = await disk().read("incoming/7.pdf", version=info.version)                     # that file
+kept = await disk().copy("incoming/7.pdf", "invoices/7.pdf", version=info.version)   # the same one
+```
+
+**`version` pins one file.** `info()` returns a `FileInfo`: a `StoredFile` with a `version`, an opaque string
+that changes when the file is replaced, or its content type is. Pass it to `read`, `stream` or `copy` and you get that
+file, or `FileChanged` (from `bast.storage`) if the path holds another one by now. A string can also be stored, or sent
+to a job. Without `version`, `copy` takes the file it finds, never the bytes of two. If a client keeps replacing the source, an
+S3 disk starts again, and raises `FileChanged` after five tries. A local disk does too, for any call that needs the content
+type, after 20.
+
+Pin the read as well as the copy. Otherwise a client whose upload link still works can swap the file between your
+calls, and you check one file and keep another. The full recipe is in
+[Check a file, then keep it](../how-to/files.md#check-a-file-then-keep-it), with
+[what a version can miss on S3](../how-to/files.md#what-a-version-can-miss-on-s3).
+
+| Case | What `copy` does |
+|---|---|
+| No file at `source` | `FileNotFoundError` |
+| The source was replaced | `FileChanged`, and the target is untouched. It is an `OSError`, so a job is retried: call `info()` in the job, since the same `version` fails every time |
+| A file at `target` | replaces it, as `put` does |
+| `source` and `target` are the same file | `ValueError` |
+| A path Bast refuses, on either side | `ValueError` |
+| It fails or is interrupted | the target is what it was, never half a file. A copy that S3 had already accepted may still appear, whole |
+
+- **The copy has the source's content type**, or the one you give with `content_type=`. Nothing else is copied: not
+  `Cache-Control`, `Content-Encoding`, `Content-Disposition` or other metadata an uploader may have stored.
+- **In an organization**, both paths are in that organization's files. A copy cannot take from, or write to,
+  another organization.
+- **On S3, a copy takes at most 5 GB**, S3's limit for one copy; a larger file is a `ValueError`. Send it through your
+  app, still pinned: `put(target, stream(source, version=info.version), content_type=info.content_type)`. A copy the server answers only when it is done can take longer
+  than the disk's `timeout` (30 seconds): raise the option if you copy very large files.
+- **ACL and encryption are what a `put` would get.** Bast sends neither, so the bucket's own default encryption applies.
+  AWS copies an object's tags too. Bast never sets any.
+- **The server must check the condition Bast puts on a copy** ("only if the source is still this file"). Before its first
+  copy, each disk asks for one that must be refused, to a scratch key beside the target that ends in `.bast-tmp`. A correct
+  server writes nothing. If the server makes that copy, Bast deletes it and raises `OSError` (`does not check
+  conditions on a copy`), and names the scratch key if it could not delete it. If the first copy gets no answer (a
+  timeout, say), Bast deletes the scratch key in case, and logs it if that fails. A server that has no copy at all is an
+  `OSError` too. Bast never falls back to an unchecked copy. Which services were run is in
+  [Use S3, Spaces or MinIO](../how-to/s3.md#copying-a-file).
+
 ## Errors in actions and jobs
 
-A disk raises plain Python errors: `FileNotFoundError` for a missing file, `ValueError` for a path
+A disk raises plain Python errors: `FileNotFoundError` for a missing file, `FileChanged` (an `OSError`) for a file that
+is not the `version` you asked for, `ValueError` for a path
 (or content type, or limit) it refuses, `PermissionError` and `OSError` for a provider or disk that
 fails. Left alone in an action they are a `500`, and in a job a retry. Say what they mean:
 
@@ -281,6 +333,8 @@ The IAM permissions the disk uses, on `arn:aws:s3:::BUCKET/*` unless noted:
 - `s3:PutObject` covers a put, an upload link (POST or PUT) and the multipart calls (create, upload
   part, complete). With an `acl` set, add `s3:PutObjectAcl`. `s3:AbortMultipartUpload` lets a failed streamed put clean up after itself.
 - `s3:DeleteObject` is for `delete`.
+- `copy` needs `s3:GetObject` on the source and `s3:PutObject` on the target. If you tag objects yourself, copying a
+  tagged one also needs `s3:GetObjectTagging` and `s3:PutObjectTagging`.
 
 The disk keeps one client per event loop and rebuilds it when the disk is used from another loop (a
 worker, a test). The app closes its disks at shutdown: the ASGI lifespan does, and so do the
@@ -801,7 +855,9 @@ raises `PolicyDenied` (a `403` in an action) instead of handing out the whole di
 - with no context at all: an event handler (handlers run after the commit, with no context) or a
   bare script;
 - in a context that came through a door (REST, GraphQL, WebSocket) without an organization, such as a
-  public action or a request with no organization header;
+  public action or a request with no organization header. Such a request is answered
+  [`organization_required`](organizations.md#a-call-that-names-no-organization), or `401` when signed out; a public
+  action, or one with `needs_organization = False`, keeps the `PolicyDenied`;
 - in any context acting as the anonymous actor without an organization: `bast.context(actor=ANONYMOUS)`,
   or a job queued anonymously (from a public action, say) with no organization.
 

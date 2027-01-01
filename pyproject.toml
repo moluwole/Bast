@@ -28,6 +28,7 @@ classifiers = [
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Internet :: WWW/HTTP :: Dynamic Content",
     "Topic :: Internet :: WWW/HTTP :: HTTP Servers",
     "Topic :: Software Development :: Libraries :: Application Frameworks",
@@ -44,11 +45,13 @@ dependencies = [
     # Strawberry raises cross_web's HTTPException and does not re-export it, so graphql.py
     # imports it from cross_web directly to catch it.
     "cross-web>=0.9",
+    # JSON is pydantic_core's (`from_json`, `to_json`), behind bast/_json.py: no JSON library of its own.
     "pydantic>=2.14",
     "pydantic-settings>=2.16",
     "python-dotenv>=1.0",
-    "orjson>=3.13",
     "click>=8.5",
+    # Already Starlette's: its scopes cancel again on every loop turn, and only anyio's own shield holds that back.
+    "anyio>=4.16",
 ]
 
 [project.optional-dependencies]
@@ -66,6 +69,7 @@ ses = ["httpx>=0.28", "aiobotocore>=3.0"]  # the ses mail transport; aiobotocore
 storage = ["python-multipart>=0.0.31"]  # the storage feature's multipart uploads (an action taking an Upload from a multipart body)
 s3 = ["Bast[storage]", "aiobotocore>=3.0"]  # the s3 storage disk (S3, DigitalOcean Spaces, Cloudflare R2, MinIO); aiobotocore pins an exact botocore
 otel = ["opentelemetry-api>=1.46,<2"]  # the observability feature: traces and metrics through the OpenTelemetry API (an SDK is the app's choice)
+sentry = ["sentry-sdk>=3.1,<4"]  # the sentry error reporter
 mcp = ["mcp>=2.3,<3"]  # the mcp feature: the MCP tool door (the official MCP SDK)
 cache = ["redis>=5.2"]  # CACHE_STORE=redis (the default): the cache feature's Redis store
 oauth = ["Bast[auth,mcp]", "httpx>=0.28"]  # the oauth feature: sign-in for MCP clients (fetches a client's metadata document)
@@ -73,7 +77,7 @@ rate-limits = ["redis>=5.2"]  # RATE_LIMIT_STORE=redis (the default): the rate_l
 realtime = ["redis>=5.2"]  # REALTIME_BROKER=redis (the default): the realtime feature's fan-out across processes
 views = ["jinja2>=3.1.6"]  # the views feature: server-rendered pages, templates, static files and cookie sign-in
 testing = ["httpx>=0.28", "pytest>=8", "pytest-asyncio>=1.0"]  # bast.testing: the TestClient (an in-process httpx client) and the pytest plugin
-all = ["Bast[postgres,sqlite,mysql,auth,jobs,rate-limits,realtime,cache,mailgun,resend,ses,storage,s3,otel,mcp,oauth,views]"]
+all = ["Bast[postgres,sqlite,mysql,auth,jobs,rate-limits,realtime,cache,mailgun,resend,ses,storage,s3,otel,sentry,mcp,oauth,views]"]
 bench = ["fastapi>=0.115", "celery[redis]>=5.5", "psycopg2-binary>=2.9", "websockets>=15"]  # the benchmark apps (bench/run.sh, bench/ladder); Celery on Redis and sync psycopg2 for the rung 6 twin; a WebSocket client for the realtime rung
 docs = ["zensical>=0.1.5", "mkdocstrings[python]>=1.0", "sybil>=10.2"]  # the docs site (mkdocs.yml); the API reference is read from source
 dev = [
@@ -85,6 +89,7 @@ dev = [
     "pyright>=1.1.414",
     "opentelemetry-sdk>=1.46,<2",  # the observability tests read spans and metrics from the SDK's in-memory exporters
     "pyyaml>=6.0",  # the `panther docker` tests read the compose.yaml they render
+    "archunitpython>=1.8.1,<2",  # tests/architecture: the engine-confinement rules
 ]
 
 [project.urls]
@@ -102,6 +107,9 @@ bast = "bast.cli:main"
 # What the release workflow runs besides the build (.github/workflows/release.yml), locked in uv.lock
 # with hashes: `uv run --locked --only-group release twine check --strict dist/*`.
 release = ["twine>=6.1"]
+# The dependency audit (.github/workflows/ci.yml, job `audit`): pip-audit over what a user can install,
+# `uv run --locked --only-group audit pip-audit ...`.
+audit = ["pip-audit>=2.10.1"]
 
 [tool.hatch.version]
 path = "src/bast/__init__.py"
@@ -122,7 +130,7 @@ only-include = ["src/bast", "CHANGELOG.md", "UPGRADE.md"]
 [tool.pyright]
 typeCheckingMode = "strict"
 pythonVersion = "3.12"
-include = ["src", "examples", "tests/support", "tests/apps", "tests/e2e", "bench/ladder", "docs/conftest.py", "docs/examples_runner.py", "scripts"]
+include = ["src", "examples", "tests/support", "tests/apps", "tests/e2e", "tests/architecture", "bench/ladder", "docs/conftest.py", "docs/examples_runner.py", "scripts"]
 exclude = ["examples/notes/extras"]  # pieces of the notes app the docs add; they type-check once placed (tests/docs)
 venvPath = "."
 venv = ".venv"
@@ -139,4 +147,5 @@ markers = [
     "live_mail: sends one real message through a provider sandbox; skipped unless its TEST_* variables are set",
     "s3: needs an S3-compatible server (scripts/test-s3); skipped unless TEST_S3_URL is set",
     "docker: builds and runs images; skipped unless Docker is available and BAST_DOCKER_TESTS=1",
+    "serial: measures time or waits on a deadline, so CI runs it on its own after the parallel run (tests/support/selection.py)",
 ]

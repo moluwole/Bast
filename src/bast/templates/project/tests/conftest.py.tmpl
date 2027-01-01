@@ -18,5 +18,6 @@ os.environ["APP_URL"] = "http://test"
 os.environ["APP_KEY"] = "test-key-test-key-test-key-test-key-0000"
 os.environ["QUEUE_DRIVER"] = "memory"
 os.environ["MAIL_MAILER"] = "memory"
+os.environ["APP_ENV"] = "test"  # a test suite: the sign-in protections check is for deployed apps
 
 pytest_plugins = ["bast.testing.pytest"]

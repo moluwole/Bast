@@ -9,18 +9,18 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
-from sqlalchemy import and_, select
+from sqlalchemy import and_, delete, select
 from starlette.datastructures import Headers
 
-from bast._context import Actor
+from bast._context import Actor, Context
 from bast.actions import ActionSpec
-from bast.auth.actions import utcnow
+from bast.auth.actions import REVOKE_BATCH, utcnow
 from bast.auth.models import User, UserRole
-from bast.auth.request import lookup, lookup_rows, single_valued
+from bast.auth.request import account_columns, account_live, lookup, lookup_rows, single_valued
 from bast.auth.tokens import hash_token
-from bast.doors import API_KEY_HEADER
-from bast.errors import InvalidInput, Unauthenticated
-from bast.hooks import Caller, CallerDenied, CallerStep, CredentialRefused, get_hooks
+from bast.doors import API_KEY_HEADER, fold_caller_steps
+from bast.errors import CredentialExpired, InvalidInput, Unauthenticated
+from bast.hooks import Caller, CallerStep, CredentialRefused, get_hooks, organization_refused
 from bast.models.base import Model
 from bast.models.fields import field
 from bast.settings import Settings
@@ -81,6 +81,21 @@ def parse_mcp_token(value: str) -> str | None:
     return match.group(1) if match else None
 
 
+async def delete_user_tokens(ctx: Context, user_id: int, organization_id: int | None = None) -> None:
+    """Delete `user_id`'s personal MCP tokens (in `organization_id` only, when given), in the current action.
+
+    The ids are read first and the delete goes by id, REVOKE_BATCH to a statement, as `_revoke_refresh_tokens`
+    does: a DELETE filtered by user makes InnoDB lock every row it scans. Used when a member is removed (their
+    tokens in that organization) and when the user is soft-deleted (all of them)."""
+    table = McpToken.__table__
+    found = select(table.c.id).where(table.c.user_id == user_id)
+    if organization_id is not None:
+        found = found.where(table.c.organization_id == organization_id)
+    ids = list((await ctx.session.execute(found.order_by(table.c.id))).scalars().all())
+    for start in range(0, len(ids), REVOKE_BATCH):
+        await ctx.session.execute(delete(table).where(table.c.id.in_(ids[start : start + REVOKE_BATCH])))
+
+
 # --- the token check ------------------------------------------------------------------------------------
 
 LOOKUP_LABEL: Final = "mcp.resolve"
@@ -88,14 +103,14 @@ LOOKUP_LABEL: Final = "mcp.resolve"
 
 
 def _invalid_token() -> Unauthenticated:
-    """The one error for every token that does not let its holder in: unknown, wrong secret, expired, or its
-    user inactive (nothing tells them apart)."""
+    """The one error for every token that does not let its holder in: unknown, wrong secret, or its user
+    inactive or soft-deleted (nothing tells them apart). An expired token whose secret matched is `CredentialExpired` instead."""
     return Unauthenticated("Invalid MCP token")
 
 
 def _refused_token(name: str) -> CredentialRefused:
-    """`_invalid_token` for a token whose secret matched (expired, or its user inactive): the client sees the
-    same error; the audit entry of the refusal names the token."""
+    """`_invalid_token` for a token whose secret matched and whose user is inactive or soft-deleted: the client sees the same
+    error; the audit entry of the refusal names the token."""
     return CredentialRefused("Invalid MCP token", name)
 
 
@@ -112,12 +127,16 @@ class PersonalTokenStep:
     returned is checked (never pending). Signing out everywhere (`users.session_generation`) does not
     touch personal tokens: it is never read here.
 
-    In order: the secret (`hmac.compare_digest` of its hash), the expiry, the account: any of them wrong is
-    `Unauthenticated`, "Invalid MCP token" (`CredentialRefused` once the secret matched). Every refusal after
-    the secret matched carries the token's name, so its audit entry names the token. Then the organization header: if sent, it must name the token's
+    In order: the secret (`hmac.compare_digest` of its hash), the expiry, the account: a wrong secret or an
+    inactive account is `Unauthenticated`, "Invalid MCP token" (`CredentialRefused` once the secret matched); a
+    token past its `expires_at` whose secret matched is `CredentialExpired` (`session_expired`), "Your MCP token
+    has expired". Every refusal after the secret matched carries the token's name, so its audit entry names the
+    token. Then the organization header: if sent, it must name the token's
     organization (`CallerDenied`, "This token belongs to another organization"; not an organization id, or
-    sent twice: `InvalidInput`). Then the membership (`CallerDenied`, "You are not a member of this
-    organization"). A personal token with an `X-API-Key` header, or either header sent twice, is
+    sent twice: `InvalidInput`). Then the membership: it must be active, and pass the app's membership check
+    (`Bast(membership_check=...)`), else `CallerDenied`, "You are not a member of this organization", as for no
+    membership. Both refusals are `OrganizationNotFound` with `ORGANIZATION_REFUSAL=not_found` or an
+    organization from an action argument (`bast.hooks.organization_refused`). A personal token with an `X-API-Key` header, or either header sent twice, is
     `InvalidInput`.
 
     Anything else (an access token, an API key, no credentials): `inner` folded over the same arguments, as
@@ -126,6 +145,7 @@ class PersonalTokenStep:
 
     def __init__(self, settings: Settings, inner: Sequence[CallerStep]) -> None:
         self._settings = settings
+        self._hidden = settings.organization_refusal == "not_found"
         self._inner = tuple(inner)
 
     async def resolve(self, spec: ActionSpec, headers: Headers, caller: Caller) -> Caller:
@@ -133,9 +153,7 @@ class PersonalTokenStep:
         lowered = single_valued(headers, {"authorization", API_KEY_HEADER})
         token = _personal_token(lowered.get("authorization"))
         if token is None:
-            for step in self._inner:
-                caller = await step.resolve(spec, headers, caller)
-            return caller
+            return await fold_caller_steps(self._inner, spec, headers, caller)
         if API_KEY_HEADER in lowered:
             raise InvalidInput("Send either an Authorization header or an X-API-Key header, not both")
         return await self._token_caller(token, headers)
@@ -152,22 +170,28 @@ class PersonalTokenStep:
         if not hmac.compare_digest(hash_token(token), row.secret_hash):
             raise _invalid_token()
         if row.expires_at is not None and row.expires_at <= utcnow():
-            raise _refused_token(row.name)
-        if not row.is_active:
+            raise CredentialExpired("Your MCP token has expired", credential=row.name)
+        if not account_live(row):  # inactive or soft-deleted: the same answer
             raise _refused_token(row.name)
         actor = Actor(type="user", id=str(row.user_id))
         if not organizations:
             roles = frozenset(r.role for r in rows if r.role is not None)
             return Caller(Actor(type="user", id=actor.id, roles=roles), None, credential=row.name)
-        from bast.organizations.request import claimed_organization
+        from bast.organizations.request import claim_names, claimed_organization
 
         org_id: int = row.organization_id
         claimed = claimed_organization(headers, self._settings)
-        if claimed is not None and claimed != org_id:
-            raise CallerDenied("This token belongs to another organization", actor, credential=row.name)
-        if row.role is None:
-            raise CallerDenied("You are not a member of this organization", actor, credential=row.name)
-        return Caller(Actor(type="user", id=actor.id, roles=frozenset({row.role})), org_id, credential=row.name)
+        if claimed is not None and not await claim_names(claimed, org_id):
+            raise organization_refused("This token belongs to another organization", actor, self._hidden, credential=row.name)
+        role: str | None = row.role
+        if role is not None and get_hooks().membership_check is not None:  # checked once the secret matched
+            from bast.organizations.request import allowed_role
+
+            async with lookup(LOOKUP_LABEL):
+                role = await allowed_role(row.user_id, org_id, role)
+        if role is None:
+            raise organization_refused("You are not a member of this organization", actor, self._hidden, credential=row.name)
+        return Caller(Actor(type="user", id=actor.id, roles=frozenset({role})), org_id, credential=row.name)
 
 
 def _personal_token(authorization: str | None) -> str | None:
@@ -186,19 +210,25 @@ async def _token_rows(prefix: str, *, organizations: bool) -> Sequence[Any]:
     one with role None if there are none): one query, in the current lookup. No row: no such token."""
     tokens, users = McpToken.__table__, User.__table__
     joined = tokens.join(users, users.c.id == tokens.c.user_id)
-    columns = [tokens.c.user_id, tokens.c.name, tokens.c.secret_hash, tokens.c.expires_at, users.c.is_active]
+    columns = [tokens.c.user_id, tokens.c.name, tokens.c.secret_hash, tokens.c.expires_at, *account_columns(users)]
     if organizations:
+        from bast.models import registry
         from bast.organizations.models import Membership
+        from bast.organizations.request import live_membership, live_membership_join
 
         memberships = Membership.__table__
-        # A membership newer than the token is not the one it was minted under: leaving cuts a token off for good.
+        # A membership newer than the token is not the one it was minted under: leaving cuts a token off for good
+        # (re-adding a member restores the row joined anew). One that is not active and live, or whose organization
+        # is soft-deleted, is not joined: the token is refused as a non-member's is.
         on = and_(
             memberships.c.user_id == tokens.c.user_id,
             memberships.c.organization_id == tokens.c.organization_id,
             memberships.c.created_at <= tokens.c.created_at,
+            live_membership(memberships),
         )
+        member = live_membership_join(memberships, registry.models["Organization"].__table__)
         statement = select(*columns, tokens.c.organization_id, memberships.c.role).select_from(
-            joined.outerjoin(memberships, on)
+            joined.outerjoin(member, on)
         )
     else:
         user_roles = UserRole.__table__

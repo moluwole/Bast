@@ -113,14 +113,14 @@ curl -s localhost:8000/api/notes "${AUTH[@]}" | jq -c '.items | map({id, title, 
 [{"id":1,"title":"Plan the week","organization_id":1},{"id":2,"title":"Groceries","organization_id":1},{"id":3,"title":"Two","organization_id":1},{"id":4,"title":"Three","organization_id":1},{"id":5,"title":"Four","organization_id":1}]
 ```
 
-A call without the header acts in no organization, and sees nothing of any organization:
+A call without the header is refused, because notes now belong to an organization:
 
 ```sh
 curl -s -w ' [%{http_code}]\n' localhost:8000/api/notes -H "Authorization: Bearer $TOKEN"
 ```
 
 ```text
-{"items":[],"next_cursor":null} [200]
+{"error":{"code":"organization_required","message":"This action needs an organization: send the X-Organization header","details":null}} [403]
 ```
 
 Name an organization you do not belong to, and the call is refused before anything runs:
@@ -150,15 +150,14 @@ organization of their own:
 
     ```sh
     curl -s localhost:8000/graphql -H 'content-type: application/json' \
-      -d '{"query":"mutation { register(email: \"eve@example.com\", password: \"correct horse battery\", name: \"Eve\", organizationName: \"Eve Co\") }"}' \
-      | jq -c '{organization_id: .data.register.organization_id}'
+      -d '{"query":"mutation { register(email: \"eve@example.com\", password: \"correct horse battery\", name: \"Eve\", organizationName: \"Eve Co\") { organizationId } }"}'
     ```
 
     ```json
-    {"organization_id":3}
+    {"data":{"register":{"organizationId":3}}}
     ```
 
-Without `organization_name`, registering is a `422` (`"loc":["organization_name"],"msg":"Field required"`).
+Without `organization_name`, registering is a `422` (`"details":{"organization_name":[{"code":"missing","message":"Field required"}]}`).
 
 ## Isolation, shown
 
@@ -296,11 +295,11 @@ production; [Shipping](shipping.md) adds that.) Restart the server, and invite C
 
     ```sh
     curl -s localhost:8000/graphql "${AUTH[@]}" \
-      -d '{"query":"mutation { inviteMember(email: \"carol2@example.com\", role: \"member\") }"}'
+      -d '{"query":"mutation { inviteMember(email: \"carol2@example.com\", role: \"member\") { id email role expiresAt } }"}'
     ```
 
     ```json
-    {"data":{"inviteMember":{"id":2,"email":"carol2@example.com","role":"member","expires_at":"2026-12-11T23:48:57.553097+00:00"}}}
+    {"data":{"inviteMember":{"id":2,"email":"carol2@example.com","role":"member","expiresAt":"2026-12-11T23:48:57.553097+00:00"}}}
     ```
 
 The mail is a file in `outbox/`:
@@ -338,7 +337,7 @@ from `outbox/`. The token works once, and it expires after seven days. Using it 
 second time is refused:
 
 ```text
-{"error":{"code":"validation_error","message":"Invalid or expired invitation","details":{"token":"Invalid or expired"}}} [422]
+{"error":{"code":"validation_error","message":"Invalid or expired invitation","details":{"token":[{"code":"invalid_or_expired","message":"Invalid or expired"}]}}} [422]
 ```
 
 Carol can now log in and list Acme's notebooks:

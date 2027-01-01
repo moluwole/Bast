@@ -24,7 +24,7 @@ class CreateNote(Action):
         if await Note.where(notebook_id=notebook.id, title=title).count():
             raise InvalidInput(
                 "This notebook already has a note with that title",
-                details={"title": "Already used in this notebook"},
+                details={"title": {"code": "title_taken", "message": "Already used in this notebook"}},
             )
         note = Note(notebook_id=notebook.id, title=title, body=body, author_id=ctx.actor.id)
         await note.save()

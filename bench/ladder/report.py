@@ -1,16 +1,17 @@
 """Turn the JSON of `bench.ladder.run` into the results table of bench/RESULTS.md, and gate on a baseline.
 
     python -m bench.ladder.report write bench/ladder/results.json [--results bench/RESULTS.md]
-    python -m bench.ladder.report check bench/ladder/results.json bench/ladder/baseline.json
+    python -m bench.ladder.report check bench/ladder/results.json bench/ladder/baseline.json [--shard] [--retry again.json]
     python -m bench.ladder.report merge bench-results.json shard-1.json shard-2.json ...
 
 `write` replaces what is between `<!-- ladder:start -->` and `<!-- ladder:end -->` (and nothing else);
 `--marker NAME` uses `<!-- NAME:start -->` / `<!-- NAME:end -->` instead.
 `check` gates on Bast relative to FastAPI measured in the same run, not on absolute numbers: hosted CI
 runners land on different CPU models, which move both apps' absolute requests/s by up to 2.3x, while
-the ratio between them holds (see "The CI gate" in bench/RESULTS.md). It exits 1 when, at a rung and
+the ratio between them holds (see "The CI gate" in bench/RESULTS.md). It fails when, at a rung and
 endpoint, Bast's median requests/s divided by FastAPI's is more than 12% below the same ratio in the
-baseline. A rise of the p99 ratio beyond 15% is printed as a NOTE and never fails: on the runners it
+baseline: exit 3 when such slower rows are all that is wrong (one more measurement on a fresh runner
+may clear them), exit 1 when anything is broken. A rise of the p99 ratio beyond 15% is printed as a NOTE and never fails: on the runners it
 moves by up to 60% between runs. A regression that slows both apps alike (the shared harness, Postgres,
 a common dependency) does not trip the gate. A baseline whose `meta` has `"provisional": true` turns
 slower ratios into WARNING lines and exit 0; a broken run (a rung and endpoint missing from either
@@ -20,6 +21,9 @@ A rung added to the ladder since the baseline was taken cannot be in it before i
 it is printed as a NOTE (`new_rungs`) and not ratio-gated until the next re-baseline (which empties the list), though
 more than 1% non-2xx responses from either app still breaks the run. Any other rung or endpoint missing from the
 baseline (one a re-baseline left out, a renamed endpoint) is a broken run.
+
+The bench installs the versions of uv.lock. When a run's versions differ from the baseline's, a NOTE names each
+(`version_notes`), so a drop that came with a lock update can be told from one of Bast's own; it never fails a run.
 
 Rung 7 (a signed-in HTML page) is an ordinary rung and endpoint; the table adds a line saying what it measures.
 
@@ -35,9 +39,27 @@ off and on, and is outside the gate: `write` renders it between `<!-- cache:star
 A run that failed writes `"partial": true` in its meta; `check` treats a partial run or baseline as broken.
 
 A too-slow row whose runs spread widely (max - min over the median beyond NOISE_SPREAD, 30%, for either app) is
-printed as NOISY, not REGRESSION: it still fails, and `check` exits 3 instead of 1 when every failure is a noisy
-row, so a CI shard can measure once more (the hosted runners include noisy ones; see "Noisy runners" in
+printed as NOISY, not REGRESSION: a label for the reader, it fails the same way. `check --retry AGAIN` takes the
+second attempts of the shards that failed, each measured once more on a fresh runner and joined by `merge`: a row
+fails only when it is too slow in both attempts (or its shard was not measured again), a row too slow only in the
+second does not fail, and anything broken in either attempt fails (`second_attempt`); it exits 0 or 1. The
+hosted runners' readings have heavy tails, which one draw cannot tell from a regression (see "Noisy runners" in
 bench/RESULTS.md). `check --shard` checks one shard of a run: the baseline's keys it lacks are another shard's.
+
+A slow runner cannot fail rung 1 on its own (`slow_runner`, SLOW_RUNNER_ROWS: the one row whose ratio follows the
+runner's speed). No pull request changes FastAPI or Celery, so their rate measures the runner: an attempt ran on a slow
+runner when its rival's median is below SLOW_RUNNER (0.75) of the row's reference rate in the baseline's
+`meta.reference_rates` (keyed like the messages: "rung 1 POST /api/quote", "jobs concurrency 4"), and its ratio is at
+most SLOW_RUNNER_DROP (15%) below the baseline's. Such a row, too slow in both attempts, both on slow runners, is printed
+as SLOW-RUNNER and does not fail. Nothing is excused without a reference rate, or when half or more of the first
+attempt's rows ran that slow (`stale_reference`: the rates, not the runners, moved); a NOTE says which. Each too-slow
+message names the rival's rate, its share of the reference and the runner's CPU model.
+
+`triage BASELINE FOLDER... --matrix OUT` reads one folder per shard (its `shard.json`, the leg's name, id and
+bench.ladder.run arguments, and its `bench-results.json`) and writes bench.yml's `retry` matrix, `{"include": [...]}`
+on one line: the legs whose shards need a second attempt by the rule `check --shard` exits 3 on
+(`needs_second_attempt`). A shard with no complete results, or a broken one, is never measured again. It exits 1
+when a `shard.json` is not a leg (a missing field, an id that is not lowercase letters, digits and dashes).
 
 `merge` joins the JSON of shards of one ladder run (bench.yml runs rung groups, and rung 6 per worker
 concurrency, on separate runners at the same time) into one file that `write` and `check` read like a whole run.
@@ -57,10 +79,11 @@ The medians are always recomputed from every run's raw numbers in the JSON.
 import argparse
 import copy
 import json
+import re
 import statistics
 import sys
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, cast
 
 from bench.ladder import common
 
@@ -382,19 +405,27 @@ def compare(current: Json, baseline: Json, shard: bool = False) -> tuple[list[st
     non-2xx responses more than one percentage point above the baseline's (an app that starts
     answering fast errors looks faster). Slower: the requests/s or jobs/s ratio beyond the tolerance."""
     broken, rows = _compare(current, baseline, shard)
-    return broken, [f"{message}; {noise}" if noise else message for message, noise in rows]
+    return broken, [_noted(message, noise) for _, message, noise in rows]
 
 
 def noisy_slower(current: Json, baseline: Json, shard: bool = False) -> list[str]:
     """The slower messages of `compare` whose rows are noisy."""
     _, rows = _compare(current, baseline, shard)
-    return [f"{message}; {noise}" for message, noise in rows if noise]
+    return [_noted(message, noise) for _, message, noise in rows if noise]
 
 
-def _compare(current: Json, baseline: Json, shard: bool) -> tuple[list[str], list[tuple[str, str | None]]]:
-    """`compare`, with each slower message and its noise note apart."""
+def _noted(message: str, noise: str | None) -> str:
+    return f"{message}; {noise}" if noise else message
+
+
+Row = tuple[tuple[str, str], str, "str | None"]
+"""A slower row of `_compare`: its key (rung and endpoint, or "jobs" and the concurrency), message and noise note."""
+
+
+def _compare(current: Json, baseline: Json, shard: bool) -> tuple[list[str], list[Row]]:
+    """`compare`, with each slower row's key, message and noise note apart."""
     broken: list[str] = []
-    slower: list[tuple[str, str | None]] = []
+    slower: list[Row] = []
     partial = [name for name, data in (("this run", current), ("the baseline", baseline)) if data.get("meta", {}).get("partial")]
     if partial:  # a failed run's leftovers: some runs may be empty, nothing in it is a measurement to gate on
         return [f"{name} is partial (the run failed before finishing)" for name in partial], []
@@ -426,8 +457,10 @@ def _compare(current: Json, baseline: Json, shard: bool) -> tuple[list[str], lis
         elif now_ratio < then_ratio * (1 - RATIO_DROP):
             now_bast = _jobs_rate(current["jobs"][label]["bast"])
             slower.append((
+                ("jobs", label),
                 f"jobs {label}: Bast/Celery jobs/s ratio {now_ratio:.3f} against a baseline of {then_ratio:.3f} "
-                f"({now_ratio / then_ratio - 1:+.1%}, the limit is -{RATIO_DROP:.0%}; Bast {now_bast:,.0f} jobs/s)",
+                f"({now_ratio / then_ratio - 1:+.1%}, the limit is -{RATIO_DROP:.0%}; Bast {now_bast:,.0f} jobs/s"
+                f"{_runner_note(current, baseline, ('jobs', label))})",
                 _noise(current["jobs"][label], "jobs_per_s", "Celery"),
             ))
     for rung, endpoint in sorted(shared, key=_order):
@@ -435,9 +468,10 @@ def _compare(current: Json, baseline: Json, shard: bool) -> tuple[list[str], lis
         now, then = _ratios(apps), _ratios(before)
         if now["rps"] < then["rps"] * (1 - RATIO_DROP):
             slower.append((
+                (rung, endpoint),
                 f"rung {rung} {endpoint}: Bast/FastAPI requests/s ratio {now['rps']:.3f} against a baseline of "
                 f"{then['rps']:.3f} ({now['rps'] / then['rps'] - 1:+.1%}, the limit is -{RATIO_DROP:.0%}; "
-                f"Bast {_summary(apps['bast'])['rps']:,.0f} requests/s)",
+                f"Bast {_summary(apps['bast'])['rps']:,.0f} requests/s{_runner_note(current, baseline, (rung, endpoint))})",
                 _noise(apps, "rps", "FastAPI"),
             ))
         for name in ("bast", "fastapi"):  # either app answering fast errors skews the ratio
@@ -450,7 +484,152 @@ def _compare(current: Json, baseline: Json, shard: bool) -> tuple[list[str], lis
     return broken, slower
 
 
-UNBASELINED: Final[frozenset[str]] = frozenset({"7"})
+def _ratio_of(data: Json, key: tuple[str, str]) -> float | None:
+    """The gated ratio of one row of `data`: Bast/Celery jobs/s for a jobs key, else Bast/FastAPI requests/s."""
+    if key[0] == "jobs":
+        return _jobs_ratio(data["jobs"][key[1]])
+    return _ratios(data["results"][key[0]][key[1]])["rps"]
+
+
+def second_attempt(
+    current: Json, retry: Json, baseline: Json
+) -> tuple[list[str], list[str], list[str], list[str]]:
+    """(broken, slower, cleared, slow_runners) of a run whose failing shards were measured once more on fresh runners.
+
+    `retry` joins those second attempts (`merge` of the shards that were measured again). A row too slow in
+    `current` fails only when it is too slow in `retry` as well, or when `retry` did not measure it; otherwise it is
+    cleared. A row too slow only in `retry` does not fail: its first measurement was within the limit. Anything
+    broken in either attempt (partial, missing keys, a rise of non-2xx responses) fails, a re-measure never clears it.
+    A row too slow in both attempts goes to `slow_runners`, which do not fail, instead of `slower` when both attempts
+    ran on a slow runner for it (`slow_runner`): neither reading is evidence on its own, and nothing else measured it.
+    """
+    broken, rows = _compare(current, baseline, shard=False)
+    if retry.get("meta", {}).get("partial"):
+        return [*broken, "the second attempt is partial (a re-measured shard failed before finishing)"], [], [], []
+    measured = _keys(retry) | _job_keys(retry)
+    again: dict[tuple[str, str], str] = {}
+    if measured:  # nothing was measured again when no shard failed: nothing to compare
+        retry_broken, retry_rows = _compare(retry, baseline, shard=True)
+        broken += [f"the second attempt: {message}" for message in retry_broken]
+        again = {key: message for key, message, _ in retry_rows}
+    slower: list[str] = []
+    cleared: list[str] = []
+    excused: list[str] = []
+    stale = stale_reference(current, baseline)
+    for key, message, noise in rows:
+        if key not in measured:
+            slower.append(f"{_noted(message, noise)}; not measured again (its shard has no second attempt)")
+            continue
+        second = _ratio_of(retry, key)
+        if second is None:  # a median of 0 jobs/s: already in `broken` from the second attempt's own compare
+            continue
+        if key in again and not stale and slow_runner(current, baseline, key) and slow_runner(retry, baseline, key):
+            excused.append(
+                f"{_noted(message, noise)}; too slow in both attempts, but both attempts ran on slow runners (the second: "
+                f"{again[key].split(': ', 1)[1]}), so neither is evidence on its own: re-run the workflow to measure "
+                "it again; tests/bench/test_ladder_call_budget.py still holds Bast's Python work per request"
+            )
+        elif key in again:
+            slower.append(f"{_noted(message, noise)}; too slow in both attempts (the second: {again[key].split(': ', 1)[1]})")
+        else:
+            cleared.append(f"{message}; within the limit in the second attempt, on a fresh runner (ratio {second:.3f})")
+    return broken, slower, cleared, excused
+
+
+SLOW_RUNNER: Final = 0.75
+"""An attempt of a row ran on a slow runner when its rival's median (FastAPI's requests/s, or Celery's jobs/s for a
+jobs row) is below this share of the row's reference rate (`meta.reference_rates` of the baseline: the rival's median
+across CI's runners). No pull request changes the rivals, so their rate measures the runner. On rung 1 a runner that
+slow (an EPYC 7763, 0.67 of the reference of December 2026) reads Bast/FastAPI about 2.5% lower than the others; see "The CI gate" in
+bench/RESULTS.md."""
+
+SLOW_RUNNER_DROP: Final = 0.15
+"""A ratio more than this below the baseline is evidence even on a slow runner: the 12% limit plus about the slow
+runners' bias on rung 1 (2.6% at the median, at a runner 0.67 of the reference)."""
+
+SLOW_RUNNER_ROWS: Final[frozenset[str]] = frozenset({"rung 1 POST /api/quote"})
+"""The rows a slow runner may excuse: those where slow runners read the ratio low. Elsewhere (rungs 2 to 6, the jobs
+rows) it did not follow the runner's speed over 82 CI runs of December 2026 (correlation -0.24 to +0.27). With the locked
+libraries jobs at concurrency 4 do ("The baseline" in bench/RESULTS.md); that row's baseline allows for it instead."""
+
+STALE_SHARE: Final = 0.5
+"""When this share or more of the first attempt's rows (those with a reference rate) ran below SLOW_RUNNER, the
+reference rates are stale (a slower FastAPI release, a slower harness), not one runner slow: nothing is excused. The
+first attempt spreads over five runners; over 82 CI runs at most 3 of its 12 rows (25%) were below, and in one of the
+nine runs behind the present rates 6 of 13 (46%). The second
+attempt is one shard on one runner, where a slow CPU puts most rows near the line, so it is not judged."""
+
+
+def _rival_rate(data: Json, key: tuple[str, str]) -> float:
+    """The rival's median of one row of `data`: Celery's jobs/s for a jobs key, else FastAPI's requests/s."""
+    if key[0] == "jobs":
+        return _jobs_rate(data["jobs"][key[1]]["fastapi"])
+    return _summary(data["results"][key[0]][key[1]]["fastapi"])["rps"]
+
+
+def reference_rate(baseline: Json, key: tuple[str, str]) -> float | None:
+    """The row's reference rate in the baseline's `meta.reference_rates` (keyed by the row's label), or None."""
+    rates: object = baseline.get("meta", {}).get("reference_rates")
+    if not isinstance(rates, dict):
+        return None
+    value: object = cast(Json, rates).get(_label(key))
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        return None
+    return float(value)
+
+
+def _below_reference(data: Json, baseline: Json, key: tuple[str, str]) -> bool | None:
+    """Whether a row's rival ran below SLOW_RUNNER of its reference rate in `data`; None without a reference rate."""
+    reference = reference_rate(baseline, key)
+    return None if reference is None else _rival_rate(data, key) < SLOW_RUNNER * reference
+
+
+def stale_reference(data: Json, baseline: Json) -> bool:
+    """Whether STALE_SHARE or more of the rows of `data` that have a reference rate ran below SLOW_RUNNER of it."""
+    shared = (_keys(data) & _keys(baseline)) | (_job_keys(data) & _job_keys(baseline))
+    below = [b for b in (_below_reference(data, baseline, key) for key in shared) if b is not None]
+    return bool(below) and sum(below) / len(below) >= STALE_SHARE
+
+
+def slow_runner(data: Json, baseline: Json, key: tuple[str, str]) -> bool:
+    """Whether this attempt of a row ran on a slow runner for it: a row of SLOW_RUNNER_ROWS whose rival ran below
+    SLOW_RUNNER of its reference rate, with its ratio no more than SLOW_RUNNER_DROP below the baseline. False without a
+    reference rate. (`second_attempt` also excuses nothing when the first attempt's reference rates look stale.)"""
+    if _label(key) not in SLOW_RUNNER_ROWS or not _below_reference(data, baseline, key):
+        return False
+    now, then = _ratio_of(data, key), _ratio_of(baseline, key)
+    if now is None or then is None:
+        return False
+    return now >= then * (1 - SLOW_RUNNER_DROP)
+
+
+def _row_machine(meta: Json, key: tuple[str, str]) -> str | None:
+    """The CPU model of the runner that measured a row: its shard's (`meta.shards`), else the run's machine."""
+    for shard in meta.get("shards", []):
+        if key[0] == "jobs":  # every shard's meta names the job concurrencies; only a rung 6 shard measures them
+            mine = 6 in shard.get("rungs", []) and _workers(key[1]) in shard.get("job_concurrency", [])
+        else:
+            mine = int(key[0]) in shard.get("rungs", []) and not shard.get("jobs_only")
+        if mine and shard.get("machine"):
+            return _cpu_model(shard["machine"])
+    return _cpu_model(meta["machine"]) if meta.get("machine") and not meta.get("shards") else None
+
+
+def _runner_note(data: Json, baseline: Json, key: tuple[str, str]) -> str:
+    """"; FastAPI <rate> requests/s, <share> of its reference <rate>[: a slow runner][, on <CPU>]" for a too-slow
+    row's message: how fast the runner was for this row. Only the parts the files carry."""
+    jobs = key[0] == "jobs"
+    rate, reference = _rival_rate(data, key), reference_rate(baseline, key)
+    note = f"; {'Celery' if jobs else 'FastAPI'} {rate:,.0f} {'jobs' if jobs else 'requests'}/s"
+    if reference is not None:
+        note += f", {rate / reference:.0%} of its reference {reference:,.0f}"
+        if rate < SLOW_RUNNER * reference:
+            note += ": a slow runner"
+    machine = _row_machine(data.get("meta", {}), key)
+    return f"{note}, on {machine}" if machine else note
+
+
+UNBASELINED: Final[frozenset[str]] = frozenset()
 """Rungs added to the ladder since `baseline.json` was taken: measured and reported, not gated. Empty it when the
 baseline is re-taken with them. Any other rung missing from the baseline (one a re-baseline left out, the top one
 included) fails the run."""
@@ -485,6 +664,24 @@ def p99_notes(current: Json, baseline: Json) -> list[str]:
                 f"({now / then - 1:+.1%}; above +{P99_RATIO_RISE:.0%}, but p99 does not gate)"
             )
     return notes
+
+
+NOT_LIBRARIES: Final[frozenset[str]] = frozenset({"Bast", "Docker"})
+"""The entries of `meta.versions` that `version_notes` leaves out: what is measured, and the runner's own."""
+
+
+def version_notes(current: Json, baseline: Json) -> list[str]:
+    """What this run measured with in another version than the baseline (a changed uv.lock, or a newer Postgres, Redis
+    or Python image): printed, never gated. Nothing when either has no versions."""
+    now, then = (data.get("meta", {}).get("versions") for data in (current, baseline))
+    if not now or not then:
+        return []
+    changed = [
+        f"{name} {then.get(name, 'none')} -> {now.get(name, 'none')}"
+        for name in sorted((now.keys() | then.keys()) - NOT_LIBRARIES)
+        if now.get(name) != then.get(name)
+    ]
+    return [f"other versions than the baseline's, so a changed ratio may not be Bast's: {', '.join(changed)}"] if changed else []
 
 
 class MergeError(ValueError):
@@ -580,6 +777,74 @@ def _say(text: str) -> None:
     print(" ".join(text.splitlines()))
 
 
+def needs_second_attempt(current: Json, baseline: Json) -> bool:
+    """Whether one shard's results are worth measuring once more on a fresh runner: too-slow rows are all that is
+    wrong with them (what `check --shard` exits 3 on). A broken shard is never measured again."""
+    if is_cache(current) or is_cache(baseline):
+        return False
+    broken, slower = compare(current, baseline, shard=True)
+    return not broken and bool(slower) and not is_provisional(baseline)
+
+
+LEG_ID: Final = re.compile(r"[a-z0-9][a-z0-9-]*")
+"""A leg's id names its artifacts (bench-results-<id>, retry-results-<id>)."""
+
+
+def _leg(folder: Path) -> Json:
+    """The `shard.json` a shard leg wrote next to its results: its name, id and bench.ladder.run arguments."""
+    leg = json.loads((folder / "shard.json").read_text())
+    if not isinstance(leg, dict) or not all(isinstance(cast(Json, leg).get(key), str) for key in ("name", "id", "args")):
+        raise ValueError(f"{folder}/shard.json: needs a name, an id and args, each a string")
+    leg = cast(Json, leg)
+    if not LEG_ID.fullmatch(leg["id"]):
+        raise ValueError(f"{folder}/shard.json: the id {json.dumps(leg['id'])} is not lowercase letters, digits and dashes")
+    return {key: leg[key] for key in ("name", "id", "args")}
+
+
+def _triage_files(baseline_path: Path, folders: list[Path], matrix: Path) -> int:
+    """Write the `retry` job's matrix ({"include": [legs]}, one line) of the shards that need a second attempt."""
+    baseline: Json = json.loads(baseline_path.read_text())
+    legs: list[Json] = []
+    refused = 0
+    for folder in folders:
+        try:
+            leg = _leg(folder)
+        except (OSError, ValueError) as exc:
+            _say(f"REFUSED {exc}")
+            refused += 1
+            continue
+        results = folder / "bench-results.json"
+        if not results.is_file():
+            _say(f"{leg['name']}: no complete results (the ladder job fails on its rows): not measured again")
+            continue
+        try:
+            again = needs_second_attempt(json.loads(results.read_text()), baseline)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:  # not a results file
+            _say(f"{leg['name']}: unreadable results ({exc!r}): not measured again")
+            continue
+        _say(f"{leg['name']}: {'only too-slow rows, so measured once more' if again else 'not measured again'}")
+        if again:
+            legs.append(leg)
+    matrix.write_text(json.dumps({"include": legs}) + "\n")
+    return 1 if refused else 0
+
+
+def _slow_runner_notes(current: Json, retry: Json, baseline: Json) -> list[str]:
+    """Why no attempt could count as on a slow runner: a row of SLOW_RUNNER_ROWS without a reference rate, or an
+    attempt whose reference rates look stale."""
+    notes: list[str] = []
+    for label in sorted(SLOW_RUNNER_ROWS):
+        key = next((k for k in _keys(current) | _job_keys(current) if _label(k) == label), None)
+        if key is not None and reference_rate(baseline, key) is None:
+            notes.append(f"{label} has no reference rate in the baseline's meta.reference_rates, so no attempt of it "
+                         "counts as on a slow runner (see SLOW_RUNNER in bench/ladder/report.py)")
+    if stale_reference(current, baseline):
+        notes.append(f"the reference rates look stale in this run: {STALE_SHARE:.0%} or more of its rows' rivals ran "
+                     f"below {SLOW_RUNNER:.0%} of them, so no attempt counts as on a slow runner "
+                     "(re-take meta.reference_rates)")
+    return notes
+
+
 def is_provisional(baseline: Json) -> bool:
     """Whether the baseline is marked provisional (`"provisional": true` in its `meta`)."""
     return baseline.get("meta", {}).get("provisional") is True
@@ -598,12 +863,25 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument(
         "--shard", action="store_true", help="the results are one shard of a run: the baseline's other keys are not missing"
     )
+    check.add_argument(
+        "--retry",
+        type=Path,
+        help="the second attempts of the shards that failed, joined: a row fails only when it is too slow in both",
+    )
+    triage = commands.add_parser("triage", help="the shards to measure once more: too-slow rows are their only trouble")
+    triage.add_argument("baseline_json", type=Path)
+    triage.add_argument("folders", type=Path, nargs="+", help="one folder per shard: its shard.json and results")
+    triage.add_argument("--matrix", type=Path, required=True, help="where to write the retry job's matrix")
     join = commands.add_parser("merge", help="join the JSON of a run's shards into one file")
     join.add_argument("out", type=Path)
     join.add_argument("shards", type=Path, nargs="+")
     args = parser.parse_args(argv)
+    if args.command == "check" and args.shard and args.retry:
+        parser.error("--retry checks a whole run's two attempts; it does not take --shard")
     if args.command == "merge":
         return _merge_files(args.out, args.shards)
+    if args.command == "triage":
+        return _triage_files(args.baseline_json, args.folders, args.matrix)
     current: Json = json.loads(args.results_json.read_text())
     if args.command == "write":
         if is_cache(current):  # its own block, unless --marker names one
@@ -617,30 +895,53 @@ def main(argv: list[str] | None = None) -> int:
     if is_cache(current) or is_cache(baseline):
         _say("REGRESSION the cache rung is not part of the gate: check takes the ladder's results")
         return 1
-    broken, slower = compare(current, baseline, args.shard)
+    retry: Json | None = json.loads(args.retry.read_text()) if args.retry else None
+    cleared: list[str] = []
+    excused: list[str] = []
+    if retry is None:
+        broken, slower = compare(current, baseline, args.shard)
+    else:
+        broken, slower, cleared, excused = second_attempt(current, retry, baseline)
     noisy = set(noisy_slower(current, baseline, args.shard))
     provisional = is_provisional(baseline)
     _say(f"this run{_runners(current.get('meta', {})) or ' (no machine recorded)'}")
+    if retry is not None and (_keys(retry) or _job_keys(retry)):
+        _say(f"second attempt{_runners(retry.get('meta', {})) or ' (no machine recorded)'}")
     for message in broken:
         _say(f"REGRESSION {message}")
     for message in slower:
-        _say(f"{'WARNING' if provisional else 'NOISY' if message in noisy else 'REGRESSION'} {message}")
-    for message in (*new_rungs(current, baseline), *p99_notes(current, baseline)):
+        noisy_row = any(message.startswith(row) for row in noisy)
+        _say(f"{'WARNING' if provisional else 'NOISY' if noisy_row else 'REGRESSION'} {message}")
+    for message in cleared:
+        _say(f"CLEARED {message}")
+    for message in excused:
+        _say(f"SLOW-RUNNER {message}")
+    for message in (*new_rungs(current, baseline), *version_notes(current, baseline), *p99_notes(current, baseline)):
         _say(f"NOTE {message}")
+    if retry is not None and (slower or excused):
+        for message in _slow_runner_notes(current, retry, baseline):
+            _say(f"NOTE {message}")
     failed = broken + ([] if provisional else slower)
     if provisional and slower:
         _say(
             f"{len(slower)} warning(s): the baseline is provisional, so slower numbers do not fail the gate "
             "(re-baseline from this workflow's bench-results artifact and drop the flag)"
         )
-    if failed and not broken and all(message in noisy for message in failed):
+    if failed and not broken and retry is None:  # only slower rows: a second draw on a fresh runner may clear them
         if args.shard:
-            then = "measuring the shard once more"
+            then = "measure the shard once more on a fresh runner; a row fails only when it is too slow in both"
         else:
-            then = "a noisy runner, not necessarily Bast; re-run the failing shard (or the workflow)"
-        _say(f"{len(failed)} slower row(s), every one noisy: {then}")
+            then = ("no second attempt was given (in CI the `retry` job should have measured the shard again); "
+                    "re-run the failing shard (or the workflow) to measure it once more")
+        _say(f"{len(failed)} slower row(s), nothing broken: {then}")
         return 3
-    _say("no regression against the baseline" if not failed else f"{len(failed)} regression(s)")
+    if failed:
+        _say(f"{len(failed)} regression(s)")
+    elif excused:
+        rows = "1 row" if len(excused) == 1 else f"{len(excused)} rows"
+        _say(f"no regression against the baseline ({rows} too slow only on slow runners, not failed)")
+    else:
+        _say("no regression against the baseline")
     return 1 if failed else 0
 
 

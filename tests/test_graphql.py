@@ -31,6 +31,7 @@ from bast.organizations import Membership, Organization
 from tests.conftest import ALL_FEATURES
 from tests.support import shop_actions as _shop_actions  # noqa: F401  # registers once, outside any snapshot
 from tests.support.caller_counts import RequestCounts, count_caller_queries, count_request_queries
+from tests.support.log_output import log_output
 from tests.support.shop_models import Customer, Order, OrderItem
 
 SYSTEM = system("test")
@@ -210,9 +211,7 @@ async def test_error_extensions_code(client: httpx.AsyncClient) -> None:
 
     _, owner = await make_member("owner@shop.io")
     invalid = await gql(client, 'mutation { checkout(customerId: 1, total: "lots") { id } }', owner)
-    assert codes(invalid) == ["validation_error"]
-    details = invalid["errors"][0]["extensions"]["details"]
-    assert [d["loc"] for d in details] == [["total"]]
+    assert codes(invalid) == ["bad_request"]  # the `Decimal` scalar refuses it before the action runs (validation_error: test_graphql_inputs)
 
     unauthenticated = await gql(client, "{ countOrders }", {"Authorization": "Bearer nope"})
     assert codes(unauthenticated) == ["unauthenticated"]
@@ -263,11 +262,11 @@ async def test_public_action_ignores_org_header(client: httpx.AsyncClient) -> No
 
     login = await gql(
         client,
-        'mutation { login(email: "owner@shop.io", password: "correct horse battery") }',
+        'mutation { login(email: "owner@shop.io", password: "correct horse battery") { accessToken refreshToken } }',
         {"X-Organization": "999"},
     )
     assert "errors" not in login, login
-    assert set(login["data"]["login"]) >= {"access_token", "refresh_token"}
+    assert login["data"]["login"]["accessToken"] and login["data"]["login"]["refreshToken"]
 
 
 async def test_public_and_other_fields_in_one_request_resolve_their_own_caller(
@@ -280,9 +279,9 @@ async def test_public_and_other_fields_in_one_request_resolve_their_own_caller(
     publicness: list[bool] = []
     real = graphql_door.resolve_caller
 
-    async def spy(spec: Any, headers: Any, settings: Any) -> Any:
+    async def spy(spec: Any, headers: Any, settings: Any, **options: Any) -> Any:
         publicness.append(spec.policy == "public")
-        return await real(spec, headers, settings)
+        return await real(spec, headers, settings, **options)
 
     monkeypatch.setattr(graphql_door, "resolve_caller", spy)
 
@@ -545,6 +544,118 @@ async def test_failed_batch_fails_each_row_and_logs_once(
     assert [r.getMessage() for r in caplog.records] == ["Unhandled error in relation customer"]
 
 
+class _Locked(Exception):
+    """A driver error saying the database is locked (SQLite's busy timeout)."""
+
+
+class _Canceled(Exception):
+    """A driver error for a statement PostgreSQL stopped at its bound (SQLSTATE 57014, query_canceled)."""
+
+    pgcode = "57014"
+
+
+@pytest.mark.parametrize(
+    "driver_error",
+    [_Locked("database is locked"), _Canceled("canceling statement due to statement timeout")],
+    ids=["lock-wait", "statement-stopped"],
+)
+async def test_a_relation_load_the_database_refused_as_busy_is_busy_per_row(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, driver_error: Exception
+) -> None:
+    """The session provider tells a lock wait or a stopped statement from other errors (`translate_error`, as for an
+    action): the door answers each row `busy`, retryable, and logs the refusal's names, never its bound values."""
+    org, auth = await make_member("owner@shop.io")
+    for name in ("Ada", "Bob"):
+        await make_order(org, name=name)
+    from sqlalchemy.exc import OperationalError
+
+    from bast.models import persistence
+
+    async def refused(records: Any, name: str) -> Any:
+        statement = "SELECT * FROM customers WHERE id IN (?)"
+        raise OperationalError(statement, ("secret-person@example.com",), driver_error)
+
+    monkeypatch.setattr(persistence, "load_related", refused)
+    with caplog.at_level(logging.WARNING, logger="bast.graphql"):
+        body = await gql(client, "{ orders { items { id customer { name } } } }", auth)
+    assert [item["customer"] for item in body["data"]["orders"]["items"]] == [None, None]
+    assert codes(body) == ["busy", "busy"]
+    assert [error["extensions"]["retryAfter"] for error in body["errors"]] == [1, 1]
+    [record] = caplog.records
+    assert record.levelno == logging.WARNING and "relation customer" in record.getMessage()
+    assert "OperationalError" in record.getMessage()
+    assert record.exc_info is None
+    assert "secret-person" not in f"{body} {caplog.text}"
+
+
+async def test_a_session_provider_that_fails_to_translate_logs_no_bound_value(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A provider whose `translate_error` raises leaves the load `internal_error`, and its failure is logged without
+    a traceback, which would chain the database error and its bound values."""
+    org, auth = await make_member("owner@shop.io")
+    await make_order(org, name="Ada")
+    from sqlalchemy.exc import OperationalError
+
+    from bast.hooks import get_hooks
+    from bast.models import persistence
+
+    async def fails(records: Any, name: str) -> Any:
+        raise OperationalError("SELECT 1", ("secret-person@example.com",), Exception("connection lost"))
+
+    def broken(exc: BaseException) -> None:
+        raise RuntimeError("provider fell over")
+
+    monkeypatch.setattr(persistence, "load_related", fails)
+    monkeypatch.setattr(get_hooks().session, "translate_error", broken)
+    with caplog.at_level(logging.ERROR, logger="bast.graphql"):
+        body = await gql(client, "{ orders { items { customer { name } } } }", auth)
+    assert codes(body) == ["internal_error"]
+    assert "The session provider could not translate an error in a relation load (RuntimeError)" in caplog.text
+    translating = [r for r in caplog.records if "could not translate" in r.getMessage()]
+    assert [r.exc_info for r in translating] == [None]
+    assert all("secret-person" not in r.getMessage() for r in translating)
+    assert "secret-person" not in str(body)
+
+
+async def test_a_relation_load_error_without_a_session_provider_stays_internal(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no session provider to ask, no error is taken for `busy`: the load is `internal_error`."""
+    org, auth = await make_member("owner@shop.io")
+    await make_order(org, name="Ada")
+    from bast.hooks import get_hooks
+    from bast.models import persistence
+
+    async def fails(records: Any, name: str) -> Any:
+        raise RuntimeError("database fell over")
+
+    monkeypatch.setattr(persistence, "load_related", fails)
+    monkeypatch.setattr(get_hooks(), "session", None)
+    body = await gql(client, "{ orders { items { customer { name } } } }", auth)
+    assert codes(body) == ["internal_error"]
+
+
+async def test_a_relation_load_error_translated_as_anything_but_busy_stays_internal(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only `Busy` is taken from the session provider: a constraint violation (`InvalidInput` for an action) on a
+    read-only relation load is the server's fault, `internal_error`."""
+    org, auth = await make_member("owner@shop.io")
+    await make_order(org, name="Ada")
+    from sqlalchemy.exc import IntegrityError
+
+    from bast.models import persistence
+
+    async def conflicting(records: Any, name: str) -> Any:
+        raise IntegrityError("SELECT 1", ("secret-person@example.com",), Exception("UNIQUE constraint failed: x.y"))
+
+    monkeypatch.setattr(persistence, "load_related", conflicting)
+    body = await gql(client, "{ orders { items { customer { name } } } }", auth)
+    assert codes(body) == ["internal_error"]
+    assert "secret-person" not in str(body)
+
+
 async def test_failing_list_policy_logs_once_per_batch(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -741,7 +852,7 @@ async def test_root_field_cap_unchanged_with_relations(
 async def test_query_depth_is_limited(client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[object] = []
 
-    async def spy(spec: Any, headers: Any, settings: Any) -> Any:
+    async def spy(spec: Any, headers: Any, settings: Any, **options: Any) -> Any:
         calls.append(headers)
         raise AssertionError("must not run")
 
@@ -760,7 +871,7 @@ async def test_failed_mutation_keeps_sibling_results(client: httpx.AsyncClient) 
         client,
         """mutation {
             a: createCustomer(name: "A", email: "a@x.io") { name }
-            login(email: "owner@shop.io", password: "wrong password!")
+            login(email: "owner@shop.io", password: "wrong password!") { accessToken }
             b: createCustomer(name: "B", email: "b@x.io") { name }
         }""",
         auth,
@@ -848,7 +959,7 @@ def test_schema_shape(app: Bast) -> None:
     sdl = app.graphql_schema.as_str()
     for expected in (
         "type Order {",
-        "total: String!",
+        "total: Decimal!",
         "createdAt: DateTime!",
         "customer: Customer",
         "items: [OrderItem!]",
@@ -857,16 +968,16 @@ def test_schema_shape(app: Bast) -> None:
         "type OrderPage {",
         "items: [Order!]!",
         "nextCursor: String",
-        "orders(first: Int, after: String, customerId: Int, total: String, status: String): OrderPage\n",
+        "orders(first: Int, after: String, customerId: Int, total: Decimal, status: String): OrderPage\n",
         "orderItems(first: Int, after: String): OrderItemPage\n",
         "order(id: Int!): Order\n",
         "countOrders: Int\n",
         "approveOrder(orderId: Int!, note: String): Order\n",
         "createOrderNote(orderId: Int!, text: String!): String\n",
-        "checkout(customerId: Int!, total: String!): Order\n",
+        "checkout(customerId: Int!, total: Decimal!): Order\n",
         "deleteCustomer(id: Int!): Boolean\n",
         "ping(message: String): JSON\n",
-        "login(email: String!, password: String!): JSON\n",
+        "login(email: String!, password: String!, remember: Boolean): AuthTokens\n",
     ):
         assert expected in sdl, expected
     # Order exposes no create, so there is no createOrder; OrderItem has no get, so no orderItem(id).
@@ -944,9 +1055,9 @@ async def test_root_fields_and_aliases_are_capped(
     calls: list[object] = []
     real = graphql_door.resolve_caller
 
-    async def spy(spec: Any, headers: Any, settings: Any) -> Any:
+    async def spy(spec: Any, headers: Any, settings: Any, **options: Any) -> Any:
         calls.append(headers)
-        return await real(spec, headers, settings)
+        return await real(spec, headers, settings, **options)
 
     monkeypatch.setattr(graphql_door, "resolve_caller", spy)
     limit = app.settings.graphql_max_root_fields
@@ -1205,7 +1316,7 @@ async def test_crud_create_and_update_enforce_max_length(client: httpx.AsyncClie
     refused = await gql(client, create, auth, name=too_long)
     assert refused["data"] == {"createCustomer": None}
     assert codes(refused) == ["validation_error"]
-    assert [d["loc"] for d in refused["errors"][0]["extensions"]["details"]] == [["name"]]
+    assert list(refused["errors"][0]["extensions"]["details"]) == ["name"]
 
     created = await gql(client, create, auth, name=at_limit)
     customer_id = created["data"]["createCustomer"]["id"]
@@ -1213,7 +1324,7 @@ async def test_crud_create_and_update_enforce_max_length(client: httpx.AsyncClie
     update = "mutation($id: Int!, $name: String!) { updateCustomer(id: $id, name: $name) { name } }"
     patched = await gql(client, update, auth, id=customer_id, name=too_long)
     assert codes(patched) == ["validation_error"]
-    assert [d["loc"] for d in patched["errors"][0]["extensions"]["details"]] == [["name"]]
+    assert list(patched["errors"][0]["extensions"]["details"]) == ["name"]
 
     fetched = await gql(client, "query($id: Int!) { customer(id: $id) { name } }", auth, id=customer_id)
     assert fetched["data"]["customer"]["name"] == at_limit
@@ -1343,3 +1454,11 @@ async def test_nested_has_many_values_are_formatted_like_top_level(client: httpx
     assert all(item["createdAt"].endswith("Z") and item["unitPrice"] == "1.50" for item in expected), expected
     assert [i for o in nested["data"]["orders"]["items"] for i in o["items"]] == expected
     assert single["data"]["order"]["items"] == expected[1:]
+
+
+async def test_an_unhandled_resolver_error_is_logged_without_its_message(client: httpx.AsyncClient) -> None:
+    """LOG_EXCEPTION_MESSAGES is off by default: the class and the raising frame are logged, the message is not."""
+    with log_output() as out:
+        body = await gql(client, "{ explode }")
+    assert body["errors"][0]["extensions"]["code"] == "internal_error"
+    out.assert_withheld("secret-detail-1234", "RuntimeError", 'minishop.py", line')

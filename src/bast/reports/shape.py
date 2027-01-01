@@ -2,7 +2,7 @@
 `shape`, which turns the rows a report's query produced into that.
 
 Only declared columns leave a report, each value coerced to its column's type and spelled as every
-Bast value is (`to_jsonable`: a Decimal as a string, a date in ISO-8601). A value that does not fit
+Bast value is (`to_jsonable`: a Decimal as a string without an exponent, a date in ISO-8601). A value that does not fit
 its column (NaN or infinity included: JSON has no spelling for them), or a row without one of the
 columns, is a bug in the report: ConfigurationError, never a guess, and the message names the
 report, the column and the value's type, never the value.
@@ -16,12 +16,12 @@ from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Final, Literal, cast, get_args
 
-import orjson
 from pydantic import BaseModel, ConfigDict, SerializerFunctionWrapHandler, model_serializer
 
+from bast import _json
 from bast._lazy import is_model_instance
 from bast.errors import ConfigurationError
-from bast.serialization import _datetime, to_jsonable  # pyright: ignore[reportPrivateUsage]
+from bast.serialization import _datetime, decimal_text, stored_jsonable  # pyright: ignore[reportPrivateUsage]
 
 type ColumnType = Literal["string", "integer", "number", "decimal", "boolean", "date", "datetime"]
 
@@ -189,18 +189,20 @@ def _pivot(report: str, columns: Sequence[Column], series: Series, values: list[
 
 def _spell(value: Any) -> bytes:
     """A JSON value's spelling, to tell labels and splits apart (`1` and `1.0` and `true` stay distinct).
-    orjson for speed; the standard library for an integer orjson cannot write (past 64 bits)."""
+    An integer past 64 bits is its digits; a lone surrogate, which JSON cannot hold, goes through the standard
+    library's encoder (it escapes it)."""
     try:
-        return orjson.dumps(value)
-    except orjson.JSONEncodeError:
+        return _json.dumps(value)
+    except _json.JSONEncodeError:
         return json.dumps(value).encode()
 
 
 def _split_key(value: Any) -> str:
-    """A split value's series key: a string as it is, anything else spelled as JSON (see `Series`)."""
+    """A split value's series key: a string as it is, anything else spelled as JSON (see `Series`), a `Decimal` by
+    `str` (`stored_jsonable`), so `Decimal("1E+3")` and `Decimal("1000")` stay two series, as they always were."""
     if isinstance(value, str):
         return value
-    return orjson.dumps(to_jsonable(value)).decode()
+    return _json.dumps(stored_jsonable(value)).decode()
 
 
 _ABSENT: Final = object()
@@ -248,7 +250,7 @@ def _as_is(value: Any) -> Any:
 
 
 def _decimal(value: Decimal) -> str:
-    return str(value)
+    return decimal_text(value)  # as every door writes a Decimal: never an exponent
 
 
 def _date(value: date) -> str:
@@ -260,7 +262,8 @@ _EMITTERS: Final[Mapping[str, Callable[[Any], Any]]] = {
     "date": _date,
     "datetime": _datetime,
 }
-"""How a coerced value of each column type is written, as `to_jsonable` writes it; a type not here
+"""How a coerced value of each column type is written, as a door writes it (a Decimal by
+`serialization.decimal_text`, never with an exponent; a datetime by `serialization._datetime`); a type not here
 (integer, number, boolean, string) is already a JSON value."""
 
 

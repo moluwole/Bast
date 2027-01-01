@@ -162,6 +162,108 @@ async def test_explicit_none_auth_method_accepted() -> None:
     assert (await load_client(URL)).client_id == URL
 
 
+@pytest.mark.parametrize(
+    "methods",
+    [
+        pytest.param({"token_endpoint_auth_method": "private_key_jwt", "token_endpoint_auth_methods_supported": ["none", "private_key_jwt"]}, id="chatgpt"),
+        pytest.param({"token_endpoint_auth_methods_supported": ["none"]}, id="list only"),
+        pytest.param({"token_endpoint_auth_methods_supported": ["tls_client_auth", "none"]}, id="none is not first"),
+    ],
+)
+async def test_a_client_whose_methods_include_none_is_accepted(methods: dict[str, Any]) -> None:
+    """The list decides when a document has one: Bast uses `none`, whatever the client would prefer."""
+    set_fetch(Stub(body=json.dumps(_document(**methods)).encode()))
+    assert (await load_client(URL)).client_id == URL
+
+
+@pytest.mark.parametrize(
+    "methods",
+    [
+        pytest.param({"token_endpoint_auth_method": "none", "token_endpoint_auth_methods_supported": ["private_key_jwt"]}, id="the list wins"),
+        pytest.param({"token_endpoint_auth_methods_supported": []}, id="empty"),
+        pytest.param({"token_endpoint_auth_methods_supported": "none"}, id="not a list"),
+    ],
+)
+async def test_a_client_whose_methods_leave_none_out_is_refused(methods: dict[str, Any]) -> None:
+    set_fetch(Stub(body=json.dumps(_document(**methods)).encode()))
+    with pytest.raises(ClientRefused) as refused:
+        await load_client(URL)
+    assert refused.value.code == "invalid_client"
+
+
+@pytest.mark.parametrize("name", ["Chat\x00GPT", "Chat\nGPT", "Chat\x85GPT", "Chat\ud800GPT", "ChatGPT\u202e)moc.tpgtahc(", "Chat\u2066GPT", "a\u2028b", "\u200b", " \u2800\u200d ", "\u3164", "\u115f\u1160\uffa0"])
+async def test_a_name_that_could_not_be_shown_as_written_is_refused(name: str) -> None:
+    """Control and text-direction characters: they would break the audit label or reorder the host beside the name."""
+    set_fetch(Stub(body=json.dumps(_document(client_name=name)).encode()))
+    with pytest.raises(ClientRefused) as refused:
+        await load_client(URL)
+    assert refused.value.code == "invalid_client"
+
+
+async def test_a_name_in_any_script_is_accepted() -> None:
+    name = "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645 \u65e5\u672c \U0001f469\u200d\U0001f4bb"  # joiners belong to the text
+    set_fetch(Stub(body=json.dumps(_document(client_name=name)).encode()))
+    assert (await load_client(URL)).client_name == name
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["2130706433", "127.1", "0x7f.1", "0x7f000001", "0x", "017.0.0.1", "1.2.3", "1.2.3.4.", "256.1.1.1", "a.example.7", "[::ffff:1.2.3.4]", "[::ffff:102:304]", "[0:0:0:0:0:0:0:1]", "[2001:DB8::1]", "[2001:db8:0:0::1]"],
+)
+async def test_a_numeric_host_a_browser_would_rewrite_is_refused(host: str) -> None:
+    """The consent page shows the host as written, so it must be the one the browser goes to."""
+    set_fetch(Stub(body=json.dumps(_document(redirect_uris=[f"https://{host}/cb"])).encode()))
+    with pytest.raises(ClientRefused):
+        await load_client(URL)
+
+
+@pytest.mark.parametrize("host", ["93.184.216.34", "[2001:db8::1]", "[::1]", "1.example", "0x7f.example", "7a"])
+async def test_a_canonical_address_or_a_name_with_digits_is_accepted(host: str) -> None:
+    set_fetch(Stub(body=json.dumps(_document(redirect_uris=[f"https://{host}/cb"])).encode()))
+    assert (await load_client(URL)).redirect_uris == (f"https://{host}/cb",)
+
+
+LOOPBACK = ("http://localhost/callback", "http://127.0.0.1:8080/cb?mode=x", "http://[::1]/callback")
+
+
+@pytest.mark.parametrize(
+    "sent",
+    ["http://localhost/callback", "http://localhost:3118/callback", "http://127.0.0.1:50000/cb?mode=x", "http://127.0.0.1/cb?mode=x", "http://[::1]:9/callback"],
+)
+async def test_a_loopback_redirect_is_listed_whatever_its_port(sent: str) -> None:
+    """RFC 8252 section 7.3: an app on the person's machine listens on a port the system gave it."""
+    assert ClientDocument(URL, "Claude Code", LOOPBACK).lists(sent)
+
+
+@pytest.mark.parametrize(
+    "sent",
+    [
+        "http://localhost:3118/other",
+        "http://localhost:3118/callback?x=1",
+        "http://localhost:3118/callback#x",
+        "https://localhost:3118/callback",
+        "http://127.0.0.1:3118/callback",  # listed for localhost, not for this host
+        "http://localhost:3118@evil.example/callback",
+        "http://user@localhost:3118/callback",
+        "http://user:secret@localhost/callback",
+        "http://localhost:0/callback",
+        "http://localhost:99999/callback",
+        "http://localhost:/callback",
+        "http://localhost.evil.example:3118/callback",
+        "http://LOCALHOST:3118/callback",
+    ],
+)
+async def test_only_the_port_of_a_loopback_redirect_may_differ(sent: str) -> None:
+    assert not ClientDocument(URL, "Claude Code", LOOPBACK).lists(sent)
+
+
+async def test_the_port_of_any_other_redirect_must_match() -> None:
+    client = ClientDocument(URL, "Example", ("https://client.example/cb", "https://localhost/cb"))
+    assert client.lists("https://client.example/cb")
+    assert not client.lists("https://client.example:8443/cb")
+    assert not client.lists("https://localhost:8443/cb")
+
+
 async def test_document_at_the_limit_accepted() -> None:
     set_fetch(Stub(body=json.dumps(_document()).encode().ljust(LIMIT)))
     assert (await load_client(URL)).client_id == URL
@@ -562,3 +664,41 @@ async def test_saturated_lookups_leave_the_default_executor_free(
 async def test_a_slot_frees_when_a_fetch_ends(blocking_lookup: _BlockingLookup, transport: Transport) -> None:
     await _finish(blocking_lookup, await _saturate(blocking_lookup))
     assert (await load_client(URL)).client_name == "Example client"
+
+
+async def test_a_fetch_past_the_deadline_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The whole fetch, however slowly the bytes trickle: the per-read timeout alone would not end it."""
+
+    class Trickle(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            for _ in range(200):
+                yield b" "
+                await asyncio.sleep(0.05)
+
+    monkeypatch.setattr(clients, "_lookup", lambda host: ["93.184.216.34"])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(clients, "_transport", httpx.MockTransport(lambda request: httpx.Response(200, stream=Trickle())))
+    monkeypatch.setattr(clients, "DEADLINE", 0.2)
+    async with asyncio.timeout(3):
+        with pytest.raises(ClientRefused, match="could not be fetched"):
+            await load_client(URL)
+
+
+async def test_the_fetch_ignores_the_environments_proxies(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A proxy would look the host up itself, past the address check."""
+    asked: list[object] = []
+    client_class = httpx.AsyncClient
+
+    def recording(**options: Any) -> httpx.AsyncClient:
+        asked.append(options.get("trust_env", True))
+        return client_class(**options)
+
+    monkeypatch.setattr(clients, "_lookup", lambda host: ["93.184.216.34"])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(clients, "_transport", httpx.MockTransport(lambda request: httpx.Response(404)))
+    monkeypatch.setattr(clients.httpx, "AsyncClient", recording)
+    with pytest.raises(ClientRefused):
+        await load_client(URL)
+    assert asked == [False]
+
+
+def test_site_local_addresses_are_not_public() -> None:
+    assert not clients.is_public_address("fec0::1")

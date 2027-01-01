@@ -23,7 +23,7 @@ def app(fresh_process: None) -> Bast:
 
 def operation(size: int) -> bytes:
     return padded(
-        b'{"query": "query($s: String!) { quote(symbol: $s, quantity: 2) }", "variables": {"s": "',
+        b'{"query": "query($s: String!) { quote(symbol: $s, quantity: 2) { total } }", "variables": {"s": "',
         b'"}}',
         size,
     )

@@ -11,6 +11,9 @@
     Access tokens last 15 minutes. Run the `TOKEN=` and `AUTH=` lines from
     [Configuration](configuration.md#turning-on-the-database-and-sign-in) again for a fresh one.
 
+This page adds models to the notes app. To learn models and queries from start to finish, or to look something up, go to
+[Models and data](orm/index.md).
+
 A **model** is a Python class that describes one database table. From that one class, Bast derives
 the table and its migrations, the validation of incoming data, the JSON it returns, and, if you ask
 for them, REST endpoints and GraphQL fields. You never write the schema, a serializer or a route
@@ -105,89 +108,244 @@ Every model also gets three columns you do not declare:
 
 ### Field types
 
-| Annotation | Column | JSON |
-|---|---|---|
-| `str` | text, or `VARCHAR(n)` with `max_length=n` | string |
-| `int` | 64-bit integer | number |
-| `bool` | boolean | `true` / `false` |
-| `float` | floating point | number |
-| `Decimal` | `NUMERIC(18, 2)` | string, such as `"13.50"`, so no precision is lost |
-| `datetime` | timestamp, stored in UTC | ISO 8601 ending in `Z`. Input must include a time zone |
-| `date` | date | `"2026-12-04"` |
-| `Literal["a", "b"]` | short string, sized to the longest choice | one of the strings |
-| `dict[str, Any]` | JSON (`JSONB` on Postgres) | object |
-| `SomeModel` | `some_model_id` foreign key | `some_model_id` number |
-| `HasMany["SomeModel"]` | none (the other model holds the key) | GraphQL only, see [Relations](#relations) |
+The notes app uses text, a yes-or-no field and a link to another model. A field can also be a number, a day, a moment,
+one of a few choices, a UUID or a JSON object. [Fields](orm/fields.md) teaches each one with an example, and the
+[reference](orm/reference-fields.md#field-types) lists them all, with what each is in the database, JSON and GraphQL.
 
-Add `| None` to make a field nullable: `due: date | None = None`. Without `| None`, a field is
-`NOT NULL`, and a value is required unless the field has a default. Other unions, lists, enums,
-UUIDs and bytes are not supported: use a `Literal`, a JSON `dict` or a separate model instead.
+Add `| None` to let a field have no value: `due: date | None = None`. Without it, a value is required unless the field
+has a default.
 
-### Field options
+### Identifiers: `Id`
 
-Use `field(...)` when a plain default is not enough:
+`Id` is a `str` that GraphQL shows as `ID`. Use it for a reference that another system gives a record. See
+[`Id`](orm/reference-fields.md#id).
 
-```python
-from typing import Literal
+### Numbers: `BigInt`, `Int32` and `AsString`
+
+GraphQL's `Int` and numbers in JavaScript cannot hold every 64-bit integer. `BigInt`, `Int32` and `AsString` say what the
+API should send instead, and what the warning at start-up means. See [`BigInt`](orm/reference-fields.md#bigint).
+
+### Decimal digits and places
+
+A `Decimal` holds 18 digits, 2 of them after the point, unless you give `max_digits` and `decimal_places`. See
+[`Decimal`](orm/reference-fields.md#decimal).
+
+### What `save()` checks
+
+`save()` checks a record against its model before the database sees it, so a wrong value is the same error on every
+database. It is `InvalidInput` (`422 validation_error`), and `details` names every wrong field at once, each with a
+[detail code](reference/errors.md#detail-codes). The error never holds the value:
+
+```python title="models/stock.py"
+from decimal import Decimal
 
 from bast import Model, field
 
 
-class Tag(Model):
-    label: str = field(max_length=64, unique=True)
-    colour: Literal["red", "green", "blue"] = field(default="blue", index=True)
-    secret_hash: str | None = field(default=None, hidden=True)
+class StockLevel(Model):
+    qty: Decimal = field(max_digits=18, decimal_places=4)
+    price: Decimal
 ```
 
-| Option | Effect |
-|---|---|
-| `default=` | The value when none is given. A mutable default (a dict) is copied for each row |
-| `max_length=` | The longest text a `str` may hold, enforced on input and in the column |
-| `unique=True` | No two rows share the value. With `organizations` on, the rule is per organization |
-| `index=True` | Adds a database index, for fields you filter or sort on |
-| `read_only=True` | Returned in output, but never accepted as client input (sending it is a `422`). A hidden field is read-only unless you set `read_only=False` |
-| `hidden=True` | Never returned, never usable as a list filter, redacted from audit records ([`audit`](features/audit.md)), and kept out of job envelopes in clear (a job that takes one has it [encrypted](features/jobs.md#secret-inputs), so it needs `APP_KEY`), but usable in code. A hidden field is also read-only: the generated create and update refuse it (a `422` on REST, an unknown argument on GraphQL, and no property in an MCP tool's input schema), so a client cannot overwrite a hash or secret. For a value the client sends but must never read back, such as a PIN, write `hidden=True, read_only=False`: that makes the field writable on both create and update, so use it only when every caller allowed to update may also replace the value |
-| `requires="feature"` | The field only exists when that feature is on |
-
-**A hidden field needs a default or `| None` when the model exposes `create`.** A hidden field is
-read-only, and clients cannot send a read-only field, so create would have nothing to fill it with.
-Without one, the app refuses to start with a `ConfigurationError` that names the field. Give it a
-default or `| None`, or declare it `read_only=False` if clients should send it. `read_only=False` makes the field writable on
-both create and update, so use it only when every caller allowed to update may also replace the secret.
-
-**A unique or indexed `str` needs `max_length`.** This holds on every database, because MySQL limits
-the length of a key. Without it, the app refuses to start:
-
-```text
-ConfigurationError: Tag.label: a unique or indexed str field needs a length: add max_length
+<!-- skip: next "inside an action: needs a built app and its database" -->
+```python
+await StockLevel(qty=Decimal("1.23456"), price="9.99").save()
+# InvalidInput: This StockLevel has invalid values: qty, price
+# details: {"qty": [{"code": "decimal_max_places", ...}], "price": [{"code": "decimal_type", ...}]}
 ```
 
-The longest allowed is 768 characters, or 766 for a `unique` field on a model that belongs to an
-organization. See [A unique or indexed string needs
-`max_length`](features/database.md#a-unique-or-indexed-string-needs-max_length).
+Nothing is converted or rounded:
+
+| Field | Holds | Refuses |
+|---|---|---|
+| `str` | text up to `max_length`, a `StrEnum` member | any other type, a NUL character, text that is not valid Unicode |
+| `Literal["a", "b"]` | one of its values | anything else |
+| `int`, a belongs-to's `<name>_id` | a whole number of 64 bits, an `IntEnum` member | `"5"`, `5.0`, `True` |
+| `float` | a `float` or an `int` | `"1.5"`, a `Decimal`, NaN and infinity |
+| `Decimal` | a `Decimal` or an `int` that fits its [digits and places](orm/reference-fields.md#decimal) | a `float`, text, a value that would be rounded |
+| `bool` | `True`, `False` | `1`, `0`, `"yes"` |
+| `datetime` | a `datetime`; one with no time zone is UTC | text, a `date` |
+| `date` | a `date` | text, a `datetime` |
+| `UUID` | a `UUID` | its text form |
+| `dict[str, Any]` | a `dict` | a list, text |
+
+`None` is refused for a required field. On a new record, `None` for a field with a default takes the default.
+
+- **It runs when the change is written**, not when you set the attribute. So it also covers a record you changed
+  without calling `save()`, which is written by the next query or as the context ends.
+- **Only what changed is checked** on a record you loaded. A row that already holds a wrong value, from raw SQL or from
+  before this check, still saves its other fields.
+- **A refused `save()` writes nothing, and the context stays usable.** Catch the error, correct the value and save again.
+  A record you loaded is read back as stored, so set all your changes again, not only the wrong one.
+  The one exception is a refused [change log entry](how-to/change-log.md#when-an-entry-is-refused).
+- **Round a calculated amount yourself**, since only you know how it should round:
+
+    <!-- skip: next "a fragment: `order` comes from the surrounding action" -->
+    ```python
+    order.tax = (order.total * Decimal("0.075")).quantize(Decimal("0.01"))
+    ```
+
+- **A hidden field is named without its rule**: its code is always `invalid_value`.
+- **A `default` its own field cannot hold** (`price: Decimal = 0.5`) stops the app at start with `ConfigurationError`.
+- **Not checked:** what is inside a `dict[str, Any]`, a SQL expression set on a field, and raw SQL. The database
+  answers for those: what it refuses is `InvalidInput` too, without the field's name.
+
+!!! note "Two limits only the database knows"
+    Bast's check gives the same answer everywhere, but these values pass it and one database then refuses them. The
+    answer is still `InvalidInput`, without the field's name.
+
+    - **SQL Server counts an emoji as two characters.** There, `max_length=20` holds 20 letters but only 10 emoji.
+    - **MySQL and MariaDB hold 65,535 bytes in a `str` with no `max_length`.** The other databases hold far more.
+
+### Field options
+
+Use `field(...)` when a plain default is not enough, as `pinned` and `author_id` do above. The options are `default`,
+`unique`, `index`, `max_length`, `max_digits`, `decimal_places`, `read_only`, `hidden`, `requires` and `on_delete`.
+[Fields](orm/fields.md) teaches the common ones, and the [reference](orm/reference-fields.md#field-options) lists them
+all.
+
+A `str` that is `unique` or has an `index` needs `max_length`. A `hidden` field needs a default or `| None` when the
+model exposes `create`.
 
 ### Names you cannot use
 
 `id`, `created_at`, `updated_at` and `organization_id` are Bast's. So is any name `Model` already
 has, such as `save`, `delete`, `query` or `where`. You may *annotate* a generated column to help
 your type checker, for example `notebook_id: int` next to `notebook: Notebook`, as long as the type
-matches. A model cannot subclass another model.
+matches. A model cannot subclass another model; to share fields, use an
+[abstract model](#sharing-fields-abstract-models).
 
 ### Table names and `class Meta`
 
-The table is the class name in `snake_case`, made plural. `Note` becomes `notes`, `OrderItem`
-becomes `order_items`, and `Category` becomes `categories`. `class Meta` changes that and more:
+The table is the class name in `snake_case`, made plural: `Note` becomes `notes`, and `OrderItem` becomes `order_items`.
+`class Meta` changes that, and holds the other settings of the whole model, such as `expose` above, indexes and checks.
+See [Table settings](orm/table-settings.md), and the [reference](orm/reference-fields.md#meta-options) for every option.
 
-| Option | Meaning |
-|---|---|
-| `expose` | Which operations to serve over the API: any of `list`, `get`, `create`, `update`, `delete`. Default: none |
-| `tools` | Which of the `expose`d operations are also offered as tools to AI agents over MCP (see [mcp](features/mcp.md)). A subset of `expose`: naming an operation that is not exposed is a configuration error. Default: none |
-| `subscriptions` | `True`, or a list of `created`, `updated` and `deleted`: the changes clients may subscribe to over GraphQL, with the `realtime` feature (`orderCreated`, `orderUpdated(id)`, `orderDeleted(id)`). Needs `list` and `get` in `expose`. See [GraphQL subscriptions](features/graphql-subscriptions.md). Default: none |
-| `plural` | The plural used in URLs, action names and policy names (default: the class name in `snake_case`, made plural) |
-| `table` | The table name (default: `plural`). Changing only `table` keeps URLs and policy names as they were |
-| `global_model` | `True` to skip `organization_id`: one shared table for every organization |
-| `requires` | Features the model needs; without them it does not exist |
-| `excluded_by` | Features that remove the model |
+## Sharing fields: abstract models
+
+Models that repeat the same fields can inherit them from an **abstract model**, a class declared with `abstract=True`. It
+has no table and no API of its own. [Give several models the same fields](orm/extending.md#give-several-models-the-same-fields)
+teaches it with examples.
+
+### The rules
+
+[What is refused, and when](orm/extending.md#what-is-refused-and-when) shows the errors. In full:
+
+- A concrete model cannot be subclassed. It may use several abstract models.
+- `AppendOnly` is an abstract model whose rows are never changed or deleted once saved. See
+  [Keep rows that never change](how-to/append-only.md).
+- A plain mixin cannot declare fields or a `Meta`. One with only methods, private names or `ClassVar`s is fine.
+- A field is declared once. Declaring it again in the same way is allowed, a different type or option is refused.
+- `id`, `created_at` and `updated_at` cannot be declared on a base. `organization_id: int` can, as a type hint for your
+  editor: Bast makes the column. A global model cannot inherit it.
+
+### `Meta` on an abstract model
+
+Each option is inherited on its own, and `indexes` and `checks` add up. See
+[Share the settings too](orm/extending.md#share-the-settings-too).
+
+- A `global_model = True` on a base makes every child global, so its rows are shared by all organizations. A child that
+  should not be sets `global_model = False`.
+- `table`, `plural`, `triggers`, `external` and an `Index` with a `name=` belong to one table, so a base cannot set them.
+- A base's indexes, checks and `search` can name only its own fields. Names are made for each table
+  (`ck_products_rate_positive`), so two children never clash.
+
+### Relations on a base
+
+A belongs-to on a base gives each child its own column and foreign key. A `HasMany` on a base is resolved for each child,
+and each child needs its own back-reference.
+
+### Public ids
+
+A public id on a base is inherited like any field: declare the field and `Meta.public_id` on the same base. With the
+app-wide `public_ids="uid"`, Bast uses an inherited `uid` in place of a generated one. See [Public ids](#public-ids).
+
+## Adding fields to Bast's own models
+
+`User`, `Organization`, `Membership` and `Invitation` are Bast's models. Declare your own fields for them on an abstract
+model, and attach it with `Bast(model_extensions={User: AccountFields})`. A value can also be a list of abstract models.
+[Add fields to `User`](orm/extending.md#add-fields-to-user) teaches it with examples. The methods and properties you
+write there work on the built-in model as well: [an example](orm/extending.md#add-a-method-or-a-property-to-user).
+
+There is no `config/app.py` setting for this, because that file is read before your models are imported.
+
+### Rules for extension fields
+
+- `User` needs the `auth` feature. The other three need `organizations`. No other model can be a key.
+- A field needs a default or `| None`, because Bast creates these rows itself: `register`, `accept_invitation`,
+  `invite_member`, `panther users:grant` and the test helpers.
+- A field's name must be new, and `organization_id` is refused.
+- `Meta` holds only `indexes` and `checks`. A check may name only your own fields. Bast reads its SQL word by word, so a
+  function spelled like one of the model's columns is refused too.
+- A belongs-to can point at a global model, but not at one whose rows belong to an organization. Bast looks only at the
+  target itself: a global model that reaches one organization through another model is not noticed.
+- `on_delete="cascade"` is refused. Use `set_null` or `restrict`.
+- An extension adds to a model and never changes how it works. So it cannot inherit `ChangeLogged`, `SoftDelete`, `CreatedBy`, `UserStamps` or
+  `AppendOnly`. The error says what to do instead.
+- Methods, properties, constants and nested classes, inherited ones too, work on the built-in model, and `super()` reaches your
+  own bases. `isinstance(user, AccountFields)` is true. No property is in an answer or an input.
+- Each needs a name that is new. The app does not start if the model or another extension has it, or if it starts with `_bast_` or
+  `_sa_`. On these models, `organization_id` and `is_deleted` are never free.
+- Of the special methods, only `__str__` and `__repr__` are allowed. Bast itself prints no record, not even in its logs. A Pydantic error
+  quotes a record's `__repr__`, and reaches a log if you turn on `LOG_EXCEPTION_MESSAGES` or use a formatter of your own, so
+  keep private data out of it.
+- SQLAlchemy's `@validates` and `@reconstructor` are refused, because they could change a field of Bast's own. For a rule on your own
+  fields, use `Meta.checks`.
+- An extension cannot inherit `abc.ABC`, a `Protocol` or a generic class, or have a metaclass or `__slots__`.
+- A `field(...)` with no type annotation is refused, because it would not become a column.
+- Building an app changes the built-in classes while it runs, so set up one app at a time in one process. When an extension is
+  refused, the models are as they were, and an app built before keeps working. If that app cannot be set up again either, for example
+  because a model declared since is broken, no model is ready, and the error says so.
+- A `created_by` you declare yourself is an ordinary link, not a stamp. `Organization.input_model()` takes `created_by_id`, so
+  leave it out of what a client may send.
+- A plain `<name>_id: int` is a number with no foreign key, so nothing keeps it pointing at a row.
+
+### Defaults and migrations
+
+`panther migration:create` adds the columns. A default that is a `bool`, an `int`, a `str` with a `max_length`, a `Literal`
+or an enum member of those types also becomes the column's database default, so rows already there get it. Any other
+required field needs [a value for those rows](orm/migrations.md#add-a-field-that-must-have-a-value).
+
+- **A changed default writes no migration.** Bast fills the new one on the rows it creates. To change the database's own,
+  use `op.alter_column("users", "is_test", server_default="1")` in a migration.
+- **Two extensions that point at each other** (`User` at `Organization`, and back) make a cycle when one migration creates
+  both tables, and SQLAlchemy warns that it cannot sort them. Add one of the links in a later migration.
+- **[`panther organizations:backfill`](features/organizations.md)** writes the default of a required field without a
+  database default as a constant. A factory, a `Decimal`, a date or JSON is refused there, with an error that names the
+  field.
+
+### Reading the fields
+
+They are fields like any other, in queries and in what your actions return. `hidden=True` keeps one out of every answer.
+Bast's own actions, such as `login` and `list_members`, never show them. Your type checker does not know them, so write
+`cast(AccountFields, user).is_test`.
+
+`User`, `Organization`, `Membership` and `Invitation` are global models: filter your queries by `ctx.organization_id` yourself.
+
+### Linking to an organization's records
+
+To link a membership or an invitation to records of its organization, such as the projects a member works on, make a tenant
+model with two belongs-tos and a unique pair.
+[Link a member to some of an organization's records](orm/extending.md#link-a-member-to-some-of-an-organizations-records)
+shows it. The other direction, a `project: Project | None` on the `Membership` extension, is refused when the app starts:
+every organization shares that table.
+
+**A link stays inside its organization.** When a row is saved, Bast checks that the row it points at belongs to the
+same organization. Another organization's row is refused as if it did not exist: `InvalidInput`,
+`invitation_id: no Invitation with id 7`.
+
+- **When it runs:** when the row is created, when the link changes, and when the row moves to another organization. It costs
+  one indexed read per link.
+- **What it covers:** links to a tenant model, and to any global model with an `organization_id` or a belongs-to
+  `Organization`, yours included. A row of such a global model whose organization is `NULL` cannot be linked to.
+- **Which organization counts:** the row's own, for a tenant row and for a global row that belongs to one. A global row that
+  belongs to none follows the call's organization. A script or a job in no organization gets `PolicyDenied` for such a link: run
+  it in one, with `bast.context(actor=bast.system("import"), org=1)`.
+- **What it does not cover:** a target moved to another organization afterwards, a link stored before the check existed, and raw
+  SQL (see [Limitations](limitations.md)).
+
+Removing a member cancels the invitations sent to them or by them, and suspending one cancels those they sent. The
+rows stay, with `cancelled_at` set, and so do their links.
 
 ## Exposing a model over the API
 
@@ -202,6 +360,9 @@ policy named `<plural>.<operation>`:
 | `create` | `POST /api/notes` (201) | mutation `createNote(...)` | `notes.create` | `None` |
 | `update` | `PATCH /api/notes/{id}` | mutation `updateNote(id, ...)` | `notes.update` | the note |
 | `delete` | `DELETE /api/notes/{id}` (204) | mutation `deleteNote(id)` | `notes.delete` | the note |
+
+With [organizations](features/organizations.md), the organization of a row is never an input: `create` takes it from the
+call. That holds for a [global model whose rows belong to an organization](actions.md#records-that-belong-to-an-organization) too.
 
 There is **no default policy**. Until each name is registered, the app refuses to start and lists
 every name it is missing:
@@ -262,13 +423,14 @@ What the generated endpoints give you without extra code:
 - **Validation from the field types.** Wrong types, missing required fields, read-only fields and
   unknown fields are refused:
   ```json
-  {"error":{"code":"validation_error","message":"Invalid input","details":[{"type":"extra_forbidden","loc":["colour"],"msg":"Extra inputs are not permitted"}]}}
+  {"error":{"code":"validation_error","message":"Invalid input","details":{"colour":[{"code":"extra_forbidden","message":"Extra inputs are not permitted"}]}}}
   ```
 - **Filtering.** A list takes an exact-match query parameter for each field that is not hidden
   and not JSON: `GET /api/notebooks?name=Work`.
 - **Pagination.** A list returns `{"items": [...], "next_cursor": ...}`. Pass `?first=10` for the
   page size (default 25, at most 100), and `?after=<next_cursor>` for the next page. `next_cursor`
-  is `null` on the last page.
+  is `null` on the last page. A model with `Meta.pagination = "offset"` pages by number instead:
+  `?page=2&page_size=25` returns the page with its total ([numbered pages](#numbered-pages-page-and-metapagination)).
 - **Partial updates.** `PATCH` changes only the fields you send.
 - **Only the operations you list.** `POST /api/notes` answers `405 method_not_allowed`, because
   `create` is not in `Note`'s `expose`.
@@ -283,34 +445,142 @@ curl -s localhost:8000/graphql "${AUTH[@]}" -d '{"query":"{ notebooks { items { 
 {"data":{"notebooks":{"items":[{"id":1,"name":"Work","notes":[]}]}}}
 ```
 
-## Relations
+## Public ids
 
-| Declare | You get |
-|---|---|
-| `notebook: Notebook` on `Note` | a `notebook_id` column (indexed, foreign key); `notebook_id` in input and output |
-| `notebook: "Notebook \| None"` | the same, nullable: a note may have no notebook |
-| `notes: HasMany["Note"]` on `Notebook` | a way to load a notebook's notes; the target must have exactly one field pointing back |
+[An id that says nothing](orm/hidden-rows.md#an-id-that-says-nothing) introduces public ids with examples. This section
+says what each door shows.
 
-Relations **never load on their own**. Reading `note.notebook` without loading it raises
-`RelationNotLoaded`, so a loop can never fire one query per row behind your back. Load a relation
-when you need it:
+By default a client names a record by its integer `id`: `GET /api/orders/42`. Integers are easy to guess
+and count (order 42 tells anyone you have had 42 orders). A public id is a field that clients name the
+record by instead. The integer stays the primary key: foreign keys, joins and indexes keep using it, and
+your code still reads `order.id`. It is just never shown to a client, nor accepted from one.
 
-```python
-notebook = await note.related("notebook")   # one Notebook
-notes = await notebook.related("notes")     # a list of Note, ordered by id: at most MAX_PAGE_SIZE (100)
+Turn it on for every model of the app in `config/app.py` (or `Bast(public_ids="uid")`):
+
+```python title="config/app.py"
+features = ["database", "auth", "organizations"]
+public_ids = "uid"
 ```
 
-In GraphQL, relation fields (`notebook { name }`, `notes { title }`) are available when the target
-model is itself exposed with `get` or `list`. Relations are loaded in batches, so selecting one on
-every item of a list does not cost a query per item. One request may resolve at most
-`GRAPHQL_MAX_RELATION_LOADS` relation fields (default 2000).
+Every model, Bast's own `User` and `Organization` included, then has a generated field
+`uid: UUID = field(unique=True, default=uuid4, read_only=True)`. To use one model's own field instead,
+or to give public ids to some models only, name the field in `class Meta`:
 
-`related()` on a has-many returns at most `MAX_PAGE_SIZE` rows (100 by default) and does not
-say when there are more. For a relation that can grow large, page through it with a query instead:
-`await Note.where(notebook_id=notebook.id).paginate(first=100, after=cursor)`.
+```python title="models/orders.py"
+from decimal import Decimal
+from uuid import UUID, uuid4
 
-Many-to-many relations have no special syntax. Use a join model with two belongs-to fields, for
-example `NoteTag` with `note: Note` and `tag: Tag`.
+from bast import Model, field
+
+
+class Order(Model):
+    uid: UUID = field(unique=True, default=uuid4, read_only=True)
+    total: Decimal
+
+    class Meta:
+        public_id = "uid"
+        expose = ["list", "get", "create", "update", "delete"]
+```
+
+A `Meta.public_id` wins over the app-wide setting. The field must be a `UUID` or a `str` (a slug, say:
+`slug: str = field(max_length=40, unique=True, read_only=True)`), `unique=True`, `read_only=True`, not
+nullable and not hidden. A model with a public id may belong only to models that have one too: otherwise its
+`<relation>_id` would show the target's integer, so the app refuses to start and names the relation. A model
+*without* a public id may belong to one that has one: its own `id` stays the integer, and its `<relation>_id`
+is the target's public id.
+
+**A public id names its record for good.** It must be `read_only`: the generated `uid` is, and a field you
+declare yourself must say `read_only=True` too (a slug as well, set in code or by a default). Changing it
+would change the record's `id`, and links and record channels clients hold under the old one would stop
+resolving. A public id that is not `read_only` stops the app at start-up, and the error names the field.
+
+**A public id is unique across the whole table, on a tenant model too.** Other unique fields of a model that
+belongs to an organization are unique per organization, but a public id is not: the same id never names
+two records, whatever their organization, so a client can quote it without saying which organization it
+means. The database key is `uq_<table>_<field>` (a per-organization one is
+`uq_<table>_organization_id_<field>`). An id is still looked up in the caller's organization only, so
+another organization's id answers `404`.
+
+**Give a slug public id a random value.** Because the slug is unique across organizations, one made in code
+from what a client sends (`slugify(name)`) can clash with another organization's record, and the conflict on
+save, or an "add `-2` and try again" loop, tells a member of one organization that another organization has
+that slug. Use a random value (`default=lambda: uuid4().hex`) or add a random suffix
+(`f"{slugify(name)}-{token_hex(4)}"`), never a value made only from what the client sends.
+
+What a client sees, on REST, GraphQL, the MCP tool door and the WebSocket doors alike:
+
+- **`id` is the public id.** The output has `"id": "0b7e9a1c-…"` (a string; GraphQL types it `ID`), and no
+  `uid` field. The primary key is in no answer, no error message and no list cursor.
+- **Every id a client sends is the public id**: the REST path (`/api/orders/0b7e9a1c-…`), an action's record
+  parameter (`order_id`), a relation input (`customer_id` on create and update), a list filter
+  (`?customer_id=…`), every GraphQL `id` argument, an MCP tool's arguments (their schema says
+  `"format": "uuid"`), a record channel (`orders.0b7e9a1c-…`) and a GraphQL subscription's `id`. An integer
+  names nothing: the REST path answers `404`, an input `422`.
+- **A belongs-to's `<relation>_id`** is the target's public id, and so is `organization_id` when
+  `Organization` has one.
+- **The organization**, in the `X-Organization` header, an [organization
+  argument](features/organizations.md#the-organization-as-an-argument) and a WebSocket's `auth` or
+  `connection_init`, is the organization's public id once `Organization` has one; an integer is refused.
+- **An unknown id and another organization's are the same answer**, `404 not_found`, as without public ids.
+
+The id is resolved inside Bast, in the caller's organization and scopes, so a handler still gets the record
+(or, for an organization argument, the organization's integer key) it declared. In your own code:
+
+```python title="actions/orders.py"
+order = await Order.find_by_public_id(text)          # None when there is none in scope
+order = await Order.find_by_public_id_or_fail(text)  # NotFound
+order = await Order.find(42)                          # still the primary key
+```
+
+**List cursors are sealed** with a key derived from `APP_KEY` (AES-GCM, with the `cryptography` package:
+install it, or an extra that brings it, such as `jobs`), so a cursor cannot be read for the key it continues
+after, nor forged. Without `APP_KEY` or `cryptography` an app with public ids refuses to start, naming what
+is missing. Rotating `APP_KEY` keeps cursors working
+while the old key is in `APP_KEY_PREVIOUS`. A cursor is bound to its model, not to its caller: one passed to
+another caller only sets where that caller's own list starts, inside their own organization and scopes.
+
+**Bast's own actions follow.** With public ids on, the API key, role, invitation, member, notification and
+personal MCP token actions answer and take their rows' public ids (a user's, an organization's, a key's), and
+the notifications' `before` cursor is sealed. [Search](features/search.md) filters on a belongs-to take the
+target's public id, and its facets are counted by it; an integer there is refused. A facet names each
+target as a record's `<name>_id` does, whether or not your list scopes would show that target.
+
+**What still shows integers.** None of these is an answer a door builds:
+
+- the access token's subject (a JWT's `sub` can be decoded, so it is not a public-id surface);
+- what the audit log and the job queue record;
+- the payloads of the events Bast's own actions emit (`member.removed`, `notifications.read`, ...), which
+  reach your event handlers, not clients: a handler that forwards one (a webhook) maps its ids first.
+
+A notification's own `data` is yours: Bast returns it as you stored it. A cursor is bound to its model and
+its filters, not to the caller: another caller who replays it reads their own records from that position.
+Your own actions decide what they return: return the model (`-> Order`), not `{"id": order.id}`.
+
+**Adding a public id to a table that has rows** needs a value for each existing row before the column can be
+`NOT NULL` and unique: see [the upgrade guide](project/upgrading.md#public-ids-for-an-existing-table).
+
+## Relations
+
+`notebook: Notebook` gives `Note` a `notebook_id` column, and `notes: HasMany["Note"]` lets you load a notebook's notes.
+A relation never loads on its own. Load it when you need it:
+
+<!-- skip: next "inside an action: needs a built app and the notes database" -->
+```python
+notebook = await note.related("notebook")   # one Notebook
+notes = await notebook.related("notes")     # a list of Note, 100 at most
+```
+
+In GraphQL, a client can select `notebook { name }` or `notes { title }` when the other model is itself exposed with
+`get` or `list`. They are loaded in batches, so a list does not cost a query for each item. One request may resolve at
+most `GRAPHQL_MAX_RELATION_LOADS` relation fields (default 2000).
+
+[Relations](orm/relations.md) teaches the rest: links that may be empty, many to many, and loading them for a whole list.
+
+### When the target is deleted: `on_delete`
+
+Deleting a record that others point at is refused, unless their relation has `on_delete="cascade"` (delete them too) or
+`"set_null"` (keep them, with no link). [Relations](orm/relations.md#delete-a-record-others-point-at) shows each one, and
+the [reference](orm/reference-fields.md#on_delete) says what each database does.
 
 ## Querying and saving
 
@@ -326,6 +596,8 @@ pinned = await Note.where(pinned=True).order_by("-updated_at").limit(5).get()   
 first = await Note.where(title__contains="plan").first()                         # a Note or None
 count = await Note.where(notebook_id=1).count()
 page = await Note.query().paginate(first=25, after=None)                         # page.items, page.next_cursor
+numbered = await Note.query().page(number=2, size=25)                            # items, total_count, has_next_page
+skipped = await Note.query().order_by("title").offset(50).limit(25).get()          # rows 51 to 75
 
 note = Note(notebook_id=1, title="Groceries", body="tea, milk")
 await note.save()        # INSERT; note.id, created_at and updated_at are now set
@@ -334,25 +606,75 @@ await note.save()        # UPDATE
 await note.delete()
 ```
 
-Each method returns a new query, so you can build one up in steps. Filters in one `where` (and in
-chained `where`s) are combined with AND. These lookups are available:
+[Making queries](orm/queries.md) teaches filters, order and limits with a result for each, and
+[Saving and deleting](orm/saving.md) teaches the rest. The [reference](orm/reference-queries.md) lists every lookup and
+method.
 
-| Filter | Means |
-|---|---|
-| `title="Plan"` | equals; `title=None` means `IS NULL` |
-| `id__in=[1, 2, 3]` | one of |
-| `created_at__gt=...`, `__gte`, `__lt`, `__lte` | comparisons |
-| `title__contains="plan"` | substring, **case-insensitive** (on SQLite, for ASCII letters only); `%`, `_` and `[` are matched literally |
-| `due__isnull=True` | `IS NULL` / `IS NOT NULL` |
+A save that breaks a database rule, such as a duplicate unique value, becomes `422 validation_error`.
 
-`order_by("-updated_at", "title")` sorts in descending order when the name starts with `-`. Empty
-values sort last either way, and `id` is always the final tie-breaker, so pages are stable.
-`get()` returns all matching rows; there is no `all()`.
+### OR: `bast.Q`
 
-There is no bulk update or delete. Load the rows and save or delete each one. A save that breaks a
-database rule, such as a duplicate unique value, becomes `422 validation_error`.
+To match either of two filters, put each in a `bast.Q` and join them with `|`. See
+[Match one filter or another](orm/queries.md#match-one-filter-or-another-with-bastq).
+
+The OR stays inside what the caller may see. The organization filter and the actor's [scopes](policies.md#scopes) still
+wrap it, so `Q(a) | Q(b)` never returns a row of another organization or one a scope hides.
+
+### Numbered pages: `page()` and `Meta.pagination`
+
+`paginate()` reads a list a page at a time from a cursor, and `page()` by page number with a total. `Meta.pagination`
+chooses which one a model's generated list uses. See [Long lists](orm/long-lists.md).
+
+#### A page of your own rows: `map`
+
+`map` turns a page of records into a page of your own rows. See
+[Turn a page of records into something else](orm/long-lists.md#turn-a-page-of-records-into-something-else).
+
+### Updating many rows at once: `update()`
+
+`update(**values)` sets the values on every row the query matches and returns how many it changed. See
+[Change every match](orm/bulk-and-locks.md#change-every-match), and
+[what it refuses](orm/bulk-and-locks.md#what-is-refused).
+
+Records already loaded in the context read the new values after it. Changes you have not saved yet are written before it.
+There is no bulk delete: load the rows and delete each one.
+
+### Locking rows: `for_update()`
+
+`for_update()` locks the rows a query reads until the context ends, so that actions that change the same row take turns.
+See [Take turns with a lock](orm/bulk-and-locks.md#take-turns-with-a-lock), and
+[when someone else has the lock](orm/bulk-and-locks.md#when-someone-else-has-the-lock) for `nowait` and `skip_locked`.
+
+#### On each database
+
+PostgreSQL and SQL Server lock the rows. MySQL and MariaDB also lock the gaps between them, and SQLite locks the whole
+database. [On each database](orm/bulk-and-locks.md#on-each-database) says what that means for your code. The statements are:
+
+| | Lock | `key_share` | `nowait` | `skip_locked` |
+|---|---|---|---|---|
+| PostgreSQL | `FOR UPDATE` | `FOR NO KEY UPDATE` | `NOWAIT` | `SKIP LOCKED` |
+| MySQL, MariaDB | `FOR UPDATE` | the same lock | `NOWAIT` | `SKIP LOCKED` |
+| SQL Server | `WITH (UPDLOCK, ROWLOCK)` | the same lock | `NOWAIT` hint | `READPAST` hint |
+| SQLite | the database's write lock | the same lock | no wait for that lock | waits, then reads every row |
+
+#### Lock in a fixed order
+
+Lock the parent first, then its children, and several rows of one table with `order_by("id")`.
+[Keep a limit](orm/bulk-and-locks.md#keep-a-limit) shows it, and why the children are locked too.
+
+#### What a lock refuses
+
+These are `ConfigurationError`:
+
+- a locked query in an action with `mutates = False`: a lock is a write;
+- `count()`, `aggregate()`, `page()` or `update()` of a locked query;
+- `nowait=True` with `skip_locked=True`;
+- a global model whose rows belong to an organization, such as `Membership`, unless the query filters that column.
 
 ### The context rule
+
+[Contexts, transactions and errors](orm/contexts.md) teaches what a context keeps, what an error undoes, and when you can go
+on after one.
 
 Every query and save runs **inside a context**, which records who is acting and in which
 organization. An action always has one. Anywhere else, such as a script, a seed, a test or an
@@ -412,11 +734,11 @@ Bast compares your models with the database and writes the difference as a migra
 
 Commit `migrations/` with your code, and run `panther migration:run` whenever you deploy.
 
-- **Read each generated file before running it.** `migration:create` warns on stderr when a
-  migration drops a table or column.
+- **Read each generated file before running it.** `migration:create` warns when a migration drops a table or a column.
 - It never drops a table it does not know about unless you pass `--allow-drop-tables`.
-- On MySQL, MariaDB and Oracle, each schema change commits on its own. A migration that fails part
-  way cannot be rolled back, so back up first. Bast prints a warning saying so.
+
+[Migrations and databases](orm/migrations.md) shows how to add a required field, rename one without losing data, and what to
+do when a migration fails half-way.
 
 ## Common errors
 
@@ -426,7 +748,9 @@ Commit `migrations/` with your code, and run `panther migration:run` whenever yo
 | `Unregistered policies: notes.get, ...` | Register a policy for every exposed operation |
 | `Tag.label: a unique or indexed str field needs a length: add max_length` | Give the field `max_length=` |
 | `MissingContextError: No active Bast context` | Wrap the code in `async with bast.context(...)` |
-| `RelationNotLoaded` | Load the relation with `await obj.related("name")` first |
+| `RelationNotLoaded` | Load the relation with `await obj.related("name")` first, or with `.with_related("name")` on the query |
+| `on_delete='set_null' needs an optional belongs-to` | Annotate the relation `Target \| None` |
+| `This X is still referenced by other records` | Rows still point at the record. Delete or move them first, or give their relation an [`on_delete`](#when-the-target-is-deleted-on_delete) |
 | `unsupported field type` | Use a supported type from [Field types](#field-types) |
 | `no such table: notes` (or your database's equivalent) | Run `panther migration:create` and `migration:run` |
 

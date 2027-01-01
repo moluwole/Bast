@@ -13,9 +13,9 @@ same send queue, limits, authentication, actor count, expiry and re-checks as /r
    `{"actor": {"type", "id"}, "organization": n}`. A second `connection_init`: 4429.
 3. Then `subscribe`, `complete`, `ping` and `pong`; anything else, or a malformed message, closes 4400.
    `subscribe` with the id of a subscription still running closes 4409; faster than the realtime door's subscribe
-   token bucket allows, with a document (`query`) over `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` UTF-8 bytes, or
-   over `GRAPHQL_MAX_SUBSCRIPTIONS`, it is answered `error` (code `rate_limited` / `bad_request`); an oversized
-   document is refused before it is parsed or validated (both run on the event loop), and still spends a
+   token bucket allows, with a document (`query`) over `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` UTF-8 bytes or
+   `GRAPHQL_MAX_DOCUMENT_LINES` lines, or over `GRAPHQL_MAX_SUBSCRIPTIONS`, it is answered `error` (code
+   `rate_limited` / `bad_request`); a document over either cap is refused before it is parsed or validated (both run on the event loop), and still spends a
    subscribe token. Each subscription is a task iterating `schema.subscribe(...)` (`bast._graphql_subscriptions`):
    a document the schema refuses (syntax, its shape, validation, depth, not a subscription) is answered `error`
    with its errors, the shape (`GRAPHQL_MAX_TOKENS`, `GRAPHQL_MAX_SELECTIONS`, `GRAPHQL_MAX_OVERLAPS`) checked
@@ -49,12 +49,14 @@ from contextlib import aclosing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
-import orjson
 from starlette.websockets import WebSocket
 
+from bast import _json
+from bast.errors import public_code
+from bast.json_depth import too_deep, too_deep_message
 from bast.realtime import CloseCode
 from bast.realtime.connection import BaseConnection, TurnTimedOut, turn
-from bast.realtime.protocol import MAX_ID_LENGTH, Auth, ProtocolError
+from bast.realtime.protocol import MAX_ID_LENGTH, MAX_ORGANIZATION_TEXT, Auth, ProtocolError, public_organizations
 
 if TYPE_CHECKING:  # strawberry is imported only once a subscription runs
     from bast._graphql_subscriptions import SubscriptionContext, SubscriptionField, SubscriptionStream
@@ -103,12 +105,15 @@ class _Complete:
 type _Message = _Init | _Ping | _Pong | _Subscribe | _Complete
 
 
-def parse_message(text: str) -> _Message:
-    """The client message `text` holds; `ProtocolError` for anything that is not one (the connection then
-    closes 4400). Fields a message does not use are ignored."""
+def parse_message(text: str, *, max_depth: int) -> _Message:
+    """The client message `text` holds; `ProtocolError` for anything that is not one, or for one nested more
+    than `max_depth` deep (`REQUEST_MAX_JSON_DEPTH`): the connection then closes 4400. Fields a message does
+    not use are ignored."""
+    if too_deep(text, max_depth):
+        raise ProtocolError(too_deep_message(max_depth))
     try:
-        decoded: object = orjson.loads(text)
-    except orjson.JSONDecodeError:
+        decoded: object = _json.loads(text)
+    except _json.JSONDecodeError:
         raise ProtocolError("The message is not valid JSON") from None
     if not isinstance(decoded, dict):
         raise ProtocolError("A message must be a JSON object")
@@ -173,7 +178,7 @@ def parse_init(payload: object, organization_header: str) -> Auth:
     return Auth(
         token=cast(str | None, found.get("token")),
         api_key=cast(str | None, found.get("api_key")),
-        organization=cast(int | None, found.get("organization")),
+        organization=cast(int | str | None, found.get("organization")),
     )
 
 
@@ -181,6 +186,10 @@ def _body_value(name: str, value: object) -> object:
     if value is None:
         return None
     if name == "organization":
+        if public_organizations():  # its public id: the organization header resolver checks its form
+            if not isinstance(value, str) or not 0 < len(value) <= MAX_ORGANIZATION_TEXT:
+                raise ProtocolError("connection_init: organization must be an organization id (its public id)")
+            return value
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ProtocolError("connection_init: organization must be an organization id (a positive integer)")
         return value
@@ -200,6 +209,10 @@ def _header_value(name: str, key: str, value: object) -> object:
             raise ProtocolError("connection_init: Authorization must be 'Bearer <access token>'")
         return token.strip()
     if name == "organization":
+        if public_organizations():  # as the header would carry it: the organization header resolver reads it
+            if len(value) > MAX_ORGANIZATION_TEXT:
+                raise ProtocolError(f"connection_init: {key} must be an organization id")
+            return value
         if not value.isascii() or not value.isdigit() or int(value) < 1:
             raise ProtocolError(f"connection_init: {key} must be an organization id (digits)")
         return int(value)
@@ -208,13 +221,13 @@ def _header_value(name: str, key: str, value: object) -> object:
 
 def _frame(id: str, kind: str, payload: object = None) -> bytes:
     if payload is None:
-        return orjson.dumps({"id": id, "type": kind})
-    return orjson.dumps({"id": id, "type": kind, "payload": payload})
+        return _json.dumps({"id": id, "type": kind})
+    return _json.dumps({"id": id, "type": kind, "payload": payload})
 
 
 def _refusal(id: str, code: str, message: str) -> bytes:
     """An `error` answering subscription `id` before it ran."""
-    return _frame(id, "error", [{"message": message, "extensions": {"code": code}}])
+    return _frame(id, "error", [{"message": message, "extensions": {"code": public_code(code)}}])
 
 
 class GraphQLConnection(BaseConnection):
@@ -257,12 +270,13 @@ class GraphQLConnection(BaseConnection):
             self._refuse(CloseCode.BAD_MESSAGE, "bad_request", exc.message)
         caller = await self._establish(auth)
         actor = caller.actor
-        payload = {"actor": {"type": actor.type, "id": actor.id}, "organization": caller.organization_id}
-        self.send(orjson.dumps({"type": "connection_ack", "payload": payload}))
+        actor_id, organization = await self._told(caller)
+        payload = {"actor": {"type": actor.type, "id": actor_id}, "organization": organization}
+        self.send(_json.dumps({"type": "connection_ack", "payload": payload}))
 
     def _parse(self, text: str) -> _Message:
         try:
-            return parse_message(text)
+            return parse_message(text, max_depth=self._settings.request_max_json_depth)
         except ProtocolError as exc:
             self._refuse(CloseCode.BAD_MESSAGE, "bad_request", exc.message)
 
@@ -280,6 +294,8 @@ class GraphQLConnection(BaseConnection):
             self._refuse(CloseCode.TOO_MANY_CONNECTIONS, "bad_request", "Too many initialisation requests")
 
     def _subscribe(self, request: _Subscribe) -> None:
+        from bast._graphql_shape import lines_error
+
         id = request.id
         if id in self.streams:
             self._refuse(CloseCode.DUPLICATE_ID, "bad_request", f"Subscriber for {id} already exists")
@@ -289,6 +305,10 @@ class GraphQLConnection(BaseConnection):
         cap = self._settings.graphql_max_subscription_document_bytes
         if len(request.query.encode()) > cap:  # before it is parsed and validated
             self.send(_refusal(id, "bad_request", f"A subscription document may be at most {cap} bytes"))
+            return
+        error = lines_error(request.query, self._settings.graphql_max_document_lines)
+        if error is not None:  # likewise
+            self.send(_refusal(id, "bad_request", error))
             return
         limit = self._settings.graphql_max_subscriptions
         if len(self.streams) >= limit:

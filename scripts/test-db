@@ -62,7 +62,9 @@ case $db in
     url_for() { echo "mariadb+asyncmy://root:$PASSWORD@127.0.0.1:$1/bast_test?charset=utf8mb4"; }
     ;;
   mssql)
+    # Built from scripts/docker/mssql-fts: this pinned image with the Full-Text Search component, as CI builds it.
     image=mcr.microsoft.com/mssql/server@sha256:11927f5edc5122658e90b3a80ee36e8aef779310bf771415c1d89271859c73fd  # 2022 CU27 GDR2 (16.0.4315.2), as CI
+    build=mssql-fts
     port=1433
     args=(--platform linux/amd64 -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD="$MSSQL_PASSWORD")
     sqlcmd=(/opt/mssql-tools18/bin/sqlcmd -C -S 127.0.0.1 -U sa -P "$MSSQL_PASSWORD" -b)
@@ -102,7 +104,9 @@ case $db in
     url_for() { echo "mariadb+asyncmy://root:$PASSWORD@127.0.0.1:$1/bast_test?charset=utf8mb4"; }
     ;;
   mssql-oldest)
+    # Built from scripts/docker/mssql-fts-2017: this pinned image with the Full-Text Search component.
     image=mcr.microsoft.com/mssql/server@sha256:5f6fd78f8752390dbd3584b91dee463f1f4b2b30beef9af3fd35753d32940c52  # 2017-latest (2017 CU31, 14.0.3570.2), as the oldest-databases workflow
+    build=mssql-fts-2017
     port=1433
     args=(--platform linux/amd64 -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD="$MSSQL_PASSWORD")
     # The 2017 image only has the old tools, at /opt/mssql-tools (no mssql-tools18, so no -C flag).
@@ -129,6 +133,13 @@ case $action in
     if docker container inspect "$name" >/dev/null 2>&1; then
       echo "$name is already running; stop it first: $0 stop $db" >&2
       exit 1
+    fi
+    if [[ -n ${build-} ]]; then
+      # SQL Server: the pinned image plus its Full-Text Search component (cached after the first build). The
+      # Dockerfile is FROM the same digest as $image above (the oldest-databases workflow checks the -oldest one).
+      echo "building $prefix-test-$build (SQL Server with Full-Text Search)" >&2
+      docker build --quiet --platform linux/amd64 -t "$prefix-test-$build" "$(dirname "$0")/docker/$build" >/dev/null
+      image=$prefix-test-$build
     fi
     docker run -d --rm --name "$name" -p "127.0.0.1::$port" "${args[@]}" "$image" >/dev/null
     printf 'waiting for %s' "$name" >&2

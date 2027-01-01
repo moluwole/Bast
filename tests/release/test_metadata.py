@@ -6,9 +6,12 @@ keeps resolving 1.x until 2.0.0 exists. See docs/project/release-process.md.
 """
 
 import importlib.metadata
+import importlib.util
+import json
 import re
 import tomllib
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 from packaging.version import Version
@@ -62,14 +65,28 @@ def test_the_development_status_matches_the_version() -> None:
     assert statuses == [expected]
 
 
+def _ci_plan() -> ModuleType:
+    """scripts/ci_plan.py, loaded by path: `scripts` is not a package."""
+    spec = importlib.util.spec_from_file_location("ci_plan", ROOT / "scripts" / "ci_plan.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def test_python_classifiers_match_requires_python_and_ci() -> None:
+    """The classifiers name the Pythons CI tests: scripts/ci_plan.py's `PYTHONS`. ci.yml's matrix
+    fallbacks repeat its `SERVER_PYTHONS`, the oldest and the newest of them."""
     project = _project()
     assert project["requires-python"] == ">=3.12"
     minors = sorted(c.rsplit(" ", 1)[1] for c in project["classifiers"] if re.fullmatch(r"Programming Language :: Python :: 3\.\d+", c))
+    plan = _ci_plan()
+    assert minors == sorted(plan.PYTHONS)
+    assert plan.SERVER_PYTHONS == (plan.PYTHONS[0], plan.PYTHONS[-1])
     workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-    tested = re.search(r'python-version: \[("3\.\d+"(?:, "3\.\d+")*)\]', workflow)
-    assert tested is not None
-    assert minors == sorted(re.findall(r"3\.\d+", tested.group(1)))
+    fallbacks = re.findall(r"fromJSON\(needs\.plan\.outputs\.\w+ \|\| '(\[[^']*\])'\)", workflow)
+    assert fallbacks, "ci.yml has no matrix fallback lists"
+    assert all(json.loads(fallback) == list(plan.SERVER_PYTHONS) for fallback in fallbacks), fallbacks
     assert "Programming Language :: Python :: 3 :: Only" in project["classifiers"]
 
 
@@ -116,6 +133,39 @@ def test_the_changelog_has_an_entry_for_this_version() -> None:
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     assert re.search(rf"^## \[{re.escape(bast.__version__)}\] - \d{{4}}-\d{{2}}-\d{{2}}$", changelog, re.MULTILINE)
     assert "keepachangelog.com" in changelog
+
+
+def _changelog_sections() -> dict[str, str]:
+    """Each `## [NAME]` section of CHANGELOG.md, keyed by NAME (`Unreleased`, `2.0.0a1`, ...), without its heading."""
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    unbracketed = re.findall(r"^## (?!\[).*$", changelog, re.MULTILINE)
+    assert unbracketed == [], f"a version heading is written `## [NAME]`: {unbracketed}"
+    parts = re.split(r"^## \[([^\]]+)\].*$", changelog, flags=re.MULTILINE)
+    return dict(zip(parts[1::2], parts[2::2], strict=True))
+
+
+def test_each_changelog_section_has_each_kind_of_change_once() -> None:
+    """A section lists its changes under one `### Added`, one `### Changed`, ...: never a second set stacked below."""
+    for name, body in _changelog_sections().items():
+        kinds = re.findall(r"^### (.+)$", body, re.MULTILINE)
+        assert len(kinds) == len(set(kinds)), f"[{name}] repeats a heading: {kinds}"
+
+
+def test_every_changelog_section_has_a_link() -> None:
+    """Keep a Changelog's headings are links: each `## [NAME]` has a `[NAME]: https://...` line at the bottom."""
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    links = dict(re.findall(r"^\[([^\]]+)\]: (https://\S+)$", changelog, re.MULTILINE))
+    assert set(_changelog_sections()) <= set(links)
+    assert links["Unreleased"].endswith(f"/compare/v{bast.__version__}...HEAD")
+
+
+def test_the_2_0_0a1_entry_records_search_and_ai() -> None:
+    """Search and the `ai` feature landed before 2.0.0a1 was tagged, so its entry, not a later one, introduces them."""
+    entry = _changelog_sections()["2.0.0a1"]
+    added = entry.split("### Added", 1)[1].split("\n### ", 1)[0]
+    assert "**Search**" in added
+    assert "The `ai` feature" in added
+    assert "`bast.jobs.Resumable`" in added
 
 
 def test_the_releases_page_names_this_version() -> None:

@@ -42,11 +42,43 @@ imported. With no features, Bast is a plain action server, with no database and 
 | `rate_limits` | limits on how often an action may be called, with built-in limits on login, registration and password reset ([details](features/rate-limiting.md)) | `REDIS_URL` and `Bast[rate-limits]`, or `RATE_LIMIT_STORE=memory` |
 | `realtime` | a WebSocket door at `/realtime`: calls through the same pipeline, and pushes to channels ([details](features/realtime.md)) | `REDIS_URL` and `Bast[realtime]`, or `REALTIME_BROKER=memory` (one process only) |
 | `cache` | a cache scoped to the organization, tag invalidation, cached read actions and `ETag`/`304` on REST reads ([details](features/cache.md)) | `REDIS_URL` and `Bast[cache]`, or `CACHE_STORE=memory` |
+| `ai` | named models from `config/ai.py`, each behind a provider's driver ([details](features/ai.md)) | `config/ai.py` and a driver (none is built in yet; drivers come from packages) |
 | `reports` | report classes: policy-checked, organization-scoped dashboard data as rows or series, with an optional short cache ([details](features/reports.md)) | `database` |
+| `search` | full-text search of the models that declare what to search, on the app's own database | `database` |
 | `mcp` | actions marked `tool = True` served to AI agents as tools at `/mcp` ([details](features/mcp.md)); with `auth`, people can create personal tokens for their AI clients ([details](features/mcp-tokens.md)) | `Bast[mcp]`, and an ASGI server that runs the app's lifespan |
 
 Order in the list does not matter. Bast always loads features in dependency order. Each feature's
 full story is in [Features](features/index.md).
+
+### Doors
+
+Both doors, REST under `/api` and GraphQL at `/graphql`, are on by default. An app whose clients use only
+one turns the other off with a second list in `config/app.py`:
+
+```python
+doors: list[str] = ["graphql"]  # no REST door: every /api path is a 404
+```
+
+`/health` is always served, and the MCP and WebSocket doors follow their features. What a door turned off
+changes, and what needs which door: [Turning a door off](architecture/doors.md#turning-a-door-off).
+
+An app with the `auth` feature that serves its own `login`, `register` or other auth actions turns Bast's built-in
+ones off with a third name in `config/app.py` (or `Bast(auth_actions=...)`):
+
+```python
+auth_actions = {"login": False, "register": False}  # True (the default) serves them all, False none
+```
+
+The names, and what start-up refuses: [Turning built-in actions off](features/auth.md#turning-built-in-actions-off).
+
+An app with the `organizations` feature that has its own invitation or member actions does the same with a fourth
+name, `organization_actions` (`Bast(organization_actions=...)`). It is separate from `auth_actions`:
+
+```python
+organization_actions = {"invite_member": False, "accept_invitation": False}  # True (the default) serves them all, False none
+```
+
+The names, and what start-up refuses: [Turning built-in actions off](features/organizations.md#turning-built-in-actions-off).
 
 ### Turning on the database and sign-in
 
@@ -80,7 +112,7 @@ echo 'DATABASE_URL=sqlite+aiosqlite:///notes.db' >> .env
 ```
 
 The `auth` feature brings its own tables: users, refresh tokens, API keys and roles (and, with `mcp` on too, personal MCP tokens). Create them
-with a migration ([Models](models.md#migrations) explains migrations), and start the server:
+with a migration ([Migrations and databases](orm/migrations.md) explains migrations), and start the server:
 
 ```sh
 panther migration:create -m initial
@@ -121,10 +153,17 @@ AUTH=(-H "Authorization: Bearer $TOKEN" -H 'content-type: application/json')
 An access token lasts 15 minutes (`ACCESS_TOKEN_TTL`), which is shorter than reading the next
 pages. When a call answers `401`, run the two lines above again to get a fresh token, or exchange
 the refresh token at `POST /api/auth/refresh`. A token that is wrong or expired is refused before
-any of your code runs:
+any of your code runs. A wrong one is `unauthenticated`:
 
 ```text
 {"error":{"code":"unauthenticated","message":"Invalid or expired access token","details":null}} [401]
+```
+
+A token that was valid and has expired is `session_expired`, so a client can tell "sign in again" from
+"never signed in":
+
+```text
+{"error":{"code":"session_expired","message":"Your session has expired; sign in again","details":null}} [401]
 ```
 
 ## Settings
@@ -146,7 +185,7 @@ and `SPACES_PATH_STYLE` are not in it). The tables below explain them all.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `APP_NAME` | `Bast` | The app's name. Bast itself does not use it yet; your code can read it |
+| `APP_NAME` | `Bast` | The app's name, and the `service` of each error event ([error reporting](deployment/error-reporting.md)) |
 | `APP_KEY` | none | Signs access tokens, signed links and job envelopes. At least 32 bytes. See [`APP_KEY`](#app_key) |
 | `DEBUG` | `false` | Local development: turns on the GraphiQL playground (see `GRAPHQL_IDE`) and GraphQL's "Did you mean" suggestions for unknown names. `panther new` sets it to `true` in the project's `.env`, not in `.env.example`; keep it off in production. Error details are never sent to clients either way |
 
@@ -168,9 +207,26 @@ and `SPACES_PATH_STYLE` are not in it). The tables below explain them all.
 |---|---|---|
 | `ACCESS_TOKEN_TTL` | `900` | Seconds an access token is valid (15 minutes) |
 | `REFRESH_TOKEN_TTL` | `2592000` | Seconds a refresh token is valid (30 days) |
+| `SESSION_MAX_AGE` | unset | Seconds a token sign-in may last however often it is refreshed; unset, no cap |
+| `REMEMBER_SESSION_MAX_AGE` | unset | Seconds a sign-in with `remember` may last (tokens, and the cookie sign-in's persistent cookie); unset, `SESSION_MAX_AGE` for tokens and `SESSION_ABSOLUTE_TIMEOUT` for the cookie |
+| `LOGIN_LOCKOUT_ATTEMPTS` | `0` | Password attempts per email (and address) before a lockout; 0 for none (needs `rate_limits`) |
+| `LOGIN_LOCKOUT_WINDOW` | `900` | Seconds the attempts are counted over |
+| `LOGIN_LOCKOUT_DURATION` | `900` | Seconds a lockout lasts |
+| `LOGIN_LOCKOUT_BY` | `email_and_address` | `email_and_address` (with an email-only ceiling of four times the attempts) or `email` |
 | `MCP_TOKEN_DEFAULT_TTL_DAYS` | `90` | Days a personal MCP token lasts when created without `expires_in_days` (`mcp` with `auth`). Must be 1 to 3650; every token expires |
 | `MCP_TOKEN_MAX_PER_USER` | `25` | Live personal MCP tokens one user may hold, per organization with `organizations` (`mcp` with `auth`). Must be 1 to 1000 |
+| `OAUTH_CONSENT_URL` | unset | The page of your front end where a person approves an MCP client (`oauth` feature, which requires it): https, or http to localhost, with no fragment |
+| `OAUTH_CONNECTIONS_MAX_PER_USER` | `25` | Live [OAuth connections](features/mcp-oauth.md#the-cap-on-connections) one person may hold, per organization with `organizations` (`oauth` feature). Must be 1 to 1000 |
+| `INVITATION_LIFETIME` | `604800` | Seconds an invitation lasts (seven days), from `3600` to `2592000`; a resend restarts it (`organizations` feature) |
+| `INVITATION_EXPIRY_STARTS` | `queued` | When an invitation's lifetime starts: `queued`, when its mail is handed over; `sent`, when the provider accepts it |
+| `INVITATION_MAILS_PER_ADDRESS_PER_DAY` | `5` | Invitation mails one organization may send one address in 24 hours (needs `rate_limits`) |
+| `INVITATION_MAILS_PER_ORGANIZATION_PER_DAY` | `0` | Invitation mails one organization may send in 24 hours; 0 for none (needs `rate_limits`) |
+| `INVITATION_RESEND_COOLDOWN` | `60` | Seconds after a delivery before an invitation can be resent |
+| `INVITATION_RECEIPT_TIMEOUT` | unset | Seconds after a delivery before a missing mail receipt lists the invitation as `failed` (`stale`); unset, `MAIL_JOB_MAX_AGE` plus 600 with `jobs`, 3600 without |
 | `ORGANIZATION_HEADER` | `X-Organization` | The request header that names the organization (`organizations` feature) |
+| `ORGANIZATION_OWNERS` | `many` | How many owners an organization may have: `many` (the default), any number; `one`, at most one, kept by a unique index on memberships. It shapes the schema: make a migration after changing it. See [One owner per organization](features/organizations.md#one-owner-per-organization) |
+| `ORGANIZATION_REFUSAL` | `forbidden` | How the header refuses an organization that is not the caller's: `forbidden` (the default) keeps 403 "You are not a member of this organization"; `not_found` answers 404 `organization_not_found`, "Organization not found". An organization argument always answers 404 |
+| `ERROR_CODES` | `{}` | The code clients see for each of Bast's own error codes, as a JSON object: `{"validation_error":"BAD_USER_INPUT"}`. See [Errors](reference/errors.md#renaming-basts-codes-error_codes) |
 | `DEFAULT_PAGE_SIZE` | `25` | Items per page when a list call does not say |
 | `MAX_PAGE_SIZE` | `100` | The most items one page may hold |
 
@@ -204,6 +260,7 @@ On by default. See [Refuse cross-site requests (CSRF)](how-to/csrf.md).
 | `REDIS_URL` | none | The Redis server for `QUEUE_DRIVER=redis`, `RATE_LIMIT_STORE=redis`, `REALTIME_BROKER=redis` and `CACHE_STORE=redis` |
 | `RATE_LIMIT_STORE` | `redis` | With `rate_limits`: `redis` (uses `REDIS_URL`, shared by every process) or `memory` (counts per process) |
 | `REALTIME_BROKER` | `redis` | With `realtime`: `redis` (uses `REDIS_URL`, reaches every process) or `memory` (one process only). The other `REALTIME_*` settings are in the [settings reference](reference/settings.md#realtime) |
+| `SEARCH_BACKEND` | `database` | With `search`: `database` (the app's database's own full-text search) or `memory` (this process only); wins over `backend` in `config/search.py` |
 | `CACHE_STORE` | `redis` | With `cache`: `redis` (uses `REDIS_URL`) or `memory` (this process only), or a store named in `config/cache.py` |
 | `CACHE_PREFIX` | `bast:cache:` | With `cache`: the start of every key the Redis store writes |
 | `CACHE_MAX_VALUE_BYTES` | `1048576` | With `cache`: the largest value stored |
@@ -211,24 +268,38 @@ On by default. See [Refuse cross-site requests (CSRF)](how-to/csrf.md).
 | `CACHE_LOCK_TIMEOUT` | `10` | With `cache`: seconds other processes wait for a `remember` value |
 | `CACHE_MEMORY_MAX_ENTRIES` | `10000` | With `cache`: entries a memory store keeps |
 | `RATE_LIMIT_FAIL` | `open` | With `rate_limits`: let calls through (`open`) or refuse them (`closed`) when the store is down |
-| `TRUSTED_PROXIES` | empty | Reverse proxies whose `X-Forwarded-For` is believed when counting by client address |
+| `TRUSTED_PROXIES` | empty | Reverse proxies whose forwarded header is believed when working out the client address (`ctx.client_address`, the audit log, rate limits) |
+| `TRUSTED_PROXY_HEADER` | `x-forwarded-for` | The one header those proxies write the client's address in: `x-forwarded-for` or `forwarded`. The other is ignored |
+| `AUDIT_CLIENT_ADDRESS` | `truncate` | With `audit`: what the audit log and the change log keep of the caller's address: its network (`truncate`: IPv4 `/24`, IPv6 `/48`), all of it (`keep`) or none (`drop`). See [personal data](features/audit.md#personal-data) |
+| `AUDIT_USER_AGENT` | `keep` | With `audit`: whether the change log keeps the caller's `User-Agent` (`keep` or `drop`) |
+| `AUDIT_RETENTION_DAYS` | `365` | With `audit`: days an audit log entry is kept, `0` for ever. Entries are deleted only when `panther audit:prune` runs ([retention](features/audit.md#retention-and-pruning)) |
+| `CHANGE_LOG_RETENTION_DAYS` | `365` | With `audit`: days a change log entry is kept, `0` for ever; deleted only when `panther audit:prune --change-log` runs |
 | `JOB_STATUS_RETENTION` | `604800` | Seconds a finished job's status can be read (7 days) |
-| `JOB_VISIBILITY_MARGIN` | `30` | Seconds after a job's time limit before it is handed out again (at least 10) |
+| `JOB_VISIBILITY_MARGIN` | `30` | Seconds after a job's time limit before it is handed out again (at least 20) |
 | `JOB_PAYLOAD_MAX_BYTES` | `1048576` | Largest a job's inputs may be as JSON (1 MiB, at least 1024); larger is refused at `dispatch` |
 | `MAIL_MAILER` | `console` | The default mailer; see [Mail](features/mail.md) for the `MAIL_*`, `MAILGUN_*`, `RESEND_KEY` and `SES_*` settings |
 | `MAIL_FROM_ADDRESS` | none | The default from address |
 | `MAIL_JOB_MAX_AGE` | `86400` | With `mail` and `jobs`: seconds after it was queued that a mail may still be sent; an older one is parked as `MailExpired` (at least 3600) |
-| `APP_URL` | `http://127.0.0.1:8000` | Where the app is reached; local storage links point here. Its origin is the only one `/mcp` accepts, and one the cross-site guard trusts |
+| `AI_MODEL` | none | With `ai`: the default named model, a name defined in `config/ai.py`; unset, the model named `default`. See [AI](features/ai.md#configuring-configaipy) |
+| `AI_USAGE_LIMIT` | none | With `ai`: the most an organization may spend on AI in a calendar month, in your own currency; `0` or unset means no limit. Every model then needs a `price`, and a store shared across processes (`database`, or `jobs` on Redis) |
+| `SENTRY_DSN` | none | Send the app's errors to this Sentry project; see [Error reporting](deployment/error-reporting.md), also for `SENTRY_ENVIRONMENT` and `SENTRY_RELEASE` |
+| `ERROR_REPORTERS` | `sentry` | Where errors are sent: `sentry` (off until `SENTRY_DSN` is set), `otel` (OpenTelemetry), `memory` (for tests) or your own reporter. `[]`: nowhere |
+| `ERROR_REPORTS_INCLUDE` | none | What error events hold besides the private defaults: `exception_messages`, `log_arguments`, `source_lines`, `actor_ids`, `server_name` |
+| `ERROR_REPORTS_WINDOW` | `60` | Seconds in which errors from one line of code are sent once (`0`: every one) |
+| `ERROR_REPORTS_LOGGERS` | none | Your own loggers whose message templates may be sent |
+| `APP_URL` | `http://127.0.0.1:8000` | Where the app is reached; local storage links point here. Its origin is the only one `/mcp` accepts, and one the cross-site guard trusts. With `oauth` it is the issuer: a public https origin with no path |
 | `STORAGE_DISK` | `local` | The default disk; see [Storage](features/storage.md) for `STORAGE_ROOT` and the `SPACES_*` settings |
 | `STORAGE_ALLOW_HTTP_ENDPOINT` | `false` | Development only: allow a plain-http S3 endpoint to a host other than this machine, such as `http://s3:8333` in Docker Compose. Needs `DEBUG=true`; with `DEBUG` off the app refuses to start. See [a server in a Compose network](features/storage.md#a-server-in-a-compose-network) |
 | `SPACES_PUBLIC_ENDPOINT` | none | The address S3 links are signed for when a browser reaches the server differently from the app (`http://localhost:8333`). Unset, links use `SPACES_ENDPOINT` |
 | `UPLOAD_MAX_BYTES` | `10485760` | The largest file an upload link may allow (10 MB): the ceiling of `upload_link(max_bytes=...)` |
 | `REQUEST_MAX_BYTES` | `1048576` | The largest request body on any route but an upload route (1 MiB): REST, GraphQL, `/mcp` and any route a module adds. Over it is `413 too_large`, refused on its `Content-Length` before a byte is read, or the moment a streamed body passes it. Must be above zero (checked at startup) |
+| `REQUEST_MAX_JSON_DEPTH` | `64` | The deepest JSON any door accepts, in arrays and objects counted from the body's or message's root: a REST JSON body or multipart field, a GraphQL HTTP body (its `variables` included), a `/realtime` or `/graphql` WebSocket message, an `/mcp` body. Deeper is refused as malformed input before it is decoded: `422 validation_error` over REST, `400 bad_request` over GraphQL, `bad_request` or close `4400` on a WebSocket, JSON-RPC `-32700` on `/mcp`. 1 to 200 (checked at startup) |
 | `REQUEST_UPLOAD_MAX_BYTES` | `10485760` | The largest multipart request body on a REST route whose action takes an `Upload`, and the largest multipart GraphQL request (10 MB). A JSON body keeps `REQUEST_MAX_BYTES`, even on those routes. Over it is `413 too_large`; see [Uploads in actions](features/storage.md#uploads-in-actions). Must be at least `REQUEST_MAX_BYTES` (checked at startup) |
 | `UPLOAD_REFERENCE_LIFETIME` | `86400` | Seconds an upload reference stays valid (24 hours), from `60` to `604800` (7 days); never shorter than its link's own lifetime |
 | `GRAPHQL_MAX_DEPTH` | `10` | Deepest selection nesting a GraphQL query may have |
 | `GRAPHQL_MAX_ROOT_FIELDS` | `20` | Most root fields (aliases and root fragments included) in one GraphQL operation |
 | `GRAPHQL_MAX_DOCUMENT_BYTES` | `65536` | Largest GraphQL document (UTF-8 bytes of the `query` string) one HTTP request may carry; over it is refused before parsing (`bad_request`) |
+| `GRAPHQL_MAX_DOCUMENT_LINES` | `5000` | Most lines in one GraphQL document, on HTTP and the WebSocket; over it is refused before parsing (`bad_request`) |
 | `GRAPHQL_MAX_TOKENS` | `1000` | Most tokens in one GraphQL document, on HTTP and the WebSocket; parsing stops at the first one over (`bad_request`) |
 | `GRAPHQL_MAX_SELECTIONS` | `600` | Most selections (fields, fragment spreads, inline fragments) in one GraphQL document once its fragments are expanded, each operation and fragment definition counting four more; over it is refused before validation (`bad_request`) |
 | `GRAPHQL_MAX_OVERLAPS` | `1000` | Most pairs of overlapping selections (two fields with one response name, two fragment spreads, or a field and a fragment spread, at one place) in one GraphQL document; over it is refused before validation (`bad_request`) |
@@ -337,6 +408,7 @@ defines one name. Read settings in them with `get_settings()`, never `os.environ
 |---|---|---|---|
 | `config/mail.py` | `mailers`: named mailers (SMTP, Mailgun, Resend, SES, failover, your own) | `mail` | [Mailers](features/mail.md#mailers) |
 | `config/storage.py` | `disks`: named disks (local, S3-compatible) | `storage` | [Disks](features/storage.md#disks-and-configstoragepy) |
+| `config/ai.py` | `providers` and `models`: the named models, their drivers and prices; optional `timeout`, `deadline` and `retries`. Read keys with `bast.settings.env("NAME")` | `ai` | [Configuring](features/ai.md#configuring-configaipy) |
 | `config/schedule.py` | `schedule`: jobs that run on a timetable | `jobs` | [Recurring jobs](features/scheduling.md#recurring-jobs) |
 
 For example, two disks:
@@ -360,7 +432,7 @@ schedule.
 
 ## Configuring in code
 
-`Bast(...)` takes three optional arguments that override the files. They are mostly useful in
+`Bast(...)` takes optional arguments that override the files. They are mostly useful in
 tests and in apps laid out as a package:
 
 <!-- skip: next "needs a project's models, policies and actions packages" -->
@@ -373,12 +445,19 @@ app = Bast(modules=["models", "policies", "actions"], features=["database"])
 # settings from code (tests); fields you do not pass are still read from the environment and .env
 app = Bast(modules=[...], settings=Settings(database_url="sqlite+aiosqlite:///:memory:"))
 
+# the doors from code instead of config/app.py: GraphQL only
+app = Bast(modules=[...], features=["database"], doors=["graphql"])
+
 # a config package somewhere other than ./config (an app inside a package)
 app = Bast(modules=["myshop.models", ...], config_package="myshop.config")
 ```
 
 An app given `features=[...]` reads no `config/` package at all, unless you also pass
 `config_package`.
+
+An in-memory SQLite database (`:memory:`) lives in one connection. A statement cancelled while it runs, by a
+deadline for example, closes its connection, and the whole database goes with it: the next query finds no
+tables. For a test that cancels work, use a file, such as `sqlite+aiosqlite:///./test.db`.
 
 ## Start-up errors
 
@@ -405,6 +484,7 @@ see, and the fix for each:
 | `'mail' with 'jobs' needs an APP_KEY of at least 32 bytes` | `panther generate:key --force` |
 | `'mail' with 'jobs' needs: pip install 'Bast[jobs]'` | Install the extra: queued mail is encrypted with `cryptography` |
 | `<Model> needs the 'database' feature` | A model exists but `database` is off: add it |
+| `config/app.py: unknown door 'x' (the doors are rest, graphql)` | `doors` names only `rest` and `graphql`; `mcp`, `storage` and `realtime` are features, and `/health` is always served |
 | `Unregistered policies: ...` | Register each named policy; see [Policies](policies.md) |
 
 Three warnings do not stop the app:

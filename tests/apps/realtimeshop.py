@@ -11,7 +11,10 @@
 It declares its model itself, so it is built with the `fresh_process` fixture.
 """
 
-from typing import Any
+from datetime import UTC, datetime
+from typing import Any, NotRequired, TypedDict
+
+from pydantic import BaseModel
 
 from bast import Action, Context, Model, field, policy
 from bast._context import Actor
@@ -26,6 +29,21 @@ class Order(Model):
 
     class Meta:
         expose = ["get", "list"]
+
+
+class Crate(Model):
+    """A record with a hidden field, held in a typed result."""
+
+    label: str
+    seal: str = field(hidden=True)
+
+    class Meta:
+        global_model = True
+
+
+class CrateReport(TypedDict):
+    crate: Crate
+    note: NotRequired[str]
 
 
 def _is_owner_role(actor: Actor) -> bool:
@@ -83,6 +101,33 @@ class WhoAmI(Action):
 
     async def handle(self, ctx: Context) -> dict[str, Any]:
         return {"type": ctx.actor.type, "id": ctx.actor.id, "roles": sorted(ctx.actor.roles), "organization_id": ctx.organization_id}
+
+
+class ShowCrate(Action):
+    """A typed result: a TypedDict holding a record with a hidden field."""
+
+    policy = "public"
+    mutates = False
+
+    async def handle(self, ctx: Context) -> CrateReport:
+        now = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+        report: Any = {"crate": Crate(id=3, label="tea", seal="wax-seal", created_at=now, updated_at=now), "extra": "undeclared"}
+        return report
+
+
+class Tally(BaseModel):
+    count: int
+
+
+class MiscountTally(Action):
+    """Declared to return a model, returns a plain dict: refused, never dumped by inference."""
+
+    policy = "public"
+    mutates = False
+
+    async def handle(self, ctx: Context) -> Tally:
+        value: Any = {"count": 1, "leaked_key": "inferred-value"}
+        return value
 
 
 class Boom(Action):

@@ -347,11 +347,24 @@ async def test_orgs_on_a_key_used_with_another_organization_is_denied(database: 
     assert_one_lookup_query(counts)
 
 
-async def test_orgs_on_system_refs_need_no_query(database: Database) -> None:
+async def test_orgs_on_system_refs_need_no_query_outside_an_organization(database: Database) -> None:
+    with counted(database) as counts:
+        assert await resolve_actor(ActorRef(type="system", id="nightly", organization_id=None)) == system("nightly")
+    assert counts.caller_statements == 0
+
+
+async def test_orgs_on_system_refs_in_an_organization_check_it_is_live_in_one_query(database: Database) -> None:
+    """A system actor in an organization (a scheduled or `queue_as` job) costs one ids-only query: a soft-deleted
+    organization refuses it as a member who left is refused (17tnw2bu95x). One that does not exist is left as it was."""
     org = await make_org("A")
     with counted(database) as counts:
         assert await resolve_actor(ActorRef(type="system", id="nightly", organization_id=org)) == system("nightly")
-    assert counts.caller_statements == 0
+    assert_one_lookup_query(counts)
+    assert await resolve_actor(ActorRef(type="system", id="nightly", organization_id=org + 100)) == system("nightly")
+    async with context(actor=SYSTEM, org=None):
+        await (await Organization.find_or_fail(org)).soft_delete()
+    with pytest.raises(PolicyDenied):
+        await resolve_actor(ActorRef(type="system", id="nightly", organization_id=org))
 
 
 async def test_lookup_runs_in_its_own_read_only_context_not_the_callers(database: Database) -> None:

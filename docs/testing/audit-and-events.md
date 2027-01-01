@@ -9,7 +9,8 @@ assumes the setup from [Testing a Bast app](index.md).
 ## The audit log
 
 With the `audit` feature on, a mutating action writes an entry for each call, whatever came of it:
-`succeeded`, `denied` (a policy or a caller refused) or `failed`. `assert_audited` finds entries for an action and fails, with what it
+`succeeded`, `denied` (a policy or a caller refused), `failed` or `unknown` (cancelled during the commit, with no answer
+from the database). `assert_audited` finds entries for an action and fails, with what it
 did find, when there are none:
 
 ```python title="examples/memos/tests/test_audit.py"
@@ -22,7 +23,7 @@ checks the entries for `action` against every filter you give, and answers the e
 
 | Filter | Matches |
 |---|---|
-| `outcome` | `"succeeded"` (the default), `"denied"` or `"failed"`. |
+| `outcome` | `"succeeded"` (the default), `"denied"`, `"failed"` or `"unknown"`. |
 | `actor` | An `Actor`, a `User` or a `TestApiKey`: the actor type and id on the entry. |
 | `via` | The door: `"rest"`, `"graphql"`, `"tool"`, `"websocket"` or `"internal"`. |
 | `record_id` | The id of the record the action worked on. |

@@ -11,7 +11,8 @@ that stops them. Test each one you rely on.
 
 | Situation | Code | REST status |
 |---|---|---|
-| Credentials are present but invalid or expired | `unauthenticated` | 401 |
+| Credentials are present but invalid | `unauthenticated` | 401 |
+| A token was valid and has expired | `session_expired` | 401 |
 | The record does not exist, is in another organization, or a scope hides it from this caller | `not_found` | 404 |
 | The policy returned `False` (or your code raised `PolicyDenied`) | `forbidden` | 403 |
 | The organization header names an organization the user does not belong to | `forbidden` | 403 |
@@ -60,7 +61,7 @@ user = await client.users.create(email="ada@example.com", org=org, role="owner")
 key = await client.api_keys.create(org=org, role="member")
 ```
 
-- `users.create(*, email=None, name="Test User", password="password-for-tests", org=None, role=None, roles=())`
+- `users.create(*, email=None, name="Test User", password="password-for-tests", org=None, role=None, roles=(), **fields)`
   saves a user who can log in: the password is stored as its argon2 hash and the email is lower-cased
   (a fresh address by default). With `organizations`, the user is a member of `org` with `role`; a
   string `org` creates that organization, and `None` creates "<name>'s organization". `role`
@@ -68,7 +69,10 @@ key = await client.api_keys.create(org=org, role="member")
   existing organization: pass `role="owner"` to make a second owner. `roles=` are
   app-wide roles, which an app with `organizations` does not have: it is refused there. Without
   `organizations`, `org` must be `None` and each of `roles` is saved as an app-wide role.
-- `orgs.create(name)` saves an organization with a slug made from the name, unique.
+- `orgs.create(name, **fields)` saves an organization with a slug made from the name, unique.
+- `fields` are the app's [extension fields](../orm/extending.md#add-fields-to-user) of
+  `User` or `Organization` (a belongs-to by its `<name>_id`): `users.create(is_test=True)`,
+  `orgs.create("Acme", seats=10)`. Any other name is a `TypeError`.
 - `api_keys.create(*, org=None, role="member", name="test key")` saves an API key the way the
   `create_api_key` action builds one: only the hash of the secret is stored. With `organizations` the key
   belongs to an organization, so `org=` is required. It answers a `TestApiKey`: the saved row as `model`
@@ -119,9 +123,10 @@ exist, a token with no organization.
 --8<-- "examples/memos/tests/test_acting.py:with-headers"
 ```
 
-An expired access token is also `unauthenticated`, with the message `Invalid or expired access token`.
-To test one, give the test an app whose tokens are already expired by overriding `bast_settings` in the
-test module:
+An expired access token is `session_expired` (401), with the message `Your session has expired; sign in
+again`; a forged or malformed one stays `unauthenticated`. `CredentialExpired` subclasses `Unauthenticated`, but
+its code is its own: assert `failed_with("session_expired")`, not `failed_with("unauthenticated")`. To test one,
+give the test an app whose tokens are already expired by overriding `bast_settings` in the test module:
 
 ```python title="examples/memos/tests/test_expired.py"
 --8<-- "examples/memos/tests/test_expired.py"

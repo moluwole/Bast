@@ -23,6 +23,7 @@ from bast.organizations import Membership, Organization
 from bast.pipeline import run_action
 from bast.settings import configure_settings, get_settings
 from tests.jobs.conftest import SYSTEM, Build, Clock, audit_entries, both_drivers, make_user, queued, shop, tamper
+from tests.support.log_output import log_output
 
 
 async def status_of(job_id: str) -> JobStatus:
@@ -388,6 +389,31 @@ async def test_a_member_removed_before_the_job_runs_is_denied_and_not_retried(bu
     assert (await status_of(job_id)).organization_id == org.id
     async with context(actor=SYSTEM, org=None):
         await (await Membership.find(membership.id)).delete()
+
+    assert await run_pending() == 1
+    await assert_denied_once(job_id, "CallerDenied")
+    entries = await audit_entries(via="job")
+    assert [(e.actor_id, e.organization_id, e.outcome) for e in entries] == [(ada.id, org.id, "denied")]
+
+
+@both_drivers
+async def test_a_member_suspended_before_the_job_runs_is_denied_as_a_removed_one_is(build: Build) -> None:
+    await build(["database", "auth", "organizations", "audit", "jobs"])
+    async with context(actor=SYSTEM, org=None):
+        org = Organization(name="Acme", slug="acme")
+        await org.save()
+        from bast.auth import hash_password
+
+        user = User(email="ada@x.io", password_hash=hash_password("correct horse"), name="Ada", is_active=True)
+        await user.save()
+        membership = Membership(user_id=user.id, organization_id=org.id, role="editor")
+        await membership.save()
+    ada = Actor(type="user", id=str(user.id), roles=frozenset({"editor"}))
+    job_id = await queue_as(ada, org.id)
+    async with context(actor=SYSTEM, org=None):
+        suspended = await Membership.find_or_fail(membership.id)
+        suspended.status = "suspended"
+        await suspended.save()
 
     assert await run_pending() == 1
     await assert_denied_once(job_id, "CallerDenied")
@@ -826,3 +852,14 @@ async def test_concurrent_progress_leaves_the_ack_with_the_stored_progress(build
     status = await status_of(job_id)
     last = wrapped.stored[-1]  # what was stored when the job finished
     assert (status.state, status.done, status.note) == ("succeeded", last.done, last.note)
+
+
+@both_drivers
+async def test_a_failing_job_is_logged_without_its_message(build: Build) -> None:
+    """LOG_EXCEPTION_MESSAGES is off by default: the class and the raising frame are logged, the message is not."""
+    await build()
+    await shop().AlwaysFails.dispatch()
+    with log_output() as out:
+        await run_pending()
+    assert len(out.tracebacks()) == 3  # every failed attempt
+    out.assert_withheld("secret detail of a failure", "RuntimeError", 'jobshop.py", line')

@@ -9,7 +9,8 @@ Everything runs inside one throwaway Docker network, the same way on Linux and o
 (which has no `--network host`):
 
   - Postgres 16 (one container) and Redis 7 (one container: rung 6's queue, for both apps),
-  - `python:3.12` with this checkout mounted and installed (`pip install -e ".[dev]"`): runs the schema
+  - `python:3.12` with this checkout mounted and installed, with the exact library versions of `uv.lock`
+    (`INSTALL`: an outside release cannot move a result; updating the lock can): runs the schema
     (`panther migration:create` + `migration:run` from the Bast app of the rung), the seed and each app
     under Granian with 1 worker,
   - oha (`ghcr.io/hatoo/oha:1.17.0`), one container per measurement.
@@ -82,6 +83,19 @@ PG_IMAGE: Final = "postgres:16"
 PY_IMAGE: Final = "python:3.12"
 OHA_IMAGE: Final = "ghcr.io/hatoo/oha:1.17.0"
 REDIS_IMAGE: Final = "redis:7"
+UV_VERSION: Final = "0.11.21"
+"""The uv that reads the lock, as in .github/workflows/ci.yml."""
+LOCKED: Final = "/tmp/bench-locked.txt"
+"""The lock's `dev` extra as pip reads it, inside the container: outside /work, which is this checkout."""
+_PIP: Final = "pip install -q --disable-pip-version-check"
+INSTALL: Final = " && ".join((
+    f"{_PIP} uv=={UV_VERSION}",
+    f"uv export -q --locked --extra dev --no-emit-project -o {LOCKED}",
+    f"{_PIP} --require-hashes -r {LOCKED}",
+    f"{_PIP} --no-deps -e .",
+))
+"""Installs what `uv.lock` names, by hash, then Bast from this checkout. `--locked` stops when the lock is behind
+pyproject.toml. pip installs, not `uv sync`, so the apps start with the image's own Python."""
 PORT: Final = 8000
 WARMUP_SECONDS: Final = 5
 RPS_CEILING: Final = 2000
@@ -395,8 +409,8 @@ class Bench:
             time.sleep(0.5)
         else:
             raise RuntimeError("Redis did not come up")
-        log('pip install -e ".[dev]"')
-        self.exec_py('pip install -q --disable-pip-version-check -e ".[dev]"', timeout=900)
+        log("installing the versions of uv.lock")
+        self.exec_py(INSTALL, timeout=900)
 
     def stop(self) -> None:
         oha = sh("docker", "ps", "-aq", "--filter", f"label=bast-bench={self.tag}", check=False).split()
@@ -415,6 +429,8 @@ class Bench:
     def app_env(self, rung: int) -> dict[str, str]:
         """The environment of the rung's app and (rung 6) its worker."""
         env = {"APP_KEY": self.app_key, "LADDER_RUNG": str(rung)}
+        if "auth" in common.FEATURES[rung]:
+            env |= common.PROTECTIONS_OFF
         if rung >= 2:
             env["DATABASE_URL"] = DB_URL
         if rung == JOB_RUNG:
@@ -691,7 +707,7 @@ class Bench:
         info: dict[str, Any] = json.loads(sh("docker", "info", "--format", "{{json .}}"))
         cpu = self.exec_py("grep -m1 'model name' /proc/cpuinfo | cut -d: -f2; true").strip() or self.exec_py("uname -m")
         postgres = self.psql("SHOW server_version")
-        packages = ("Bast", "fastapi", "starlette", "granian", "sqlalchemy", "asyncpg", "pyjwt", "orjson", "celery",
+        packages = ("Bast", "fastapi", "starlette", "granian", "sqlalchemy", "asyncpg", "pyjwt", "pydantic-core", "celery",
                     "redis", "psycopg2-binary")
         script = (
             "import importlib.metadata as m, json, sys; out = {'Python': sys.version.split()[0]}\n"
@@ -814,13 +830,11 @@ def main(argv: list[str] | None = None) -> int:
 
 def tree_dirty(root: Path) -> bool:
     """Whether the checkout at `root` differs from its commit, leaving out what the ladder itself writes:
-    bench/RESULTS.md, bench/ladder/results.json, any failed run's `*.partial.json` under bench/, and the top
-    level's noisy-attempt.json, where bench.yml sets aside a noisy shard's first measurement before measuring
-    again (counting it would mark the retry "(dirty)" and `report merge` would refuse the shards). .gitignore
-    lists it too; the exclusion here also covers a checkout whose .gitignore does not. Nothing reads that file."""
+    bench/RESULTS.md, bench/ladder/results.json and any failed run's `*.partial.json` under bench/. bench.yml's
+    `shard` job writes its shard.json only after the run, and its `retry` job writes nothing else into the checkout,
+    so neither attempt reads "(dirty)"."""
     return bool(sh("git", "-C", str(root), "status", "--porcelain", "--", ".", ":!bench/RESULTS.md",
-                   ":!bench/ladder/results.json", ":(exclude,glob)bench/**/*.partial.json",
-                   ":(exclude,top,literal)noisy-attempt.json"))
+                   ":!bench/ladder/results.json", ":(exclude,glob)bench/**/*.partial.json"))
 
 
 def partial_path(out: Path) -> Path:

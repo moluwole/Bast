@@ -14,7 +14,7 @@ You need Python 3.12 or newer, a Bast checkout, and Redis (or Valkey) for the jo
 # from the Bast checkout, in a virtual environment
 pip install -e ".[sqlite,auth,jobs]"
 cp -r examples/notes ~/notes && cd ~/notes
-cp .env.example .env
+cp .env.example .env && echo APP_ENV=local >> .env
 panther generate:key
 docker run -d --name notes-redis -p 6379:6379 redis:7
 panther migration:create -m start

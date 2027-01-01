@@ -178,10 +178,21 @@ A first test and the setup that gives every test a fresh app with a throwaway da
 ### `pyproject.toml`
 
 `pyproject.toml` is for [uv](https://docs.astral.sh/uv/) and for `panther docker`. It names the project,
-asks for Python 3.12 or newer, and depends on `Bast[sqlite]`. It also has a
-`[tool.uv.sources]` entry that fetches Bast from its GitHub repository: pinned to the commit you installed
+asks for Python 3.12 or newer, and depends on Bast from PyPI, pinned to the release that made it:
+
+```toml
+dependencies = ["Bast[sqlite]==2.0.0a1"]
+```
+
+The pin is exact because Bast 2 is a pre-release, and uv and pip skip a pre-release unless the
+requirement names one. A plain `Bast[sqlite]` would resolve to the old 1.x. Move to a newer release by
+changing the version, then run `uv lock`.
+
+A `panther new` from a development build of Bast (a checkout, a git install, or a version with a dev or
+local segment such as `2.0.0a2.dev0`) cannot pin a release. Its project depends on `Bast[sqlite]` and has a
+`[tool.uv.sources]` entry that fetches Bast from its GitHub repository instead. That entry is pinned to the commit you installed
 from when that is a GitHub install, otherwise to the `main` branch, with a comment to pin a commit.
-Nothing reads it until you build an image: see [Deploy with Docker](how-to/docker.md).
+Nothing reads `pyproject.toml` until you build an image: see [Deploy with Docker](how-to/docker.md).
 
 ### `.env`, `.env.example` and `.gitignore`
 
@@ -208,7 +219,7 @@ Some files are created by the command that first needs them:
 
 | Path | Created by | Holds |
 |---|---|---|
-| `migrations/` | `panther migration:create` | database migrations (see [Models](models.md#migrations)) |
+| `migrations/` | `panther migration:create` | database migrations (see [Migrations and databases](orm/migrations.md)) |
 | `actions/<name>.py`, `policies/<name>.py` | `panther create:action NAME` | a new action and its policy |
 | `models/<name>.py` | `panther create:model NAME` | a new model |
 | `policies/<name>.py` | `panther create:policy NAME` | a new policy |
@@ -237,7 +248,7 @@ delivered:
 6. **The transaction commits**, or rolls back if anything raised.
 7. **The call is audited**, if the `audit` feature is on and the action changes data (or sets
    `audit_reads`). One entry records whether it succeeded, was denied (steps 1 and 4) or failed
-   (step 5). Calls refused at step 2 or 3 are not audited, because nothing was attempted. See
+   (step 5), or is `unknown` (cancelled in step 6, with no answer from the database). Calls refused at step 2 or 3 are not audited, because nothing was attempted. See
    [When access is refused](policies.md#when-access-is-refused).
 8. **Events are delivered** to their handlers, only after a successful commit.
 

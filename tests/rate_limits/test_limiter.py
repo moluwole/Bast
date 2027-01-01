@@ -3,22 +3,23 @@
 import dataclasses
 import logging
 from collections.abc import Mapping, Sequence
+from types import EllipsisType
 from typing import Any
 
 import pytest
 from starlette.datastructures import Headers
 
-from bast._client import parse_trusted
 from bast._context import ANONYMOUS, Actor
 from bast.errors import Busy, RateLimited, RateLimitUnavailable
 from bast.hooks import AuditRecord, get_hooks, install
 from bast.rate_limits.limiter import CallInfo, Limiter
-from bast.rate_limits.limits import Fail, RateLimit
+from bast.rate_limits.limits import Fail, RateLimit, RateLimitResult
 from bast.rate_limits.store import Decision, Hit, MemoryStore, Store, StoreUnavailable
 from bast.rate_limits.table import LimiterConfig
 
 USER = Actor(type="user", id="7")
 PEER = "203.0.113.5"
+PEER_NETWORK = "203.0.113.0"  # what the audit entry keeps of PEER: AUDIT_CLIENT_ADDRESS=truncate
 
 
 class RecordingStore(MemoryStore):
@@ -73,10 +74,9 @@ def limiter(
     table: Mapping[str, tuple[RateLimit, ...]],
     *,
     fail: Fail = "open",
-    trusted: str = "",
     digest_key: bytes | None = b"k" * 64,
 ) -> Limiter:
-    return Limiter(LimiterConfig(table, store, parse_trusted(trusted), fail, digest_key))
+    return Limiter(LimiterConfig(table, store, fail, digest_key))
 
 
 def call(
@@ -87,10 +87,13 @@ def call(
     organization_id: int | None = None,
     headers: Mapping[str, str] | None = None,
     client: str | None = PEER,
+    client_address: str | None | EllipsisType = ...,
     input: Mapping[str, Any] | None = None,  # noqa: A002
     audited: bool = True,
 ) -> CallInfo:
-    return CallInfo(action, via, actor, organization_id, headers or {}, client, input or {}, audited)
+    """A call; its `client_address` the door resolved is `client` unless given (no trusted proxy)."""
+    address = client if isinstance(client_address, EllipsisType) else client_address
+    return CallInfo(action, via, actor, organization_id, headers or {}, client, address, input or {}, audited)
 
 
 async def refused(lim: Limiter, info: CallInfo) -> RateLimited:
@@ -304,16 +307,12 @@ async def test_spoofed_xff_counts_peer(store: RecordingStore):
     await refused(lim, call(headers={"x-forwarded-for": "192.0.2.2"}))
 
 
-async def test_trusted_proxy_reads_every_forwarded_for_line(store: RecordingStore):
-    lim = limiter(store, {"login": (RateLimit("1/minute", by="ip"),)}, trusted="10.0.0.1")
-
-    def through_proxy(spoofed: str) -> Headers:
-        # The client's own (spoofed) copy first; the proxy adds a second line naming the real client.
-        raw = [(b"x-forwarded-for", spoofed.encode()), (b"x-forwarded-for", b"192.0.2.50")]
-        return Headers(raw=raw)
-
-    await lim.check(call(headers=through_proxy("192.0.2.1"), client="10.0.0.1"))
-    await refused(lim, call(headers=through_proxy("192.0.2.2"), client="10.0.0.1"))
+async def test_ip_counts_the_resolved_address_not_the_peer(store: RecordingStore):
+    # Behind one proxy (the peer), two clients count apart; one client through two proxies counts once.
+    lim = limiter(store, {"login": (RateLimit("1/minute", by="ip"),)})
+    await lim.check(call(client="10.0.0.1", client_address="192.0.2.1"))
+    await lim.check(call(client="10.0.0.1", client_address="192.0.2.2"))
+    await refused(lim, call(client="10.0.0.2", client_address="192.0.2.1"))
 
 
 async def test_audit_first_refusal_only(store: RecordingStore, sink: Sink, caplog: pytest.LogCaptureFixture):
@@ -322,7 +321,9 @@ async def test_audit_first_refusal_only(store: RecordingStore, sink: Sink, caplo
     with caplog.at_level(logging.WARNING, logger="bast.rate_limits"):
         for _ in range(3):
             await refused(lim, call(actor=USER, via="graphql"))
-    assert sink.entries == [AuditRecord(USER, None, "login", "graphql", None, {}, "denied", "RateLimited")]
+    assert sink.entries == [
+        AuditRecord(USER, None, "login", "graphql", None, {}, "denied", "RateLimited", client_address=PEER_NETWORK)
+    ]
     assert len([r for r in caplog.records if r.name == "bast.rate_limits"]) == 3
 
 
@@ -393,7 +394,7 @@ async def test_store_down_open(caplog: pytest.LogCaptureFixture):
 async def test_store_down_warning_repeats_after_a_minute(caplog: pytest.LogCaptureFixture):
     clock = [100.0]
     lim = Limiter(
-        LimiterConfig({"login": (RateLimit("1/minute", by="ip"),)}, DownStore(), (), "open", None),
+        LimiterConfig({"login": (RateLimit("1/minute", by="ip"),)}, DownStore(), "open", None),
         clock=lambda: clock[0],
     )
     with caplog.at_level(logging.WARNING, logger="bast.rate_limits"):
@@ -507,7 +508,7 @@ async def test_anonymous_credential_headers_are_ignored(store: RecordingStore, b
 
 
 @pytest.mark.parametrize("value", [2**70, {1: "a"}, {"a": 1, 2: "b"}])
-async def test_input_values_orjson_cannot_encode_are_counted(store: RecordingStore, value: object):
+async def test_input_values_the_canonical_form_cannot_write_are_counted(store: RecordingStore, value: object):
     lim = limiter(store, {"vote": (RateLimit("1/minute", by="input:choice"),)})
     await lim.check(call("vote", input={"choice": value}))
     await refused(lim, call("vote", input={"choice": value}))
@@ -524,3 +525,269 @@ async def test_big_ints_count_apart(store: RecordingStore):
     await lim.check(call("vote", input={"choice": 2**70}))
     await lim.check(call("vote", input={"choice": 2**70 + 1}))
     await refused(lim, call("vote", input={"choice": 2**70}))
+
+
+# --- refuse="pass": being over the limit is handed to the action ----------------------------------------------
+
+
+async def test_pass_returns_the_result_instead_of_raising(store: RecordingStore, now: list[float]):
+    passing = RateLimit("2/minute", by="ip", refuse="pass")
+    lim = limiter(store, {"login": (passing,)})
+    assert await lim.check(call()) is None
+    assert await lim.check(call()) is None
+    now[0] = 0.5
+    result = await lim.check(call())
+    assert result == RateLimitResult(retry_after=30, limit=passing)  # as the refusal would say: 29.5, rounded up
+
+
+async def test_pass_result_retry_after_is_at_least_one(store: RecordingStore, now: list[float]):
+    lim = limiter(store, {"login": (RateLimit("1/second", by="ip", refuse="pass"),)})
+    await lim.check(call())
+    now[0] = 0.9999
+    result = await lim.check(call())
+    assert result is not None and result.retry_after == 1
+
+
+async def test_raise_wins_over_pass_when_both_are_over(store: RecordingStore):
+    lim = limiter(
+        store,
+        {"login": (RateLimit("1/minute", by="ip"), RateLimit("1/hour", by="input:email", refuse="pass"))},
+    )
+    assert await lim.check(call(input={"email": "a@x.io"})) is None
+    error = await refused(lim, call(input={"email": "a@x.io"}))
+    assert error.retry_after == 3600  # the longest wait over all the limits that are over
+
+
+async def test_pass_with_raise_within_its_limit(store: RecordingStore):
+    passing = RateLimit("1/hour", by="input:email", refuse="pass")
+    lim = limiter(store, {"login": (RateLimit("10/minute", by="ip"), passing)})
+    await lim.check(call(input={"email": "a@x.io"}))
+    result = await lim.check(call(input={"email": "a@x.io"}))
+    assert result is not None and result.limit == passing and result.retry_after == 3600
+
+
+async def test_a_passed_call_is_not_charged(store: RecordingStore):
+    lim = limiter(
+        store,
+        {"login": (RateLimit("2/hour", by="ip"), RateLimit("1/hour", by="input:email", refuse="pass"))},
+    )
+    await lim.check(call(input={"email": "a@x.io"}))
+    for _ in range(3):  # passed: the per-address limit is charged by none of them
+        assert await lim.check(call(input={"email": "a@x.io"})) is not None
+    assert await lim.check(call(input={"email": "b@x.io"})) is None  # the address's second slot is still free
+    await refused(lim, call(input={"email": "c@x.io"}))
+
+
+async def test_pass_dedup_still_passes(store: RecordingStore):
+    # `ip` and `caller` for an anonymous caller are one counter at one rate: charged once, and still passed.
+    lim = limiter(
+        store,
+        {"login": (RateLimit("1/hour", by="ip", refuse="pass"), RateLimit("1/hour", by="caller", refuse="pass"))},
+    )
+    await lim.check(call())
+    assert len(store.batches[-1]) == 1
+    assert await lim.check(call()) is not None
+
+
+async def test_pass_logs_as_a_refusal(store: RecordingStore, caplog: pytest.LogCaptureFixture):
+    lim = limiter(store, {"login": (RateLimit("1/hour", by="ip", refuse="pass"),)})
+    await lim.check(call())
+    with caplog.at_level(logging.WARNING, logger="bast.rate_limits"):
+        await lim.check(call())
+    [record] = [r for r in caplog.records if r.name == "bast.rate_limits"]
+    assert record.getMessage() == f"Rate limited login via rest: 1/hour by ip from {PEER}; retry after 3600s"
+
+
+async def test_pass_audits_once_with_the_marker(store: RecordingStore, sink: Sink):
+    lim = limiter(store, {"login": (RateLimit("1/hour", by="ip", refuse="pass"),)})
+    await lim.check(call(actor=USER))
+    for _ in range(3):
+        await lim.check(call(actor=USER, via="graphql"))
+    assert sink.entries == [
+        AuditRecord(
+            USER, None, "login", "graphql", None, {"rate_limit": "passed"}, "denied", "RateLimited", client_address=PEER_NETWORK
+        )
+    ]
+
+
+async def test_pass_store_down_closed_still_raises():
+    lim = limiter(DownStore(), {"login": (RateLimit("1/minute", by="ip", fail="closed", refuse="pass"),)})
+    with pytest.raises(RateLimitUnavailable):
+        await lim.check(call())
+
+
+async def test_pass_store_down_open_runs_without_a_result():
+    lim = limiter(DownStore(), {"login": (RateLimit("1/minute", by="ip", refuse="pass"),)})
+    assert await lim.check(call()) is None
+
+
+async def test_var_reset_after_call(store: RecordingStore):
+    # The middleware sets the hand-over only around `call_next()`: after the call (whatever came of it), the
+    # task's next call starts with nothing handed over.
+    from bast._action_chain import ActionCall
+    from bast.rate_limits.limiter import PASSED, rate_limit_middleware
+
+    lim = limiter(store, {"login": (RateLimit("1/hour", by="ip", refuse="pass"),)})
+    middleware = rate_limit_middleware(lim, [])
+    seen: list[RateLimitResult | None] = []
+
+    async def action() -> None:
+        seen.append(PASSED.get())
+        raise ValueError("the action failed")
+
+    info = ActionCall("login", "rest", ANONYMOUS, None, {}, PEER, PEER, {})
+    for _ in range(2):
+        with pytest.raises(ValueError, match="the action failed"):
+            await middleware(info, action)
+    assert seen[0] is None and seen[1] is not None
+    assert PASSED.get() is None
+
+
+@pytest.mark.parametrize("pass_first", [True, False], ids=["pass-then-raise", "raise-then-pass"])
+@pytest.mark.parametrize("other", ["ip", "credential", "caller"])
+async def test_a_raise_limit_sharing_a_pass_limits_counter_still_raises(
+    store: RecordingStore, pass_first: bool, other: str
+):
+    # For an anonymous caller `credential` and `caller` count the address, as `ip` does: at one rate, the two
+    # limits are one counter, charged once. Whichever is listed first, the raise limit must still refuse.
+    passing, raising = RateLimit("1/hour", by="ip", refuse="pass"), RateLimit("1/hour", by=other)
+    lim = limiter(store, {"login": (passing, raising) if pass_first else (raising, passing)})
+    assert await lim.check(call()) is None
+    assert len(store.batches[-1]) == 1  # still one counter: the keys are unchanged
+    error = await refused(lim, call())
+    assert error.retry_after == 3600
+
+
+@pytest.mark.parametrize("pass_first", [True, False], ids=["pass-then-raise", "raise-then-pass"])
+async def test_a_closed_limit_sharing_a_counter_with_a_pass_limit_fails_closed(pass_first: bool):
+    # Store down: whichever of the two limits on the shared counter is kept, the closed one must still refuse.
+    passing = RateLimit("1/hour", by="ip", refuse="pass", fail="closed")
+    raising = RateLimit("1/hour", by="caller", fail="open")
+    lim = limiter(DownStore(), {"login": (passing, raising) if pass_first else (raising, passing)})
+    with pytest.raises(RateLimitUnavailable):
+        await lim.check(call())
+
+
+@pytest.mark.parametrize("pass_first", [True, False], ids=["pass-then-raise", "raise-then-pass"])
+async def test_a_closed_raise_limit_sharing_a_counter_with_an_open_pass_limit_fails_closed(pass_first: bool):
+    passing = RateLimit("1/hour", by="ip", refuse="pass", fail="open")
+    raising = RateLimit("1/hour", by="caller", fail="closed")
+    lim = limiter(DownStore(), {"login": (passing, raising) if pass_first else (raising, passing)})
+    with pytest.raises(RateLimitUnavailable):
+        await lim.check(call())
+
+
+async def test_raise_only_limits_sharing_a_counter_keep_todays_outage_behaviour():
+    # Unchanged by G22 (a follow-up ticket covers it): of two "raise" limits on one counter, the first listed is the
+    # one whose `fail` applies.
+    first_open = (RateLimit("1/hour", by="ip", fail="open"), RateLimit("1/hour", by="caller", fail="closed"))
+    assert await limiter(DownStore(), {"login": first_open}).check(call()) is None
+    with pytest.raises(RateLimitUnavailable):
+        await limiter(DownStore(), {"login": first_open[::-1]}).check(call())
+
+
+# --- scope: one counter several actions share (17tnw2bv7wf) ------------------------------------------------------
+
+ONBOARDING = RateLimit("3/minute", by="ip", scope="onboarding")
+
+
+async def test_a_scope_is_one_budget_across_actions(store: RecordingStore):
+    lim = limiter(store, {"update_step": (ONBOARDING,), "complete": (ONBOARDING,)})
+    await lim.check(call("update_step"))
+    await lim.check(call("update_step"))
+    await lim.check(call("complete"))
+    await refused(lim, call("complete"))
+    await refused(lim, call("update_step"))
+
+
+async def test_a_scoped_counter_is_keyed_by_its_scope_not_the_action(store: RecordingStore):
+    await limiter(store, {"update_step": (ONBOARDING,)}).check(call("update_step"))
+    [[hit]] = store.batches
+    assert hit.key.startswith("scope:onboarding:")
+
+
+async def test_identical_unscoped_limits_still_count_per_action(store: RecordingStore):
+    same = RateLimit("1/minute", by="ip")
+    lim = limiter(store, {"update_step": (same,), "complete": (same,)})
+    await lim.check(call("update_step"))
+    await lim.check(call("complete"))
+    assert [h.key.split(":")[0] for [h] in store.batches] == ["update_step", "complete"]
+
+
+async def test_different_scopes_count_apart(store: RecordingStore):
+    lim = limiter(
+        store,
+        {"a": (RateLimit("1/minute", by="ip", scope="one"),), "b": (RateLimit("1/minute", by="ip", scope="two"),)},
+    )
+    await lim.check(call("a"))
+    await lim.check(call("b"))
+
+
+async def test_a_scope_counts_each_value_of_by_apart(store: RecordingStore):
+    one = RateLimit("1/minute", by="ip", scope="onboarding")
+    lim = limiter(store, {"update_step": (one,), "complete": (one,)})
+    await lim.check(call("update_step", client="203.0.113.5"))
+    await lim.check(call("complete", client="198.51.100.7"))
+    await refused(lim, call("complete", client="203.0.113.5"))
+
+
+async def test_a_scope_wins_over_a_shared_counter_name(store: RecordingStore):
+    # `sign_in` counts under `login`'s name; a scoped limit on it counts under the scope, with every other action in it.
+    config = LimiterConfig({"sign_in": (ONBOARDING,), "complete": (ONBOARDING,)}, store, "open", b"k" * 64)
+    lim = Limiter(config)
+    for _ in range(3):
+        await lim.check(call("sign_in"))
+    await refused(lim, call("complete"))
+
+
+async def test_a_scope_shared_by_a_pass_action_and_a_raise_action(store: RecordingStore):
+    passing = RateLimit("1/minute", by="ip", scope="onboarding", refuse="pass")
+    raising = RateLimit("1/minute", by="ip", scope="onboarding")
+    lim = limiter(store, {"update_step": (passing,), "complete": (raising,)})
+    await lim.check(call("complete"))
+    result = await lim.check(call("update_step"))
+    assert result is not None and result.limit == passing
+    await refused(lim, call("complete"))
+
+
+async def test_a_scope_is_one_budget_across_actions_in_redis(redis_url: str):
+    from bast.rate_limits.redis_store import RedisStore
+    from tests.conftest import REDIS_PREFIX
+
+    redis_store = RedisStore(redis_url, prefix=f"{REDIS_PREFIX}rl:", timeout=5.0)  # see test_redis_store.py's store
+    try:
+        lim = limiter(redis_store, {"update_step": (ONBOARDING,), "complete": (ONBOARDING,)})
+        await lim.check(call("update_step"))
+        await lim.check(call("complete"))
+        await lim.check(call("update_step"))
+        await refused(lim, call("complete"))
+    finally:
+        await redis_store.close()
+
+
+async def test_an_action_named_like_a_scope_keeps_its_own_counter(store: RecordingStore):
+    # An action's explicit `name` is free text: one called "scope:onboarding" must not draw on the scope's counter.
+    unscoped = RateLimit("3/minute", by="ip")
+    lim = limiter(store, {"scope:onboarding": (unscoped,), "complete": (ONBOARDING,)})
+    for _ in range(3):
+        await lim.check(call("complete"))
+    await lim.check(call("scope:onboarding"))
+
+
+async def test_a_scope_audits_each_actions_first_refusal(store: RecordingStore, sink: Sink):
+    # The coordinator's ruling: one audit entry per action, per shared counter, per period.
+    lim = limiter(store, {"update_step": (ONBOARDING,), "complete": (ONBOARDING,)})
+    for _ in range(3):
+        await lim.check(call("update_step"))
+    for _ in range(2):
+        await refused(lim, call("update_step"))
+        await refused(lim, call("complete"))
+    assert [entry.action for entry in sink.entries] == ["update_step", "complete"]
+
+
+async def test_an_unscoped_refusal_marker_is_the_counter_key(store: RecordingStore, sink: Sink):
+    lim = limiter(store, {"login": (RateLimit("1/hour", by="ip"),)})
+    await lim.check(call())
+    await refused(lim, call())
+    [[hit], _] = store.batches
+    assert store.marker_keys == [hit.key]

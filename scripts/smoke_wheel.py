@@ -8,7 +8,8 @@ environment's Python:
 
 It checks that:
 
-1. `import bast` loads the installed package (not a checkout) at the expected version;
+1. `import bast` loads the installed package (not a checkout) at the expected version, and `bast.search` and
+   `bast.ai`, the newest feature packages, import from it with only those extras installed;
 2. `bast --help` and `panther --help` run;
 3. `panther new` writes a project (the templates are package data), and that project's own test passes;
 4. `panther run` serves that project, and `GET /health` answers 200.
@@ -16,6 +17,7 @@ It checks that:
 It uses only the standard library and the installed Bast. Exit status 0 means every check passed.
 """
 
+import importlib
 import importlib.metadata
 import os
 import socket
@@ -28,6 +30,8 @@ import urllib.request
 from pathlib import Path
 
 CHECKOUT = Path(__file__).resolve().parents[1]
+FEATURE_PACKAGES = ("bast.search", "bast.ai")
+"""Feature packages imported after `bast`: each must load from the wheel with only the `sqlite` and `testing` extras."""
 SERVE_TIMEOUT = 60.0
 
 
@@ -62,6 +66,11 @@ def _check_import(expected: str) -> None:
     if importlib.metadata.version("Bast") != expected:
         raise SystemExit(f"smoke: installed metadata says {importlib.metadata.version('Bast')}, expected {expected}")
     _step(f"import bast {bast.__version__} from {location.parent}")
+    for name in FEATURE_PACKAGES:
+        module = importlib.import_module(name)
+        if not Path(module.__file__ or "").resolve().is_relative_to(location.parent):
+            raise SystemExit(f"smoke: {name} imported from {module.__file__}, not the installed wheel")
+        _step(f"import {name}")
 
 
 def _free_port() -> int:

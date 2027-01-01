@@ -13,16 +13,17 @@ from starlette.datastructures import Headers
 from starlette.websockets import WebSocket
 
 from bast import policies
-from bast._client import address_bucket, client_address, parse_trusted
+from bast._client import ClientAddresses, address_bucket
 from bast._context import Actor, open_context
+from bast._missing_organization import at_door
 from bast.actions import ActionSpec
 from bast.cors import CorsConfig, parse_origin, url_origin
 from bast.doors import audit_refused_caller, has_organization, organizations_disabled, run_caller_steps
 from bast.hooks import Caller, get_hooks
-from bast.errors import BastError, NotFound, PolicyDenied
+from bast.errors import BastError, NotFound, PolicyDenied, Unauthenticated
 from bast.realtime import CloseCode
 from bast.realtime.broker import Broker, MemoryBroker, RedisBroker
-from bast.realtime.channels import RECORD_CHANNEL, topic_policy
+from bast.realtime.channels import topic_policy
 from bast.realtime.connection import CONNECT_SPEC, BaseConnection, Connection
 from bast.realtime.hub import Hub
 from bast.realtime.protocol import push
@@ -120,7 +121,7 @@ class Realtime:
         """Connections not yet authenticated, per client address bucket (`address_bucket`)."""
         self._pending_total = 0
         self._cors = cors
-        self._trusted = parse_trusted(settings.trusted_proxies)
+        self._addresses = ClientAddresses.from_settings(settings)
         self._origin = url_origin(settings.app_url)
         self._records: dict[str, ActionSpec] = {
             spec.resource.__bast__.plural: spec
@@ -164,12 +165,13 @@ class Realtime:
 
     def client_address(self, peer: str | None, headers: Headers) -> str | None:
         """The client's address behind `TRUSTED_PROXIES`, as the rate limiter reads it."""
-        return client_address(peer, headers, self._trusted)
+        return self._addresses.resolve(peer, headers)
 
-    async def resolve(self, headers: Headers, spec: ActionSpec = CONNECT_SPEC) -> Caller:
+    async def resolve(self, headers: Headers, spec: ActionSpec = CONNECT_SPEC, *, client: str | None = None) -> Caller:
         """The caller `headers` stand for, as the doors resolve one for an action that is not public, in a
         request session of its own (with `database`). A refusal is audited under `spec`'s name:
-        `realtime.connect`, or `realtime.recheck` for an open connection's re-check."""
+        `realtime.connect`, or `realtime.recheck` for an open connection's re-check; the entry records the address
+        resolved from `client`, the peer, and `headers`."""
         if has_organization(headers, self.settings) and "organizations" not in get_hooks().features:
             raise organizations_disabled(self.settings)
         hooks = get_hooks()
@@ -181,7 +183,7 @@ class Realtime:
             try:
                 return await run_caller_steps(spec, headers)
             except BastError as exc:
-                await audit_refused_caller(spec, headers, self.settings, exc, "websocket")
+                await audit_refused_caller(spec, headers, self.settings, exc, "websocket", client=client)
                 raise
 
     # --- channels --------------------------------------------------------------------------------------
@@ -193,17 +195,24 @@ class Realtime:
         if policy is not None:
             await policies.check(policy, actor, None)
             return
-        matched = RECORD_CHANNEL.match(channel)
-        spec = self._records.get(matched.group(1)) if matched else None
-        if matched is None or spec is None or spec.resource is None:
+        from bast.models.ids import load_record, parse_path_id
+
+        plural, _, named = channel.partition(".")
+        spec = self._records.get(plural) if named else None
+        if spec is None or spec.resource is None:
             raise NotFound("Unknown channel")
+        value = parse_path_id(spec.resource, named)  # NotFound for what names no record of it
+        if str(value) != named:  # one record, one channel name: its canonical form only
+            raise NotFound()
         async with open_context(
             actor=actor, org=organization_id, via="websocket", label="realtime.subscribe",
             defer_events=True, read_only=True, audit_writes=False,
+            missing_organization=at_door("websocket", actor, organization_id),
         ):
-            record = await spec.resource.where(id=int(matched.group(2))).first()
-            if record is None:
-                raise NotFound()
+            try:
+                record = await load_record(spec.resource, value)
+            except NotFound:
+                raise NotFound() from None
             await policies.check(spec.policy, actor, record)
 
     async def receive(self, published: dict[str, Any]) -> None:
@@ -297,7 +306,7 @@ class Realtime:
             _send(receivers, channel, push(channel, event, dumps(published.get("data"))))
             return
         if event == "deleted":
-            _send(receivers, channel, push(channel, event, dumps({"id": published["id"]})))
+            _send(receivers, channel, push(channel, event, dumps({"id": published.get("named", published["id"])})))
             return
         spec = self._records.get(published["model"])
         if spec is None or spec.resource is None:
@@ -337,7 +346,7 @@ class Realtime:
                 return
             # Only to the record's own subscribers, as its id, never re-read; its `updated(id)` subscribers end.
             for connection in await self._settled(self._graphql_holders([scoped], organization)):
-                connection.deliver(scoped, None, record_id)
+                connection.deliver(scoped, None, published.get("named", record_id))  # the id a client knows
             watched = _updated_key(message_key, record_id)
             for connection in await self._settled(self._graphql_holders([watched], organization)):
                 connection.gone(watched)
@@ -421,10 +430,11 @@ class Realtime:
         """Whether the record `record_id` of `model` still exists, whoever may see it: read as the system in `org`
         (the published record's own organization), with no scope or policy. Asked only when a subscriber of that
         record could not re-read it, to tell a record they lost sight of from one deleted meanwhile; the answer
-        is never sent to anyone."""
+        is never sent to anyone. A soft-deleted record is gone too: its `deleted` message follows."""
         from sqlalchemy import select
 
         from bast._context import current_context, system
+        from bast.models.soft_delete import is_soft_delete
 
         async with open_context(
             actor=system("graphql.push"), org=org, via="websocket", label="graphql.push",
@@ -432,17 +442,29 @@ class Realtime:
             statement_timeout=self.statement_timeout,
         ):
             table = model.__table__
-            statement = select(table.c.id).where(table.c.id == record_id).limit(1)
+            conditions = [table.c.id == record_id]
+            if is_soft_delete(model):
+                # `== False`, not `false()`: this push-side module may import only `select` from SQLAlchemy
+                # (tests/architecture/test_doors.py). A SQL comparison: "= false", "= 0".
+                conditions.append(table.c.is_deleted == False)  # noqa: E712
+            statement = select(table.c.id).where(*conditions).limit(1)
             return (await current_context().session.execute(statement)).first() is not None
 
     def _recheck(self, published: dict[str, Any]) -> None:
         """Re-check, now, this process's connections of the actor a credential change names (in the
-        organization it names, when it names one)."""
+        organization it names, when it names one). With no actor, every connection acting in the organization it
+        names (a soft-deleted organization: one message for all of them, whoever the actor)."""
         actor_type, actor_id = published.get("actor_type"), published.get("actor_id")
-        if not isinstance(actor_type, str) or not isinstance(actor_id, str):
-            return
         organization = published.get("organization")
-        for connection in self.hub.of_actor(actor_type, actor_id):
+        if actor_type is None and actor_id is None:
+            if not isinstance(organization, int) or isinstance(organization, bool):
+                return
+            connections = self.hub.connections()
+        elif isinstance(actor_type, str) and isinstance(actor_id, str):
+            connections = self.hub.of_actor(actor_type, actor_id)
+        else:
+            return
+        for connection in connections:
             if organization is None or connection.caller.organization_id == organization:
                 connection.recheck_soon(force=True)
                 task = connection.rechecking  # the one just started, or the one running, which runs again
@@ -523,12 +545,14 @@ class Realtime:
             defer_events=True, read_only=True, audit_writes=False,
             statement_timeout=self.statement_timeout,
         ):
-            record = await spec.resource.where(id=record_id).first()
+            from bast.models.ids import find_by_key
+
+            record = await find_by_key(spec.resource, record_id)  # the key the publication carried
             if record is None:
                 return None
             try:
                 await policies.check(spec.policy, actor, record)
-            except PolicyDenied:
+            except (PolicyDenied, Unauthenticated):  # Unauthenticated: a refused credential kept as anonymous
                 return None
             return record
 
@@ -542,7 +566,7 @@ class Realtime:
         ):
             try:
                 await policies.check(policy, actor, None)
-            except PolicyDenied:
+            except (PolicyDenied, Unauthenticated):  # Unauthenticated: a refused credential kept as anonymous
                 return None
             return True
 

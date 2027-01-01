@@ -137,7 +137,7 @@ async def test_the_original_error_reaches_the_door(client: httpx.AsyncClient, ot
 
 
 async def test_graphql_two_root_fields_two_spans_one_http_span(client: httpx.AsyncClient, otel: Telemetry) -> None:
-    query = f'query {{ obsSay obsEcho(text: "{SECRET_TEXT}") }}'
+    query = f'query {{ obsSay {{ ok }} obsEcho(text: "{SECRET_TEXT}") {{ ok }} }}'
     response = await client.post("/graphql", json={"query": query})
     assert response.status_code == 200 and "errors" not in response.json(), response.text
     spans = action_spans(otel)
@@ -171,6 +171,7 @@ async def test_cancellation_is_re_raised_and_is_no_outcome(app: Bast, otel: Tele
         organization_id=None,
         headers={},
         client=None,
+        client_address=None,
         input={},
     )
 
@@ -188,7 +189,7 @@ async def test_cancellation_is_re_raised_and_is_no_outcome(app: Bast, otel: Tele
 
 async def test_value_is_returned_unchanged(app: Bast, otel: Telemetry) -> None:
     call = ActionCall(
-        action="obs_value", via="tool", actor=system("test"), organization_id=None, headers={}, client=None, input={}
+        action="obs_value", via="tool", actor=system("test"), organization_id=None, headers={}, client=None, client_address=None, input={}
     )
     sentinel = object()
     calls = 0
@@ -254,6 +255,7 @@ async def test_actor_kind_is_recorded_and_the_actor_id_is_not(otel: Telemetry) -
             organization_id=4321,
             headers={"authorization": "tok-SECRET-456"},
             client="203.0.113.9",
+            client_address="203.0.113.9",
             input={"text": SECRET_TEXT},
         )
 
@@ -275,7 +277,7 @@ async def test_unauthenticated_is_the_outcome_denied(app: Bast, otel: Telemetry)
     from bast.errors import Unauthenticated
 
     call = ActionCall(
-        action="obs_unauth", via="rest", actor=system("test"), organization_id=None, headers={}, client=None, input={}
+        action="obs_unauth", via="rest", actor=system("test"), organization_id=None, headers={}, client=None, client_address=None, input={}
     )
 
     async def refuse() -> Any:
@@ -287,3 +289,20 @@ async def test_unauthenticated_is_the_outcome_denied(app: Bast, otel: Telemetry)
     assert span.attributes is not None and span.attributes["bast.outcome"] == "denied"
     assert span.status.status_code is StatusCode.UNSET
     assert count(otel, **{"bast.action": "obs_unauth", "bast.outcome": "denied"}) == 1
+
+
+async def test_an_organization_that_is_not_the_callers_is_the_outcome_denied(app: Bast, otel: Telemetry) -> None:
+    """`OrganizationNotFound` is a NotFound for the client, but a refused caller for operators: probing
+    organization ids counts as denied, not invalid."""
+    from bast.hooks import OrganizationNotFound
+
+    call = ActionCall(
+        action="obs_org", via="rest", actor=system("test"), organization_id=1, headers={}, client=None, client_address=None, input={}
+    )
+
+    async def refuse() -> Any:
+        raise OrganizationNotFound(system("test"))
+
+    with pytest.raises(OrganizationNotFound):
+        await action_telemetry(call, refuse)
+    assert count(otel, **{"bast.action": "obs_org", "bast.outcome": "denied"}) == 1

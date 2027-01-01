@@ -1,6 +1,7 @@
 """Secret redaction of audited inputs: the values of every `field(hidden=True)` of an action's
-models, and of every input typed as a pydantic secret (`SecretStr`, `SecretBytes`, `Secret[...]`),
-are replaced by `"[redacted]"`, whatever the field is called.
+models, of every input typed as a pydantic secret (`SecretStr`, `SecretBytes`, `Secret[...]`), and of every
+input whose type carries the `SecretText` mark (`bast.auth.actions.Password`, `NewPassword`, `Token`) are
+replaced by `"[redacted]"`, whatever the field is called.
 
 Key-pattern redaction (`bast.audit.redact`) only knows names such as `password` or `token`; a
 hidden field named anything else (`pin_code`) would otherwise reach the audit hook. "The action's
@@ -14,13 +15,23 @@ too (over-redacting is safe; leaking is not).
 The kernel imports this module, so it never imports `bast.models` (see `bast._lazy`).
 """
 
+import hashlib
+import hmac
+import ipaddress
+import json
+import math
 import re
+import secrets
 import weakref
+from collections import deque
 from collections.abc import Mapping
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, cast
+from copy import copy
+from dataclasses import dataclass, field, fields, is_dataclass
+from operator import is_
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Final, Literal, cast, get_args
 
-from pydantic import Secret, SecretBytes, SecretStr
+from pydantic import BaseModel, RootModel, Secret, SecretBytes, SecretStr
 
 from bast._lazy import is_model_class
 
@@ -31,10 +42,50 @@ REDACTED: Final = "[redacted]"
 """The marker that replaces a redacted value (the same as `bast.audit.REDACTED`)."""
 
 SENSITIVE_NAME: Final = re.compile(
-    r"password|passwd|secret|token|authorization|api[_-]?key|credential|cookie|private[_-]?key|session",
+    r"password|passwd|secret|token|authorization|api[_-]?key|credential|cookie|private[_-]?key|session"
+    r"|reset[_-]?code|recovery[_-]?code|backup[_-]?code|mfa[_-]?code|totp|invite[_-]?link|link[_-]?token|signature"
+    r"|passphrase|passcode|bearer"
+    # A MAC only as the name's last word, or a MAC key: `mac`, `request_mac`, `X-Mac`, `requestMac`, `hmac`,
+    # `mac_key`, `macKey`; never `machine`, `macro`, `mac_address` or `tarmac`. The camelCase form is matched
+    # case-sensitively, so `imac` is not one.
+    r"|(?:^|[_\-\s])h?mac(?:[_\-\s]?key)?$|(?-i:(?<=[a-z0-9])(?:Mac|MAC|Hmac|HMAC)(?:Key)?$)|^h?mac(?-i:Key)$"
+    # `auth` and `otp` only as whole words: `basic_auth`, `otp_seed`; never `author` or `authority`.
+    r"|(?:^|[_\-\s])(?:auth|otp)(?:$|[_\-\s])",
     re.IGNORECASE,
 )
-"""Key names whose value is never audited (matched against `str(key)`), at any depth."""
+"""Key names whose value is never audited (matched against `str(key)`), at any depth. A bare `code` is not one:
+SKU and order codes are business data."""
+
+
+def is_sensitive_name(name: str) -> bool:
+    """Whether a key named `name` holds a secret by its name (`SENSITIVE_NAME`)."""
+    return SENSITIVE_NAME.search(name) is not None
+
+SECRET_MARK: Final = "bast_secret"
+"""The core-schema metadata key `SecretText` sets: the field holds a secret kept as plain text (`Password`, `Token`)."""
+
+
+class SecretText:
+    """`Annotated` metadata marking a plain `str` input as a secret: the audit log redacts any field of a type that
+    carries it, whatever the field is called (`bast.auth.actions.Password`, `NewPassword`, `Token`). The value
+    validates and dumps as the plain string it is; only the redactor reads the mark."""
+
+    __slots__ = ()
+
+    def __get_pydantic_core_schema__(self, source: Any, handler: Any) -> Any:
+        schema = handler(source)
+        metadata = schema.setdefault("metadata", {})
+        metadata[SECRET_MARK] = True
+        return schema
+
+    def __repr__(self) -> str:
+        return "SecretText()"
+
+
+def _marked(node: Mapping[str, Any]) -> bool:
+    metadata = node.get("metadata")
+    return isinstance(metadata, Mapping) and cast("Mapping[str, Any]", metadata).get(SECRET_MARK) is True
+
 
 MODEL_TAG: Final = "__bast_model__"
 """The attribute a generated input model (`Model.input_model()`) carries: the Model it was built from."""
@@ -52,6 +103,14 @@ _secret_cache: _NameCache = {}
 
 _plan_cache: "_Cache[InputPlan]" = {}
 """Each spec's `InputPlan`, held the same way."""
+
+
+def forget_all() -> None:
+    """Drop every cached answer: the registry calls this when it starts over (`registry.configure()`), because a
+    spec outlives it and its models' hidden fields change with the app's extensions (`bast.models.extensions`)."""
+    _cache.clear()
+    _secret_cache.clear()
+    _plan_cache.clear()
 
 
 def _cached[T](cache: _Cache[T], spec: "ActionSpec") -> T | None:
@@ -171,6 +230,8 @@ def _is_secret_type(
         kind = node.get("type")
         if kind in _FIELD_CONTAINERS and not through_fields:
             return False
+        if _marked(node):
+            return True
         if kind == "definition-ref":
             target = definitions.get(cast(str, node.get("schema_ref")))
             if target is not None and _is_secret_type(target, seen, definitions, through_fields=through_fields):
@@ -294,7 +355,7 @@ def _strip_names(value: Any, seen: frozenset[int]) -> Any:
     seen = seen | {id(value)}  # pyright: ignore[reportUnknownArgumentType]
     if isinstance(value, Mapping):
         return {  # pyright: ignore[reportUnknownVariableType]
-            key: REDACTED if SENSITIVE_NAME.search(str(key)) else _strip_names(item, seen)  # pyright: ignore[reportUnknownArgumentType]
+            key: REDACTED if SENSITIVE_NAME.search(_key_text(key)) else _strip_names(item, seen)  # pyright: ignore[reportUnknownArgumentType]
             for key, item in value.items()  # pyright: ignore[reportUnknownVariableType]
         }
     return [_strip_names(item, seen) for item in value]  # pyright: ignore[reportUnknownVariableType]
@@ -313,6 +374,494 @@ def audit_inputs(inputs: Mapping[str, Any], spec: "ActionSpec | None" = None) ->
     if spec is None:
         return redact_names(inputs)
     return redact_names(redact_secrets(spec, inputs))
+
+
+# --- the app's personal-data policy (`Bast(audit_redaction=...)`, the `AUDIT_*` settings) ---------------------------
+
+type RedactionMode = Literal["remove", "mask", "hash"]
+type AddressMode = Literal["keep", "truncate", "drop"]
+type UserAgentMode = Literal["keep", "drop"]
+
+REDACTION_MODES: Final = frozenset(get_args(RedactionMode.__value__))
+
+DEFAULT_AUDIT_REDACTION: Final[Mapping[str, RedactionMode]] = MappingProxyType({"email": "mask", "new_email": "mask"})
+"""The personal data both audit logs keep only masked unless the app says otherwise (`Bast(audit_redaction=...)`):
+Bast's own address keys. An app's mapping replaces it; extend it with `{**DEFAULT_AUDIT_REDACTION, ...}`."""
+
+_MASK: Final = "***"
+
+
+@dataclass(frozen=True)
+class AuditPrivacy:
+    """What the audit log and the change log keep of personal data: the app's listed keys and their modes, the client
+    address and the User-Agent. Built once by the app (`Bast.audit_privacy`) and read through `Hooks.audit_privacy`.
+    `hash_key` is the key `hash` digests with, derived from APP_KEY by the app (None when no key is hashed)."""
+
+    keys: Mapping[str, RedactionMode] = DEFAULT_AUDIT_REDACTION
+    client_address: AddressMode = "truncate"
+    user_agent: UserAgentMode = "keep"
+    hash_key: bytes | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        folded: dict[str, RedactionMode] = {}
+        for key, mode in self.keys.items():
+            if not isinstance(key, str) or not key.strip():  # pyright: ignore[reportUnnecessaryIsInstance]
+                raise ValueError(f"An audit_redaction key must be a non-empty name, not {key!r}")
+            if mode not in REDACTION_MODES:
+                raise ValueError(f"audit_redaction[{key!r}]: the mode must be remove, mask or hash, not {mode!r}")
+            folded[key.casefold()] = mode
+        object.__setattr__(self, "keys", MappingProxyType(folded))
+
+
+_LONGEST_DOMAIN: Final = 253
+"""The longest domain DNS allows. What follows the `@` of a longer text is no domain, so it is masked as any text."""
+
+
+def _masked_value(value: Any) -> Any:
+    if not isinstance(value, str):
+        return REDACTED
+    local, at, domain = value.partition("@")
+    if at and local and domain and "@" not in domain and len(domain) <= _LONGEST_DOMAIN:
+        return f"{local[0]}{_MASK}@{domain}"
+    return f"{_MASK}{value[-2:]}" if len(value) >= 5 else _MASK
+
+
+def _hashed_value(value: Any, key: bytes | None) -> str:
+    if key is None:
+        from bast.errors import ConfigurationError
+
+        raise ConfigurationError("audit_redaction hashes a key, and there is no APP_KEY to hash it with")
+    stored = storable(value)  # what both logs store, whichever form of it they hold when it is hashed
+    text = stored if isinstance(stored, str) else json.dumps(stored, sort_keys=True, separators=(",", ":"), default=str)
+    return "hmac:" + hmac.new(key, text.encode(), hashlib.sha256).hexdigest()[:32]
+
+
+def _personal(value: Any, privacy: AuditPrivacy, seen: set[int]) -> Any:
+    if not isinstance(value, Mapping | list | tuple):
+        return value
+    marker = id(value)  # pyright: ignore[reportUnknownArgumentType]
+    if marker in seen:
+        return "[circular]"
+    seen.add(marker)
+    try:
+        if isinstance(value, Mapping):
+            out: dict[Any, Any] = {}
+            for key, item in value.items():  # pyright: ignore[reportUnknownVariableType]
+                mode = privacy.keys.get(_key_text(key).casefold())  # pyright: ignore[reportUnknownArgumentType]
+                if mode is None:
+                    out[key] = _personal(item, privacy, seen)
+                elif item is None:
+                    out[key] = None  # an empty field is no personal data, and must not read as a value
+                elif item == REDACTED or mode == "remove":
+                    out[key] = REDACTED
+                elif mode == "mask":
+                    out[key] = _masked_value(item)
+                else:
+                    out[key] = _hashed_value(item, privacy.hash_key)
+            return out
+        return [_personal(item, privacy, seen) for item in value]  # pyright: ignore[reportUnknownVariableType]
+    finally:
+        seen.discard(marker)
+
+
+def redact_personal(value: Any, privacy: AuditPrivacy) -> Any:
+    """A copy of `value` with the value of every key the app listed (`privacy.keys`, matched by exact name ignoring
+    case), at any depth through mappings and lists, removed, masked or hashed; tuples become lists. A value already
+    `"[redacted]"` stays so. Secrets are redacted before this (`audit_inputs`), and win."""
+    if not privacy.keys:
+        return value
+    return _personal(value, privacy, set())
+
+
+_OCTET: Final = "(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])"
+_IPV4: Final = re.compile(rf"((?:{_OCTET}\.){{3}}){_OCTET}")
+"""An IPv4 address as it is ordinarily written, its first three parts captured with their last dot. Matches only what
+`ipaddress` accepts, so no leading zero and only ASCII digits: any other text is left to `ipaddress`."""
+
+
+def stored_address(address: str | None, mode: AddressMode) -> str | None:
+    """What an entry keeps of the caller's address: all of it (`keep`), none (`drop`), or its network (`truncate`:
+    IPv4 /24, IPv6 /48, an IPv4-mapped address as IPv4, a 6to4 address with its IPv4 address's /24; a value that is no IP address is not kept)."""
+    if address is None or mode == "keep":
+        return address
+    if mode == "drop":
+        return None
+    # Nearly every caller, once an entry: parsing it is slow. An address object, never declared, was always taken too.
+    if isinstance(address, str) and (plain := _IPV4.fullmatch(address)) is not None:  # pyright: ignore[reportUnnecessaryIsInstance]
+        return f"{plain[1]}0"
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address) and ip.sixtofour is not None:
+        # 6to4 (2002::/16) carries the whole client IPv4 address in the /48 that would be kept: keep its /24.
+        network = int(ipaddress.ip_network(f"{ip.sixtofour}/24", strict=False).network_address)
+        return str(ipaddress.IPv6Address((0x2002 << 112) | (network << 80)))
+    prefix = 24 if isinstance(ip, ipaddress.IPv4Address) else 48
+    return str(ipaddress.ip_network(f"{ip}/{prefix}", strict=False).network_address)
+
+
+def stored_user_agent(agent: str | None, mode: UserAgentMode) -> str | None:
+    """What a change log entry keeps of the caller's `User-Agent`."""
+    return None if mode == "drop" else agent
+
+
+# --- values a database's JSON refuses --------------------------------------------------------------
+
+
+_SURROGATE: Final = re.compile("[\ud800-\udfff]")
+_UNSTORABLE: Final = re.compile("[\x00\ud800-\udfff]")
+UNREADABLE: Final = "[not JSON]"
+"""The audited form of an input that cannot be written as JSON at all (bytes that are not UTF-8 text)."""
+
+
+def number_text(value: int | float) -> str:
+    """`value` as text: a whole number too long for Python to write in decimal (`sys.get_int_max_str_digits`) in
+    hexadecimal."""
+    try:
+        return str(value)
+    except ValueError:
+        return f"{value:#x}"
+
+
+def _key_text(key: Any) -> str:
+    return number_text(key) if isinstance(key, int) else str(key)
+
+
+def storable(value: Any) -> Any:
+    """`value`, plain JSON, as every database's JSON takes it. PostgreSQL refuses a NUL character; it, MySQL and
+    MariaDB refuse a lone surrogate, a NaN and an infinity; MySQL a whole number past the float range. The characters
+    are written out as their escapes (`\\u0000`, `\\ud800`), in keys too, and the numbers as text (`"nan"`, `"inf"`, the
+    digits). Two values can so become one text: compare and redact first, and call this last."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return _storable_text(value)
+    if isinstance(value, int | float):
+        try:
+            return value if math.isfinite(value) else str(value)
+        except OverflowError:  # a whole number no float can hold
+            return number_text(value)
+    if isinstance(value, dict):
+        out: dict[Any, Any] = {}
+        copies: dict[str, int] = {}
+        for key, item in cast("dict[Any, Any]", value).items():
+            # Only an app's own `audit_record` call has a key that is no text: `json` writes those left.
+            name = number_text(key) if type(key) is int else key
+            if isinstance(name, str):
+                name = _unused(_storable_text(name), out, copies)
+            out[name] = storable(item)
+        return out
+    if isinstance(value, list | tuple):
+        return [storable(item) for item in cast("list[Any]", value)]
+    return value
+
+
+def _storable_text(text: str) -> str:
+    if text.isascii() and "\0" not in text:
+        return text
+    return _UNSTORABLE.sub(lambda found: f"\\u{ord(found[0]):04x}", text)
+
+
+def _unused(name: str, taken: Mapping[str, Any], copies: dict[str, int]) -> str:
+    """`name`, or `name (2)`, `name (3)`... when another key of the same mapping is stored under it, so that none is
+    lost. `copies` is how many each name has so far: a caller can send thousands that become the same text."""
+    unused = name
+    while unused in taken:
+        copies[name] = copies.get(name, 1) + 1
+        unused = f"{name} ({copies[name]})"
+    return unused
+
+
+# --- what an entry keeps of a large value ----------------------------------------------------------
+
+
+KEPT_LENGTH: Final = 10_000
+"""The most characters an entry keeps of one input, a changed column or an event's mapping, its marks included."""
+KEPT_TEXT_LENGTH: Final = 1_000
+"""The characters an entry keeps of a text or a key of an input longer than `KEPT_LENGTH`."""
+KEPT_LEVELS: Final = 20
+"""The levels of lists and mappings an entry keeps."""
+TOO_DEEP: Final = "[nested too deep]"
+_MORE: Final = "[more]"
+_MARK_ROOM: Final = 60
+"""Characters held back in each open list or mapping for the mark of what is left out of it."""
+
+
+class _TooLarge(Exception):
+    """The value does not fit whole."""
+
+
+def kept(value: Any) -> Any:
+    """What an entry of either log keeps of `value`, plain JSON already compared, redacted, masked and hashed (a cut
+    must never come first): its `storable` form, bounded.
+
+    Up to `KEPT_LENGTH` characters it is whole. A larger one keeps that many: its texts and keys keep their first
+    `KEPT_TEXT_LENGTH` characters and say their length, and a list or mapping with no room left says how many items or
+    keys are left out. Nesting stops at `KEPT_LEVELS` either way. Characters are counted in that form (a NUL is
+    the six of its escape), with the quotes, separators and brackets of JSON, but not the quotes of a text on its own, nor
+    the escapes JSON adds (a quote, a control character).
+
+    Two walks at most, each of which stops at the limit, so a huge value costs no more than one just over it."""
+    room = KEPT_LENGTH + 2 if isinstance(value, str) else KEPT_LENGTH
+    try:
+        return _Cut(room, whole=True).value(value, 0)
+    except _TooLarge:
+        return _Cut(room, whole=False).value(value, 0)
+
+
+def kept_each(values: Mapping[str, Any]) -> dict[str, Any]:
+    """`values` with each one bounded on its own (`kept`), so a large one takes no room from the others: an action's
+    inputs, a row's columns. The names are the app's, not a caller's: they are only made storable, neither cut nor
+    counted. A mapping whose keys a caller chooses goes through `kept` as a whole."""
+    out: dict[str, Any] = {}
+    copies: dict[str, int] = {}
+    for name, value in values.items():
+        out[_unused(_storable_text(name), out, copies)] = kept(value)
+    return out
+
+
+class _Cut:
+    """One walk of `kept`. `room` is the characters left: under 0, the value just walked does not fit, and the list or
+    mapping it is in leaves it out. A `whole` walk raises `_TooLarge` there instead."""
+
+    __slots__ = ("room", "whole")
+
+    def __init__(self, room: int, *, whole: bool) -> None:
+        self.room = room
+        self.whole = whole
+
+    def value(self, value: Any, level: int) -> Any:
+        if isinstance(value, str):
+            return self.text(value)
+        if isinstance(value, dict | list | tuple):
+            if level == KEPT_LEVELS:
+                return self.text(TOO_DEEP)
+            self.spend(2 if self.whole else 2 + _MARK_ROOM)
+            if self.room < 0:
+                return None
+            if isinstance(value, dict):
+                return self.mapping(cast("dict[Any, Any]", value), level)
+            return self.items(cast("list[Any]", value), level)
+        stored = storable(value)
+        if isinstance(stored, str):  # a number no database's JSON takes
+            return self.text(stored)
+        self.spend(len(str(stored)))
+        return stored
+
+    def spend(self, length: int) -> None:
+        self.room -= length
+        if self.whole and self.room < 0:
+            raise _TooLarge
+
+    def text(self, text: str) -> str:
+        stored = self.cut(text)
+        self.spend(len(stored) + 2)
+        return stored
+
+    def cut(self, text: str) -> str:
+        """`text` as it is stored. It is cut before its characters are written as escapes, so none is split."""
+        if self.whole:
+            if len(text) > self.room:
+                raise _TooLarge  # before its characters are read
+            return _storable_text(text)
+        if len(text) <= KEPT_TEXT_LENGTH:
+            return _storable_text(text)
+        return f"{_storable_text(text[:KEPT_TEXT_LENGTH])}... [{len(text):,} characters]"
+
+    def mapping(self, value: dict[Any, Any], level: int) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        copies: dict[str, int] = {}
+        for key, item in value.items():
+            before = self.room
+            name = _unused(self.cut(_key_text(key)), out, copies)
+            self.spend(len(name) + (6 if out else 4))
+            stored = self.value(item, level + 1) if self.room >= 0 else None
+            if self.room < 0:
+                self.room = before
+                break
+            out[name] = stored
+        if left := len(value) - len(out):
+            out[_unused(_MORE, out, copies)] = f"{left:,} more {'key' if left == 1 else 'keys'}"
+        elif not self.whole:
+            self.room += _MARK_ROOM
+        return out
+
+    def items(self, value: list[Any] | tuple[Any, ...], level: int) -> list[Any]:
+        out: list[Any] = []
+        for item in value:
+            before = self.room
+            if out:
+                self.spend(2)
+            stored = self.value(item, level + 1) if self.room >= 0 else None
+            if self.room < 0:
+                self.room = before
+                break
+            out.append(stored)
+        if left := len(value) - len(out):
+            out.append(f"[{left:,} more {'item' if left == 1 else 'items'}]")
+        elif not self.whole:
+            self.room += _MARK_ROOM
+        return out
+
+
+def dump_inputs(validated: BaseModel) -> dict[str, Any]:
+    """An action's validated inputs as JSON for the audit log: `model_dump(mode="json")`, which never fails and keeps
+    what that call does not. It raises for a lone surrogate in a key (or replaces it, so that two keys become one):
+    those characters alone go through it as others, and come back in the dump. It writes a NaN or an infinity of an
+    untyped value as null: named in the dump afterwards. So every value keeps its type and its key its name, and the
+    app's own serializers (which may mask a value) work as they do without them. A field that cannot be dumped at all
+    is `UNREADABLE`, and the others are kept."""
+    keys = _Swapped()
+    given = keys.swap(validated)
+    dumped = keys.put_back(_dump(given))
+    if keys.found_number:  # which nulls stand for a number: those a finite number would not leave null
+        dumped = _name_numbers(given, dumped, keys.put_back(_dump(_Swapped(finite=True).swap(given))), keys)
+    return dumped
+
+
+def _dump(model: BaseModel) -> dict[str, Any]:
+    try:
+        return model.model_dump(mode="json")
+    except ValueError:  # pydantic's serialization error and `UnicodeError` are both one
+        return {name: _dump_field(model, name) for name in type(model).model_fields}
+
+
+def _dump_field(model: BaseModel, name: str) -> Any:
+    try:
+        return model.model_dump(mode="json", warnings=False, include={name}).get(name)
+    except ValueError:
+        return UNREADABLE
+
+
+_CARRIED: Final = frozenset({str, int, bool, type(None)})
+"""The types whose values pydantic's JSON dump carries as they are: skipped inline, since a caller can send many."""
+
+
+class _Swapped:
+    """What one dump goes through with: its lone surrogates in keys, each written as a mark no caller can guess and one more character, all
+    of them private-use ones: like a surrogate, no letter or digit, so a key's name reads the same beside them.
+    With `finite`, it swaps numbers that are not finite for a finite one instead (which one does not matter)."""
+
+    def __init__(self, *, finite: bool = False) -> None:
+        self.found_number = False
+        self._finite = finite
+        self._mark = ""
+
+    def swap(self, value: Any) -> Any:
+        """`value` with its keys swapped, looking into dicts, lists, tuples, deques, models and dataclasses: a copy
+        down to each, or `value` itself when there is nothing to swap. The action's own values are never changed."""
+        if value is None or isinstance(value, str | int):
+            return value
+        if isinstance(value, float):
+            if math.isfinite(value):
+                return value
+            self.found_number = True
+            return 1.5 if self._finite else value
+        if isinstance(value, dict):
+            mapping = cast("dict[Any, Any]", value)
+            items = [(self._key(key), item if type(item) in _CARRIED else self.swap(item)) for key, item in mapping.items()]
+            same = all(a is c and b is d for (a, b), (c, d) in zip(items, mapping.items(), strict=True))
+            return mapping if same else dict(items)
+        if isinstance(value, list | tuple | deque):
+            sequence = cast("list[Any]", value)
+            if _CARRIED.issuperset(map(type, sequence)):
+                return sequence
+            swapped = [item if type(item) in _CARRIED else self.swap(item) for item in sequence]
+            if all(map(is_, swapped, sequence)):
+                return sequence
+            if isinstance(value, list):
+                return swapped
+            make: Any = getattr(cast("Any", value), "_make", deque if isinstance(value, deque) else tuple)  # a named tuple stays one
+            return make(swapped)
+        if isinstance(value, BaseModel):
+            return self._model(value)
+        if is_dataclass(value) and not isinstance(value, type):
+            names = [each.name for each in fields(value) if hasattr(value, each.name)]
+            changed = {name: new for name in names if (new := self.swap(old := getattr(value, name))) is not old}
+            if not changed:
+                return value
+            twin = copy(value)
+            for name, new in changed.items():
+                object.__setattr__(twin, name, new)  # a frozen one too
+            return twin
+        return value
+
+    def _key(self, key: Any) -> Any:
+        if self._finite or not isinstance(key, str) or key.isascii() or not _SURROGATE.search(key):
+            return key
+        if not self._mark:
+            self._mark = "".join(chr(0x100000 + secrets.randbelow(0xF000)) for _ in range(8))
+        return _SURROGATE.sub(lambda found: self._mark + chr(ord(found[0]) - 0xD800 + 0x10F000), key)
+
+    def _model(self, model: BaseModel) -> BaseModel:
+        changed: dict[str, Any] = {}
+        for name, old in model.__dict__.items():
+            if type(old) not in _CARRIED and (new := self.swap(old)) is not old:
+                changed[name] = new
+        extra = self.swap(model.__pydantic_extra__)
+        if not changed and extra is model.__pydantic_extra__:
+            return model
+        twin = model.model_copy(update=changed)
+        object.__setattr__(twin, "__pydantic_extra__", extra)
+        return twin
+
+    def put_back(self, value: Any) -> Any:
+        """The surrogates back in a dump, in text too: a serializer may have written a key into it."""
+        if not self._mark:
+            return value
+        if isinstance(value, str):
+            return self.text(value)
+        if isinstance(value, dict):
+            return {self.text(key): self.put_back(item) for key, item in cast("dict[str, Any]", value).items()}
+        if isinstance(value, list):
+            return [self.put_back(item) for item in cast("list[Any]", value)]
+        return value
+
+    def text(self, text: str) -> str:
+        if not self._mark or self._mark not in text:
+            return text
+        # Only what `_key` wrote: a serializer may have cut the key after the mark.
+        return re.sub(f"{self._mark}([\U0010F000-\U0010F7FF])", lambda found: chr(ord(found[1]) - 0x10F000 + 0xD800), text)
+
+
+def _name_numbers(given: Any, dumped: Any, finite: Any, keys: _Swapped) -> Any:
+    """`dumped`, the dump of `given`, with a NaN or an infinity in place of the null pydantic wrote for it. `finite` is
+    the dump with finite numbers instead: a null there too is the app's own serializer's, and stays."""
+    if dumped is None:
+        lost = isinstance(given, float) and not math.isfinite(given) and finite is not None
+        return given if lost else None
+    if isinstance(given, RootModel):
+        return _name_numbers(cast("RootModel[Any]", given).root, dumped, finite, keys)
+    if isinstance(dumped, dict) and isinstance(finite, dict):
+        out, probe = cast("dict[str, Any]", dumped), cast("dict[str, Any]", finite)
+        held: dict[Any, Any]
+        if isinstance(given, dict):
+            held = cast("dict[Any, Any]", given)
+        elif isinstance(given, BaseModel):
+            held = {**given.__dict__, **(given.__pydantic_extra__ or {})}
+        elif is_dataclass(given):
+            held = {each.name: getattr(given, each.name, None) for each in fields(given)}
+        else:
+            return out
+        # A name the dump does not have (an alias, an enum, a date) is the one at its place, when nothing else changed.
+        names = list(out) if len(out) == len(held) else None
+        for place, (key, item) in enumerate(held.items()):
+            if type(item) in _CARRIED:
+                continue
+            name = keys.text(_key_text(key))
+            if name not in out and names is not None:
+                name = names[place]
+            if name in out and name in probe:
+                out[name] = _name_numbers(item, out[name], probe[name], keys)
+        return out
+    if isinstance(given, list | tuple | deque) and isinstance(dumped, list) and isinstance(finite, list):
+        items, each, probes = cast("list[Any]", given), cast("list[Any]", dumped), cast("list[Any]", finite)
+        if len(items) == len(each) == len(probes):
+            return [_name_numbers(*three, keys) for three in zip(items, each, probes, strict=True)]
+    return cast("Any", dumped)
 
 
 # --- what `split_inputs` needs to know about a job's input schema -----------------------------------
@@ -548,6 +1097,8 @@ def _plain_schema(schema: Any, seen: set[int]) -> bool:
         if not isinstance(kind, str):  # not a node: a model's fields by name, a tagged union's choices
             return all(_plain_schema(value, seen) for value in node.values())
         if kind not in _PLAIN_NODES or any(key in node for key in _FUNCTION_KEYS) or node.get("computed_fields"):
+            return False
+        if _marked(node):  # a secret kept as plain text (`SecretText`)
             return False
         config = node.get("config")
         if node.get("extra_behavior") == "allow" or (

@@ -197,10 +197,10 @@ and stops with a `pytest.UsageError` before anything is created or emptied when 
 
 Under `pytest-xdist` (`-n`) the plugin gives each worker its own database on a server: for
 `bast_test` the workers use `bast_test_gw0`, `bast_test_gw1`, and so on, created when missing
-(`bast.testing.database.worker_database_url(url, worker)` does it, on PostgreSQL, MySQL and MariaDB; the
-MySQL account needs the CREATE privilege). They are kept between runs. SQL Server is not supported under
-`-n` yet: the plugin stops with a `pytest.UsageError` that says to run without it. SQLite needs no
-splitting, since each test has its own file.
+(`bast.testing.database.worker_database_url(url, worker)` does it, on PostgreSQL, MySQL, MariaDB and SQL
+Server; the MySQL account needs the CREATE privilege, and the SQL Server login CREATE DATABASE). On SQL Server
+each worker database is created with read committed snapshot isolation on, which Bast requires. They are kept
+between runs. SQLite needs no splitting, since each test has its own file.
 
 ## What is shared between tests
 

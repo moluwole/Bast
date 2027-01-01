@@ -81,7 +81,8 @@ What follows from that:
   `bast.context()` is not open. A handler that needs the database opens its own (below), or is
   registered as a [durable handler](#durable-handlers), which is given a context.
 - **The payload is whatever you passed.** If it is a model instance, it comes from a closed session:
-  its fields are loaded, its relationships are not (reading one raises `RelationNotLoaded`). Emit
+  its fields are loaded, and of its relationships only those the action's query loaded with
+  [`with_related()`](../orm/relations.md#load-them-for-a-whole-list). Reading another raises `RelationNotLoaded`. Emit
   plain values or ids when a handler needs more.
 
 Handlers registered with `queued=True` take a different path after the commit: each one is queued as
@@ -181,14 +182,14 @@ A queued handler's payload is encoded when `ctx.emit` runs, inside the action:
   nothing nested more than 100 lists or dicts deep. A model inside a list or dict is refused too: emit its id.
 - **With `jobs` on, a JSON payload is capped** at `JOB_PAYLOAD_MAX_BYTES` (1 MiB by default), measured
   as the handler job's inputs in compact UTF-8 JSON (the [job size cap](jobs.md#the-size-cap-on-inputs)).
-  The queue and the audit log store it whole, on every attempt. A model payload is a name and an id, so
+  The queue stores it whole; the audit log keeps only [a limited part](audit.md#large-values) of a large one. A model payload is a name and an id, so
   it is always small. Without `jobs` nothing is stored, and nothing is capped.
 - **A payload that is refused** raises `ConfigurationError` from `ctx.emit`. That fails the action and
   rolls it back, so a bad payload is found in the action, not later. The message names the event and the
   kind of value, never the value (for a payload too large, its size and the limit). An event with no
   queued handler is not encoded or checked.
 - **Hidden fields** (a user's password hash, say) never reach the queue, the job status or the audit
-  log: a model payload carries only its name and id.
+  log: a model payload carries only its name and id. A `TypedDict` is a plain `dict`, so the queue stores a key that it hides.
 
 For example, when an action emits a saved `Order` (a model of your own), the handler receives a fresh
 copy and can load its relationships:
@@ -265,7 +266,11 @@ when tests reset the handler registry.
 Bast raises some events of its own. Their names are taken: do not emit an event with the same name, or your
 handlers run for both:
 
-- `member.removed`, raised when an owner or admin [removes a member](organizations.md#members).
+- `member.removed`, raised when someone [removes a member](organizations.md#members).
+- `invitation.role_changed`, raised when someone [changes the role of an invitation](organizations.md#editing-an-invitation).
+- `member.suspended` and `member.reinstated`, raised when someone
+  [suspends or reinstates a member](organizations.md#suspending-members). Emit `member.suspended` yourself only
+  for a suspension your own code makes, to close the person's open connections at once.
 - `bast.auth.credentials_changed`, raised when a user is signed out everywhere or changes their password, and
   when an API key is revoked or rotated. Its data is `actor_type` (`"user"` or `"api_key"`) and `actor_id`.
   The `realtime` feature uses it to close that caller's open connections
@@ -337,7 +342,7 @@ handlers run for both:
 | a job parked `failed` with `ConfigurationError`, no audit entry, no attempts | the worker did not import the handler's module | list the module in `Bast(modules=[...])` for the worker |
 | a job parked `denied` | the user who raised the event was deactivated before the job ran | expected: the handler was not called |
 | `MissingContextError`: "No active Bast context; wrap the call in `async with context(...)`" | the handler queried or saved a record with no context open | open `bast.context(...)` in the handler |
-| `RelationNotLoaded`: "Relations are not loaded implicitly; use `await obj.related(name)`" | the handler read a relationship on a model payload | emit the values or ids the handler needs, or open a context and call `await obj.related(name)` |
+| `RelationNotLoaded`: "Relations are not loaded implicitly; use `await obj.related(name)`" | the handler read a relationship on a model payload | emit the values or ids the handler needs, load the relation with `with_related(name)` in the action's query, or open a context and call `await obj.related(name)` |
 
 ## Related
 

@@ -12,8 +12,8 @@ do and shows a minimal one in plain HTML and `fetch`.
 
 A consent page built with the [`views`](views.md) feature is not supported yet: a page cannot redirect the
 browser to the client's `redirect_to`, which is on another site, and pages send `Referrer-Policy: same-origin`
-where the consent page needs `no-referrer`. Serve the consent page from a front end that signs in with Bast's
-access token.
+where the consent page needs `no-referrer`. Serve the consent page from a front end that calls the API as the
+signed-in person.
 
 A connection has the person's full rights, with no read-only mode and no per-tool permissions, exactly like a
 [personal MCP token](mcp-tokens.md). [AI safety](../ai-safety.md) applies to it as it does to any credential.
@@ -26,14 +26,14 @@ features = ["database", "auth", "organizations", "audit", "mcp", "oauth"]
 ```
 
 ```sh
-pip install "Bast[oauth]"      # brings the MCP SDK, auth and httpx
-panther migration:create -m "oauth" && panther migration:run
-```
-
-```sh
 # .env
 APP_URL=https://shop.example.com
 OAUTH_CONSENT_URL=https://shop.example.com/connect
+```
+
+```sh
+pip install "Bast[oauth]"      # brings the MCP SDK, auth and httpx
+panther migration:create -m "oauth" && panther migration:run
 ```
 
 Needs: `auth` and `mcp` (and so `database`). `oauth` adds three tables (`bast_oauth_requests`,
@@ -41,8 +41,8 @@ Needs: `auth` and `mcp` (and so `database`). `oauth` adds three tables (`bast_oa
 
 - `OAUTH_CONSENT_URL` is not set. It is the page of your front end where a person approves a client. It must
   be https (plain http only to this machine: `localhost`, `127.0.0.1`, `::1`), because the request's key
-  travels in its query.
-- `APP_URL` is not https (plain http only to this machine) or has a path. **`APP_URL` must be the public https
+  travels in its query, and it must have no fragment, so a page your router puts at `/#/connect` needs a real path.
+- `APP_URL` is not https (plain http only to this machine), or is more than an origin (a path, a query, a user name). **`APP_URL` must be the public https
   URL people and clients really reach the app at, with no path.** It is the OAuth issuer, the base of every
   URL in the discovery documents, and the origin the MCP door checks `Origin` against. A wrong value breaks
   sign-in without any other message.
@@ -160,7 +160,7 @@ These are all the codes your page can receive:
 
 | `error` | Meaning | What the page should show |
 |---|---|---|
-| `invalid_request` | The link is malformed: no `client_id`, a parameter sent twice, no PKCE challenge or not `S256`, or a `state` over 1024 characters. | "This sign-in link is not valid. Go back to the app and start again." |
+| `invalid_request` | The link is malformed: no `client_id`, a parameter sent twice, no PKCE challenge or not `S256`, or a `state` over 1024 characters or with anything but printable ASCII. | "This sign-in link is not valid. Go back to the app and start again." |
 | `invalid_client` | The `client_id` or the document it names was refused: not an https URL, not reachable, not valid, its host resolves to a private address, or too many sign-ins are being checked at once. | "We could not verify the app asking to sign in, so nothing was connected." |
 | `invalid_redirect_uri` | The address the client wants to send you back to is not one its document lists. | "This app asked to send you to an address it has not registered. Nothing was connected." Treat it as a likely attack. |
 | `unsupported_response_type` | The client asked for something other than an authorization code (`response_type` is not `code`). | "This app asked to sign in in a way we do not support. Nothing was connected." |
@@ -173,26 +173,31 @@ sign-in failed: the person sees it on your page, and the client sees no answer.
 ### The consent actions
 
 They are ordinary actions: REST, GraphQL and the [`/realtime`](realtime.md) door, **never tools**. Each takes `request`, the key from the page's
-query. Only a **person signed in with Bast's own access token** may call them: an API key, an OAuth or personal
-token and an anonymous caller are refused. Send `Authorization: Bearer <access token>`; no organization header
-is needed.
+query. Only a **signed-in person** may call them, with Bast's access token or through your app's own
+[credential step](auth.md#your-own-credentials): an API key, an OAuth or personal token and an anonymous caller are refused. No
+organization header is needed. If your front end always sends one, leave it out of **approve**, or send the chosen
+organization: a header naming another organization than `organization_id` is refused.
 
 | Action | REST | Body | Answers |
 |---|---|---|---|
-| Read | `POST /api/oauth/requests/read` | `{"request": "..."}` | `client_name`, `client_id`, `redirect_scheme`, `redirect_host`, `localhost_only`, and with `organizations` a list `organizations` of `{id, name}`. Does not use the request up. |
+| Read | `POST /api/oauth/requests/read` | `{"request": "..."}` | `client_name`, `client_id`, `redirect_scheme`, `redirect_host`, `localhost_only`, and with `organizations` a list `organizations` of `{id, name}`, the ones the person may act in. Does not use the request up. |
 | Approve | `POST /api/oauth/requests/approve` | `{"request": "...", "organization_id": 1}` (`organization_id` only with `organizations`) | `{"redirect_to": "https://..."}`: the client's redirect with the code |
 | Deny | `POST /api/oauth/requests/deny` | `{"request": "..."}` | `{"redirect_to": "https://..."}`: the client's redirect with `error=access_denied` |
 
 An unknown, expired, approved or denied request is one `404 not_found` ("Sign-in request not found or
 expired"). A request is decided once, however many calls race for it. Approving for an organization the person
-does not belong to is `403 forbidden` ("You are not a member of this organization") and leaves the request
-pending. `redirect_to` is the client's redirect address with the code or error added, but it comes from a document the
-client wrote, so **check it before you follow it** (next section).
+may not act in (not a member, suspended, refused by your [membership check](organizations.md#your-own-membership-check), or it does not exist)
+is one `404 organization_not_found`. With [public ids](../models.md#public-ids) on, every organization or
+connection id sent or answered here is the public one. A person who already has
+`OAUTH_CONNECTIONS_MAX_PER_USER` connected clients in that organization gets `422 validation_error` ("You already
+have the maximum of 25 connected clients (an approved sign-in counts for a minute); disconnect one first"). These two refusals leave the request pending. `redirect_to` is the client's redirect
+address with the code or error added, but it comes from a document the client wrote, so **check it before you follow it** (next section).
 
 ### A worked consent page
 
 A page in plain HTML and `fetch`, with no framework. Serve it from the origin your API is on, put both behind
-one proxy, or list the page's origin in `CORS_ALLOWED_ORIGINS` (see [CORS](../how-to/cors.md)). It assumes your
+one proxy, or put the API's origin before the path in `fetch` and list the page's origin in
+`CORS_ALLOWED_ORIGINS` (see [CORS](../how-to/cors.md)). It assumes your
 sign-in stored the person's Bast access token in `sessionStorage` under `access_token`, and that your sign-in
 page is `/login`. Serve it with the headers above. Illustrative: adapt the wording and the styling.
 
@@ -273,8 +278,8 @@ async function main() {
 
   const decide = (path, body) => async () => {
     try {
-      const { redirect_to } = await call(path, { request, ...body() });
-      location.assign(followable(redirect_to));
+      const answer = await call(path, { request, ...body() });
+      if (answer !== null) location.assign(followable(answer.redirect_to));
     } catch (error) {
       say(error.message);
     }
@@ -310,7 +315,7 @@ async function main() {
   $("deny").hidden = false;
 
   $("approve").onclick = decide("approve", () =>
-    read.organizations ? { organization_id: Number($("organization").value) } : {});
+    read.organizations ? { organization_id: read.organizations[$("organization").selectedIndex].id } : {});
   $("deny").onclick = decide("deny", () => ({}));
 }
 
@@ -325,7 +330,7 @@ the app.
 ## Listing and disconnecting
 
 A person sees and ends their own connections with two more ordinary actions (REST, GraphQL and `/realtime`, never tools),
-under the same rule: a person signed in with Bast's own access token. With `organizations` they act in the
+under the same rule: a signed-in person. With `organizations` they act in the
 organization named by the organization header and see that organization's connections.
 
 | Action | REST | Body | Answers |
@@ -342,7 +347,20 @@ curl -s localhost:8000/api/oauth/connections/list -H "Authorization: Bearer $TOK
 [{"id": 3, "client_name": "ChatGPT", "client_id": "https://chatgpt.com/oauth/client.json", "organization_id": 1, "created_at": "2026-12-05T09:15:00Z", "last_used_at": null}]
 ```
 
-Illustrative values. Disconnecting deletes the connection and its tokens, so the client's next call gets the `401` sign-in
+Illustrative values.
+
+### The cap on connections
+
+A person may hold `OAUTH_CONNECTIONS_MAX_PER_USER` (25) live connections in each organization, or in all without
+`organizations`. Each approval makes a new connection, also for a client the person has connected before. At the
+cap **approve** is refused until they disconnect one. A connection whose tokens have all expired (its client has
+not refreshed for 30 days) does not count, and approving deletes the person's own such connections there. An
+approval whose code the client has not exchanged yet counts, for the minute the code lives. Approvals at the same
+moment are counted one after another, so the cap holds.
+
+### After disconnecting
+
+Disconnecting deletes the connection and its tokens, so the client's next call gets the `401` sign-in
 challenge and it must be approved again.
 
 `last_used_at` is set **when the client refreshes its tokens**, not on every tool call. It is empty until the
@@ -365,8 +383,10 @@ Bast checks the person's account on every call and every refresh:
 | What happens to the person | The connection |
 |---|---|
 | Is **deactivated** (`users.is_active = false`) | Refreshes are refused with `invalid_grant` and tool calls come back as `unauthenticated` ("Invalid OAuth token"). The connection and its tokens are kept; nothing is deleted. **Reactivating the person restores the connection** (a client whose refresh token has not expired refreshes again). |
-| **Leaves the organization** | Calls are `forbidden` ("You are not a member of this organization") and refreshes are refused. |
-| Leaves and **rejoins** | The old connection stays refused: a connection counts only for a membership no newer than itself, so the person must approve the client again. |
+| Is **soft-deleted** | All their connections and tokens are deleted. |
+| Is **suspended** in the organization, the **organization is soft-deleted**, or your [membership check](organizations.md#your-own-membership-check) refuses them | Calls are `forbidden` ("You are not a member of this organization", or `404` with `ORGANIZATION_REFUSAL=not_found`) and refreshes are refused. The connection is kept and works again once the reason is gone. |
+| Is **removed** from the organization, or their membership is soft-deleted | Their connections in that organization are deleted, as their personal MCP tokens are. |
+| Is removed and **rejoins** | They must approve the client again; a code approved before is void too. A connection counts only for a membership no newer than itself, so an old one that was missed (a row deleted by raw SQL) stays refused. |
 | **Signs out everywhere**, or resets their password | **Nothing changes.** Connections are not touched, as with [personal MCP tokens](mcp-tokens.md#organizations). |
 | **Disconnects** a client (above) | Ends at once. |
 
@@ -406,14 +426,18 @@ twice: the connection it made is ended.
 An audited call made through a connection is an audit entry with `via = "tool"`, the person as the actor, and
 `credential` set to the client: its name and the host of its `client_id`, such as `ChatGPT (chatgpt.com)`. The
 host comes from the URL, which a client cannot fake; the name it can. The token exchange and refresh are
-audited too, for the system actor `oauth`, in the connection's organization. Approving is audited as the
-person with `organization_id` empty: the organization they chose is in the entry's inputs (`organization_id`),
-and the exchange that follows is filed under it. Disconnecting is audited as the person. A refusal records the client once its token's secret matched. See [Audit](audit.md).
+audited too, for the system actor `oauth`, in the connection's organization, with the client's address. Approving is
+audited as the person, in the organization they chose. Disconnecting is audited as the person. A refusal records the client once its token's
+secret matched. A call to `/mcp` with an unknown or expired token is refused before any action runs, so it
+leaves no entry; a refused code or refresh token at `/oauth/token` leaves a failed one. The entry of a
+sign-in request holds the client's `state`, and an approval's holds the request key. See [Audit](audit.md).
 
 ## Client documents, and testing locally
 
 A client's `client_id` is an **https URL**, and the JSON document there names the client (`client_name`), the
-same `client_id`, the `redirect_uris` it may be sent back to, and `token_endpoint_auth_method: none`. A
+same `client_id`, and the `redirect_uris` it may be sent back to. The client must be able to call the token endpoint
+without a secret: when the document has the list `token_endpoint_auth_methods_supported` it must contain `none`; else
+`token_endpoint_auth_method` must be `none` or absent. A
 redirect URI may be only one of: an `https` URL with a host; an `http` URL to a loopback host (`localhost`,
 `127.0.0.1`, `[::1]`); or a private-use scheme containing a dot, a reverse-domain name such as
 `com.example.app:/callback`. Everything else is refused, and so is the whole document: `javascript:`, `data:`,
@@ -422,10 +446,15 @@ address with control, whitespace or non-ASCII characters or a backslash. For `ht
 `//` must be exactly a host name, an IPv4 address or an `[IPv6]` address, with an optional `:port`: no user name
 or password (`https://chatgpt.com@evil.example/`), no `%` (`https://a%2eb.example/`). Browsers and servers
 read such addresses differently, so the host your consent page shows could differ from where the browser
-goes. The page then gets `error=invalid_client`. Bast
+goes. For the same reason a numeric host must be in its standard form: `127.0.0.1`, not `127.1`, `0x7f.1` or
+`2130706433`; `[2001:db8::1]`, not `[2001:DB8:0::1]`. A `client_name` with control or text-direction characters,
+or with nothing visible in it, is refused too. The page then gets `error=invalid_client`. Bast
 fetches it, caches it (as the document's `Cache-Control` says: five minutes by default, an hour at most, so a
 change to its redirect addresses can take that long to show), and only ever redirects to an address the
-document lists **exactly**.
+document lists **exactly**, with one exception: for `http` to a loopback host **the port may differ**, because an app
+on the person's machine listens on whatever port it was given (RFC 8252, section 7.3). A document that lists
+`http://localhost/callback` allows `http://localhost:3118/callback`, and not another path, host or scheme. The token
+request must repeat the address as it was sent, port included.
 
 Because the person's browser lets an outsider choose a URL for your server to fetch, the fetch is guarded:
 
@@ -457,9 +486,8 @@ how desktop clients work; your consent page warns about it.
   authorize and token endpoints, whose actions run internally. A proxy, or unscoped request middleware, is
   the place for these limits.
 - Keep `/.well-known/*` and `/oauth/*` reachable on the public host, and use TLS everywhere.
-- A client that runs in a browser reads the metadata documents and the token endpoint's answers only if its
-  origin is in `CORS_ALLOWED_ORIGINS` ([CORS](../how-to/cors.md)). Clients that run on a server, such as
-  ChatGPT and Claude, need no CORS.
+- Clients that run on a server or on the person's device, such as ChatGPT and Claude, need no CORS. A client that
+  runs inside a web page of another site cannot connect: `/mcp` refuses any `Origin` but `APP_URL`'s.
 - A person who is not signed in to your app is sent to your own sign-in by your consent page, as in the example.
 
 ## Common errors
@@ -470,9 +498,12 @@ how desktop clients work; your consent page warns about it.
 | `OAUTH_CONSENT_URL must be an https URL (http only to localhost): the request's id travels in it` | start-up | use https |
 | `APP_URL must be an https URL (http only to localhost) with oauth: tokens are issued from it` | start-up | set the public https URL |
 | `APP_URL must have no path with oauth: the well-known metadata is served at the root` | start-up | use the bare origin |
+| `OAUTH_CONSENT_URL must have no fragment, user name, space, quote or backslash: ?request=<key> is appended to it` | start-up | give the page a path of its own (not `/#/connect`) |
+| `APP_URL must be only an origin with oauth, such as https://api.example.com: it is the issuer` | start-up | remove the query, fragment, user name or spaces |
 | `'oauth' needs: pip install 'Bast[oauth]'` | start-up | install the extra |
 | `error=invalid_client` on the consent page | `/oauth/authorize` | the client's document was refused (above) |
 | `Sign-in request not found or expired` | consent actions | the request is older than 10 minutes, or already decided |
+| `You already have the maximum of 25 connected clients (an approved sign-in counts for a minute); disconnect one first` | approve | disconnect one, wait a minute if the list shows fewer, or raise `OAUTH_CONNECTIONS_MAX_PER_USER` |
 | `401` with `WWW-Authenticate`, error "Sign in required" | `/mcp` | no credentials, or an OAuth access token that is unknown, expired or whose connection was deleted; the client signs in or refreshes |
 | `Invalid OAuth token` (a tool error, `unauthenticated`) | `/mcp` | a deactivated person's token, or a refresh token sent as an access token. Reactivate the person, or the client must use its access token |
 
@@ -481,6 +512,7 @@ how desktop clients work; your consent page warns about it.
 | Setting | Default | Meaning |
 |---|---|---|
 | `OAUTH_CONSENT_URL` | none | the consent page of your front end; required with `oauth`; https, or http to this machine |
+| `OAUTH_CONNECTIONS_MAX_PER_USER` | `25` | live connections one person may hold, per organization when there are any (1-1000) |
 | `APP_URL` | `http://127.0.0.1:8000` | the public URL of the app, with no path; the OAuth issuer |
 
 ## Related

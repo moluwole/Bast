@@ -95,6 +95,27 @@ async def test_changing_the_password_closes_the_users_connections_at_once(shop: 
             assert (await bystander.ping("p"))["type"] == "pong"
 
 
+async def test_logging_out_closes_that_sessions_connection_at_once_and_keeps_the_others(shop: ShopFactory) -> None:
+    """17tnw2bv5tg: logout ends that sign-in's access token, and the user's open connections are re-checked at once:
+    the logged-out session's closes, another session of the same user stays."""
+    async with shop(realtime_recheck_interval=3600) as client:
+        owner = await client.users.create(org="Acme")
+        credentials = {"email": owner.email, "password": "password-for-tests"}
+        ended = (await client.anonymous().call("login", credentials)).ok()
+        kept = (await client.anonymous().call("login", credentials)).ok()
+
+        def bearer(tokens: dict[str, Any]) -> TestClient:
+            return client.with_headers({"Authorization": f"Bearer {tokens['access_token']}"})
+
+        async with bearer(ended).websocket() as ws, bearer(kept).websocket() as other:
+            assert (await client.anonymous().call("logout", {"refresh_token": ended["refresh_token"]})).ok() == {"ok": True}
+            assert await ws.closed(timeout=3) == CloseCode.REVOKED
+            assert (await other.ping("p"))["type"] == "pong"
+        async with bearer(ended).websocket(authenticate=False) as refused:
+            answer = await refused.auth(token=ended["access_token"])
+            assert answer["type"] != "ready", answer
+
+
 async def test_a_removed_member_is_closed_at_once(shop: ShopFactory) -> None:
     async with shop(realtime_recheck_interval=3600) as client:
         owner = await client.users.create(org="Acme")
@@ -121,6 +142,37 @@ async def test_remove_member_closes_the_members_connections_at_once(shop: ShopFa
         async with client.as_user(member).websocket() as ws:
             (await client.as_user(owner).in_org(org).call("remove_member", {"user_id": member.id})).ok()
             assert await ws.closed(timeout=3) == CloseCode.REMOVED
+
+
+async def test_suspend_member_closes_the_members_connections_at_once(shop: ShopFactory) -> None:
+    from bast.organizations.models import Organization
+
+    async with shop(realtime_recheck_interval=3600) as client:
+        owner = await client.users.create(org="Acme")
+        membership = await _membership(owner)
+        async with context(actor=system("t"), org=None, label="t"):
+            org = await Organization.find(membership.organization_id)
+        member = await client.users.create(org=org, role="member")
+        async with client.as_user(member).websocket() as ws:
+            (await client.as_user(owner).in_org(org).call("suspend_member", {"user_id": member.id})).ok()
+            assert await ws.closed(timeout=3) == CloseCode.REMOVED
+        async with client.as_user(member).websocket(authenticate=False) as ws:
+            from bast.auth.tokens import issue_access_token
+
+            answer = await ws.auth(token=issue_access_token(member.id), organization=org.id)
+            assert (answer["type"], answer["error"]["code"]) == ("error", "forbidden")
+
+
+async def test_a_suspended_members_call_is_refused_before_the_close(shop: ShopFactory) -> None:
+    async with shop(realtime_recheck_interval=3600) as client:
+        owner = await client.users.create(org="Acme")
+        membership = await _membership(owner)
+        async with client.as_user(owner).websocket() as ws:
+            async with context(actor=system("t"), org=None, label="t"):
+                membership.status = "suspended"
+                await membership.save()  # by hand: no event, the connection is still open
+            assert (await ws.call("announce", {"text": "still here?"}))["error"]["code"] == "forbidden"
+            assert await ws.closed(timeout=5) == CloseCode.REMOVED  # the refusal re-checked the caller
 
 
 async def test_a_removed_members_call_is_refused_before_the_close(shop: ShopFactory) -> None:
@@ -168,7 +220,7 @@ async def test_a_re_check_that_cannot_run_keeps_the_connection(
             runtime = _runtime(client)
             checked = asyncio.Event()
 
-            async def down(*args: Any) -> None:
+            async def down(*args: Any, **kwargs: Any) -> None:
                 checked.set()
                 raise RuntimeError("database down")
 
@@ -216,10 +268,10 @@ async def _slow_resolve(client: TestClient, monkeypatch: pytest.MonkeyPatch, del
     original = runtime.resolve
     calls: list[int] = []
 
-    async def slow(*args: Any) -> object:
+    async def slow(*args: Any, **kwargs: Any) -> object:
         calls.append(1)
         await asyncio.sleep(delay)
-        return await original(*args)
+        return await original(*args, **kwargs)
 
     monkeypatch.setattr(runtime, "resolve", slow)
     return calls
@@ -237,10 +289,10 @@ async def test_a_refused_call_starts_one_re_check_at_a_time(
         calls: list[int] = []
         release = asyncio.Event()
 
-        async def held(*args: Any) -> object:
+        async def held(*args: Any, **kwargs: Any) -> object:
             calls.append(1)
             await release.wait()
-            return await original(*args)
+            return await original(*args, **kwargs)
 
         monkeypatch.setattr(runtime, "resolve", held)
         monkeypatch.setattr(connection_module, "_RECHECK_SPACING_SECONDS", 0.0)  # only "one at a time" counts

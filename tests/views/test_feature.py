@@ -12,7 +12,7 @@ from bast import Bast, Settings
 from bast.errors import ConfigurationError
 from bast.views import Page, page, render
 from tests.support import shop_actions as _shop_actions  # noqa: F401  # registers once, outside any snapshot
-from tests.views.support import PASSWORD, SECRET, browser, built_app, make_world, session_cookie, sign_in
+from tests.views.support import PASSWORD, SECRET, browser, built_app, listed_customers, make_world, session_cookie, sign_in
 
 
 def _bare(**settings: Any) -> Bast:
@@ -183,7 +183,7 @@ async def test_redis_session_store(tmp_path: Path, redis_url: str) -> None:
             await sign_in(laptop, "solo@x.io")
             await sign_in(phone, "solo@x.io")
             assert "solo@x.io" in (await laptop.get("/")).text
-            assert "Ada" in (await laptop.get("/customers")).text
+            assert listed_customers((await laptop.get("/customers")).text) == ["Ada"]
             from tests.views.support import post_form
 
             await post_form(phone, "/sign-out-everywhere", {})

@@ -1,22 +1,49 @@
 """List and disconnect the MCP clients a person has connected: ordinary actions (REST and GraphQL), never tools.
 
-Under the policy `oauth.consent`: only a person signed in with Bast's own access token. Everyone manages only
+Under the policy `oauth.consent`: only a signed-in person. Everyone manages only
 their own connections (with `organizations`, those of the current organization). Disconnecting ends the
 connection with `bast.oauth.token.end_connection`, so its access and refresh tokens stop working at once. Nothing
 secret is returned: no token, no hash.
 """
 
-from typing import Any
+from datetime import datetime
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
 from bast._context import Context
 from bast.actions import Action
 from bast.auth.actions import require_organization
+from bast.auth.results import OkResult, ShownOrganizationId
 from bast.errors import NotFound
 from bast.hooks import get_hooks
+from bast.models.ids import key_of, model_ref, shown_id, shown_key, shown_ref
 from bast.oauth.models import OAuthConnection
 from bast.oauth.token import end_connection
 
 __all__ = ["Disconnect", "ListConnections"]
+
+if TYPE_CHECKING:
+    ConnectionId = Any
+    ShownConnectionId = Any
+else:
+    ConnectionId = model_ref("OAuthConnection")
+    ShownConnectionId = shown_ref("OAuthConnection")
+
+
+class _InOrganization(TypedDict):
+    """The organization of a connection: absent without the `organizations` feature."""
+
+    organization_id: NotRequired[ShownOrganizationId]
+
+
+class ConnectionOut(_InOrganization):
+    """A connected client as its person sees it. `client_id` is the URL of the client's document. `organization_id`
+    is absent without the `organizations` feature; `last_used_at` is null until the client first gets tokens again."""
+
+    id: ShownConnectionId
+    client_name: str
+    client_id: str
+    created_at: datetime
+    last_used_at: datetime | None
 
 
 def _own(ctx: Context) -> dict[str, Any]:
@@ -36,18 +63,24 @@ class ListConnections(Action):
     path = "/oauth/connections/list"
     mutates = False
 
-    async def handle(self, ctx: Context) -> list[dict[str, Any]]:
-        with_organizations = "organizations" in get_hooks().features
+    async def handle(self, ctx: Context) -> list[ConnectionOut]:
+        bound: _InOrganization = {}
+        if "organizations" in get_hooks().features:
+            from bast.models import registry
+
+            bound["organization_id"] = await shown_key(registry.models["Organization"], require_organization(ctx))
         connections = await OAuthConnection.where(**_own(ctx)).order_by("id").get()
-        listed: list[dict[str, Any]] = []
-        for c in connections:
-            item: dict[str, Any] = {"id": c.id, "client_name": c.client_name, "client_id": c.client_id}
-            if with_organizations:
-                item["organization_id"] = getattr(c, "organization_id", None)
-            item["created_at"] = c.created_at
-            item["last_used_at"] = c.last_used_at
-            listed.append(item)
-        return listed
+        return [
+            {
+                "id": shown_id(c),
+                "client_name": c.client_name,
+                "client_id": c.client_id,
+                **bound,
+                "created_at": c.created_at,
+                "last_used_at": c.last_used_at,
+            }
+            for c in connections
+        ]
 
 
 class Disconnect(Action):
@@ -57,8 +90,9 @@ class Disconnect(Action):
     requires = ("oauth",)
     path = "/oauth/connections/disconnect"
 
-    async def handle(self, ctx: Context, id: int) -> dict[str, Any]:
-        connection = await OAuthConnection.where(id=id, **_own(ctx)).first()
+    async def handle(self, ctx: Context, id: ConnectionId) -> OkResult:
+        key = await key_of(OAuthConnection, id)
+        connection = None if key is None else await OAuthConnection.where(id=key, **_own(ctx)).first()
         if connection is None:
             raise NotFound("Connection not found")
         assert connection.id is not None

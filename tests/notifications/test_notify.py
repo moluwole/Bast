@@ -466,6 +466,26 @@ async def test_an_explicit_organization_other_than_the_context_s_is_allowed(shop
     assert [row.organization_id for row in await rows()] == [b.id]
 
 
+async def test_a_notification_in_a_soft_deleted_organization_writes_and_sends_nothing(
+    shop: Database, kinds: Kinds
+) -> None:
+    """Sent in a soft-deleted organization, by `organization=` or as the context's, a notification is skipped on
+    every channel, mail included, as one with no recipients is: no row, no mail, no error."""
+    transport = install_memory_mail()
+    org = await make_org("acme")
+    ada = await make_user("ada@example.com", "ada")
+    await join(ada, org)
+    async with context(actor=SYSTEM, org=None):
+        await (await Organization.find_or_fail(org.id)).soft_delete()
+    await notify(ada, kinds.Both(), organization=org.id)  # a scheduled job, no context
+    async with context(actor=SYSTEM, org=None):
+        await notify(ada, kinds.MailOnly(), organization=org.id)
+    async with context(actor=SYSTEM, org=org.id):
+        await notify(ada, kinds.Both())
+    assert await rows() == []
+    assert transport.sent == []
+
+
 def user_actor(user: User) -> Actor:
     return Actor(type="user", id=str(user.id))
 
@@ -636,19 +656,55 @@ async def test_every_created_event_names_its_own_row(shop: Database) -> None:
     assert [event["user_id"] for event in seen] == [c.id, a.id, b.id]
 
 
-async def test_a_row_the_database_refuses_is_invalid_input(shop: Database) -> None:
+@pytest.fixture(params=["one statement", "one each"])
+def insert_path(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both ways `notify` writes its rows: the database's own, and one INSERT each (as on MySQL)."""
+    if request.param == "one each":
+        from bast.notifications import sending
+
+        def never(dialect: Any) -> bool:
+            return False
+
+        monkeypatch.setattr(sending, "_returns_many", never)
+
+
+@pytest.mark.usefixtures("insert_path")
+async def test_a_row_its_model_refuses_is_invalid_input(shop: Database) -> None:
+    """Checked before the database sees it, as `save()` does, so every database gives the same answer."""
+
     class Broken(Notification):
         def to_in_app(self, user: User) -> InAppContent:  # pyright: ignore[reportIncompatibleMethodOverride]
             return InAppContent(title="Hi")
 
-    Broken.kind = None  # pyright: ignore[reportAttributeAccessIssue]  (past the class check: the column refuses NULL)
+    Broken.kind = None  # pyright: ignore[reportAttributeAccessIssue]  (past the class check: the field refuses None)
     ada = await make_user("ada@example.com", "ada")
+    async with context(actor=SYSTEM, org=None):
+        with pytest.raises(InvalidInput) as raised:
+            await notify(ada, Broken())
+        await notify(ada, InAppOnly())  # the context is still usable
+    assert raised.value.message == "This InAppNotification has an invalid value: kind"
+    assert list(raised.value.details or {}) == ["kind"]
+    assert raised.value.database is None
+    assert [row.kind for row in await rows()] == ["in_app_only"]
+
+
+@pytest.mark.usefixtures("insert_path")
+async def test_a_row_the_database_refuses_is_invalid_input(shop: Database) -> None:
+    """A row only the database can refuse: its id is taken."""
+    from bast.notifications.sending import _insert  # pyright: ignore[reportPrivateUsage]
+
+    ada = await make_user("ada@example.com", "ada")
+    await notify(ada, InAppOnly())
+    [first] = await rows()
+    row: dict[str, Any] = {"id": first.id, "organization_id": None, "user_id": ada.id, "kind": "k"}
+    row |= {"title": "Secret", "body": None, "data": {}}
     with pytest.raises(InvalidInput, match="conflicts with existing data") as raised:
-        await notify(ada, Broken())
-    assert await rows() == []
+        async with context(actor=SYSTEM, org=None) as ctx:
+            await _insert(ctx, [row])
+    assert [found.kind for found in await rows()] == ["in_app_only"]
     # The IntegrityError holds every bound value (title, body, data): neither chained nor in the message.
     assert [raised.value.__cause__, raised.value.__context__] == [None, None]
-    assert "Hi" not in str(raised.value)
+    assert "Secret" not in str(raised.value)
     assert raised.value.database is not None and raised.value.database.error == "IntegrityError"
 
 

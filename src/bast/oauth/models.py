@@ -25,7 +25,8 @@ class OAuthRequest(Model):
     state: str | None = field(default=None, max_length=1024)
     code_challenge: str = field(max_length=128)
     expires_at: datetime
-    user_id: int | None = None
+    user_id: int | None = field(default=None, index=True)
+    """Indexed, so counting a person's open approvals locks no other person's requests."""
     organization_id: int | None = None
     """A plain column, not a relation: set on approval, read on exchange."""
     code_hash: str | None = field(default=None, unique=True, hidden=True, max_length=64)
@@ -59,7 +60,8 @@ class OAuthConnection(Model):
 class OAuthToken(Model):
     """An access or refresh token of a connection; looked up by `prefix`, checked against `secret_hash`."""
 
-    connection_id: int = field(index=True)
+    connection: OAuthConnection = field(on_delete="cascade")
+    connection_id: int
     kind: str = field(max_length=8)
     """`"access"` or `"refresh"`."""
     prefix: str = field(unique=True, max_length=16)

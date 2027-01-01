@@ -533,3 +533,40 @@ async def test_a_body_over_the_app_cap_is_an_oauth_error(tmp_path: Path, fresh_p
     async for ready in built(Bast(features=FEATURES, settings=settings)):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=ready), base_url=APP_URL) as http:
             _assert_error(await _post(http, {"grant_type": "refresh_token", "refresh_token": "x" * 2048}), "invalid_request")
+
+
+async def test_a_body_over_the_endpoints_own_cap_is_refused(http: httpx.AsyncClient, world: World) -> None:
+    """32 KiB, far below the app-wide cap here. The padding is a field the endpoint would otherwise ignore."""
+    pair = (await _post(http, _exchange_form(await _grant(http, world.org_a)))).json()
+    form = {"grant_type": "refresh_token", "refresh_token": pair["refresh_token"], "client_id": CLIENT_ID}
+    _assert_error(await _post(http, {**form, "padding": "x" * token_module.MAX_BODY}), "invalid_request")
+    assert (await _post(http, {**form, "padding": "x" * 1024})).status_code == 200
+
+
+async def test_refresh_for_another_resource_is_refused(http: httpx.AsyncClient, world: World) -> None:
+    pair = (await _post(http, _exchange_form(await _grant(http, world.org_a)))).json()
+    form = {"grant_type": "refresh_token", "refresh_token": pair["refresh_token"], "client_id": CLIENT_ID}
+    _assert_error(await _post(http, {**form, "resource": "https://other.example/mcp"}), "invalid_target")
+    assert (await _post(http, {**form, "resource": RESOURCE})).status_code == 200
+
+
+async def test_refresh_removes_the_connections_expired_tokens(http: httpx.AsyncClient, world: World) -> None:
+    pair = (await _post(http, _exchange_form(await _grant(http, world.org_a)))).json()
+    other = (await _post(http, _exchange_form(await _grant(http, world.org_a)))).json()
+    async with context(actor=SYSTEM, org=None):
+        for row in await OAuthToken.where(kind="access").get():
+            row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+            await row.save()
+    rotated = await _refresh(http, pair["refresh_token"])
+    assert rotated.status_code == 200
+    kept = {row.prefix for row in await _tokens()}
+    expired, untouched = parse_access_token(pair["access_token"]), parse_access_token(other["access_token"])
+    assert expired not in kept and untouched in kept
+    assert parse_refresh_token(pair["refresh_token"]) in kept  # used, not expired: it still reveals a reuse
+
+
+async def test_deleting_a_connection_model_deletes_its_tokens(http: httpx.AsyncClient, world: World) -> None:
+    await _post(http, _exchange_form(await _grant(http, world.org_a)))
+    async with context(actor=SYSTEM, org=None):
+        await (await OAuthConnection.where().first_or_fail()).delete()
+    assert await _connections() == [] and await _tokens() == []

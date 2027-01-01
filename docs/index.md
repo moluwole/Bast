@@ -19,7 +19,8 @@ door a request comes through.
     `pip install "Bast[sqlite,auth]==2.0.0a1"` ([Installation](get-started/installation.md)). Its API may
     change before 2.0.0 ([API stability](project/stability.md)). A plain `pip install Bast` still gets
     the old 1.x series, a different framework (see [Upgrading from 1.x](project/upgrading.md)). Bast 2
-    needs **Python 3.12 or newer**; CI tests 3.12 and 3.13.
+    needs **Python 3.12 or newer**; CI tests 3.12, 3.13 and 3.14. `2.0.0a1` itself does not work on 3.14: the
+    next release does.
 
 ## A first look
 
@@ -80,7 +81,7 @@ When you run this, Bast logs a warning that it found no `config/app.py` and that
 
     ```json
     {"error": {"code": "validation_error", "message": "Invalid input",
-               "details": [{"type": "missing", "loc": ["name"], "msg": "Field required"}]}}
+               "details": {"name": [{"code": "missing", "message": "Field required"}]}}}
     ```
 
 Run it with `panther run` from the project directory. [Installation](get-started/installation.md)
@@ -92,7 +93,8 @@ database, accounts and organizations.
 | | |
 |---|---|
 | **One definition, two APIs** | Every action and exposed model is served over REST (`/api`) and GraphQL (`/graphql`) with the same rules. See [REST and GraphQL doors](architecture/doors.md). With `mcp` on, the actions you mark are also served to AI agents as tools: see [MCP](features/mcp.md) and [AI safety](ai-safety.md). With `realtime` on, a WebSocket door at `/realtime` runs the same pipeline and pushes live updates to the people allowed to see them: see [Realtime](features/realtime.md). |
-| **Opt-in features** | `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`, `notifications`, `mcp`, `oauth`, `realtime`, `views`, `rate_limits`, `cache` and `reports` are off until you list them. A feature that is off adds no code, routes or tables. See [Features](features/index.md). |
+| **Opt-in features** | `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`, `notifications`, `mcp`, `oauth`, `realtime`, `views`, `rate_limits`, `cache`, `reports`, `search`, `ai` and `observability` are off until you list them. A feature that is off adds no code, routes or tables. See [Features](features/index.md). |
+| **Search and AI** | With `search` on, a model that declares what to search is found by the words in it, ranked, with snippets and facets, on the app's own database and scoped as `list` is: see [Search](features/search.md). With `ai` on, your actions and jobs call named language models under a monthly spending limit, with retries and usage records: see [AI](features/ai.md). |
 | **Authorization by default** | Every action names a policy, and records are checked before your code runs. See [Policies](policies.md). |
 | **Multi-tenancy built in** | With `organizations` on, every record, role, file and job belongs to an organization, and queries are scoped for you. See [Tenant isolation](architecture/tenant-isolation.md). |
 | **Fails at start-up, not in production** | Misspelled features, missing settings and missing packages stop the app when it is built, with a message naming the fix. |

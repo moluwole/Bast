@@ -209,9 +209,19 @@ Every model with a served CRUD `get` has a channel per record: `"<plural>.<id>"`
 `Meta` (`orders.42`, `order_items.7`). There is nothing to declare.
 
 Subscribing needs **what `get` needs**: the record must be visible to the caller in their organization
-through the list scopes, and the `get` policy must allow it. A record that does not exist, or that the
+through the list scopes, and the `get` policy must allow it. That includes a record of a
+[global model whose rows belong to an organization](../actions.md#records-that-belong-to-an-organization):
+another organization's is `not_found`. A record that does not exist, or that the
 caller's scopes hide, is `not_found`. One the policy refuses is `forbidden`. The id is written as `str(id)`,
 with **no leading zeros** (`orders.042` is not a channel), so one record has one name.
+
+With [public ids](../models.md#public-ids), a record's channel is named by its public id instead
+(`orders.0b7e9a1c-…`, the UUID in lowercase as the API writes it), and the integer names no channel
+(`not_found`, as for a record that does not exist). A push names the record by its public id too:
+`deleted` sends `{"id": "<public id>"}`. The `ready` message's `actor.id` and `organization` are the user's
+and the organization's public ids, and `auth`'s `organization` must be the organization's public id. With a slug public id, do not declare a
+topic named like one of a model's records (`orders.vip` when an order's slug may be `vip`): name topics
+with a prefix that is no model's plural.
 
 ### Subscribing
 
@@ -337,8 +347,8 @@ With `realtime` on, a model that sets `Meta.subscriptions`, or an event declared
 - **The same limits.** `REALTIME_MAX_CONNECTIONS_PER_USER` counts `/realtime` and `/graphql` connections
   together. `REALTIME_AUTH_TIMEOUT`, `REALTIME_IDLE_TIMEOUT`, `REALTIME_MAX_MESSAGE_BYTES`, `REALTIME_SEND_QUEUE`
   and the subscribe pace apply as here. `GRAPHQL_MAX_SUBSCRIPTIONS` (20) takes the place of
-  `REALTIME_MAX_SUBSCRIPTIONS`, and `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` (8 KiB) bounds a subscribe's document, whose shape the GraphQL
-  limits bound as on HTTP (`GRAPHQL_MAX_TOKENS`, `GRAPHQL_MAX_SELECTIONS`, `GRAPHQL_MAX_OVERLAPS`).
+  `REALTIME_MAX_SUBSCRIPTIONS`, and `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES` (8 KiB) bounds a subscribe's document, whose lines and shape the GraphQL
+  limits bound as on HTTP (`GRAPHQL_MAX_DOCUMENT_LINES`, `GRAPHQL_MAX_TOKENS`, `GRAPHQL_MAX_SELECTIONS`, `GRAPHQL_MAX_OVERLAPS`).
 - **The same close codes**, plus the protocol's own: `4406` (no `graphql-transport-ws` subprotocol), `4409`
   (a subscription id already running) and `4429` also for a second `connection_init`.
 - **The same delivery.** Through the same broker, after the commit, re-read as each receiver, with no replay.
@@ -358,14 +368,14 @@ The server ends a connection with a close code. A client should read it to decid
 | `1011` | internal error | an unexpected error in the door, or the database was unavailable at `auth` | yes, after a pause |
 | `1013` | try again later | the client read too slowly: `REALTIME_SEND_QUEUE` messages were waiting | yes, and keep up |
 | `4400` | bad message | a binary frame, a first message that is not `auth`, a second `auth`, or an `auth` the door cannot use | fix the client |
-| `4401` | unauthenticated | the credential in `auth` is refused | sign in again |
+| `4401` | unauthenticated | the credential in `auth` is refused, an expired one included (the error frame's code is then `session_expired`) | sign in again |
 | `4403` | forbidden | the caller may not act in the organization `auth` named | no |
 | `4408` | timeout | no `auth` within `REALTIME_AUTH_TIMEOUT`, or nothing sent for `REALTIME_IDLE_TIMEOUT` | yes |
 | `4429` | too many connections | the caller holds `REALTIME_MAX_CONNECTIONS_PER_USER` already | close one first |
 | HTTP `429` | too many waiting | the handshake is refused: the client address holds `REALTIME_MAX_PENDING_PER_ADDRESS` connections that have not sent `auth` yet, or the process holds `REALTIME_MAX_PENDING` | yes, with backoff |
-| `4440` | expired | the access token expired | refresh the token, then reconnect |
+| `4440` | expired | the access token expired, or a re-check was refused with `CredentialExpired` (an app's own session past its expiry) | refresh the token, then reconnect |
 | `4441` | revoked | the credential no longer authenticates: a key revoked or rotated, signed out everywhere, an account deactivated or deleted | sign in again |
-| `4442` | removed | the caller may no longer act in the organization (a member removed; see below) | no |
+| `4442` | removed | the caller may no longer act in the organization (a member removed or suspended; see below) | no |
 
 **Treat `1001` and `1006` alike: reconnect with backoff.** Under Granian (`panther run`), stopping the server
 drops open WebSocket connections without a close frame, before the app's lifespan can close them, so clients
@@ -380,7 +390,8 @@ codes](graphql-subscriptions.md#close-codes).)
 ### How a connection learns it must end
 
 - **Expiry is exact.** A connection authenticated with an access token closes `4440` at the token's `exp`,
-  not at the next check.
+  not at the next check. A credential of an app's own step has no `exp` Bast can read: it closes `4440` when
+  a re-check is refused with `CredentialExpired`.
 - **Known revocations are immediate.** Revoking or rotating an API key and signing out everywhere (and a
   password reset) trigger a re-check of the affected connections **in every process** as soon as the change
   commits.
@@ -390,6 +401,10 @@ codes](graphql-subscriptions.md#close-codes).)
   deletes a `Membership` another way should emit the same event in the same action
   (`ctx.emit("member.removed", {"organization_id": org_id, "user_id": user_id, "role": role})`); without it,
   the periodic re-check closes them.
+- **Suspending a member is immediate too.** Bast's `suspend_member` action emits `member.suspended`, handled
+  the same way. Code of yours that sets a `Membership`'s status itself, or whose
+  [membership check](organizations.md#your-own-membership-check) starts refusing someone, emits
+  `member.suspended` with the same payload for the same effect.
 - **Everything else is caught by the periodic re-check**, every `REALTIME_RECHECK_INTERVAL` (30 seconds, each
   connection's first at a random point in the second half of the first interval, so connections opened together do not
   re-check together): an account your code deactivates, a membership row deleted by hand, **a role change**.
@@ -429,6 +444,7 @@ to finish.
 | Limit | Setting (default) | What happens past it |
 |---|---|---|
 | Message size | `REALTIME_MAX_MESSAGE_BYTES` (65536) | closed `1009` |
+| JSON nesting (arrays and objects from the message's root) | `REQUEST_MAX_JSON_DEPTH` (64) | answered `error`, `bad_request`, as a message that is not JSON (before `auth`, closed `4400`) |
 | Connections per caller | `REALTIME_MAX_CONNECTIONS_PER_USER` (10) | the new connection is closed `4429` |
 | Subscriptions per connection | `REALTIME_MAX_SUBSCRIPTIONS` (100) | the `subscribe` is answered `bad_request` |
 | Silence | `REALTIME_IDLE_TIMEOUT` (60 s) | closed `4408`. Any message counts, a `ping` included |

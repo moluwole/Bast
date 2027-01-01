@@ -24,7 +24,7 @@ checks that both apps return the same status and body and leave the same rows be
 | 4 | + organizations | the same, with `X-Organization` and membership roles |
 | 5 | + audit | the same, with an audit row and an event |
 | 6 | + jobs | the same, and the approve also queues a `notify_customer` job |
-| 7 | rung 5's + views | `GET /orders`, a signed-in HTML page (session cookie, Jinja2 template); not yet measured |
+| 7 | rung 5's + views | `GET /orders`, a signed-in HTML page (session cookie, Jinja2 template) |
 
 The code is in [`bench/ladder`](https://github.com/moluwole/Bast/tree/main/bench/ladder). The run command
 is `python -m bench.ladder.run --runs 3 --duration 15 --connections 64` (it needs Docker). `--rungs 6` runs rung 6 alone and `--jobs N` sets how many approve requests fill the queue for each job measurement (10 000 by default); the jobs queued are the 2xx subset, about 0.3% fewer. `--job-concurrency 1` or `4` measures rung 6's jobs at one worker concurrency, and `--jobs-only` (with `--rungs 6`) leaves out its requests; CI uses them to run rung 6 as two shards, and `python -m bench.ladder.report merge` joins the shards' JSON into one run.
@@ -69,7 +69,7 @@ Four changes came from the measurements. They explain behaviour you can see in t
    back, audited `failed`) where before it was committed behind a `500`.
 3. **Serialization writes JSON straight from the model.** A record, or a page of records of one model, is
    written with Pydantic's `dump_json`: one validation and one dump per page. The bytes are the same as
-   `orjson.dumps(to_jsonable(...))`, and a test pins that.
+   `bast._json.dumps(to_jsonable(...))`, and a test pins that.
 4. **The request session pins a connection only with an audit sink.** Without `audit`, the transaction
    takes a connection with its first statement and returns it at the commit. A request still uses at most
    one connection. Other changes: no explicit `BEGIN`, no shielded task when there is no audit sink, a
@@ -108,8 +108,8 @@ How to read it:
   tenancy and reference checks that `save()` runs. These are guarantees of the core, so they stay.
 - **Single laptop VM, indicative.** The numbers were not measured on a CI runner or on production hardware.
 
-The CI job `bench.yml` compares each pull request that touches `src/bast/**` or `bench/**` with
-`bench/ladder/baseline.json`, a run of the same job on GitHub runners. The ladder runs there as five shards
+The CI job `bench.yml` compares each pull request that touches `src/bast/**`, `bench/**` or `uv.lock` with
+`bench/ladder/baseline.json`, taken from runs of the same job on GitHub runners. The ladder runs there as five shards
 on separate runners at the same time (rungs 1-3, rungs 4-5, rung 6 split by worker concurrency, and rung 7), joined
 into one result before the check; each ratio is still measured within one runner. It gates on Bast relative to
 FastAPI in the same run: it fails when Bast's requests per second divided by FastAPI's (or, at rung 6,
@@ -167,21 +167,35 @@ What follows is read from the profiles in `RESULTS.md` and the code. It is not a
 | Caller lookup | Every authenticated request | One query (the user, or the user joined to the membership) on the request's own transaction |
 | Audit entry | Every mutating action, with `audit` | A second write after the commit, in a transaction of its own on the pinned connection |
 | Flush checks | Every flush | Write tracking always. Tenancy and reference checks only with `organizations` on |
-| Serialization | Every response | Pydantic `dump_json` for models and pages, orjson for the rest |
+| Serialization | Every response | Pydantic `dump_json` for models and pages, pydantic_core's `to_json` (through `bast._json`) for the rest |
 | Garbage collection | Under load | Rows kept alive across a commit raised it. Rendering before the commit removed that |
 | Start-up | Once | Schema generation, route planning and the checks run at build, not per request |
 
 ## Paging
 
-Lists are keyset-paginated: the cursor is an opaque token that encodes the sort key of the last item, and
-the next page asks for rows after it. There is no offset, so the cost of a page does not grow with how far
-you have paged. A query asks for one more row than the page size to know whether a next page exists.
+Lists are keyset-paginated by default: the cursor is an opaque token that encodes the sort key of the last
+item, and the next page asks for rows after it. There is no offset, so the cost of a page does not grow with
+how far you have paged. A query asks for one more row than the page size to know whether a next page exists.
 
 - `first` sets the page size. `DEFAULT_PAGE_SIZE` is 25 and `MAX_PAGE_SIZE` is 100. A larger `first` is
   capped, not refused. A `first` that is not a positive integer is `422`.
 - A GraphQL has-many relation field returns at most `MAX_PAGE_SIZE` records.
-- There is no total count in a page. Count with a query of your own.
+- There is no total count in a cursor page. Count with a query of your own, or use numbered pages.
 - A bad or tampered cursor is `422` (`details.after`).
+
+A model with `Meta.pagination = "offset"`, and `Query.page(number, size)`, page by number instead
+([numbered pages](../orm/long-lists.md)). Each page is two statements: a `COUNT` of
+every matching row, then the page with `LIMIT size OFFSET (number - 1) * size`. The select is skipped for a page
+past the last. This costs more than a cursor page in two ways:
+
+- **Depth.** The database reads and discards every row before the offset, so page 400 reads 10,000 rows to
+  show 25. An index on the ordering helps the database find the rows, but does not stop it reading them.
+- **The count.** It reads every matching row on every page. On a large table that is the larger of the two
+  costs.
+
+The two statements run in the request's transaction, but at the database's default isolation a write between
+them can make a page and its total differ by that write. `page_size` over `MAX_PAGE_SIZE` is refused (`422`,
+`above_maximum`), not capped. Use cursors for large or fast-changing lists, feeds, infinite scroll and exports.
 
 ## Pool settings
 

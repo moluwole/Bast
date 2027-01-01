@@ -7,7 +7,7 @@ queued event handlers, with empty `runs` and `controls`.
 """
 
 import asyncio
-from collections.abc import AsyncIterator, Iterable, Iterator
+from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -44,6 +44,8 @@ class Controls:
     """The row a `ChunkedImport` generator of rows raises on instead of giving it (once: cleared as it raises)."""
     sleep_at_row: int | None = None
     """The row a `ChunkedImport` run stops at for a minute (once: cleared as it sleeps), past its time limit."""
+    resumed_from: list[int] = field(default_factory=lambda: list[int]())
+    """The checkpoint each `ChunkedImport` run of resumable rows ("odd") started from."""
 
 
 runs: list[Run] = []
@@ -215,9 +217,30 @@ async def _numbers_async(count: int) -> AsyncIterator[int]:
         yield row
 
 
+class _OddRows:
+    """The rows 1, 3, 5, ... (`count` of them), resuming from a checkpoint of their own: the last row handed out
+    (`position`), not how many rows were handed out."""
+
+    def __init__(self, count: int) -> None:
+        self.total: int | None = count
+        self.position = 0
+        self._count = count
+
+    def __aiter__(self) -> AsyncIterator[int]:
+        return self.resume(0)
+
+    async def resume(self, checkpoint: int) -> AsyncIterator[int]:
+        controls.resumed_from.append(checkpoint)
+        for row in range(1, 2 * self._count, 2):
+            if row > checkpoint:
+                self.position = row
+                yield row
+
+
 class ChunkedImport(Job):
     """Save a user for each of rows 1..`count` in a `ctx.chunks` loop of `size` rows a chunk, the rows
-    given as a list (`source` "list"), a generator ("generator") or an async generator ("async").
+    given as a list (`source` "list"), a generator ("generator"), an async generator ("async"), or resumable
+rows of their own checkpoint ("odd": the rows 1, 3, 5, ... resuming after the last one committed).
 
     Each batch is recorded in `runs` with the labels of the `RecordRun` jobs waiting in the in-process
     queue as it starts; with `queue_jobs`, each batch then queues a `RecordRun` labelled "chunk N";
@@ -248,11 +271,13 @@ class ChunkedImport(Job):
     ) -> None:
         if total:
             await ctx.progress(0, count)
-        rows: Iterable[int] | AsyncIterator[int]
+        rows: Iterable[int] | AsyncIterable[int]
         if source == "generator":
             rows = _numbers(count)
         elif source == "async":
             rows = _numbers_async(count)
+        elif source == "odd":
+            rows = _OddRows(count)
         else:
             rows = list(range(1, count + 1))
         batches = 0

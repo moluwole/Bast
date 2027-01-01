@@ -141,7 +141,7 @@ async def test_a_deleted_user_s_id_is_never_reused(database: Database) -> None:
             deleted.append(user)
         ids = [user.id for user in deleted]
         for user in deleted:
-            await user.delete()
+            await user.force_delete()  # the rows are gone (a soft delete would keep them, and their ids)
         again = User(email="again@example.com", password_hash=hash_password("pw"), name="Again")
         await again.save()
         assert again.id > max(ids)

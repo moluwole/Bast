@@ -13,19 +13,19 @@ import httpx
 import pytest
 from pydantic import BaseModel, SecretStr
 
-from bast import Action, Bast, Context, Settings
+from bast import Action, Bast, Context, Settings, _json
 from bast.database import engine as bast_db
 from bast.auth import User, hash_password, issue_access_token
 from bast._context import context, system
 from bast.errors import ConfigurationError, RateLimited
 from bast.models import registry
 from bast.models.query import Page
-import orjson
 
 from bast.serialization import dumps, to_jsonable
 from bast.organizations import Membership, Organization
 from tests.conftest import ALL_FEATURES
 from tests.support import shop_actions as _shop_actions  # noqa: F401  # registers once, outside any snapshot
+from tests.support.log_output import log_output
 from tests.support.shop_models import Customer, Order
 
 SYSTEM = system("test")
@@ -141,6 +141,9 @@ async def test_crud_routes(client: httpx.AsyncClient) -> None:
     patched = await client.patch(f"/api/customers/{customer_id}", json={"nickname": "Countess"}, headers=auth)
     assert patched.status_code == 200, patched.text
     assert patched.json()["nickname"] == "Countess" and patched.json()["name"] == "Ada"
+    again = await client.patch(f"/api/customers/{customer_id}", json={"customer_id": customer_id, "nickname": "X"}, headers=auth)
+    assert again.status_code == 422
+    assert again.json()["error"]["details"] == {"customer_id": [{"code": "given_by_url", "message": "Given by the URL"}]}
 
     deleted = await client.delete(f"/api/customers/{customer_id}", headers=auth)
     assert deleted.status_code == 204
@@ -276,7 +279,7 @@ async def test_error_format_unauthenticated_and_validation(client: httpx.AsyncCl
     assert missing.status_code == 422
     body = missing.json()["error"]
     assert body["code"] == "validation_error" and body["message"] == "Invalid input"
-    assert [d["loc"] for d in body["details"]] == [["email"]]
+    assert list(body["details"]) == ["email"]
 
     unknown_field = await client.post("/api/customers", json={"name": "A", "email": "a@x", "x": 1}, headers=auth)
     assert unknown_field.status_code == 422
@@ -290,7 +293,12 @@ async def test_error_format_unauthenticated_and_validation(client: httpx.AsyncCl
 
     repeated = await client.get("/api/customers?name=a&name=b", headers=auth)
     assert repeated.status_code == 422
-    assert repeated.json()["error"]["details"] == {"name": "Sent more than once"}
+    assert repeated.json()["error"]["details"] == {"name": [{"code": "sent_more_than_once", "message": "Sent more than once"}]}
+    secret = await client.get("/api/customers?owner%40tenant.example=a&owner%40tenant.example=b", headers=auth)
+    assert secret.status_code == 422  # a key the caller chose is named only when it is a name (17tnw2bu3tv)
+    assert "owner@tenant.example" not in secret.text
+    assert secret.json()["error"]["message"] == "A query parameter was sent more than once"
+    assert secret.json()["error"]["details"] == {"__root__": [{"code": "sent_more_than_once", "message": "Sent more than once"}]}
     unknown_param = await client.get("/api/customers", params={"colour": "red"}, headers=auth)
     assert unknown_param.status_code == 422
     bad_page = await client.get("/api/customers", params={"first": "many"}, headers=auth)
@@ -399,7 +407,7 @@ def test_to_jsonable() -> None:
 
 async def test_dumps_writes_the_bytes_to_jsonable_would(app: Bast) -> None:
     """The REST door writes a record or a page of records straight to JSON (one validation, one
-    dump); the bytes are those of `orjson.dumps(to_jsonable(...))`: Decimal as a string, UTC as
+    dump); the bytes are those of `_json.dumps(to_jsonable(...))`: Decimal as a string, UTC as
     `Z`, nulls, non-ASCII text, hidden fields left out."""
     async with context(actor=SYSTEM, org=None):
         organization = Organization(name="Ünïcode Ltd", slug="unicode")
@@ -426,7 +434,7 @@ async def test_dumps_writes_the_bytes_to_jsonable_would(app: Bast) -> None:
             {"plain": [Decimal("1.50"), None]},
         ]
         for value in values:
-            assert dumps(value) == orjson.dumps(to_jsonable(value)), value
+            assert dumps(value) == _json.dumps(to_jsonable(value)), value
         assert b"password" not in dumps(user)
 
 
@@ -435,7 +443,7 @@ def test_page_built_by_hand_is_written_item_by_item() -> None:
     page = Page(items=[{"a": Decimal("1.50")}, {"b": None}], next_cursor="c")  # pyright: ignore[reportArgumentType]
     expected = {"items": [{"a": "1.50"}, {"b": None}], "next_cursor": "c"}
     assert to_jsonable(page) == expected
-    assert dumps(page) == orjson.dumps(expected)
+    assert dumps(page) == _json.dumps(expected)
 
 
 async def test_returned_user_never_includes_its_password_hash(client: httpx.AsyncClient) -> None:
@@ -457,7 +465,7 @@ async def test_crud_create_and_update_enforce_max_length(client: httpx.AsyncClie
     refused = await client.post("/api/customers", json={"name": too_long, "email": "a@x.io"}, headers=auth)
     assert refused.status_code == 422, refused.text
     assert refused.json()["error"]["code"] == "validation_error"
-    assert [d["loc"] for d in refused.json()["error"]["details"]] == [["name"]]
+    assert list(refused.json()["error"]["details"]) == ["name"]
 
     created = await client.post("/api/customers", json={"name": at_limit, "email": "a@x.io"}, headers=auth)
     assert created.status_code == 201, created.text
@@ -466,7 +474,7 @@ async def test_crud_create_and_update_enforce_max_length(client: httpx.AsyncClie
     patched = await client.patch(f"/api/customers/{customer_id}", json={"name": too_long}, headers=auth)
     assert patched.status_code == 422, patched.text
     assert patched.json()["error"]["code"] == "validation_error"
-    assert [d["loc"] for d in patched.json()["error"]["details"]] == [["name"]]
+    assert list(patched.json()["error"]["details"]) == ["name"]
 
     unchanged = await client.get(f"/api/customers/{customer_id}", headers=auth)
     assert unchanged.json()["name"] == at_limit
@@ -493,3 +501,11 @@ async def test_rate_limited_is_a_429_with_retry_after(app: Bast) -> None:
         "error": {"code": "rate_limited", "message": "Too many requests", "details": {"retry_after": 7}}
     }
     await rebuilt.database.engine.dispose()
+
+
+async def test_an_unhandled_action_error_is_logged_without_its_message(client: httpx.AsyncClient) -> None:
+    """LOG_EXCEPTION_MESSAGES is off by default: the class and the raising frame are logged, the message is not."""
+    with log_output() as out:
+        response = await client.post("/api/explode", json={})
+    assert response.status_code == 500
+    out.assert_withheld("secret-detail-1234", "RuntimeError", 'minishop.py", line')

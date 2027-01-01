@@ -50,11 +50,14 @@ def cookie_names(settings: Settings) -> CookieNames:
     return CookieNames(SESSION_COOKIE, CSRF_COOKIE, secure=True)
 
 
-def cookie_header(name: str, value: str, *, secure: bool, clear: bool = False) -> str:
-    """A `Set-Cookie` value: `HttpOnly; SameSite=Lax; Path=/`, `Secure` when `secure`; `clear` expires it now."""
+def cookie_header(name: str, value: str, *, secure: bool, clear: bool = False, max_age: int | None = None) -> str:
+    """A `Set-Cookie` value: `HttpOnly; SameSite=Lax; Path=/`, `Secure` when `secure`; `clear` expires it now;
+    `max_age` makes it persistent for that many seconds (a remembered sign-in), else it ends with the browser."""
     parts = [f"{name}={'' if clear else value}", "Path=/", "HttpOnly", "SameSite=Lax"]
     if secure:
         parts.append("Secure")
+    if max_age is not None and not clear:
+        parts.append(f"Max-Age={max_age}")
     if clear:
         parts.extend(["Max-Age=0", "Expires=Thu, 01 Jan 1970 00:00:00 GMT"])
     return "; ".join(parts)
@@ -85,10 +88,14 @@ class SessionRecord:
     csrf_secret: str
     last_seen_at: datetime
     expires_at: datetime
+    remembered: bool = False
+    """Signed in with "keep me signed in": exempt from the idle timeout, it lasts until `expires_at`."""
 
     def expired(self, now: datetime, idle_timeout: int) -> bool:
-        """Past its absolute expiry, or unused for `idle_timeout` seconds."""
-        return _aware(self.expires_at) <= now or _aware(self.last_seen_at) + timedelta(seconds=idle_timeout) <= now
+        """Past its absolute expiry, or (unless `remembered`) unused for `idle_timeout` seconds."""
+        if _aware(self.expires_at) <= now:
+            return True
+        return not self.remembered and _aware(self.last_seen_at) + timedelta(seconds=idle_timeout) <= now
 
     def needs_touch(self, now: datetime, idle_timeout: int) -> bool:
         """Whether its last-seen time is stale enough to write again (see `TOUCH_EVERY`)."""

@@ -186,7 +186,7 @@ def deliveries(
 
     Empty (one shared empty tuple, and nothing encoded) when the event has no queued handler. With the
     `jobs` feature, a ConfigurationError when the handler job's inputs (the encoded payload) are larger
-    than `JOB_PAYLOAD_MAX_BYTES`: the queue and every attempt's audit entry would store them whole, and
+    than `JOB_PAYLOAD_MAX_BYTES`: the queue would store them whole, and
     the job is only queued after the commit, where a refusal could only be logged. So it is refused here,
     and the emitting action rolls back. The message gives the sizes, never the payload.
     """
@@ -349,7 +349,7 @@ def on(
     order. A failing handler is logged and never affects the committed action or the
     other handlers. They run with no current context: a handler that needs the database
     must open its own `context(...)`. The payload may be a Model instance from a closed
-    session, so its relationships are not loaded.
+    session, so only the relationships its query loaded can be read.
 
     With `queued=True` the handler is `async def handler(ctx, payload)` and runs as its own
     job (named `event.<name>.<function name>`, or `job_name`) on `queue`, with `retries`,
@@ -386,9 +386,11 @@ def on(
         if not queued:
             _handlers.setdefault(name, []).append(fn)
             return fn
+        from bast._annotations import signature  # on use: the kernel takes no feature module at import
+
         # Only narrows the types: the queued path above always sets all four.
         assert queue is not None and retries is not None and backoff is not None and timeout is not None
-        parameters = list(inspect.signature(fn).parameters.values())
+        parameters = list(signature(fn).parameters.values())
         takes_ctx_and_payload = len(parameters) == 2 and all(
             p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) for p in parameters
         )

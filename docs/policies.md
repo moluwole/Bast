@@ -64,11 +64,12 @@ caller. Read the `@policy("...")` line it writes, and tighten the rule before yo
 |---|---|
 | `public` | everyone, signed in or not. A `public` action also ignores the organization header |
 | `authenticated` | any caller who is not anonymous |
-| `email.verified` | a user whose email counts as verified, and a system actor. API keys and the anonymous actor are denied. A user whose `email_verified` is NULL counts as verified. See [email verification](features/auth.md#email-verification) |
+| `email.verified` | a user whose email counts as verified, and a system actor. API keys, the anonymous actor, and an inactive or soft-deleted user are denied. A user whose `email_verified` is NULL counts as verified. See [email verification](features/auth.md#email-verification) |
 
-Features register a few more for their own actions, such as `api_keys.create`, `api_keys.manage` and
-`roles.assign` from `auth`, `jobs.view` from `jobs`, and `mcp_tokens.manage` (any signed-in user, for their own
-[personal MCP tokens](features/mcp-tokens.md)) from `mcp` with `auth`. You do not write those.
+Features register a few more for their own actions, such as `jobs.view` from `jobs` and `mcp_tokens.manage` (any
+signed-in user, for their own [personal MCP tokens](features/mcp-tokens.md)) from `mcp` with `auth`. You do not write
+those. The ones for members, invitations, API keys and roles have a default that you can
+[replace with your own](#replacing-basts-own-policies).
 
 ### Every name must exist
 
@@ -200,7 +201,8 @@ registers a function that narrows every query on that model for the given actor:
   `Note.query().count()`, and the note that `PinNote` or `PATCH /api/notes/{id}` loads.
 - **A hidden row does not exist** as far as that caller is concerned. Reading or acting on one is
   `404 not_found`, not `403`, so the response does not even reveal that the row exists.
-- **A scope can only narrow.** It must return the query it was given, with conditions added.
+- **A scope can only narrow.** It must return the query it was given, with conditions added. Those are
+  about the model's own fields: a scope cannot [filter by a relation](orm/queries.md#filter-by-a-relation).
 - **Several scopes on one model all apply.**
 - **System actors (`bast.system(...)`) bypass scopes**, so scripts and jobs can see everything they
   need. Bypassing a scope is not bypassing a policy: `is_user` and `owns` refuse a system actor, so
@@ -272,10 +274,12 @@ pipeline that stops them:
 
 | Situation | Status | `code` | Audited (with `audit` on) |
 |---|---|---|---|
-| Credentials present but invalid or expired | 401 | `unauthenticated` | yes, as denied |
+| Credentials present but invalid | 401 | `unauthenticated` | yes, as denied |
+| A token that was valid and has expired | 401 | `session_expired` | yes, as denied |
 | The record does not exist, is in another organization, or a scope hides it from this caller | 404 | `not_found` | no (nothing was attempted) |
 | The policy returned `False` | 403 | `forbidden` | yes, as denied |
 | Your code raised `PolicyDenied` | 403 | `forbidden` | yes, as denied |
+| Your policy raised a subclass of `PolicyDenied` with its own `code` | its own (403 unless the class sets `status`) | its own | yes, as denied, with the class name |
 
 "Audited" applies to actions that change data, and to read-only ones that set `audit_reads = True`.
 A refused call writes nothing and delivers no events.
@@ -289,7 +293,35 @@ not exist"**, and **403 means "you can see it, but you may not do this"**. In th
 | Bob (another user) | 404: the scope hides it, so `owns` never runs | 200 (he sees only his own) |
 | An API key (even one whose id is `"1"`) | 404: the scope hides every note from non-users | 200 with no notes for list and count; 403 for create (`is_user` refuses) |
 | No token | 404: the scope hides every note | 403: `signed_in` refuses list and count, `is_user` refuses create (404 if the notebook does not exist, because it is loaded first) |
-| An expired or invalid token | 401 | 401 |
+| An expired or invalid token | 401 | 401 (`session_expired` for an expired one) |
+
+### Refusing with your own code
+
+A policy that returns `False` is a `403` `forbidden`. To tell a client why, raise a subclass of
+`PolicyDenied` with a `code` and a `default_message` of your own:
+
+```python
+from bast import Actor, policy
+from bast.errors import PolicyDenied
+
+
+class EmailNotVerified(PolicyDenied):
+    code = "EMAIL_NOT_VERIFIED"
+    default_message = "Verify your email address first"
+
+
+@policy("billing.verified")
+def verified(actor: Actor, record: object | None) -> bool:
+    if "verified" not in actor.roles:
+        raise EmailNotVerified()
+    return True
+```
+
+Every door sends the status, the code and the message as they are: a `403` with `EMAIL_NOT_VERIFIED` over
+REST, GraphQL and MCP, and the same code in a realtime error frame. The call is audited as `denied`, with
+the class name. A job guarded by the policy is parked as `denied` and not retried, and a
+[GraphQL subscription](features/graphql-subscriptions.md) push guarded by it is not delivered. Any other
+exception a policy raises is still an error, not a refusal. See [Errors](reference/errors.md#your-own-codes).
 
 ### Checking a policy yourself
 
@@ -301,6 +333,96 @@ from bast import policies
 
 await policies.check("notebooks.get", ctx.actor, notebook)
 ```
+
+### Replacing Bast's own policies
+
+Bast's actions for members, invitations, API keys and app-wide roles let an **owner or admin** through. If your app
+has roles of its own, register your own policy under the same name and it takes the place of Bast's, on every door.
+Leave a name alone and it stays "owner or admin".
+
+| Name | Asked by |
+|---|---|
+| `members.invite` | inviting someone, and resending, editing or cancelling an invitation |
+| `members.manage` | listing, removing, suspending and reinstating members, and listing invitations |
+| `api_keys.create` | creating an API key |
+| `api_keys.manage` | listing, revoking and rotating API keys |
+| `roles.assign` | assigning an app-wide role (without `organizations`) |
+
+These say who may use an action. Two more say **how far** that person may go, and you can replace them too:
+
+| Name | Record it gets | Question | Without your own |
+|---|---|---|---|
+| `roles.grant` | the role's name | May this caller hand out this role? | an owner or admin: any role (`owner` only for an owner). Anyone else: only a role they hold |
+| `members.act_on` | the `Membership` | May this caller remove, suspend or reinstate this person? | an owner or admin: anyone. Anyone else: only people with a role they hold |
+
+!!! warning "Replacing `members.invite` alone is not enough"
+    `roles.grant` still decides **which** roles an invitation may give. A team lead you let in with `members.invite`
+    can invite other team leads, and is refused everyone else (`403` `Your role cannot grant this role`), plain
+    members included, until your `roles.grant` says otherwise. Bast does not know how your app ranks its roles, so it
+    allows only what it can tell is not a step up. The same goes for `members.manage` and `members.act_on`.
+
+In this app a team lead may invite plain members, and remove or suspend them, but not touch an admin or another lead:
+
+```python title="policies/team.py"
+from bast import Actor, policy
+from bast.organizations import Membership
+
+
+def is_manager(actor: Actor) -> bool:
+    return actor.has_role("owner") or actor.has_role("admin")
+
+
+# Who may use the actions.
+@policy("members.invite")
+def may_invite(actor: Actor, record: object | None) -> bool:
+    return is_manager(actor) or actor.has_role("team_lead")
+
+
+@policy("members.manage")
+def may_manage(actor: Actor, record: object | None) -> bool:
+    return is_manager(actor) or actor.has_role("team_lead")
+
+
+# How far they may go.
+@policy("roles.grant")
+def may_grant(actor: Actor, role: str | None) -> bool:
+    return is_manager(actor) or (actor.has_role("team_lead") and role == "member")
+
+
+@policy("members.act_on")
+def may_act_on(actor: Actor, membership: Membership | None) -> bool:
+    if membership is None:
+        return False
+    return is_manager(actor) or (actor.has_role("team_lead") and membership.role == "member")
+```
+
+- **`roles.grant` is asked whenever a role changes hands:** an invitation, a resend, an edit (about both roles), a cancel, a new, rotated or
+  revoked API key, and an assigned role. So someone who may not give a role cannot cancel an invitation to it or
+  revoke a key with it either.
+- **Both are asked about owners and admins too.** Return `False` for them to protect a role you rank above `admin`.
+- **The owner rules are not yours to change.** Whatever your policies answer, only an owner can grant `owner`, remove an
+  owner, or revoke or rotate an owner's key. No owner can be suspended, an organization keeps its last owner, and
+  nobody can remove or suspend themselves. Two things are not on that list, so policies that answer `True` to everyone
+  allow them: cancelling an invitation to `owner`, and reinstating a suspended owner.
+- **Your own subclasses of these actions ask them too,** whatever `policy` you give them, as long as they keep Bast's
+  `handle` or call `super().handle(...)`. One that replaces `handle` skips these checks, and Bast's owner rules.
+- **Suspending or removing someone also cancels the open invitations they sent,** whatever role those are for.
+  `roles.grant` is not asked about them.
+- **A suspension holds only against people who may not undo it.** By default two team leads you let in with
+  `members.manage` can reinstate each other. An API key outlives the suspension or removal of whoever made it, and Bast
+  does not record who that was: a lead who kept a `team_lead` key can use it to reinstate themselves, or to invite
+  themselves back. Revoke that role's keys when you suspend or remove someone, or refuse API keys in your policies
+  (`actor.type == "api_key"`).
+- **The two lists are all or nothing.** `members.manage` opens the whole list of members and of invitations, with
+  every email address.
+- **An API key or an agent is asked the same way** as a person, by the roles it holds.
+- **They may be `async` and [refuse with a code of your own](#refusing-with-your-own-code).** Both can run
+  while rows are locked, the organization's among them, so keep them to a quick query.
+- **`members.invite` alone reveals who is a member:** inviting an address that is already one says so. Resending or
+  cancelling by id also tells whether that invitation is open, accepted or cancelled, though not its address.
+
+`email.verified` and `jobs.view` cannot be replaced. `panther create:policy InviteMember` refuses too: the
+stub it writes lets any signed-in caller through, so write these policies yourself.
 
 ## Testing policies
 
@@ -375,11 +497,12 @@ in an existing app.
 | Error | Cause and fix |
 |---|---|
 | `Unregistered policies: notes.get, ...` | A name used by an action or by `expose` has no `@policy`. Register it |
-| `Policy 'notes.pin' is already registered` | Two files register the same name, often a generated file and your own. Delete one |
+| `Policy 'notes.pin' is already registered` | Two files register the same name, often a generated file and your own. Delete one. For a name of Bast's, such as `email.verified`: only [some of them](#replacing-basts-own-policies) can be replaced |
 | A configuration error about the return value | The policy returned something other than `True` or `False`. Return a `bool` |
 | 404 where you expected 403 | A scope (or the organization) hides the record. That is intended: the caller cannot see it |
 | 403 on lists, creates and counts, 404 on every note | No token was sent, so the caller is anonymous. Send `Authorization: Bearer <token>` |
-| `401` `Invalid or expired access token` | Access tokens last 15 minutes. Log in again ([Configuration](configuration.md#turning-on-the-database-and-sign-in)) |
+| `401` `Invalid or expired access token` | The access token is wrong. Log in again ([Configuration](configuration.md#turning-on-the-database-and-sign-in)) |
+| `401` `session_expired`, "Your session has expired; sign in again" | Access tokens last 15 minutes. Log in again, or use the refresh token |
 
 ## The notes app so far
 

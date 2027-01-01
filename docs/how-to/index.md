@@ -31,6 +31,11 @@ See [the database feature](../features/database.md).
 
 - [Add organizations to an existing app](add-organizations.md): the backfill migration for data you already have.
 
+## Data
+
+- [Soft delete and stamps](soft-delete-and-stamps.md): mark rows deleted, read and restore them, what happens to unique fields, record who created or changed a row, and soft-delete users, organizations and memberships.
+- [Keep rows that never change](append-only.md): an append-only model for ledgers and other records, and how to correct its rows in a migration.
+
 ## Mail and jobs
 
 - [Send an email](send-email.md): `send`, a mailer, and what happens when delivery fails.
@@ -42,6 +47,10 @@ See [the database feature](../features/database.md).
 
 - [Upload and download files](files.md): signed links on the local disk.
 - [Use S3, Spaces or MinIO](s3.md): the same links on an S3-compatible service, and testing with SeaweedFS.
+
+## Money and input
+
+- [Store and check money](money.md): amounts as whole minor units, the ISO 4217 table, the currencies an app supports, and checking a currency code in an action.
 
 ## Operations
 

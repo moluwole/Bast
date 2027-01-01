@@ -8,9 +8,9 @@ assigns roles, lists keys, and revokes or rotates a key.
 
 - An app with `database` and `auth` on. The `organizations` feature changes how roles work, and each
   step says where.
-- A registered user to make the first owner. Register one with `POST /api/auth/register` (a password of
-  at least 12 characters). Without `organizations`, a new user has **no roles**, so nobody can do
-  anything role-guarded yet.
+- A registered user to make the first owner. Register one with `POST /api/auth/register` (a password that
+  meets the [password policy](../features/auth.md#password-policy): by default, at least 12 characters).
+  Without `organizations`, a new user has **no roles**, so nobody can do anything role-guarded yet.
 
 ## Steps
 
@@ -47,7 +47,8 @@ assigns roles, lists keys, and revokes or rotates a key.
       naming another one with it is refused.
     - An owner may grant any role, an admin any role except `owner` (`Only an owner can grant the owner
       role`). A role name is a lower-case letter, then letters, digits, `_` or `-`, at most 64.
-    - The policy is `api_keys.create`: owner or admin. A caller with another role gets `403`.
+    - The policy is `api_keys.create`: owner or admin. A caller with another role gets `403`, unless your app
+      [replaces the policy](../policies.md#replacing-basts-own-policies); `roles.grant` then says which roles their keys may have.
 
 3. **Use the key.** Send it in `X-API-Key`, instead of a bearer token:
 
@@ -62,8 +63,8 @@ assigns roles, lists keys, and revokes or rotates a key.
     ```
 
     A key acts as an actor of type `api_key` with its one role. It is not a user: a policy that needs a
-    person (`actor.type == "user"`) refuses it. An API key can create no API keys unless its role is
-    owner or admin:
+    person (`actor.type == "user"`) refuses it. By default an API key can create no API keys unless its
+    role is owner or admin:
 
     ```json
     {"error":{"code":"forbidden","message":"You are not allowed to do this","details":null}}
@@ -170,7 +171,8 @@ ids until you rebuild its tables, as
   not a whole number from 1 to 9223372036854775807 is `422`. When two requests revoke or rotate the same
   key at once, one succeeds and the other gets the `404`.
 - An owner's key can be revoked or rotated only by an owner: an admin gets `403` `Only an owner can revoke
-  an owner key` (`rotate` for a rotation).
+  an owner key` (`rotate` for a rotation). Any other key needs a caller who may grant its role (`roles.grant`): an
+  owner or admin by default.
 - A rotation is one transaction: the new key is saved and the old one deleted together, or neither.
 - With `audit` on, both are audited. The audit entry of a rotation does not hold the new key.
 - The caller is resolved once per request. A key that revokes or rotates itself inside one GraphQL
@@ -230,7 +232,8 @@ any the person knew.
 
 | What you see | Cause and fix |
 |---|---|
-| `403 forbidden` creating a key | With `organizations` on: no `X-Organization` header, so the caller acts in no organization and holds no role. Otherwise the caller is not an owner or admin: grant a role first (step 1) |
+| `403 organization_required` creating a key | With `organizations` on: the request has no `X-Organization` header |
+| `403 forbidden` creating a key | The caller is not an owner or admin: grant a role first (step 1) |
 | `Only an owner can grant the owner role` | An admin tried to grant `owner` |
 | `422` with a role-name message | A role name is a lower-case letter, then letters, digits, `_` or `-` |
 | `422` `Send either an Authorization header or an X-API-Key header, not both` | Send one credential |

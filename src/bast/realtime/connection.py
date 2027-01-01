@@ -40,15 +40,27 @@ from pydantic import BaseModel
 from starlette.datastructures import Headers
 from starlette.websockets import WebSocket
 
+from bast import _json
 from bast.actions import Action, ActionSpec
 from bast.doors import API_KEY_HEADER, audit_refused_caller, error_details, resolve_caller, retry_after, run_served
-from bast.errors import BastError, Busy, PolicyDenied, RateLimitUnavailable, Unauthenticated
-from bast.hooks import Caller, get_hooks
+from bast.errors import (
+    AiUnavailable,
+    BastError,
+    Busy,
+    CredentialExpired,
+    InvalidInput,
+    PolicyDenied,
+    RateLimitUnavailable,
+    Unauthenticated,
+    bare_copy,
+    logged,
+)
+from bast.hooks import Caller, OrganizationNotFound, get_hooks
 from bast.realtime import CloseCode
 from bast._client import address_bucket
 from bast.realtime.hub import ActorKey
-from bast.realtime.protocol import Auth, Call, Ping, ProtocolError, Subscribe, error, message, parse, result
-from bast.serialization import dumps
+from bast.realtime.protocol import Auth, Call, Ping, ProtocolError, Subscribe, error, exact_input, message, parse, result
+from bast.serialization import renderer_of
 
 if TYPE_CHECKING:
     from bast.realtime.runtime import Realtime
@@ -330,6 +342,16 @@ class BaseConnection:
         """Read the protocol's first message(s) and `_establish` the caller, or refuse (`_refuse`)."""
         raise NotImplementedError
 
+    async def _told(self, caller: Caller) -> tuple[Any, Any]:
+        """What the client is told its caller is: the actor's id and the organization, as public ids when
+        the app has them (`bast.models.ids.told_caller`)."""
+        actor = caller.actor
+        if "database" not in get_hooks().features:
+            return actor.id, caller.organization_id
+        from bast.models.ids import told_caller
+
+        return await told_caller(actor.type, actor.id, caller.organization_id)
+
     async def _establish(self, auth: Auth) -> Caller:
         """Resolve `auth`'s credential (`_resolve_credential`), count the connection against its actor, and
         keep what it authenticated as for the connection's life."""
@@ -348,12 +370,12 @@ class BaseConnection:
     async def _resolve_credential(self, headers: Headers) -> Caller:
         """The caller `headers` stand for (`Realtime.resolve`, which audits a refusal as "realtime.connect");
         a refusal closes the connection: 4401 for a credential refused, 4403 for an organization the caller may
-        not act in, 4400 for another client error, 1011 when the server could not tell."""
+        not act in (`PolicyDenied`, or `OrganizationNotFound` with `ORGANIZATION_REFUSAL=not_found`), 4400 for another client error, 1011 when the server could not tell."""
         try:
-            return await self._runtime.resolve(headers)
+            return await self._runtime.resolve(headers, client=self.client)
         except Unauthenticated as exc:
             self._refuse(CloseCode.UNAUTHENTICATED, exc.code, exc.message, error_details(exc))
-        except PolicyDenied as exc:
+        except (PolicyDenied, OrganizationNotFound) as exc:  # `ORGANIZATION_REFUSAL=not_found`: not ours, 404
             self._refuse(CloseCode.FORBIDDEN, exc.code, exc.message, error_details(exc))
         except BastError as exc:
             if exc.status >= 500 or isinstance(exc, Busy):
@@ -384,8 +406,15 @@ class BaseConnection:
         says."""
 
     def _headers_for(self, auth: Auth) -> Headers:
-        """The handshake's headers without any credential or organization header, plus the `auth` message's."""
-        stripped = {b"authorization", API_KEY_HEADER.encode(), self._settings.organization_header.lower().encode("latin-1")}
+        """The handshake's headers without any credential, cookie or organization header, plus the `auth`
+        message's. Cookies go too: a browser sends them to a socket any page opens (WebSockets are not bound by
+        CORS), so a caller step that reads one must never see them here."""
+        stripped = {
+            b"authorization",
+            b"cookie",
+            API_KEY_HEADER.encode(),
+            self._settings.organization_header.lower().encode("latin-1"),
+        }
         raw = [(name, value) for name, value in self._ws.headers.raw if name.lower() not in stripped]
         if auth.token is not None:
             raw.append((b"authorization", f"Bearer {auth.token}".encode("latin-1", "replace")))
@@ -404,7 +433,11 @@ class BaseConnection:
             self._watchers.append(asyncio.create_task(self._expire(self.expires_at)))
 
     async def _expire(self, at: int) -> None:
-        await asyncio.sleep(max(0.0, at - time.time()))
+        try:
+            delay = at - time.time()
+        except OverflowError:  # an integer `exp` too large for a float: it never comes (`decode_access_claims`)
+            return
+        await asyncio.sleep(max(0.0, delay))
         self.close_soon(CloseCode.EXPIRED, "Token expired")
 
     async def _recheck_every(self, interval: float) -> None:
@@ -449,9 +482,10 @@ class BaseConnection:
 
     async def recheck(self, *, optional: bool = False) -> bool:
         """Resolve the caller again from the connection's headers: refused, the connection closes (4440 past
-        the token's expiry, else 4441; 4442 when it may no longer act in the organization). An error that
-        is no refusal (the database down) is logged and the connection kept as the caller it had: the next
-        re-check tries again (and sees any role change then), and every call re-resolves anyway.
+        the token's expiry or refused with `CredentialExpired`, else 4441; 4442 when it may no longer act in the
+        organization). An error that is no refusal (the database down) is logged and the connection kept as the
+        caller it had: the next re-check tries again (and sees any role change then), and every call re-resolves
+        anyway.
         A caller whose roles changed has its subscriptions checked again; one it may no longer hold, or whose
         check fails with any error, is dropped (`unsubscribed` with no id). False when it had no turn and answer
         within `Realtime.event_timeout` (the caller is then neither refused nor replaced); `optional`: skipped
@@ -464,14 +498,20 @@ class BaseConnection:
             # Turns of their own, process-wide: subscription re-checks holding every `recheck_slots` turn on a
             # stalled database never make a revoked credential wait. The bound covers the wait for the turn.
             async with turn(self._runtime.credential_slots, self._runtime.event_timeout):
-                caller = await self._runtime.resolve(self.headers, RECHECK_SPEC)
-        except Unauthenticated:
-            if self.expires_at is not None and time.time() >= self.expires_at:
+                caller = await self._runtime.resolve(self.headers, RECHECK_SPEC, client=self.client)
+            kept = caller.actor.credential_refusal
+            if kept is not None and self.caller.actor.type != "anonymous":
+                # A credential step kept the refusal (`refusal_is_anonymous`): a signed-in connection never turns
+                # anonymous; it is refused as without the opt-in.
+                raise bare_copy(kept)
+        except Unauthenticated as refused:
+            expired = self.expires_at is not None and time.time() >= self.expires_at
+            if expired or isinstance(refused, CredentialExpired):  # an app's step may say so itself
                 self.close_soon(CloseCode.EXPIRED, "Token expired")
             else:
                 self.close_soon(CloseCode.REVOKED, "Credential revoked")
             return True
-        except PolicyDenied:
+        except (PolicyDenied, OrganizationNotFound):
             self.close_soon(CloseCode.REMOVED, "No longer allowed in the organization")
             return True
         except TurnTimedOut:
@@ -524,14 +564,15 @@ class Connection(BaseConnection):
     async def _authenticate_once(self) -> None:
         text = await self._next(self._settings.realtime_auth_timeout, "No auth message in time")
         try:
-            first = parse(text)
+            first = parse(text, max_depth=self._settings.request_max_json_depth)
         except ProtocolError as exc:
             self._refuse(CloseCode.BAD_MESSAGE, "bad_request", exc.message)
         if not isinstance(first, Auth):
             self._refuse(CloseCode.BAD_MESSAGE, "bad_request", "The first message must be auth")
         caller = await self._establish(first)
         actor = caller.actor
-        self.send(message("ready", actor={"type": actor.type, "id": actor.id}, organization=caller.organization_id))
+        actor_id, organization = await self._told(caller)
+        self.send(message("ready", actor={"type": actor.type, "id": actor_id}, organization=organization))
 
     def _report_refusal(self, error_code: str, text: str, details: object) -> None:
         self.send(error(None, error_code, text, details))
@@ -612,7 +653,7 @@ class Connection(BaseConnection):
 
     async def _handle(self, text: str) -> None:
         try:
-            received = parse(text)
+            received = parse(text, max_depth=self._settings.request_max_json_depth)
         except ProtocolError as exc:
             self.send(error(exc.id, "bad_request", exc.message, None))
             return
@@ -623,7 +664,7 @@ class Connection(BaseConnection):
             self.send(message("pong", id=received.id))
             return
         if isinstance(received, Call):
-            await self._call(received)
+            await self._call(received, text)
             return
         if isinstance(received, Subscribe):
             await self._subscribe(received)
@@ -662,12 +703,14 @@ class Connection(BaseConnection):
         self.subscriptions.discard(channel)
         self._runtime.hub.unsubscribe(channel, self)
 
-    async def _call(self, call: Call) -> None:
+    async def _call(self, call: Call, text: str) -> None:
         """Run `call` as the REST door runs a request (`bast.rest.handle`): one request session (with
         `database`), the caller resolved again from the connection's headers (so an expired, revoked or removed
         caller is refused here even before a re-check closes the connection), a refused caller audited, then
         `run_served(..., via="websocket")`, whose result is rendered inside the action's context. Errors are
-        REST's error body."""
+        REST's error body. For an action whose input holds a `Decimal`, the input is read again from the frame
+        `text` exactly, as REST and MCP read it (`bast._json.exact_input`); a frame too costly to read so is
+        answered with a call error and the connection stays open."""
         spec = self._runtime.specs.get(call.action)
         if spec is None:
             self.send(error(call.id, "not_found", "Unknown action", None))
@@ -675,6 +718,18 @@ class Connection(BaseConnection):
         if spec.upload_params:  # files arrive as multipart, which only REST takes
             self.send(error(call.id, "unsupported_media_type", "This action takes file uploads: call it over REST", None))
             return
+        if spec.takes_decimal:
+            costly = False
+            try:
+                call = dataclasses.replace(call, input=exact_input(text, spec.input_model))
+            except _json.JSONTooCostly:
+                costly = True
+            except ProtocolError as exc:
+                self.send(error(call.id, "bad_request", exc.message, None))
+                return
+            if costly:  # outside the handler: the error is not kept
+                self._send_error(call.id, InvalidInput(_json.TOO_COSTLY_MESSAGE), spec.name)
+                return
         provider = get_hooks().session
         # As on REST: a read-only action's request session starts read-only (no extra round trip on PostgreSQL).
         session: AbstractAsyncContextManager[None] = (
@@ -683,20 +738,22 @@ class Connection(BaseConnection):
         try:
             async with session:
                 try:
-                    caller = await resolve_caller(spec, self.headers, self._settings)
+                    caller = await resolve_caller(spec, self.headers, self._settings, raw_input=call.input)
                 except BastError as exc:
-                    await audit_refused_caller(spec, self.headers, self._settings, exc, "websocket")
+                    await audit_refused_caller(spec, self.headers, self._settings, exc, "websocket", raw_input=call.input, client=self.client)
                     raise
                 body = await run_served(
-                    spec, call.input, caller, via="websocket", headers=self.headers, client=self.client, render=dumps
+                    spec, call.input, caller, via="websocket", headers=self.headers, client=self.client, render=renderer_of(spec)
                 )
         except BastError as exc:
             self._send_error(call.id, exc, spec.name)
-            if isinstance(exc, Unauthenticated | PolicyDenied):
+            if isinstance(exc, Unauthenticated | PolicyDenied | OrganizationNotFound):
                 self._runtime.recheck_soon(self)
             return
-        except Exception:
-            logger.exception("Unhandled error in action %s", spec.name)
+        except Exception as exc:
+            logger.exception(
+                "Unhandled error in action %s", spec.name, extra=logged(exc, via="websocket", action=spec.name)
+            )
             self.send(error(call.id, "internal_error", _INTERNAL_MESSAGE, None))
             return
         self.send(result(call.id, body))
@@ -705,12 +762,15 @@ class Connection(BaseConnection):
         """REST's error body for `exc` (`bast.rest.error_response`'s rules): a server error never shows its
         message; Busy is answered as it is and logged without a traceback; `retry_after` is in the details."""
         if isinstance(exc, Busy):
-            if not isinstance(exc, RateLimitUnavailable | CheckTimedOut):  # those are logged where they happen
+            if not isinstance(exc, RateLimitUnavailable | CheckTimedOut | AiUnavailable):  # logged where they happen
                 logger.warning("Action %s: the database was busy (a lock wait or a statement timed out)", action)
-            self.send(error(id, exc.code, exc.message, {"retry_after": exc.retry_after}))
+            wait = retry_after(exc)  # none when a model outage did not say when
+            self.send(error(id, exc.code, exc.message, {"retry_after": wait} if wait is not None else None))
             return
         if exc.status >= 500:
-            logger.error("Server error in action %s", action, exc_info=exc)
+            logger.error(
+                "Server error in action %s", action, exc_info=exc, extra=logged(exc, via="websocket", action=action)
+            )
             self.send(error(id, "internal_error", _INTERNAL_MESSAGE, None))
             return
         details = error_details(exc)

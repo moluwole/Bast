@@ -263,7 +263,8 @@ them. Build one app per process (as `panther run` does).
 | `actor` | The resolved caller, an `Actor` (`type`, `id`, `roles`) |
 | `organization_id` | The organization the call acts in, or `None` |
 | `headers` | The request's headers, read-only, with lower-case names. Left out of `repr(call)` |
-| `client` | The client's address as the ASGI server reported it, or `None`. Bast reads no proxy header; see [Security considerations](#security-considerations) |
+| `client` | The peer, as the ASGI server reported it, or `None`. Behind a reverse proxy this is the proxy. See [Security considerations](#security-considerations) |
+| `client_address` | The client's address after `TRUSTED_PROXIES`: `client`, or, when that is a trusted proxy, the address it forwarded. `None` when the server reported no peer. The same value as `ctx.client_address` and the one rate limits count |
 | `input` | The raw input as the door read it, read-only. Nested values are not frozen: do not change them. Left out of `repr(call)` |
 
 ### Where it runs, and where it does not
@@ -315,6 +316,34 @@ async def read_only_switch(call: ActionCall, call_next):
     return await call_next()
 ```
 
+A policy gets the actor and the record only, never the request, so a check on the caller's address belongs
+here. `call.client_address` is the address after `TRUSTED_PROXIES` (`None` with no network caller; a peer that
+is not an IP, such as a test client's, is not one either):
+
+```python
+import ipaddress
+
+from bast import ActionCall, PolicyDenied
+
+OFFICE = ipaddress.ip_network("203.0.113.0/24")
+
+
+def from_the_office(address: str | None) -> bool:
+    try:
+        return address is not None and ipaddress.ip_address(address) in OFFICE
+    except ValueError:  # not an IP address
+        return False
+
+
+async def admin_from_the_office(call: ActionCall, call_next):
+    """Refuses the admin actions to a caller outside the office network."""
+    if call.action.startswith("admin_") and not from_the_office(call.client_address):
+        raise PolicyDenied("Admin actions are only available from the office")
+    return await call_next()
+```
+
+As with every refusal from action middleware, this one is not audited.
+
 ### When the rules are broken
 
 Bast enforces the rules so that a committed write is never answered as a failure. The error log line
@@ -338,7 +367,9 @@ In REST and MCP the request's database session is already open when the caller i
 middleware runs **while the request holds a database connection**. Keep it quick: an in-memory or Redis
 counter, a log line, a span. It runs outside the action's context, and it **must not open
 `bast.context(...)`**: that would take a second connection from the pool while the request holds one,
-and under load the pool runs dry. Middleware that needs the database is not supported yet.
+and under load the pool runs dry. For work that must write after a call (a "last active" stamp, say), use an
+[after-action hook](../actions.md#after-action-hooks): it runs after the action, in a context of its own,
+once the request's connection is free.
 
 A slow middleware holds that connection for as long as it waits. Put a time limit on any call it makes
 outside the process (a Redis counter, a remote check), so that a slow service cannot hold connections
@@ -402,11 +433,13 @@ unless `CSRF_PROTECTION=false` (see [Refuse cross-site requests (CSRF)](../how-t
 
 - Middleware runs before the pipeline, so nothing it does is audited and no policy sees it. Do not move
   permission checks into it: a refusal there leaves no audit entry.
-- `call.client` is the client address the ASGI server put in the request. Bast reads no
-  `X-Forwarded-For` header itself, but the server (or a request middleware) may: if it is set to trust
-  proxy headers, `call.client` is the address those headers name; if not, behind a proxy it is the
-  proxy's address, and a limit keyed on it limits everyone at once. A limit keyed on IP is only as good
-  as that setting: trust forwarded headers from your own proxy only, or a client can choose its address.
+- `call.client` is the peer: the address the ASGI server put in the request. Behind a proxy it is the
+  proxy's address. Use `call.client_address` for the client: Bast works it out from `TRUSTED_PROXIES` and
+  `TRUSTED_PROXY_HEADER` ([Reverse proxy and HTTPS](../deployment/reverse-proxy.md)), so a header from any
+  peer you did not list changes nothing. Do not read `X-Forwarded-For` or `Forwarded` from `call.headers`
+  yourself: the left-most entries are the client's own, and a client can write them. In request middleware,
+  `bast.middleware.client_address(request)` gives the same value.
+- `call.client_address` is personal data. Do not log it where you would not log an IP address.
 - A `doors=` middleware matches the path as the request reaches it. A middleware listed **after** it
   (inside it) that rewrites `scope["path"]` can route around it: rewrite `/old/orders` to `/api/orders`
   and an outer `doors=("rest",)` check saw `/old/orders`, skipped, and the request still reaches the REST
@@ -424,7 +457,8 @@ unless `CSRF_PROTECTION=false` (see [Refuse cross-site requests (CSRF)](../how-t
   (1 MiB), and a body over it is answered `413 too_large`. The cap is raised for an upload route only
   when the route runs, so a middleware that reads every body caps uploads at `REQUEST_MAX_BYTES` too.
 - Action middleware cannot change an action's input or replace its result.
-- Action middleware cannot use the database (see [The database connection](#the-database-connection)).
+- Action middleware cannot use the database (see [The database connection](#the-database-connection)). An
+  [after-action hook](../actions.md#after-action-hooks) can.
 - It does not run for jobs, scheduled jobs or `run_action` calls from your own code.
 - Middleware cannot be added after the app is built.
 - There is no `async def (request, call_next)` form at the request layer. Write a pure ASGI class (as

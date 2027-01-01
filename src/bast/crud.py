@@ -18,19 +18,23 @@ non-nullable field is rejected by validation.
 """
 
 import inspect
+from dataclasses import replace
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Annotated, Any
 
 from pydantic import Field
 
 from bast.actions import Action, ActionSpec, CrudOp, registry, spec_for
 from bast._context import Context
-from bast.errors import ConfigurationError
+from bast._missing_organization import refuse
+from bast.errors import ConfigurationError, PolicyDenied
+from bast.types import AsString
 from bast._naming import snake_case
 from bast.models.base import Model
-from bast.models.fields import FieldSpec, is_json_dict
-from bast.models.schema import input_type
-from bast.models.query import Page
+from bast.models.fields import FieldSpec, is_filterable
+from bast.models.schema import input_type, is_input, marked_type
+from bast.models.ids import in_organization, resolve_filters, resolve_references
+from bast.models.query import OffsetPage, Page, page_bounds
 
 _ORDER: tuple[CrudOp, ...] = ("list", "get", "create", "update", "delete")
 
@@ -52,7 +56,7 @@ def generate_crud(model: type[Model]) -> list[ActionSpec]:
         unset = [
             spec.name
             for spec in model.__bast__.fields.values()
-            if spec.read_only and not spec.has_default and not spec.nullable
+            if spec.read_only and not spec.has_default and not spec.nullable and spec.name != model.__bast__.owned_by
         ]
         if unset:
             raise ConfigurationError(
@@ -118,33 +122,66 @@ def _param(name: str, annotation: Any, default: Any = inspect.Parameter.empty) -
     return inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default=default, annotation=annotation)
 
 
+def _filter_type(model: type[Model], spec: FieldSpec) -> Any:
+    """A list filter's annotation: the field's type, or for a belongs-to's `<name>_id` the target's id type. A field
+    declared `AsString` or `Id` keeps its marker, so the GraphQL door types its filter as its input and output;
+    the action still gets the field's Python type."""
+    if spec.relation is not None:
+        return input_type(replace(spec, nullable=True), model)
+    tp: Any = marked_type(spec)
+    if spec.api_type == "string":
+        tp = Annotated[tp, AsString]
+    return tp | None
+
+
 def _filter_fields(model: type[Model]) -> list[FieldSpec]:
     return [
         spec
         for spec in model.__bast__.fields.values()
-        if not spec.hidden and not is_json_dict(spec.python_type)  # a hidden field cannot be probed
+        if is_filterable(spec)
     ]
 
 
 def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[..., Awaitable[Any]]:
     fields = list(model.__bast__.fields.values())
-    writable = [spec for spec in fields if not spec.read_only]  # ruling R16: read-only is never input
+    # Ruling R16: read-only is never input; nor is a stamp (`ModelInfo.stamps`), which the flush sets from the actor.
+    writable = [spec for spec in fields if is_input(model, spec)]
     base = [inspect.Parameter("self", inspect.Parameter.POSITIONAL_OR_KEYWORD),
             inspect.Parameter("ctx", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=Context)]
     params: list[inspect.Parameter] = []
     returns: Any = None
     handle: Callable[..., Awaitable[Any]]
 
-    if op == "list":
+    if op == "list" and model.__bast__.pagination == "offset":
+        params = [_param("page", int | None, None), _param("page_size", int | None, None)]
+        params += [_param(spec.name, _filter_type(model, spec), None) for spec in _filter_fields(model)]
+        returns = OffsetPage[model]
+
+        async def offset_list_handle(self: Action, ctx: Context, **kwargs: Any) -> Any:
+            number = kwargs.pop("page")
+            size = kwargs.pop("page_size")
+            number = 1 if number is None else number
+            held = in_organization(model.query(), model)  # first: a refusal must not depend on what a filter names
+            exact = await resolve_filters(model, {key: value for key, value in kwargs.items() if value is not None})
+            if exact is None:  # a belongs-to filter names no record this caller can see: no rows, same checks
+                number, size = page_bounds(number, size)
+                return OffsetPage[Any](items=[], total_count=0, page=number, page_size=size, has_next_page=False)
+            return await held.where(**exact).page(number=number, size=size)
+
+        handle = offset_list_handle
+    elif op == "list":
         filters = _filter_fields(model)
         params = [_param("first", int | None, None), _param("after", str | None, None)]
-        params += [_param(spec.name, spec.python_type | None, None) for spec in filters]
+        params += [_param(spec.name, _filter_type(model, spec), None) for spec in filters]
         returns = Page[model]
 
         async def list_handle(self: Action, ctx: Context, **kwargs: Any) -> Any:
             page_args = {key: kwargs.pop(key) for key in ("first", "after")}
-            exact = {key: value for key, value in kwargs.items() if value is not None}
-            return await model.where(**exact).paginate(**page_args)
+            held = in_organization(model.query(), model)  # first: a refusal must not depend on what a filter names
+            exact = await resolve_filters(model, {key: value for key, value in kwargs.items() if value is not None})
+            if exact is None:  # a belongs-to filter names no record this caller can see
+                return Page[Any](items=[], next_cursor=None)
+            return await held.where(**exact).paginate(**page_args)
 
         handle = list_handle
     elif op == "get":
@@ -158,15 +195,21 @@ def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[...,
     elif op == "create":
         for spec in writable:
             default: Any = inspect.Parameter.empty
-            if spec.has_default:
+            if spec.default_is_factory:  # `default=uuid4`: called for each call, never one shared value
+                default = Field(default_factory=spec.default)
+            elif spec.has_default:
                 default = spec.make_default()
             elif spec.nullable:
                 default = None
-            params.append(_param(spec.name, input_type(spec), default))
+            params.append(_param(spec.name, input_type(spec, model), default))
         returns = model
+        owned_by = model.__bast__.owned_by
 
         async def create_handle(self: Action, ctx: Context, **kwargs: Any) -> Any:
-            record = model(**kwargs)
+            # A tenant model's row gets its organization at the flush. Another row's is found before its links are, so that
+            # a call with none is refused for the row.
+            owner = {} if owned_by is None else {owned_by: _organization_of(ctx, model)}
+            record = model(**{**await resolve_references(model, kwargs), **owner})
             await record.save()
             return record
 
@@ -174,7 +217,7 @@ def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[...,
     elif op == "update":
         params = [_param(singular, model)]
         for spec in writable:
-            annotation: Any = input_type(spec)
+            annotation: Any = input_type(spec, model)
             # A FieldInfo as the default: pydantic uses it as the field (factory default, so no
             # non-serialisable default reaches the JSON schema).
             params.append(_param(spec.name, annotation, Field(default_factory=_new_unset, exclude_if=_is_unset)))
@@ -182,7 +225,8 @@ def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[...,
 
         async def update_handle(self: Action, ctx: Context, **kwargs: Any) -> Any:
             record = kwargs.pop(singular)
-            for key, value in kwargs.items():
+            sent = {key: value for key, value in kwargs.items() if value is not _UNSET}
+            for key, value in (await resolve_references(model, sent)).items():
                 if value is not _UNSET:
                     setattr(record, key, value)
             await record.save()
@@ -200,13 +244,23 @@ def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[...,
 
     clash = {p.name for p in params} & {"self", "ctx"}
     if op == "list":
-        clash |= {spec.name for spec in fields} & {"first", "after"}
+        reserved = {"page", "page_size"} if model.__bast__.pagination == "offset" else {"first", "after"}
+        clash |= {spec.name for spec in fields} & reserved
     if clash:
         raise ConfigurationError(f"{model.__name__}: field(s) {', '.join(sorted(clash))} clash with reserved CRUD parameter names")
     handle.__signature__ = inspect.Signature(base + params, return_annotation=returns)  # pyright: ignore[reportFunctionMemberAccess]
     handle.__annotations__ = {p.name: p.annotation for p in base[1:] + params} | {"return": returns}
     handle.__qualname__ = handle.__name__ = f"{op}_{singular}"
     return handle
+
+
+def _organization_of(ctx: Context, model: type[Model]) -> int:
+    """The call's organization, which a new row of the global `model` belongs to; refused as a tenant model's is when
+    the call has none."""
+    if ctx.organization_id is None:
+        refuse(ctx)
+        raise PolicyDenied(f"A {model.__name__} belongs to an organization, and this context has none")
+    return ctx.organization_id
 
 
 def _new_unset() -> Any:

@@ -113,7 +113,8 @@ The record is loaded, through the scopes and the caller's organization, before t
 
 | Situation | Status | `code` |
 |---|---|---|
-| Credentials are present but invalid or expired | 401 | `unauthenticated` |
+| Credentials are present but invalid | 401 | `unauthenticated` |
+| A token was valid and has expired | 401 | `session_expired` |
 | The record does not exist, is in another organization, or a scope hides it | 404 | `not_found` |
 | The policy returned `False`, or your code raised `PolicyDenied` | 403 | `forbidden` |
 | The `X-Organization` header names an organization the caller is not in | 403 | `forbidden` |
@@ -147,7 +148,8 @@ as code.
 | An error about the policy's return value | The policy returned something other than `True` or `False`. Return a `bool` |
 | 404 where you expected 403 | A scope or the organization hides the record. That is intended |
 | 403 on every call, even for you | No token was sent, so you are anonymous. Send `Authorization: Bearer <token>` |
-| 401 `Invalid or expired access token` | Access tokens last 15 minutes. Log in again |
+| 401 `Invalid or expired access token` | The access token is wrong. Log in again |
+| 401 `session_expired` | Access tokens last 15 minutes. Log in again, or use the refresh token |
 
 ## Related
 

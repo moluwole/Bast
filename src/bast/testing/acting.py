@@ -12,7 +12,7 @@ an app without `auth`) loads none of them.
 """
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, Literal
 from uuid import uuid4
@@ -98,21 +98,41 @@ async def caller_headers(app: "Bast", acting: Acting) -> dict[str, str]:
     if acting.kind == "headers":
         return dict(acting.headers)
     if acting.user is not None:
-        from bast.auth.tokens import issue_access_token
+        from bast.auth.tokens import access_subject, issue_access_token
 
-        token = issue_access_token(_saved_id(acting.user), generation=acting.user.session_generation or 0)
+        _saved_id(acting.user)  # an unsaved user is refused before a token is built for them
+        token = issue_access_token(access_subject(acting.user), generation=acting.user.session_generation or 0)
         headers["Authorization"] = f"Bearer {token}"
     elif acting.key is not None:
         headers[API_KEY_HEADER] = acting.key.secret
     organization = await organization_of(app, acting)
     if organization is not None:
-        headers[app.settings.organization_header] = str(organization)
+        headers[app.settings.organization_header] = await organization_header(organization)
     return headers
+
+
+async def organization_header(organization: int) -> str:
+    """The organization header's value naming organization `organization`: its public id when the app has
+    public ids (`public_ids`), as a client would send it, else its id."""
+    from bast.models.ids import organization_public_id
+
+    public = organization_public_id()
+    if public is None:
+        return str(organization)
+    from bast.auth.request import lookup
+    from bast.organizations.models import Organization
+
+    async with lookup("testing.organization"):
+        found = await Organization.where(id=organization).first()
+    if found is None:
+        raise ValueError(f"No organization {organization}")
+    return str(getattr(found, public))
 
 
 async def organization_of(app: "Bast", acting: Acting) -> int | None:
     """The organization `acting` acts in: the one given, else a user's only membership (with
-    `organizations`); ValueError for a user with none, or several, naming them."""
+    `organizations`, whatever its status: a suspended member's calls are then refused, as the app would
+    refuse them); ValueError for a user with none, or several, naming them."""
     if acting.org_given or acting.user is None or "organizations" not in app.features:
         return acting.org
     from bast.auth.request import lookup
@@ -134,13 +154,16 @@ async def organization_of(app: "Bast", acting: Acting) -> int | None:
     )
 
 
-async def internal_caller(app: "Bast", spec: ActionSpec, acting: Acting) -> Caller:
+async def internal_caller(
+    app: "Bast", spec: ActionSpec, acting: Acting, inputs: Mapping[str, Any] | None = None
+) -> Caller:
     """Who an internal call of `spec` runs as, for a user, an API key or no one: the caller the REST and
     GraphQL doors resolve from `acting`'s headers (`bast.doors.resolve_caller` with the installed caller
     steps, `Hooks.callers`, not the MCP door's `Hooks.tool_callers`; it raises their errors). A system
-    actor (the client's own, `as_system`) has no headers: the client runs it as it is."""
+    actor (the client's own, `as_system`) has no headers: the client runs it as it is. `inputs` are the call's,
+    for an action that takes its organization from an argument."""
     headers = await caller_headers(app, acting)
-    return await resolve_caller(spec, Headers(headers=headers), app.settings)
+    return await resolve_caller(spec, Headers(headers=headers), app.settings, raw_input=inputs)
 
 
 def _saved_id(model: Any) -> int:
@@ -168,6 +191,7 @@ class Users:
         org: "str | Organization | None" = None,
         role: str | None = None,
         roles: Sequence[str] = (),
+        **fields: Any,
     ) -> "User":
         """A saved `User` (`password` stored as its argon2 hash; `email` lower-cased, a fresh address
         by default) who can log in.
@@ -177,6 +201,9 @@ class Users:
         organization, and to "member" when `org` is an existing `Organization`, so a seeded user does
         not gain the owner's rights in an organization by default. `roles=` (app-wide roles) is refused there.
         Without it: `org` must be None, `role` is unused, and each of `roles` is an app-wide `UserRole`.
+
+        `fields` are the app's extension fields of `User` (`Bast(model_extensions=...)`), set before the save;
+        any other name is a `TypeError`.
         """
         require_feature(self._app, "auth", "client.users.create")
         organizations = "organizations" in self._app.features
@@ -190,10 +217,11 @@ class Users:
         from bast.auth.models import User, UserRole
         from bast.auth.passwords import hash_password
 
+        _check_extension_fields(User, fields, "client.users.create")
         address = (email if email is not None else f"user-{uuid4().hex[:12]}@example.test").strip().lower()
         password_hash = await asyncio.to_thread(hash_password, password)
         async with context(actor=SEED_ACTOR, org=None, label="testing.seed.users"):
-            user = User(email=address, password_hash=password_hash, name=name)
+            user = User(email=address, password_hash=password_hash, name=name, **fields)
             await user.save()
             if organizations:
                 from bast.organizations.models import Membership
@@ -217,11 +245,16 @@ class Orgs:
     def __init__(self, app: "Bast") -> None:
         self._app = app
 
-    async def create(self, name: str) -> "Organization":
-        """A saved `Organization` named `name`, with a slug made from it (unique)."""
+    async def create(self, name: str, **fields: Any) -> "Organization":
+        """A saved `Organization` named `name`, with a slug made from it (unique). `fields` are the app's
+        extension fields of `Organization` (`Bast(model_extensions=...)`), set before the save; any other
+        name is a `TypeError`."""
         require_feature(self._app, "organizations", "client.orgs.create")
+        from bast.organizations.models import Organization
+
+        _check_extension_fields(Organization, fields, "client.orgs.create")
         async with context(actor=SEED_ACTOR, org=None, label="testing.seed.orgs"):
-            return await _new_organization(name)
+            return await _new_organization(name, **fields)
 
 
 class ApiKeys:
@@ -253,16 +286,27 @@ class ApiKeys:
         return TestApiKey(model=key, secret=plaintext)
 
 
-async def _new_organization(name: str) -> "Organization":
-    """A saved organization named `name`, in the open context, its slug unique as registration makes it."""
+def _check_extension_fields(model: Any, fields: dict[str, Any], where: str) -> None:
+    """`TypeError` for a name that is not an extension field of `model` (or an extension belongs-to's `_id`)."""
+    info = model.__bast__
+    allowed = set(info.extension_fields)
+    allowed |= {f"{name}_id" for name in info.extension_relations}
+    for name in fields:
+        if name not in allowed:
+            raise TypeError(f"{where}: {model.__name__} has no extension field {name!r}")
+
+
+async def _new_organization(name: str, **fields: Any) -> "Organization":
+    """A saved organization named `name` (and the extension `fields`), in the open context, its slug unique as
+    registration makes it."""
     from bast._naming import slugify
     from bast.organizations.models import Organization
 
     base = slugify(name)
     slug, n = base, 1
-    while await Organization.where(slug=slug).first() is not None:
+    while await Organization.with_deleted().where(slug=slug).first() is not None:  # a soft-deleted one's too
         n += 1
         slug = f"{base}-{n}"
-    organization = Organization(name=name, slug=slug)
+    organization = Organization(name=name, slug=slug, **fields)
     await organization.save()
     return organization

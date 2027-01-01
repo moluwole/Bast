@@ -26,7 +26,7 @@ from bast.actions import ActionSpec
 from bast.actions import registry as action_registry
 from bast.auth import ApiKey, User, hash_password, issue_access_token, new_api_key, resolve_request
 from bast.auth.models import UserRole
-from bast.auth.request import AuthStep, lookup
+from bast.auth.request import STORED_ACTOR_LOOKUP_LABEL, AuthStep, lookup
 from bast.database import Database
 from bast.database import engine as bast_db
 from bast.doors import resolve_caller, run_caller_steps, user_check_deferred
@@ -34,9 +34,12 @@ from bast.errors import ConfigurationError, InvalidInput, MissingContextError, U
 from bast.hooks import Caller, get_hooks
 from bast.models import registry
 from bast.organizations import Membership, Organization
+from bast.organizations import request as organization_request
+from bast.organizations.request import resolve_stored_member
 from tests.conftest import ALL_FEATURES
 from tests.support import shop_actions as _shop_actions  # noqa: F401  # registers once, outside any snapshot
 from tests.support.caller_counts import CallerCounts, count_caller_queries
+from tests.support.membership_statements import caller_executions, sqlite_plan
 
 SYSTEM = system("test")
 SECRET = SecretStr("caller-queries-tests-secret-key-at-least-32-bytes")
@@ -211,6 +214,137 @@ async def test_non_member_is_denied_after_one_query(app_all: Bast, world: World)
         response, counts = await count_during(app_all, lambda: client.get("/api/orders", headers=headers))
     assert response.status_code == 403
     assert (counts.caller_checkouts, counts.caller_statements) == (1, 1)
+
+
+async def test_the_membership_query_is_built_once_and_bound_per_request(app_all: Bast, world: World) -> None:
+    """The organization step's query is one statement, built once and run with each request's values: building
+    it (and hashing it for the compiled cache) per request was most of what the step cost in Python."""
+    async with context(actor=SYSTEM, org=None):
+        await Membership(user_id=world.outsider, organization_id=world.other_org, role="viewer").save()
+    with caller_executions(app_all.database.engine) as executed:
+        callers = [
+            await resolve_caller(spec("list_orders"), Headers({**bearer(user), "X-Organization": str(org)}), app_all.settings)
+            for user, org in ((world.member, world.org), (world.outsider, world.other_org))
+        ]
+    assert [(caller.actor.id, caller.actor.roles, caller.organization_id) for caller in callers] == [
+        (str(world.member), frozenset({"owner"}), world.org),
+        (str(world.outsider), frozenset({"viewer"}), world.other_org),
+    ]
+    assert len(executed) == 2
+    (first, first_values), (second, second_values) = executed
+    assert first is second
+    assert (first_values, second_values) == (
+        {"user_id": world.member, "organization": world.org},
+        {"user_id": world.outsider, "organization": world.other_org},
+    )
+
+
+@pytest.mark.parametrize(("kind", "by_key"), [("account", False), ("account", True), ("member", False)])
+def test_every_membership_statement_is_built_once(app_all: Bast, kind: str, by_key: bool) -> None:
+    """A bearer user's header claim (`account`), a caller already bound to an organization or a stored actor
+    (`account` by key), and a user the `auth` step already checked (`member`)."""
+    statement = organization_request._statement(kind, by_key)  # pyright: ignore[reportPrivateUsage]
+    assert organization_request._statement(kind, by_key) is statement  # pyright: ignore[reportPrivateUsage]
+
+
+_ACCOUNT_STATEMENT = (
+    "SELECT users.is_active, users.is_deleted, users.id, users.session_generation, memberships.role, memberships.organization_id "
+    "FROM users LEFT OUTER JOIN organizations ON organizations.id = :organization "
+    "AND organizations.is_deleted = false LEFT OUTER JOIN memberships ON memberships.user_id = users.id "
+    "AND memberships.organization_id = organizations.id AND memberships.status = :status_1 "
+    "AND memberships.is_deleted = false WHERE users.id = :user_id"
+)
+_MEMBER_STATEMENT = (
+    "SELECT memberships.role, memberships.organization_id "
+    "FROM memberships JOIN organizations ON organizations.id = memberships.organization_id "
+    "AND organizations.is_deleted = false WHERE memberships.user_id = :user_id "
+    "AND memberships.organization_id = :organization AND memberships.status = :status_1 "
+    "AND memberships.is_deleted = false"
+)
+
+
+@pytest.mark.parametrize(
+    ("kind", "by_key", "expected"),
+    [("account", False, _ACCOUNT_STATEMENT), ("account", True, _ACCOUNT_STATEMENT), ("member", False, _MEMBER_STATEMENT)],
+)
+def test_the_membership_statements_require_a_live_organization_and_membership(
+    app_all: Bast, kind: str, by_key: bool, expected: str
+) -> None:
+    """Still one statement (one round trip): the membership is joined to its organization, which must be live, and
+    must be active and live itself (17tnw2bu95x). The account outer-joins the live organization, then the live
+    membership, flat, so a deleted organization or membership reads as no membership, and the account is still
+    checked first."""
+    statement = organization_request._statement(kind, by_key)  # pyright: ignore[reportPrivateUsage]
+    assert " ".join(str(statement).split()) == expected
+
+
+@pytest.mark.parametrize("by_key", [False, True])
+def test_the_account_statement_probes_the_membership_by_its_unique_key_on_sqlite(app_all: Bast, by_key: bool) -> None:
+    """SQLite cannot flatten a join nested on the right of a LEFT JOIN: it would MATERIALIZE every live membership of
+    the organization per request. The flat joins probe one membership by (user_id, organization_id)."""
+    statement = organization_request._statement("account", by_key)  # pyright: ignore[reportPrivateUsage]
+    plan = sqlite_plan(statement, user_id=1, organization=1)
+    assert not any("MATERIALIZE" in step or step.startswith("SCAN") for step in plan), plan
+    assert any(step.startswith("SEARCH memberships USING") and "user_id=?" in step for step in plan), plan
+
+
+@pytest.mark.parametrize("by_key", [False, True])
+def test_the_account_statement_with_a_session_probes_the_refresh_token_by_its_index_on_sqlite(
+    app_all: Bast, by_key: bool
+) -> None:
+    """The session's refresh token is one probe of `ix_refresh_tokens_user_id_session_id` (17tnw2bv5tg)."""
+    statement = organization_request._statement("account", by_key, with_a_session=True)  # pyright: ignore[reportPrivateUsage]
+    plan = sqlite_plan(statement, user_id=1, organization=1, session="s" * 22)
+    assert not any("MATERIALIZE" in step or step.startswith("SCAN") for step in plan), plan
+    assert any(
+        step.startswith("SEARCH refresh_tokens USING INDEX ix_refresh_tokens_user_id_session_id") for step in plan
+    ), plan
+
+
+def test_the_orgs_off_account_statement_with_a_session_probes_the_refresh_token_by_its_index_on_sqlite(
+    app_no_orgs: Bast,
+) -> None:
+    from sqlalchemy import bindparam
+
+    from bast.auth.request import with_session
+
+    users, user_roles = User.__table__, UserRole.__table__
+    from_, extra = with_session(users.outerjoin(user_roles, user_roles.c.user_id == users.c.id), users, bindparam("session"))
+    statement = select(users.c.id, *extra).select_from(from_).where(users.c.id == bindparam("user_id"))
+    plan = sqlite_plan(statement, user_id=1, session="s" * 22)
+    assert not any(step.startswith("SCAN") for step in plan), plan
+    assert any(
+        step.startswith("SEARCH refresh_tokens USING INDEX ix_refresh_tokens_user_id_session_id") for step in plan
+    ), plan
+
+
+async def test_a_member_of_a_soft_deleted_organization_is_denied_after_one_query(app_all: Bast, world: World) -> None:
+    async with context(actor=SYSTEM, org=None):
+        await (await Organization.find_or_fail(world.org)).soft_delete()
+    headers = {**bearer(world.member), "X-Organization": str(world.org)}
+    async with _client(app_all) as client:
+        response, counts = await count_during(app_all, lambda: client.get("/api/orders", headers=headers))
+        key_response, key_counts = await count_during(app_all, lambda: client.get("/api/orders", headers={"X-API-Key": world.key}))
+    assert (response.status_code, key_response.status_code) == (403, 403)
+    assert (counts.caller_checkouts, counts.caller_statements) == (1, 1)
+    assert (key_counts.caller_checkouts, key_counts.caller_statements) == (1, 1)
+
+
+async def test_a_stored_member_binds_its_values_to_one_statement(app_all: Bast, world: World) -> None:
+    async with context(actor=SYSTEM, org=None):
+        await Membership(user_id=world.outsider, organization_id=world.other_org, role="viewer").save()
+    with caller_executions(app_all.database.engine, label=STORED_ACTOR_LOOKUP_LABEL) as executed:
+        actors = [
+            await resolve_stored_member(world.member, world.org),
+            await resolve_stored_member(world.outsider, world.other_org),
+        ]
+    assert [actor.roles for actor in actors] == [frozenset({"owner"}), frozenset({"viewer"})]
+    (first, first_values), (second, second_values) = executed
+    assert first is second
+    assert (first_values, second_values) == (
+        {"user_id": world.member, "organization": world.org},
+        {"user_id": world.outsider, "organization": world.other_org},
+    )
 
 
 async def test_member_of_another_org_is_denied(app_all: Bast, world: World) -> None:
@@ -639,3 +773,112 @@ async def test_a_pending_user_dropped_inside_a_composite_step_is_still_checked(a
             await resolve_caller(spec("list_orders"), Headers({**stale, **extra}), settings, steps)
     fresh = Headers({"Authorization": f"Bearer {issue_access_token(world.member, generation=1)}"})
     assert (await resolve_caller(spec("list_orders"), fresh, settings, steps)).actor.id == str(world.member)
+
+
+# --- a token's session (`sid`, 17tnw2bv5tg): checked in the same one query -------------------------
+
+
+async def signed_in(app: Bast, email: str) -> tuple[dict[str, str], str]:
+    """Sign `email` in through the REST door: the headers its access token (with a session) is sent in, and its
+    refresh token."""
+    async with _client(app) as client:
+        response = await client.post("/api/auth/login", json={"email": email, "password": PASSWORD})
+    assert response.status_code == 200, response.text
+    tokens = response.json()
+    return {"Authorization": f"Bearer {tokens['access_token']}"}, tokens["refresh_token"]
+
+
+async def log_out(app: Bast, refresh_token: str) -> None:
+    async with _client(app) as client:
+        response = await client.post("/api/auth/logout", json={"refresh_token": refresh_token})
+    assert response.status_code == 200 and response.json() == {"ok": True}, response.text
+
+
+async def test_orgs_off_a_session_token_is_one_query_and_refused_after_logout_in_one(app_no_orgs: Bast) -> None:
+    await make_user("editor@x.io", roles=("editor", "reviewer"))
+    headers, refresh_token = await signed_in(app_no_orgs, "editor@x.io")
+    async with _client(app_no_orgs) as client:
+        response, counts = await count_during(app_no_orgs, lambda: client.post("/api/publish", headers=headers))
+        assert response.status_code == 200, response.text
+        assert response.json()["roles"] == ["editor", "reviewer"]  # the session's join does not repeat a role
+        assert (counts.caller_checkouts, counts.caller_transactions, counts.caller_statements) == (1, 1, 1)
+        await log_out(app_no_orgs, refresh_token)
+        response, counts = await count_during(app_no_orgs, lambda: client.post("/api/publish", headers=headers))
+    assert response.status_code == 401
+    assert counts.caller_statements == 1
+
+
+async def test_orgs_on_a_session_token_without_a_header_is_one_query_and_refused_after_logout(
+    app_all: Bast, world: World
+) -> None:
+    headers, refresh_token = await signed_in(app_all, "member@x.io")
+    async with _client(app_all) as client:
+        response, counts = await count_during(app_all, lambda: client.post("/api/me", headers=headers))
+        assert response.status_code == 200, response.text
+        assert (counts.caller_checkouts, counts.caller_statements) == (1, 1)
+        await log_out(app_all, refresh_token)
+        response, counts = await count_during(app_all, lambda: client.post("/api/me", headers=headers))
+    assert response.status_code == 401
+    assert counts.caller_statements == 1
+
+
+async def test_orgs_on_a_session_token_with_a_header_is_one_query_and_refused_after_logout(
+    app_all: Bast, world: World
+) -> None:
+    headers, refresh_token = await signed_in(app_all, "member@x.io")
+    headers = {**headers, "X-Organization": str(world.org)}
+    async with _client(app_all) as client:
+        response, counts = await count_during(app_all, lambda: client.get("/api/orders", headers=headers))
+        assert response.status_code == 200, response.text
+        assert (counts.caller_checkouts, counts.caller_transactions, counts.caller_statements) == (1, 1, 1)
+        await log_out(app_all, refresh_token)
+        response, counts = await count_during(app_all, lambda: client.get("/api/orders", headers=headers))
+    assert response.status_code == 401
+    assert counts.caller_statements == 1
+
+
+async def test_the_membership_query_with_a_session_is_built_once_and_bound_per_request(app_all: Bast, world: World) -> None:
+    async with context(actor=SYSTEM, org=None):
+        await Membership(user_id=world.outsider, organization_id=world.other_org, role="viewer").save()
+    signed = [
+        ({**(await signed_in(app_all, email))[0], "X-Organization": str(org)}, user)
+        for email, org, user in (("member@x.io", world.org, world.member), ("outsider@x.io", world.other_org, world.outsider))
+    ]
+    with caller_executions(app_all.database.engine) as executed:
+        callers = [await resolve_caller(spec("list_orders"), Headers(headers), app_all.settings) for headers, _ in signed]
+    assert [caller.actor.id for caller in callers] == [str(world.member), str(world.outsider)]
+    assert len(executed) == 2
+    (first, first_values), (second, second_values) = executed
+    assert first is second
+    assert first_values["user_id"] == world.member and second_values["user_id"] == world.outsider
+    assert first_values["session"] != second_values["session"]
+
+
+async def test_the_organization_rules_step_refuses_a_logged_out_session_in_one_query(app_all: Bast, world: World) -> None:
+    """The MCP door's replaced steps (`OrganizationRulesStep`) check the session in their one query too."""
+    from bast.organizations.request import OrganizationRulesStep
+
+    steps = [AuthStep(app_all.settings), OrganizationRulesStep(app_all.settings)]
+    bearer_headers, refresh_token = await signed_in(app_all, "member@x.io")
+    for extra in ({}, {"X-Organization": str(world.org)}):
+        with count_caller_queries(app_all.database.engine) as counts:
+            await run_caller_steps(spec("list_orders"), Headers({**bearer_headers, **extra}), steps)
+        assert counts.caller_statements == 1
+    await log_out(app_all, refresh_token)
+    for extra in ({}, {"X-Organization": str(world.org)}):
+        with count_caller_queries(app_all.database.engine) as counts, pytest.raises(Unauthenticated):
+            await run_caller_steps(spec("list_orders"), Headers({**bearer_headers, **extra}), steps)
+        assert counts.caller_statements == 1
+
+
+async def test_a_step_dropping_the_pending_user_still_refuses_a_logged_out_session(
+    app_all: Bast, world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _with_step_after_auth(monkeypatch, DropsPending())
+    headers, refresh_token = await signed_in(app_all, "member@x.io")
+    async with _client(app_all) as client:
+        assert (await client.post("/api/me", headers=headers)).status_code == 200
+        await log_out(app_all, refresh_token)
+        for extra in ({}, {"X-Organization": str(world.org)}):
+            response = await client.post("/api/me", headers={**headers, **extra})
+            assert response.status_code == 401, response.text

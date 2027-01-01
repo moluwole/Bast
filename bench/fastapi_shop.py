@@ -26,9 +26,9 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import jwt
-import orjson
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import Response
+from pydantic_core import from_json, to_json
 from sqlalchemy import MetaData, Table, func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
@@ -64,7 +64,7 @@ def error(status: int, code: str, message: str) -> HTTPException:
 
 @app.exception_handler(HTTPException)
 async def http_error(request: Request, exc: HTTPException) -> Response:
-    return Response(orjson.dumps(exc.detail), status_code=exc.status_code, media_type="application/json")
+    return Response(to_json(exc.detail), status_code=exc.status_code, media_type="application/json")
 
 
 async def authenticate(authorization: str | None, organization: str | None) -> tuple[int, int, str]:
@@ -104,7 +104,7 @@ def serialise(row: Any) -> dict[str, Any]:
 
 
 def ok(body: Any) -> Response:
-    return Response(orjson.dumps(body), media_type="application/json")
+    return Response(to_json(body), media_type="application/json")
 
 
 @app.get("/api/orders")
@@ -122,13 +122,13 @@ async def list_orders(
     if role == "clerk":  # the shop's scope: clerks see only small orders
         query = query.where(orders.c.total < CLERK_ORDER_LIMIT)
     if after is not None:
-        query = query.where(orders.c.id > orjson.loads(base64.urlsafe_b64decode(after + "=" * (-len(after) % 4)))[0])
+        query = query.where(orders.c.id > from_json(base64.urlsafe_b64decode(after + "=" * (-len(after) % 4)))[0])
     async with engine.connect() as conn:
         rows = (await conn.execute(query.order_by(orders.c.id).limit(size + 1))).all()
     page = rows[:size]
     cursor = None
     if len(rows) > size:
-        cursor = base64.urlsafe_b64encode(orjson.dumps([page[-1].id])).decode().rstrip("=")
+        cursor = base64.urlsafe_b64encode(to_json([page[-1].id])).decode().rstrip("=")
     return ok({"items": [serialise(row) for row in page], "next_cursor": cursor})
 
 

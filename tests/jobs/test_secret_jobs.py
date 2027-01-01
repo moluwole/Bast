@@ -575,7 +575,7 @@ async def test_an_optional_secret_given_none_is_not_sealed_with_app_key_either(b
 
 # --- every place a secret job is shown or run ------------------------------------------------------
 
-GRAPHQL_STATUS = "query ($id: String!) { jobStatus(jobId: $id) }"
+GRAPHQL_STATUS = "query ($id: String!) { jobStatus(jobId: $id) { id name state attempts done total note error created_at: createdAt finished_at: finishedAt } }"
 
 
 @both_drivers

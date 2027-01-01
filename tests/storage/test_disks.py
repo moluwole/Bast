@@ -9,7 +9,7 @@ from typing import Any
 
 import httpx
 import pytest
-from pydantic import SecretStr, ValidationError
+from pydantic import SecretStr
 
 from bast import hooks
 from bast.app import Bast
@@ -254,7 +254,7 @@ def test_a_named_directory_root_is_accepted(tmp_path: Path) -> None:
 
 def test_empty_path_storage_root_is_refused_by_the_settings() -> None:
     # STORAGE_ROOT is a str setting: a Path (even Path("")) never reaches build_disks.
-    with pytest.raises(ValidationError, match="storage_root"):
+    with pytest.raises(ConfigurationError, match="STORAGE_ROOT"):
         build(storage_root=Path(""))
 
 

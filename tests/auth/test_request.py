@@ -245,8 +245,9 @@ async def test_duplicate_header_pairs_invalid(world: World, settings: Settings, 
         "X-Organization": str(world.org_a),
     }
     pairs = [(name, values[name]), (name.lower(), values[name])]
-    with pytest.raises(InvalidInput):
+    with pytest.raises(InvalidInput) as refused:
         await resolve_request(pairs, settings)
+    assert refused.value.details == {name.lower(): [{"code": "duplicate_header", "message": "Duplicate header"}]}  # as the repeat was sent
 
 
 async def test_duplicate_org_headers_with_different_values_invalid(world: World, settings: Settings) -> None:

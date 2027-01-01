@@ -21,7 +21,7 @@ from typing import Any
 from urllib.parse import quote_plus
 
 import pytest
-from pydantic import SecretStr, ValidationError
+from pydantic import SecretStr
 from sqlalchemy.engine import make_url
 
 from bast import Bast
@@ -95,7 +95,7 @@ def test_pool_timeout_defaults_to_30_and_reaches_the_pool() -> None:
 
 @pytest.mark.parametrize("value", [0, -1, float("inf"), float("nan")])
 def test_pool_timeout_refuses_nonsense(value: float) -> None:
-    with pytest.raises(ValidationError, match="database_pool_timeout"):
+    with pytest.raises(ConfigurationError, match="DATABASE_POOL_TIMEOUT"):
         Settings(database_pool_timeout=value)
 
 

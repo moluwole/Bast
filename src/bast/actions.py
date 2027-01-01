@@ -27,7 +27,8 @@ import types
 import typing
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from dataclasses import dataclass, field, is_dataclass
+from dataclasses import dataclass, field, is_dataclass, replace
+from decimal import Decimal
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -60,6 +61,8 @@ type CrudOp = Literal["list", "get", "create", "update", "delete"]
 
 registry: dict[str, ActionSpec] = {}
 """Every declared action's spec, by action name."""
+displaced: dict[str, ActionSpec] = {}
+"""Bast's built-in switchable actions whose name an app action took, by action name (see `candidates`)."""
 
 
 @dataclass(frozen=True)
@@ -100,6 +103,26 @@ class ActionSpec:
     """Cache tags the action invalidates in its organization once it commits (see `bast.cache`)."""
     cached: Cached | None = None
     """How the action's result is cached (see `bast.cache.Cached`), its tags resolved; None: not cached."""
+    organization_argument: str | None = None
+    """The input field that names the organization the action runs in (see `Action.organization_argument`);
+    None: the organization header does."""
+    across_organizations: tuple[str, ...] = ()
+    """The record parameters loaded from any organization (see `Action.across_organizations`)."""
+    needs_organization: bool | None = None
+    """Whether the action needs an organization (see `Action.needs_organization`); None: worked out per call."""
+    switch: str | None = None
+    """The switch name (`auth_actions` or `organization_actions`) that turns this built-in off (Bast's own actions
+    only); None: not switchable."""
+    takes_decimal: bool = False
+    """The input holds a `Decimal` somewhere (a parameter, a nested model, a list): REST, MCP and the realtime
+    WebSocket's `call` read its JSON with each number's text kept (`bast._json.loads(..., exact_fractions=True)`), so
+    a decimal sent as a number is exact."""
+    overrides: ActionSpec | None = None
+    """For an app's override of a built-in (`class X(InviteMember, override=True)`): the built-in's spec, whose
+    `handle` the pipeline runs on the override; None for every other action."""
+    extra_model: type[ExtraInput] | None = None
+    """An override's `Extra` (an `ExtraInput`): its fields are in `input_model` too; the pipeline takes them off the
+    values and hands them to the hooks as one `Extra` instance. None: no `Extra`."""
 
 
 class Action:
@@ -107,7 +130,8 @@ class Action:
     `async def handle(self, ctx: Context, ...) -> T`.
 
     Record parameters (typed as a Model, or `Model | None`) are loaded within the current
-    organization before anything else; another organization's id is NotFound. The `policy` is
+    organization before anything else; another organization's id is NotFound, unless the parameter
+    is named in `across_organizations`. The `policy` is
     checked against the **first** record parameter's record only (None when it is optional and
     absent). Additional record parameters are org-scoped but NOT policy-checked: authorise them
     inside `handle()` (for example `await policies.check("customers.edit", ctx.actor, customer)`).
@@ -146,13 +170,46 @@ class Action:
     graphql_name: ClassVar[str | None] = None
     """The GraphQL field name, when it must differ from the camel-cased action name: two actions that
     are never served together (by `requires` / `excluded_by`) may share one field name and REST `path`."""
+    organization_argument: ClassVar[str | None] = None
+    """The input field naming the organization the action runs in, instead of the organization header (e.g.
+    `"organization_id"`, a required `int` parameter of `handle`; needs the `organizations` feature, and a policy
+    other than "public"). The doors resolve it as they resolve the header, membership and role included,
+    before the policy runs; a header naming another organization is refused, and an organization the caller
+    is not a member of, or that does not exist, is the same `NotFound`. With public ids (`public_ids`) a client
+    names the organization by its public id (an integer is refused), and `handle` still gets its primary key.
+    Inherited: set it on an abstract base class to make every tenant action of an app take it."""
+    across_organizations: ClassVar[tuple[str, ...]] = ()
+    """The record parameters that may be any organization's, by name (e.g. `("invitation",)`), for a global model
+    whose rows belong to an organization (`Membership`, `Invitation`, one of yours with an `organization_id` or a
+    belongs-to `Organization`). Such a record is otherwise loaded in the caller's organization only, as a tenant
+    model's is. The action then says itself who may reach the record: the policy sees the first one only. Needed by
+    a public action, which runs in no organization. Not inherited."""
+    needs_organization: ClassVar[bool | None] = None
+    """What a call that names no organization gets, with the `organizations` feature on. None, the default: Bast works it
+    out, and refuses (`organization_required`) a call that reaches an organization's records. True: always refuse, for
+    an action Bast cannot see into (raw SQL, code that only reads `ctx.organization_id`); not with a "public" policy.
+    False: never refuse, for an action meant to run without one too: an organization's records are then empty, and a
+    policy's refusal is the policy's own (a "staff only" action). Inherited."""
     name: ClassVar[str | None] = None
     crud_op: ClassVar[CrudOp | None] = None
     resource: ClassVar[type[Model] | None] = None
     """The model an action is about when it takes no record parameter (generated list/create)."""
 
-    def __init_subclass__(cls, *, abstract: bool = False, **kwargs: Any) -> None:
+    def __init_subclass__(cls, *, abstract: bool = False, override: bool = False, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
+        if override:
+            if abstract:
+                raise ConfigurationError(f"Action {cls.__name__}: an override cannot be abstract (drop one of the two)")
+            _register_override(cls)
+            return
+        served = next((base for base in cls.__mro__[1:] if "__bast_override_of__" in base.__dict__), None)
+        if served is not None:
+            # Bast's handle runs the hooks only for the served override: a subclass of it would be an action of its
+            # own whose inherited hooks never run.
+            raise ConfigurationError(
+                f"Action {cls.__name__}: a subclass of the override {served.__qualname__} is refused (its hooks would "
+                f"never run); subclass the built-in, or change {served.__qualname__} itself"
+            )
         if abstract:
             return
         spec = _build_spec(cls)
@@ -161,14 +218,229 @@ class Action:
                 f"Action {cls.__name__}: its name is {len(spec.name)} characters; at most {AUDITED_NAME_LENGTH} "
                 "(the audit log's): set a shorter `name`"
             )
-        if spec.name in registry:
+        existing = registry.get(spec.name)
+        if existing is None:
+            if spec.name in displaced and spec.switch is not None:
+                raise ConfigurationError(f"Action {spec.name!r} is already registered")
+            registry[spec.name] = spec
+        elif existing.switch is not None and spec.switch is None:
+            displaced[spec.name] = existing  # an app action takes a built-in's name
+            registry[spec.name] = spec
+        elif existing.switch is None and spec.switch is not None and spec.name not in displaced:
+            displaced[spec.name] = spec  # the built-in arrives after the app's action
+        else:
             raise ConfigurationError(f"Action {spec.name!r} is already registered")
-        registry[spec.name] = spec
+
+
+class ExtraInput(BaseModel):
+    """The extra input an override of a built-in declares (`class Extra(ExtraInput)` inside it): its fields join the
+    built-in's input, documented and validated on every door, and every hook receives them as `extra`.
+
+    Plain fields only: no alias, validator, serializer, `model_config` or data-taking `default_factory` of its own, no
+    record or `Upload` type, and no name the built-in's input already has. `Login` takes none. The fields validate
+    before Bast's, so a validator in a field's type sees none of Bast's input. These refusals catch mistakes; app
+    code is trusted, and code set on reaching Bast's values through pydantic's internals is the app's to answer for."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+_SEALED: Final = (
+    "handle", "__init__", "__new__", "__getattribute__", "__getattr__", "__setattr__", "__delattr__",
+    "policy", "mutates", "audit_reads", "path", "internal", "requires", "excluded_by", "tool", "tool_description",
+    "rate_limits", "cached", "invalidates", "graphql_name", "organization_argument", "across_organizations",
+    "needs_organization", "name", "crud_op", "resource",
+)  # fmt: skip
+"""What an override can never replace (besides every `__bast_*__` name): `handle`, the instance machinery the
+pipeline relies on, and every attribute the spec is read from. Checked across the whole MRO (`inspect.getattr_static`),
+so a mixin placed before the built-in cannot replace one either."""
+
+_OVERRIDABLE: Final = (
+    "InviteMember, LookupInvitation, AcceptInvitation, CancelInvitation, EditInvitation, Login, Register or "
+    "RegisterWithoutOrganizations"
+)
+_ABSENT: Final = object()
+
+
+def _register_override(cls: type[Action]) -> None:
+    """Register `cls` (`override=True`) in place of the built-in it subclasses: its spec is the built-in's, with the
+    override as the class the pipeline instantiates; the built-in moves to `displaced`."""
+    label = cls.__name__
+    if "name" in cls.__dict__:
+        raise ConfigurationError(f"Action {label}: an override cannot set `name`: it serves under the built-in's")
+    builtin_cls = _overridden(cls, label)
+    _check_sealed(cls, builtin_cls, label)
+    builtin = spec_for(builtin_cls)
+    current = registry.get(builtin.name)
+    if current is not None and current.overrides is not None:
+        theirs = current.action_cls
+        raise ConfigurationError(
+            f"Action {label}: Bast's {builtin.name!r} is already overridden by {theirs.__module__}.{theirs.__qualname__}"
+        )
+    if current is not None and current is not builtin:
+        raise ConfigurationError(f"Action {builtin.name!r} is already registered")
+    extra, input_model = _extra_input(cls, builtin, label)
+    spec = replace(
+        builtin,
+        action_cls=cls,
+        overrides=builtin,
+        extra_model=extra,
+        input_model=input_model,
+        takes_decimal=_holds_decimal(input_model.__pydantic_core_schema__),  # an `Extra` may add a `Decimal`
+    )
+    displaced[builtin.name] = builtin
+    registry[builtin.name] = spec
+    type.__setattr__(cls, "__bast_override_of__", builtin_cls)
+
+
+def _overridden(cls: type[Action], label: str) -> type[Action]:
+    """The built-in `cls` overrides: the first of Bast's switchable actions in its MRO that declares hooks. Refused when
+    there is none, or a registered action stands between (only abstract bases and mixins may)."""
+    for base in cls.__mro__[1:]:
+        if base is Action:
+            break
+        if not issubclass(base, Action):
+            continue  # a mixin
+        if base.__dict__.get("__bast_switch__") is not None and is_bast_action(base):
+            if "__bast_hooks__" not in base.__dict__:
+                raise ConfigurationError(
+                    f"Action {label}: override=True applies only to {_OVERRIDABLE}; Bast's {base.__name__} has no hooks"
+                )
+            return base
+        if any(spec.action_cls is base for spec in candidates()):
+            raise ConfigurationError(
+                f"Action {label}: override=True needs a direct subclass of {_OVERRIDABLE} (abstract bases between are "
+                f"fine), but {base.__name__} is a registered action of its own"
+            )
+    raise ConfigurationError(f"Action {label}: override=True applies only to a subclass of {_OVERRIDABLE}")
+
+
+def _check_sealed(cls: type[Action], builtin: type[Action], label: str) -> None:
+    """ConfigurationError when anything in `cls`'s MRO replaces a sealed name (`_SEALED`, any `__bast_*__`) or a
+    hook in the wrong shape, or `cls` has a metaclass of its own."""
+    if type(cls) is not type(builtin):
+        raise ConfigurationError(f"Action {label}: an override cannot have a metaclass of its own")
+    names: set[str] = set(_SEALED)
+    for base in cls.__mro__:
+        names.update(name for name in vars(base) if name.startswith("__bast_") and name.endswith("__"))
+    for name in sorted(names):
+        if inspect.getattr_static(cls, name, _ABSENT) is not inspect.getattr_static(builtin, name, _ABSENT):
+            raise ConfigurationError(f"Action {label}: `{name}` is Bast's and sealed: an override cannot replace it")
+    from bast._annotations import signature  # on use: the kernel takes no feature module at import
+
+    hooks: tuple[str, ...] = builtin.__dict__["__bast_hooks__"]
+    for hook in hooks:
+        original = builtin.__dict__[hook]
+        found = inspect.getattr_static(cls, hook)
+        if found is original:
+            continue
+        expected = list(signature(original).parameters)[1:]
+        if not (inspect.isfunction(found) and inspect.iscoroutinefunction(found)):
+            raise ConfigurationError(
+                f"Action {label}: the hook `{hook}` must be a plain `async def` method (not a property, static or "
+                f"class method), taking ({', '.join(expected)})"
+            )
+        given = list(signature(found).parameters)[1:]
+        if given != expected:
+            raise ConfigurationError(
+                f"Action {label}: the hook `{hook}` must take the built-in's parameters ({', '.join(expected)}), "
+                f"got ({', '.join(given)})"
+            )
+
+
+def _extra_input(cls: type[Action], builtin: ActionSpec, label: str) -> tuple[type[ExtraInput] | None, type[BaseModel]]:
+    """The override's `Extra` and the input model with its fields; (None, the built-in's) without one."""
+    declared: object = inspect.getattr_static(cls, "Extra", None)
+    if declared is None:
+        return None, builtin.input_model
+    where = f"Action {label}: Extra"
+    if not (isinstance(declared, type) and issubclass(declared, ExtraInput)) or declared is ExtraInput:
+        raise ConfigurationError(f"{where} must be a subclass of bast.ExtraInput, got {declared!r}")
+    if builtin.name == "login":
+        raise ConfigurationError(f"{where}: Login takes no Extra: sign-in input stays email and password")
+    extra = declared
+    if extra.model_config != ExtraInput.model_config:
+        raise ConfigurationError(f"{where} cannot set model_config: its fields are validated as ExtraInput's")
+    decorators = extra.__pydantic_decorators__
+    if any((decorators.validators, decorators.field_validators, decorators.root_validators,
+            decorators.field_serializers, decorators.model_serializers, decorators.model_validators,
+            decorators.computed_fields)):  # fmt: skip
+        raise ConfigurationError(
+            f"{where} cannot have a validator, serializer or computed field: none may see or change Bast's fields"
+        )
+    # The Extra's fields come first: fields validate in order, and a validator inside an Extra field's type gets
+    # the fields validated before it (`info.data`), so it sees none of Bast's input (a token, a password, the
+    # role), and what it writes there is replaced when Bast's fields validate after it.
+    fields: dict[str, Any] = {}
+    for name, info in extra.model_fields.items():
+        if name in builtin.input_model.model_fields:
+            raise ConfigurationError(f"{where}: the field {name!r} is already the built-in's input")
+        if any(getattr(info, alias) is not None for alias in _ALIASES):
+            raise ConfigurationError(f"{where}: the field {name!r} cannot have an alias: its input key is its name")
+        if info.default_factory_takes_validated_data:
+            raise ConfigurationError(
+                f"{where}: the field {name!r} cannot have a default_factory that takes the validated data: it would "
+                "hold Bast's input once validation ends"
+            )
+        annotation = info.annotation
+        if _mentions_model(annotation) or _mentions(annotation, lambda tp: tp is Upload or tp is UploadValue):
+            raise ConfigurationError(f"{where}: the field {name!r} cannot hold a record or an Upload: take an id")
+        _refuse_held_record(annotation, f"{where}: the field {name!r}")
+        fields[name] = (annotation, info)
+    for name, info in builtin.input_model.model_fields.items():
+        fields[name] = (info.annotation, info)
+    try:
+        merged = create_model(f"{label}Input", __config__=_INPUT_CONFIG, **fields)
+    except Exception as exc:
+        raise ConfigurationError(f"{where} has a field that cannot be validated: {exc}") from exc
+    return extra, merged
+
+
+_EXTRA: Final = "__bast_extra__"
+
+
+def extra_of(action: Action) -> ExtraInput:
+    """The `Extra` the pipeline built for this run of an override (an empty `ExtraInput` when it declares none):
+    what Bast's `handle` passes to every hook as `extra`."""
+    found: object = vars(action).get(_EXTRA)
+    return found if isinstance(found, ExtraInput) else ExtraInput()
+
+
+def give_extra(action: Action, extra: ExtraInput) -> None:
+    """Framework-internal (the pipeline): hand `action` the `Extra` of this run."""
+    vars(action)[_EXTRA] = extra
+
+
+def override_of(cls: type) -> type[Action] | None:
+    """The built-in `cls` was registered to override (`override=True`), or None: a hook runs only for such a class."""
+    found: object = cls.__dict__.get("__bast_override_of__")
+    return cast("type[Action]", found) if isinstance(found, type) else None
+
+
+def candidates() -> tuple[ActionSpec, ...]:
+    """Every spec an app may choose from: the registered ones, then the displaced built-ins, except a built-in an
+    override replaces (the override is served in its place, never both)."""
+    overridden = {id(spec.overrides) for spec in registry.values() if spec.overrides is not None}
+    if not overridden:
+        return (*registry.values(), *displaced.values())
+    return (*registry.values(), *(spec for spec in displaced.values() if id(spec) not in overridden))
+
+
+def is_bast_action(cls: type) -> bool:
+    """Whether `cls` is one of Bast's own (its module is `bast` or under it), not the app's. A mistake guard, not a
+    trust check: any code in the process may name its module `bast.<something>`."""
+    module = cls.__module__
+    return module == "bast" or module.startswith("bast.")
+
+
+def is_bast_spec(spec: ActionSpec) -> bool:
+    """Whether `spec` is Bast's own action: its class is Bast's, or it is an app's `override=True` of one, served
+    under the built-in's name, limits and shared counters (an override is the built-in, extended)."""
+    return is_bast_action(spec.overrides.action_cls if spec.overrides is not None else spec.action_cls)
 
 
 def spec_for(action_cls: type[Action]) -> ActionSpec:
     """The registered ActionSpec of `action_cls`."""
-    for spec in registry.values():
+    for spec in (*registry.values(), *displaced.values()):  # an overridden built-in too
         if spec.action_cls is action_cls:
             return spec
     raise ConfigurationError(f"{action_cls.__name__} is not a registered action")
@@ -178,11 +450,14 @@ def spec_for(action_cls: type[Action]) -> ActionSpec:
 def _registry_snapshot() -> Generator[None]:
     """Restore the action registry on exit (test isolation)."""
     saved = dict(registry)
+    saved_displaced = dict(displaced)
     try:
         yield
     finally:
         registry.clear()
         registry.update(saved)
+        displaced.clear()
+        displaced.update(saved_displaced)
 
 
 # --- building the spec ---------------------------------------------------------------------------
@@ -235,10 +510,16 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
                 raise ConfigurationError(f"{where}: a record parameter may only default to None")
             record_params[param.name] = model
             field_name = f"{param.name}_id"
-            fields[field_name] = (int | None, None) if optional else (int, ...)
+            from bast.models.ids import record_ref  # a Model exists, so the model layer is loaded
+
+            ref = record_ref(model)  # the primary key, or the model's public id (`bast.models.ids`)
+            fields[field_name] = (ref | None, None) if optional else (ref, ...)
         else:
+            _refuse_held_record(annotation, where)
+            _refuse_misplaced_as_string(annotation, where)
             field_name = param.name
             fields[field_name] = (annotation, ... if param.default is param.empty else param.default)
+    _refuse_misplaced_as_string(hints["return"], f"{label}.handle return type")
     names = [f"{p}_id" if p in record_params else p for p in (param.name for param in params[2:])]
     duplicates = sorted({n for n in names if names.count(n) > 1})
     if duplicates:
@@ -250,6 +531,16 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
         raise ConfigurationError(f"{label}.handle has a parameter that cannot be validated: {exc}") from exc
 
     tool, tool_description = _tool_marking(cls, label)
+    organization_argument = _organization_argument(cls, label, policy, input_model, set(record_params), set(upload_params))
+    if organization_argument is not None:
+        from bast.models.ids import organization_ref  # an organization argument needs the model layer
+
+        # The organization's primary key, or its public id with one; the action still gets the key (pipeline).
+        fields[organization_argument] = (organization_ref(), ...)
+        input_model = create_model(f"{label}Input", __config__=_INPUT_CONFIG, **fields)
+    requires = _feature_names(cls, "requires")
+    if organization_argument is not None and "organizations" not in requires:
+        requires = (*requires, "organizations")
 
     resource = next(iter(record_params.values()), None) or cls.__dict__.get("resource")
     explicit_name = cls.__dict__.get("name")
@@ -268,7 +559,7 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
         path=cls.path,
         crud_op=cls.__dict__.get("crud_op"),
         internal=bool(cls.internal),
-        requires=_feature_names(cls, "requires"),
+        requires=requires,
         excluded_by=_feature_names(cls, "excluded_by"),
         graphql_name=cls.__dict__.get("graphql_name"),
         tool=tool,
@@ -277,7 +568,84 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
         upload_params=upload_params,
         invalidates=_invalidates(cls, label),
         cached=_cached(cls, label, policy, resource, record_params, bool(cls.mutates), upload_params),
+        organization_argument=organization_argument,
+        across_organizations=_across_organizations(cls, label, record_params),
+        needs_organization=_needs_organization(cls, label, policy),
+        switch=_switch(cls, label),
+        takes_decimal=_holds_decimal(input_model.__pydantic_core_schema__),
     )
+
+
+def _holds_decimal(schema: Any) -> bool:
+    """Whether a Pydantic core schema validates a `Decimal` anywhere in it (nested models, lists, unions and
+    definitions included): computed once, when the action is read."""
+    stack: list[Any] = [schema]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            if node.get("type") == "decimal":  # pyright: ignore[reportUnknownMemberType]
+                return True
+            stack.extend(node.values())  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+        elif isinstance(node, list | tuple):
+            stack.extend(node)  # pyright: ignore[reportUnknownArgumentType]
+    return False
+
+
+def _switch(cls: type[Action], label: str) -> str | None:
+    """The `__bast_switch__` Bast's own action declares; an app's is ignored."""
+    declared: object = cls.__dict__.get("__bast_switch__")
+    if declared is None or not is_bast_action(cls):
+        return None
+    if not isinstance(declared, str):
+        raise ConfigurationError(f"Action {label}: __bast_switch__ must be a string, got {declared!r}")
+    return declared
+
+
+def _organization_argument(
+    cls: type[Action], label: str, policy: str, input_model: type[BaseModel], records: set[str], uploads: set[str]
+) -> str | None:
+    """`organization_argument` checked: a required `int` input field of the action's own (not a record or
+    upload parameter), on an action that is not public."""
+    declared: object = getattr(cls, "organization_argument", None)
+    if declared is None:
+        return None
+    where = f"Action {label}: organization_argument"
+    if not isinstance(declared, str):
+        raise ConfigurationError(f"{where} must be the name of an input field (or None), got {declared!r}")
+    info = input_model.model_fields.get(declared)
+    if info is None or declared in uploads or declared.removesuffix("_id") in records:
+        raise ConfigurationError(f"{where}: {label}.handle has no input field {declared!r} of its own")
+    if info.annotation is not int:
+        raise ConfigurationError(f"{where}: the input field {declared!r} must be typed int")
+    if not info.is_required():
+        raise ConfigurationError(f"{where}: the input field {declared!r} must be required (no default)")
+    if policy == "public":
+        raise ConfigurationError(f"{where}: a public action runs in no organization, so it cannot take one")
+    return declared
+
+
+def _across_organizations(cls: type[Action], label: str, records: dict[str, type[Model]]) -> tuple[str, ...]:
+    """`across_organizations` as the class itself sets it (like `tool`): not inherited, so a subclass reaches other
+    organizations' records only when it says so too."""
+    declared: object = cls.__dict__.get("across_organizations", ())
+    where = f"Action {label}: across_organizations"
+    if not isinstance(declared, tuple) or not all(isinstance(each, str) for each in cast(tuple[object, ...], declared)):
+        raise ConfigurationError(f"{where} must be a tuple of record parameter names, got {declared!r}")
+    names = cast(tuple[str, ...], declared)
+    for each in names:
+        if each not in records:
+            raise ConfigurationError(f"{where}: {label}.handle has no record parameter {each!r}")
+    return names
+
+
+def _needs_organization(cls: type[Action], label: str, policy: str) -> bool | None:
+    declared: object = getattr(cls, "needs_organization", None)
+    where = f"Action {label}: needs_organization"
+    if declared is not None and not isinstance(declared, bool):
+        raise ConfigurationError(f"{where} must be True, False or None, got {declared!r}")
+    if declared and policy == "public":
+        raise ConfigurationError(f"{where}: a public action runs in no organization, so it cannot need one")
+    return declared
 
 
 def _cached(
@@ -363,8 +731,13 @@ def _feature_names(cls: type[Action], attribute: str) -> tuple[str, ...]:
     return cast(tuple[str, ...], names)
 
 
-def runs_with(spec: ActionSpec, features: frozenset[str]) -> bool:
-    """Whether an app with `features` serves `spec`: its `requires` are on and its `excluded_by` are off."""
+def runs_with(spec: ActionSpec, features: frozenset[str], *, register_user_only: bool = False) -> bool:
+    """Whether an app with `features` serves `spec`: its `requires` are on and its `excluded_by` are off. With
+    `register_user_only` (the app's `REGISTER_ORGANIZATION=off`, decided when it is built: `Hooks.register_user_only`)
+    the two `register` built-ins and their overrides are matched as if `organizations` were off, so sign-up serves
+    the user-only one."""
+    if register_user_only and spec.switch == "register":
+        features = features - {"organizations"}
     return set(spec.requires) <= features and not set(spec.excluded_by) & features
 
 
@@ -459,16 +832,10 @@ def _annotations_name(cls: type, name: str) -> bool:
 
 
 def _own_annotations(cls: type) -> dict[str, Any]:
-    """`cls`'s own annotations, unevaluated: strings and `ForwardRef`s left as written (Python 3.14
-    no longer stores them in the class `__dict__`, PEP 649).
+    """`bast._annotations.own_annotations`, imported on use: only the start-up error path (the hint) needs it."""
+    from bast._annotations import own_annotations
 
-    On 3.14 this calls the class's `__annotate__`, running its annotation expressions again: keep it
-    on the startup-error path (the hint) only, never on a path every app or request takes."""
-    if sys.version_info >= (3, 14):
-        import annotationlib
-
-        return annotationlib.get_annotations(cls, format=annotationlib.Format.FORWARDREF)
-    return cls.__dict__.get("__annotations__", {})
+    return own_annotations(cls)
 
 
 def _names(annotation: Any, name: str, module: str) -> bool:
@@ -525,8 +892,10 @@ def _referenced_names(text: str) -> set[str]:
 
 
 def _is_typeddict(cls: type) -> bool:
-    """`typing.is_typeddict`, also for `typing_extensions.TypedDict` classes (as the GraphQL door tells them)."""
-    return issubclass(cls, dict) and hasattr(cast(object, cls), "__required_keys__")
+    """`bast.output_types.is_typeddict`, imported on use: the kernel takes no feature module at import."""
+    from bast.output_types import is_typeddict
+
+    return is_typeddict(cls)
 
 
 def _model_fails_like(model: type[BaseModel], error: Exception) -> bool:
@@ -661,8 +1030,103 @@ def _record_type(annotation: Any, where: str) -> tuple[type[Model] | None, bool]
         if len(rest) == 1 and len(rest) < len(args) and _is_model(rest[0]):
             return rest[0], True
     if _mentions_model(annotation):
-        raise ConfigurationError(f"{where}: only `Model` or `Model | None` record parameters are supported")
+        raise ConfigurationError(
+            f"{where}: a record parameter is `Model` or `Model | None`; for a record in any other shape, take its id instead"
+        )
     return None, False
+
+
+def _refuse_held_record(annotation: Any, where: str) -> None:
+    """ConfigurationError when an input field's type holds a Bast model inside an object class (a Pydantic
+    model, dataclass or TypedDict, at any depth): a client cannot send a record, only its id. A record held
+    that way would declare (a `Model` is a Pydantic type, for results) but could never be filled."""
+    found = _held_record(annotation, None, set())
+    if found is not None:
+        model, holder = found
+        held = f"{holder.__qualname__} holds a {model.__name__}" if holder is not None else f"a {model.__name__} inside"
+        raise ConfigurationError(
+            f"{where}: {held} record, which no client can send: take its id instead "
+            f"(a `{snake_case(model.__name__)}_id` field), and load the record in `handle`"
+        )
+
+
+def _held_record(annotation: Any, holder: type | None, seen: set[type]) -> tuple[type[Model], type | None] | None:
+    """The first Bast model inside `annotation`, with the nearest object class holding it (None at the
+    top), through unions, containers, `Annotated` and the fields of object classes (each class walked
+    once, so a recursive class ends); None if there is none."""
+    from bast import output_types  # on use: the kernel takes no feature module at import
+
+    if _is_model(annotation):
+        return annotation, holder
+    origin = get_origin(annotation)
+    if origin is Literal:
+        return None
+    args = get_args(annotation)
+    if origin is Annotated:
+        args = args[:1]
+    for arg in args:
+        found = _held_record(arg, holder, seen)
+        if found is not None:
+            return found
+    if not output_types.is_object_output(annotation) or annotation in seen:
+        return None
+    cls = cast(type, annotation)
+    seen.add(cls)
+    # None for a class whose annotations cannot be resolved: nothing to walk (`ensure_input_complete` reports it)
+    for child in output_types.object_field_types(cls) or ():
+        found = _held_record(child, cls, seen)
+        if found is not None:
+            return found
+    return None
+
+
+def _refuse_misplaced_as_string(annotation: Any, where: str) -> None:
+    """ConfigurationError when `AsString` marks anything but a `Decimal` in a parameter's or result's type (in a
+    union, a container or a field of an object class, at any depth), as a model field refuses it: on an `int` it
+    would make the GraphQL type `String` while every other door sends the number."""
+    if _as_string_misplaced(annotation, set()):
+        raise ConfigurationError(
+            f"{where}: AsString marks a Decimal only (`Annotated[Decimal, AsString]`), not any other type"
+        )
+
+
+def _shown_as_string(metadata: Any) -> bool:
+    from bast.types import ApiMarker  # on use: the kernel takes no feature module at import
+
+    return any(isinstance(item, ApiMarker) and item.kind == "string" for item in metadata)
+
+
+def _as_string_misplaced(annotation: Any, seen: set[Any]) -> bool:
+    """Whether `AsString` marks a type other than `Decimal` anywhere inside `annotation`: through unions,
+    containers, `Annotated`, type aliases and the fields of object classes (each class and alias walked once, so a
+    recursive one ends; a Bast model's own fields are checked when it is declared)."""
+    from bast import output_types  # on use: the kernel takes no feature module at import
+
+    if isinstance(annotation, typing.TypeAliasType):
+        if annotation in seen:
+            return False
+        seen.add(annotation)
+        return _as_string_misplaced(annotation.__value__, seen)
+    origin = get_origin(annotation)
+    if origin is Literal:
+        return False
+    args = get_args(annotation)
+    if origin is Annotated:
+        if _shown_as_string(annotation.__metadata__) and args[0] is not Decimal:
+            return True
+        args = args[:1]
+    if any(_as_string_misplaced(arg, seen) for arg in args):
+        return True
+    if _is_model(annotation) or not output_types.is_object_output(annotation) or annotation in seen:
+        return False
+    cls = cast(type, annotation)
+    seen.add(cls)
+    for item in output_types.object_fields(cls) or ():  # None: unresolvable, reported elsewhere
+        if _shown_as_string(getattr(item.info, "metadata", None) or ()) and item.annotation is not Decimal:
+            return True  # a Pydantic field's own `Annotated` items are in its `FieldInfo`
+        if _as_string_misplaced(item.annotation, seen):
+            return True
+    return False
 
 
 def _words(name: str) -> list[str]:

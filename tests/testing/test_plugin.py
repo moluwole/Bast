@@ -310,3 +310,17 @@ async def test_ids_start_at_one(client, bast_app, n):
     project(pytester, tests=tests)
     result = pytester.runpytest_subprocess("-p", "no:cacheprovider", "-p", "xdist", "-n", "2")
     result.assert_outcomes(passed=8)
+
+
+def test_plugin_settings_are_the_test_environment(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
+    # An app with `auth` and none of the sign-in protections starts under the plugin, wherever its suite runs:
+    # `bast_settings` is `APP_ENV=test` (17tnw2bv6un), not the production default.
+    monkeypatch.delenv("APP_ENV", raising=False)
+    app = APP.replace('features=("database", "mcp")', 'features=("database", "auth", "mcp")')
+    tests = '''
+async def test_starts(bast_app):
+    assert bast_app.settings.app_env == "test"
+'''
+    project(pytester, tests=tests)
+    pytester.makepyfile(app=app)
+    pytester.runpytest_subprocess("-p", "no:cacheprovider").assert_outcomes(passed=1)

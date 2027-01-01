@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from sqlalchemy import Integer, column, select, table
+from sqlalchemy import ColumnElement, Integer, column, select, table
 from sqlalchemy.dialects import mssql, mysql, oracle, postgresql, sqlite
 from sqlalchemy.engine import Dialect
 
@@ -102,6 +102,7 @@ def test_unknown_dialect_gets_the_portable_case_form() -> None:
 def test_contains_compiles_to_case_insensitive_like_with_escape() -> None:
     query = Customer.where(name__contains="a%b")
     (condition,) = query._conditions  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(condition, ColumnElement)
     for dialect in (mysql.dialect(), mysql.dialect(is_mariadb=True), mssql.dialect(), sqlite.dialect()):
         sql = str(condition.compile(dialect=dialect)).upper()
         assert "LOWER(" in sql and " LIKE " in sql and "ESCAPE '/'" in sql
@@ -124,6 +125,7 @@ def test_contains_escapes_the_bracket_only_on_sql_server() -> None:
     """`[` opens a character class in SQL Server's LIKE: there the pattern carries it escaped. Nowhere else
     is it special, so it is left as it is (Cody M-1)."""
     (condition,) = Customer.where(name__contains="[a]%")._conditions  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(condition, ColumnElement)
     assert _bound_pattern(condition, mssql.dialect()) == "%/[a]/%%"
     for dialect in (postgresql.dialect(), mysql.dialect(), mysql.dialect(is_mariadb=True), sqlite.dialect()):
         assert _bound_pattern(condition, dialect) == "%[a]/%%", dialect.name

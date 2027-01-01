@@ -28,11 +28,11 @@ import logging
 import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any, Final, cast
+from typing import Annotated, Any, Final, TypedDict, cast
 from urllib.parse import parse_qsl
 
 from pydantic import Field
-from sqlalchemy import CursorResult, delete, select, update
+from sqlalchemy import CursorResult, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.requests import Request
 from starlette.responses import Response
@@ -42,9 +42,11 @@ from bast._context import Context, context, system
 from bast.actions import Action, spec_for
 from bast.auth.tokens import hash_token
 from bast.errors import BastError, InvalidInput, TooLarge
+from bast.auth.actions import locked_user
 from bast.hooks import get_hooks
 from bast.oauth import ACCESS_TOKEN_TTL, REFRESH_TOKEN_TTL, TOKEN_PATH, resource
-from bast.oauth.accounts import connection_account
+from bast.oauth.authorize import caller_address
+from bast.oauth.accounts import connection_account, delete_connections, delete_tokens
 from bast.oauth.material import new_access_token, new_refresh_token, parse_refresh_token
 from bast.oauth.models import OAuthConnection, OAuthRequest, OAuthToken
 from bast.pipeline import run_action
@@ -97,9 +99,7 @@ def _rowcount(result: Any) -> int:
 
 async def end_connection(session: AsyncSession, connection_id: int) -> None:
     """Delete a connection and its tokens (idempotent: deleting it again changes nothing)."""
-    tokens, connections = OAuthToken.__table__, OAuthConnection.__table__
-    await session.execute(delete(tokens).where(tokens.c.connection_id == connection_id))
-    await session.execute(delete(connections).where(connections.c.id == connection_id))
+    await delete_connections(session, [connection_id])
 
 
 def _ending(find: Callable[[AsyncSession], Awaitable[int | None]], organization_id: int | None) -> TokenError:
@@ -113,7 +113,16 @@ def _ending(find: Callable[[AsyncSession], Awaitable[int | None]], organization_
     return _invalid_grant().after_rollback(end, actor=_ACTOR, label="oauth.end_connection", org=organization_id)
 
 
-async def issue_pair(connection: OAuthConnection) -> dict[str, Any]:
+class TokenResult(TypedDict):
+    """The token response (RFC 6749 section 5.1): the tokens themselves, shown only here."""
+
+    access_token: str
+    token_type: str
+    expires_in: int
+    refresh_token: str
+
+
+async def issue_pair(connection: OAuthConnection) -> TokenResult:
     """A new access and refresh token for `connection`, stored as hashes; the token response (RFC 6749 5.1)."""
     now = _utcnow()
     access, access_prefix, access_hash = new_access_token()
@@ -154,7 +163,7 @@ class ExchangeCode(Action):
         redirect_uri: Url,
         verifier_challenge: Annotated[str | None, Field(max_length=64)],
         resource: Url | None = None,
-    ) -> dict[str, Any]:
+    ) -> TokenResult:
         _check_resource(resource)
         row = await _find_code(ctx, code_hash)
         if row is None:
@@ -168,6 +177,9 @@ class ExchangeCode(Action):
 
         if row.used_at is not None:
             raise _ending(made_by_code, row.organization_id)
+        if row.user_id is not None:
+            # So that an approval counts this as a code or as a connection, never as neither (lock order: user, request).
+            await locked_user(ctx, row.user_id)
         # The claim, by primary key with every condition repeated (`bast.oauth.consent._claim` says why).
         table = OAuthRequest.__table__
         now = _utcnow()
@@ -189,18 +201,21 @@ class ExchangeCode(Action):
         # From here a refusal rolls the claim back.
         if (
             row.user_id is None
+            or row.decided_at is None
             or client_id != row.client_id
             or redirect_uri != row.redirect_uri
             or verifier_challenge is None
             or not hmac.compare_digest(verifier_challenge.encode(), row.code_challenge.encode())
         ):
             raise _invalid_grant()
-        fields: dict[str, Any] = {"user_id": row.user_id, "client_id": row.client_id, "client_name": row.client_name}
+        connection = OAuthConnection(user_id=row.user_id, client_id=row.client_id, client_name=row.client_name)
+        # It dates from the approval: a membership the person got after approving, by leaving and coming back
+        # within the code's minute, is newer than the connection, so the account check refuses it.
+        connection.created_at = row.decided_at
         if "organizations" in get_hooks().features:
             if row.organization_id is None:
                 raise _invalid_grant()
-            fields["organization_id"] = row.organization_id
-        connection = OAuthConnection(**fields)
+            connection.organization_id = row.organization_id  # pyright: ignore[reportAttributeAccessIssue]
         await connection.save()
         # The account as approved a minute ago may have changed since (deactivated, left the organization).
         if await connection_account(ctx.session, connection.id) is None:
@@ -223,7 +238,7 @@ class RefreshConnection(Action):
         refresh_token: Annotated[str, Field(max_length=128)],
         client_id: Url,
         resource: Url | None = None,
-    ) -> dict[str, Any]:
+    ) -> TokenResult:
         _check_resource(resource)
         prefix = parse_refresh_token(refresh_token)
         if prefix is None:
@@ -258,9 +273,7 @@ class RefreshConnection(Action):
             raise _ending(this_connection, organization_id)  # a concurrent refresh rotated it first
         await ctx.session.execute(update(connections).where(connections.c.id == connection_id).values(last_used_at=now))
         # Expired rows of this connection can no longer be used, nor reveal a reuse: keep the table bounded.
-        await ctx.session.execute(
-            delete(tokens).where(tokens.c.connection_id == connection_id, tokens.c.expires_at <= now)
-        )
+        await delete_tokens(ctx.session, tokens.c.connection_id == connection_id, tokens.c.expires_at <= now)
         return await issue_pair(connection)
 
 
@@ -270,7 +283,8 @@ class _BadForm(Exception):
 
 async def _form(request: Request) -> dict[str, str]:
     """The form's fields, without empty ones (RFC 6749 3.1: a parameter without a value is omitted).
-    `_BadForm` for another content type, a body over MAX_BODY (or over REQUEST_MAX_BYTES), bytes that are not UTF-8, or a repeated field."""
+    `_BadForm` for another content type, a body over MAX_BODY (or over REQUEST_MAX_BYTES), bytes that are not
+    UTF-8, or a repeated field."""
     content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if content_type != _FORM:
         raise _BadForm
@@ -334,11 +348,20 @@ def routes(settings: Settings) -> list[BaseRoute]:
     """The token route (POST)."""
     exchange, refresh = spec_for(ExchangeCode), spec_for(RefreshConnection)
 
-    async def run(spec: Any, inputs: dict[str, Any], organization: Awaitable[int | None]) -> Response:
+    async def run(
+        request: Request, spec: Any, inputs: dict[str, Any], organization: Awaitable[int | None]
+    ) -> Response:
         """Run the action, filed under the `organization` it finds; every failure answers in OAuth's terms."""
         try:
             organization_id = await organization
-            answer = await run_action(spec, inputs, actor=_ACTOR, organization_id=organization_id, via="internal")
+            answer = await run_action(
+                spec,
+                inputs,
+                actor=_ACTOR,
+                organization_id=organization_id,
+                via="internal",
+                client_address=caller_address(request),
+            )
         except TokenError as refused:
             return _error(refused.code)
         except InvalidInput:
@@ -370,13 +393,13 @@ def routes(settings: Settings) -> list[BaseRoute]:
                 "verifier_challenge": _s256(form.get("code_verifier")),
                 "resource": form.get("resource"),
             }
-            return await run(exchange, inputs, _organization_of_code(code_hash))
+            return await run(request, exchange, inputs, _organization_of_code(code_hash))
         if grant_type == "refresh_token":
             refresh_token, client_id = form.get("refresh_token"), form.get("client_id")
             if refresh_token is None or client_id is None:
                 return _error("invalid_request")
             inputs = {"refresh_token": refresh_token, "client_id": client_id, "resource": form.get("resource")}
-            return await run(refresh, inputs, _organization_of_refresh(refresh_token))
+            return await run(request, refresh, inputs, _organization_of_refresh(refresh_token))
         return _error("unsupported_grant_type")
 
     # Other methods are routed here too, so their 405 carries the no-store headers.

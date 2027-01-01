@@ -17,6 +17,7 @@ run against Bast 2.0.0.dev0 in a scratch project on SQLite, except where a secti
 | Project | [`new`](#new), [`generate:key`](#generatekey), [`key:rotate`](#keyrotate) |
 | Starter files | [`create:model`](#createmodel), [`create:action`](#createaction), [`create:policy`](#createpolicy), [`create:mailer`](#createmailer), [`create:notification`](#createnotification) |
 | Database | [`migration:create`](#migrationcreate), [`migration:run`](#migrationrun), [`migration:rollback`](#migrationrollback), [`migration:reset`](#migrationreset), [`organizations:backfill`](#organizationsbackfill) |
+| Search | [`search:migration`](#searchmigration), [`search:reindex`](#searchreindex) |
 | Server | [`run`](#run), [`health`](#health) |
 | Users | [`users:grant`](#usersgrant) |
 | Jobs | [`worker`](#worker), [`scheduler`](#scheduler), [`jobs:failed`](#jobsfailed), [`jobs:retry`](#jobsretry), [`jobs:reseal`](#jobsreseal) |
@@ -45,7 +46,10 @@ that has files in it, a file, or a symbolic link is refused. The project has no 
 `.env` that holds a fresh `APP_KEY` (mode `0600`) and `DEBUG=true` (the local `.env` is for development;
 `DEBUG=true` turns on the GraphiQL playground, see [`run`](#run)), a `.env.example` (with `DEBUG`
 off), a `.gitignore`, a `pyproject.toml` for [uv](https://docs.astral.sh/uv/) (the project's name, Python 3.12 or
-newer, a dependency on `Bast[sqlite]` and the `[tool.uv.sources]` entry that fetches Bast from GitHub: pinned to the
+newer and a dependency on Bast. From a release of Bast installed from PyPI, that is the same release from PyPI with an
+exact pin, such as `Bast[sqlite]==2.0.0a1`, and no `[tool.uv.sources]` entry. From a development build (an editable
+checkout, a git install, any install that did not come from a package index, or a version with a dev or local
+segment), it is `Bast[sqlite]` and a `[tool.uv.sources]` entry that fetches Bast from GitHub: pinned to the
 commit you installed from when that is a GitHub install, otherwise to the `main` branch, with a comment to pin it),
 `app.py` (with a `create_app(settings)` factory),
 `config/app.py`, empty `models/`, `actions/`, `policies/` and `notifications/` packages (`app.py` lists all four in `modules`), and a test setup: `pytest.ini`
@@ -307,8 +311,10 @@ The policy is named `<plural noun>.<verb>`: the first word of `NAME` is the verb
 noun, so `PinNote` is `notes.pin`, `ApproveOrder` is `orders.approve` and `ListOrders` is
 `orders.list`. A last word that ends in `s` (but not `ss`, `us` or `is`) counts as already plural. A
 one-word name such as `Ping` names the policy after itself: `ping`. A name that would be a
-built-in policy's (`public`, `authenticated`, `members.invite`, `members.manage`, `api_keys.create`, `api_keys.manage`,
-`roles.assign`, `jobs.view`, `jobs.status`, `mail.send`, `mcp_tokens.manage`, `oauth.consent`) is refused.
+built-in policy's (`public`, `authenticated`, `jobs.view`, `jobs.status`, `mail.send`, `mcp_tokens.manage`, `oauth.consent`) is refused.
+So is one of those an app may [replace](../policies.md#replacing-basts-own-policies) (`members.invite`, `members.manage`, `api_keys.create`,
+`api_keys.manage`, `roles.assign`, `roles.grant`): the stub lets any signed-in caller through, so write that policy
+yourself.
 
 The command writes `actions/<name>.py`, then `policies/<name>.py` unless that file already exists
 (it prints `Kept existing policies/<name>.py` then). It never overwrites an action file.
@@ -522,14 +528,100 @@ WARNING: this migration drops data: table legacy
 Review it before running `panther migration:run`.
 ```
 
-If you turned on `organizations` in a project whose tables already have rows, the command refuses
-(exit code 2) and points to [`organizations:backfill`](#organizationsbackfill). If the database is
+A revision that adds a `NOT NULL` column with no database default to a table that already exists also gets a
+warning on standard error, one line per column: nothing fills the rows already there.
+
+```text
+WARNING: existing rows need a value for column users.bio: give it a database default or fill it in the revision
+```
+
+If you turned on `organizations` in a project whose tables already exist, the command checks them. It
+refuses (exit code 2) and points to [`organizations:backfill`](#organizationsbackfill) if any table
+that gains `organization_id`, or `users` or `user_roles`, has a row. When all of them are empty it
+writes the ordinary revision. The revision's upgrade checks those tables again before it changes
+anything, and stops if one has a row, because the database it runs on may not be the one it was
+written against. See
+[An app with no data](../how-to/add-organizations.md#an-app-with-no-data). If the database is
 behind:
 
 ```text
 $ panther migration:create -m "again"
 Error: Target database is not up to date. Run `panther migration:run` first.
 ```
+
+### Dropped tables and columns
+
+The revision's downgrade puts a dropped table or column back, and it writes it with the types Bast's models
+use, not the ones the database you generated on reads back. So a revision that drops a table or a column,
+generated on any supported database (SQLite, PostgreSQL, MySQL or MariaDB, SQL Server), migrates, rolls back
+with [`migration:rollback`](#migrationrollback) and migrates again on every one of them, as long as each dropped
+column has a form that works on every database (most do: see below). Afterwards `migration:create` finds no
+changes.
+
+There is one exception, which has nothing to do with the dropped columns. A revision generated on PostgreSQL,
+MySQL, MariaDB or SQL Server that also changes a column, or adds or drops a constraint, as turning `organizations` on does, does
+not yet run on SQLite, neither up nor back: SQLite needs such a change in Alembic's batch mode, which
+`migration:create` uses only when it runs on SQLite. Generate such a revision on SQLite and it runs everywhere.
+
+A table of one of Bast's own modules, such as `user_roles` once
+`organizations` is on, is rebuilt from Bast's own definition of it. Any other column gets the Bast type that is
+stored the way the database reads it back: a timestamp is `DateTime(timezone=True)` with its MySQL, SQL Server
+and Oracle forms, a string gets its collations, and a public id is a UUID. The primary key gets its name
+(`pk_<table>`).
+
+The restored column works on every database, but it may not be identical to the one that was dropped. A
+database that has no type of its own for a UUID, or for JSON, stores one as text, and a column read back from it
+is put back as what it reads back as. Off PostgreSQL, a 36-character string is taken for a public id only when it
+has your app's public id name (`public_ids` in `config/app.py`), and then it comes back as a UUID even if that
+public id was a `str` field. On MariaDB and SQL Server a JSON column comes back as text.
+
+A column no Bast field is stored as gets SQLAlchemy's own type for it when that type is written back exactly as
+the column was on the database you generated on: a plain INTEGER (`sa.Integer()`), a SMALLINT
+(`sa.SmallInteger()`) or a binary column stored as that database's own binary type (`sa.LargeBinary()`: BLOB,
+BYTEA, SQL Server's VARBINARY(max)). These roll back on every database too. On SQLite every integer is stored the
+same way, so there an INTEGER comes back as a Bast id.
+
+Some columns have no form that works on every database: a native enum (PostgreSQL, MySQL, MariaDB), SQL Server's
+UNIQUEIDENTIFIER, a binary column with a length (VARBINARY(16)), a MySQL MEDIUMBLOB, a PostgreSQL INTERVAL or
+array, an identity column that is not its table's id, and a database default Bast does not write (an expression, a
+function call, or any default on a text, JSON or binary column). Such a column comes back whole as the database you
+generated on stores it: its type, its default and its counting. A kept default is copied into the revision word
+for word, and runs again when the rollback puts the column back. The revision is still written, with its other
+changes. Three things tell you:
+
+- `migration:create` prints a warning for each such column:
+
+  ```text
+  WARNING: the rollback of dropping legacy.kind puts it back as PostgreSQL stores it (its type, "ENUM('a', 'b', name='legacy_kind')", has no form that works on every database): this revision rolls back only on PostgreSQL
+  ```
+
+- the downgrade has a comment above the line that puts it back, and one at the top listing every such column;
+- the downgrade starts with a check that stops it, before any change, on any other database, naming both. MySQL
+  and MariaDB count as one database here (they share their own types). Each also has a few types and default
+  spellings of its own (MariaDB's `uuid` and `inet6`), and a revision that uses one fails partway on the other.
+  PostgreSQL and CockroachDB count as two: CockroachDB does not have all of PostgreSQL's types. See
+  [This rollback was generated on another database](troubleshooting.md#this-rollback-was-generated-on-another-database).
+
+On PostgreSQL a native enum's type stays in the database after its column is dropped, so the rollback uses it
+again rather than creating it.
+
+If your app generates revisions on one database and runs them on another (SQLite while developing, PostgreSQL in
+production, say), such a revision rolls back only where it was generated. Generate it on the database it will run
+on, or edit the downgrade yourself.
+
+Two kinds of column are refused by name (exit code 1), and no revision is written:
+
+- a column that counts by itself but is not its table's key: a PostgreSQL `serial` or `bigserial`, or a MySQL or
+  MariaDB AUTO_INCREMENT column. Its sequence is dropped with it, and AUTO_INCREMENT goes only on a key, so the
+  column the rollback put back would be a plain integer, with no value for the rows already there. A PostgreSQL
+  column whose default draws on a sequence it owns (a `smallserial`, or a sequence `OWNED BY` it) is refused too,
+  key or not: that sequence is dropped with it, so the default put back would name a sequence that is gone. A
+  sequence the column does not own stays, and such a column falls back with its default. Write that drop by hand;
+- a column the database reads back with no type at all (SQLite does, for a column declared with no type): no
+  database could be given it back.
+
+See
+[The rollback of a dropped column can't be written](troubleshooting.md#the-rollback-of-a-dropped-column-cant-be-written).
 
 Related: [Database](../features/database.md).
 
@@ -625,8 +717,8 @@ panther organizations:backfill --name NAME [--slug SLUG]
 
 **Needs the `database` and `organizations` features.** It is for a project that already has data
 and is turning `organizations` on: [`migration:create`](#migrationcreate) refuses to add
-`organization_id` to tables that have rows and points here. The command writes the migration; it
-does not run it.
+`organization_id` to tables that have rows (or when `users` or `user_roles` has one) and points
+here. An app with no rows needs no backfill. The command writes the migration; it does not run it.
 
 ```text
 $ panther organizations:backfill --name "Acme Inc"
@@ -638,6 +730,99 @@ Review it, then run `panther migration:run`.
 
 On a database whose failed DDL cannot be rolled back (MySQL, MariaDB, Oracle) it also warns on
 standard error. See [Add organizations to an existing app](../how-to/add-organizations.md).
+
+## `audit:prune`
+
+Delete the audit log entries (or, with `--change-log`, the change log entries) older than the retention.
+
+```text
+panther audit:prune [--older-than DAYS] [--change-log] [--dry-run] [--yes]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--older-than DAYS` | `AUDIT_RETENTION_DAYS` (`CHANGE_LOG_RETENTION_DAYS` with `--change-log`), 365 | Delete entries older than this many days (at least 1). |
+| `--change-log` | off | Prune `bast_changes` instead of `bast_audit_entries`. |
+| `--dry-run` | off | Print how many entries would go; delete nothing. |
+| `--yes` | off | MySQL and MariaDB, with `--change-log`: accept that the table is unguarded while each batch runs. |
+
+**Needs the `database` and `audit` features.** Entries are deleted only when this command runs: schedule it (cron),
+with `DATABASE_URL` naming the role that **owns** the tables, so the app's own role keeps `INSERT` and `SELECT` only.
+A retention of `0` keeps entries for ever: the command then needs `--older-than`. It deletes 10,000 ids a
+transaction; for the change log each transaction drops the append-only triggers, deletes and recreates them. A prune
+that deleted leaves one audit entry, `audit.prune`. See
+[Retention and pruning](../features/audit.md#retention-and-pruning).
+
+```text
+$ DATABASE_URL="$OWNER_DATABASE_URL" panther audit:prune
+Deleted 1204 audit log entries older than 2025-12-22T03:00:00.312480+00:00.
+$ DATABASE_URL="$OWNER_DATABASE_URL" panther audit:prune --change-log --dry-run
+Would delete 88 change log entries older than 2025-12-22T03:00:01.004211+00:00.
+```
+
+## `search:migration`
+
+Write the migration that creates the search tables.
+
+```text
+panther search:migration [--language NAME]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--language NAME` | `language` in `config/search.py`, else `english` | The text-search language the full-text index uses. |
+
+**Needs the `database` and `search` features.** The search tables (`search_entries`, `search_state`) are not
+models, and autogenerate cannot write their full-text indexes, so this command writes their migration: the tables,
+then each database's full-text DDL (on SQL Server outside the transaction). The migration imports nothing from
+Bast. The command writes it; it does not run it.
+
+```text
+$ panther search:migration
+Generating /home/you/notes/migrations/versions/20261214_8a0a59549942_search_tables.py ...  done
+Created migrations/versions/20261214_8a0a59549942_search_tables.py
+Review it, then run `panther migration:run`, then `panther search:reindex` for records saved before.
+```
+
+Run again for the same language, it refuses (exit code 1). After you change `language` (or pass `--language`), it
+writes a migration that rebuilds only the full-text index in the new language, keeping every entry:
+
+```text
+$ panther search:migration
+Generating /home/you/notes/migrations/versions/20261214_5b907d533299_search_language_simple.py ...  done
+Created migrations/versions/20261214_5b907d533299_search_language_simple.py
+Review it, then run `panther migration:run`.
+```
+
+On a database whose failed DDL cannot be rolled back (MySQL, MariaDB, Oracle) it also warns on standard error.
+Until the migration has run, an app with the `database` search backend refuses to start.
+
+## `search:reindex`
+
+Rebuild search entries from the records.
+
+```text
+panther search:reindex [MODEL] [--organization ID]
+```
+
+| Argument or option | Default | Meaning |
+|---|---|---|
+| `MODEL` | every searchable model | The model to rebuild, by name. |
+| `--organization ID` | every organization | Only this organization's records (needs `organizations`). |
+
+**Needs the `database` and `search` features.** Run it after you change a model's `Meta.search` (the app warns at
+startup until you do), and after writes Bast does not see, such as raw SQL. It runs as the system actor
+`search:reindex`, 500 records at a time. With the `jobs` feature on Redis it queues the `search.reindex` job, which
+waits in the `search` queue (run `panther worker --queue search`); otherwise it runs in the command:
+
+```text
+$ panther search:reindex
+Note: 2 records
+2/2
+Reindexed 2 records
+```
+
+A name that is not a searchable model exits with code 2, naming the searchable ones.
 
 ## `run`
 
@@ -903,9 +1088,16 @@ Then: docker compose up --build
 ```
 
 It never edits `pyproject.toml`. When the features need Bast extras the project does not ask for,
-it prints the `uv add` line that adds them, and when there is no `uv.lock` it says to run `uv lock`.
-Without a `[tool.uv.sources]` entry for Bast, it prints a `uv add` line with `--git` as well, so the
-project takes Bast from GitHub as `panther new` sets it up.
+it prints the `uv add` line that adds them, keeping the requirement's version (`==2.0.0a1`) or reference.
+When there is no `uv.lock` it says to run `uv lock`. A Bast requirement with no version and no
+`[tool.uv.sources]` entry would get the old 1.x from PyPI, so for that it prints a `uv add` line that
+pins the running release (`'Bast[jobs]==2.0.0a1'`), or, when the running Bast is a development build,
+names Bast's git repository with `--rev` or `--branch main`, which uv turns into the
+`[tool.uv.sources]` entry `panther new` would have written. The line is quoted for a shell.
+
+The `Dockerfile` installs git in its build stage only when a dependency comes from git: a `git` entry in
+`[tool.uv.sources]`, a `name @ git+...` requirement, or a git source in `uv.lock`. A project that takes
+Bast from PyPI builds without git.
 
 With `storage` and a `config/storage.py`, `compose.yaml` sets no `STORAGE_DISK` or `SPACES_*`.
 It passes the server's address as `DEV_S3_*` variables, and `panther docker` prints a snippet to add

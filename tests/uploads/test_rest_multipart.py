@@ -10,11 +10,10 @@ from tempfile import SpooledTemporaryFile
 from typing import Any
 
 import httpx
-import orjson
 import pytest
 from pydantic import SecretStr
 
-from bast import Bast, Settings
+from bast import Bast, Settings, _json
 from bast.errors import ConfigurationError
 from bast.hooks import get_hooks
 from bast.storage.disks import Disks
@@ -114,7 +113,7 @@ async def test_multipart_with_json_part_and_fields(client: httpx.AsyncClient) ->
     response = await client.post(
         "/api/store-file",
         files={"file": ("a.txt", b"hi", "text/plain")},
-        data={"_json": orjson.dumps({"note": "from json"}).decode(), "tags": '["a", "b"]'},
+        data={"_json": _json.dumps({"note": "from json"}).decode(), "tags": '["a", "b"]'},
     )
     assert response.status_code == 200, response.text
     body = response.json()
@@ -151,6 +150,12 @@ async def test_duplicate_or_bad_fields_invalid(
     assert all(s.closed for s in spools)  # httpx sends the fields first: `_json` may be refused before any file
 
 
+async def test_a_json_part_that_is_not_an_object_is_refused_naming_it(client: httpx.AsyncClient) -> None:
+    response = await client.post("/api/store-file", data={"_json": "[1]"}, files={"file": ("a.txt", b"a", "text/plain")})
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["details"] == {"_json": [{"code": "not_a_json_object", "message": "Not a JSON object"}]}
+
+
 async def test_content_length_over_cap_413_without_reading(app: Bast, tmp_path: Path) -> None:
     received: list[object] = []
 
@@ -171,7 +176,7 @@ async def test_content_length_over_cap_413_without_reading(app: Bast, tmp_path: 
     }  # fmt: skip
     await app(scope, receive, send)
     assert sent[0]["status"] == 413
-    assert orjson.loads(sent[1]["body"]) == TOO_LARGE
+    assert _json.loads(sent[1]["body"]) == TOO_LARGE
     assert received == []
     assert stored(tmp_path) == []
 
@@ -238,7 +243,7 @@ async def test_multipart_on_non_upload_route_refuses_the_caller_first(client: ht
 async def test_single_upload_in_json_and_as_a_part_still_sent_more_than_once(client: httpx.AsyncClient) -> None:
     response = await client.post(
         "/api/store-file",
-        data={"_json": orjson.dumps({"file": reference()}).decode()},
+        data={"_json": _json.dumps({"file": reference()}).decode()},
         files={"file": ("a.txt", b"a", "text/plain")},
     )
     assert response.status_code == 422, response.text
@@ -332,7 +337,7 @@ def test_too_large_error_rendered() -> None:
 
     response = error_response(TooLarge())
     assert response.status_code == 413
-    assert orjson.loads(response.body) == error("too_large", "The request body is too large")
+    assert _json.loads(response.body) == error("too_large", "The request body is too large")
 
 
 async def test_file_past_spool_memory_reaches_handler_whole(
@@ -355,7 +360,7 @@ async def test_bad_part_content_type_invalid(client: httpx.AsyncClient, spools: 
     # StoreMany has no Accept rules: the type would reach `save()` and its disk unchecked.
     response = await client.post("/api/store-many", files={"files": ("a.txt", b"a", "text plain, evil")})
     assert response.status_code == 422, response.text
-    assert response.json()["error"]["details"] == {"files": "Not a valid content type"}
+    assert response.json()["error"]["details"] == {"files": [{"code": "invalid_content_type", "message": "Not a valid content type"}]}
     assert spools == [] or all(s.closed for s in spools)
 
 
@@ -392,7 +397,7 @@ async def test_disconnect_mid_part_closes_spools_quietly(
     assert len(spools) == 1 and spools[0].closed
     assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
     assert sent[0]["status"] == 400
-    assert orjson.loads(sent[1]["body"])["error"]["code"] == "bad_request"
+    assert _json.loads(sent[1]["body"])["error"]["code"] == "bad_request"
 
 
 async def test_disconnect_mid_json_body_quiet(
@@ -414,7 +419,7 @@ async def test_disconnect_mid_json_body_quiet(
     with caplog.at_level(logging.DEBUG):
         await app(_scope("/api/store-file", b"application/json"), receive, send)
     assert sent[0]["status"] == 400
-    assert orjson.loads(sent[1]["body"]) == error("bad_request", "The request body was not complete")
+    assert _json.loads(sent[1]["body"]) == error("bad_request", "The request body was not complete")
     assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
     assert all(s.closed for s in spools)  # a JSON body makes none
 
@@ -464,3 +469,35 @@ async def test_text_part_alone_fills_a_list(client: httpx.AsyncClient) -> None:
     response = await client.post("/api/store-many", content=body, headers={"Content-Type": "multipart/form-data; boundary=xx"})
     assert response.status_code == 200, response.text
     assert response.json() == []
+
+
+async def test_a_part_name_the_caller_chose_is_named_only_when_it_is_a_name(client: httpx.AsyncClient) -> None:
+    """17tnw2bu3tv: a part's name is the caller's text; one that is not a name (an email, say) is never repeated."""
+    name = b"owner@tenant.example"
+    text = b'--xx\r\nContent-Disposition: form-data; name="' + name + b'"\r\n\r\n"a"\r\n'
+    response = await client.post(
+        "/api/store-many", content=text + text + b"--xx--\r\n", headers={"Content-Type": "multipart/form-data; boundary=xx"}
+    )
+    assert response.status_code == 422, response.text
+    assert "owner@tenant.example" not in response.text
+    assert response.json()["error"]["message"] == "A field was sent more than once"
+    assert list(response.json()["error"]["details"]) == ["__root__"]
+    file = b'--xx\r\nContent-Disposition: form-data; name="' + name + b'"; filename="a.txt"\r\nContent-Type: text/plain\r\n\r\na\r\n'
+    response = await client.post(
+        "/api/store-many", content=file + b"--xx--\r\n", headers={"Content-Type": "multipart/form-data; boundary=xx"}
+    )
+    assert response.status_code == 422, response.text
+    assert "owner@tenant.example" not in response.text
+    assert list(response.json()["error"]["details"]) == ["__root__"]
+
+
+@pytest.mark.parametrize("value", [b'"' + b"a" * (1024 * 1024 + 10) + b'"', b"[" * 200 + b"]" * 200], ids=["large", "deep"])
+async def test_a_refused_part_whose_name_is_not_a_name_is_not_named(client: httpx.AsyncClient, value: bytes) -> None:
+    """17tnw2bu3tv, review round 2: a text part too large or nested too deeply is refused before its name is checked
+    against the fields, so the name the caller chose is named only when it is a name."""
+    text = b'--xx\r\nContent-Disposition: form-data; name="owner@tenant.example"\r\n\r\n' + value + b"\r\n"
+    response = await client.post(
+        "/api/store-many", content=text + b"--xx--\r\n", headers={"Content-Type": "multipart/form-data; boundary=xx"}
+    )
+    assert response.status_code in (413, 422), response.text
+    assert "owner@tenant.example" not in response.text

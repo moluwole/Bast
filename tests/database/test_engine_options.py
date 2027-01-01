@@ -6,16 +6,16 @@ on databases they do not concern."""
 from typing import Any
 
 import pytest
-from pydantic import ValidationError
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
-from bast.database import Database
+from bast.database import Database, engine as engine_module
 from bast.database.dialect import dialect_name
 from bast.database.engine import engine_options
+from bast.errors import ConfigurationError
 from bast.settings import Settings
 
 POOL_KEYS = {"pool_size", "max_overflow", "pool_recycle", "pool_pre_ping", "pool_timeout"}
@@ -84,7 +84,7 @@ def test_options_never_set_init_command(url: str) -> None:
 )
 def test_pool_settings_refuse_nonsense(field: str, value: int) -> None:
     options: dict[str, Any] = {field: value}
-    with pytest.raises(ValidationError, match=field):
+    with pytest.raises(ConfigurationError, match=field.upper()):
         Settings(**options)
 
 
@@ -152,10 +152,38 @@ async def test_dropped_connection_is_replaced(database: Database) -> None:
 
 def test_aioodbc_gets_a_thread_for_every_pooled_connection() -> None:
     """QA H1: on the shared default executor a burst queued on one row lock starved the lock holder."""
-    from bast.database.engine import ODBC_EXECUTOR_MARGIN, OdbcExecutor
+    from bast.database.engine import ODBC_THREADS_MARGIN, odbc_threads
 
     options = engine_options(make_url("mssql+aioodbc://u:p@h/db"), Settings(database_pool_size=3, database_max_overflow=7))
-    executor = options["connect_args"]["executor"]
-    assert isinstance(executor, OdbcExecutor)
-    assert executor.workers == 3 + 7 + ODBC_EXECUTOR_MARGIN
+    assert options["connect_args"]["async_creator_fn"].__self__.limit == 3 + 7 + ODBC_THREADS_MARGIN
+    assert odbc_threads({}).limit == 5 + 10 + ODBC_THREADS_MARGIN  # an engine made without options
+    assert odbc_threads({"max_overflow": -1}).limit is None  # a pool without a limit
     assert "connect_args" not in engine_options(make_url("postgresql+asyncpg://u:p@h/db"), Settings())
+
+
+def test_create_engine_runs_sql_server_calls_on_threads_of_their_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The way the migrations and an app's own engines are made, not only `engine_options`."""
+    made: list[dict[str, Any]] = []
+
+    def note(url: Any, **options: Any) -> None:
+        made.append(options["connect_args"])
+
+    monkeypatch.setattr(engine_module, "create_async_engine", note)
+
+    async def own(**options: Any) -> None: ...
+
+    url = "mssql+aioodbc://u:p@h/db"
+    engine_module.create_engine(url, pool_size=2, max_overflow=1, pool_timeout=7)
+    threads = made[0]["async_creator_fn"].__self__
+    assert (threads.limit, threads.wait) == (2 + 1 + engine_module.ODBC_THREADS_MARGIN, 7)
+    engine_module.create_engine(url, connect_args={"async_creator_fn": own})
+    assert made[1] == {"async_creator_fn": own}
+    engine_module.create_engine(url, connect_args={"async_creator_fn": own, "executor": None})  # its own to choose
+    assert made[2] == {"async_creator_fn": own, "executor": None}
+
+
+def test_create_engine_refuses_a_thread_pool_for_sql_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    """At once, not at the first connection."""
+    monkeypatch.setattr(engine_module, "create_async_engine", lambda *_, **__: pytest.fail("made an engine"))  # pyright: ignore
+    with pytest.raises(ConfigurationError, match="each SQL Server connection on a thread of its own"):
+        engine_module.create_engine("mssql+aioodbc://u:p@h/db", connect_args={"executor": None, "timeout": 5})

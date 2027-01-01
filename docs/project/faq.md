@@ -20,7 +20,7 @@ PyPI. Bast 2 is a pre-release until 2.0.0, so name its version: `pip install "Ba
 
 ### Which Python versions does it need?
 
-Python 3.12 or newer. CI tests 3.12 and 3.13.
+Python 3.12 or newer. CI tests 3.12, 3.13 and 3.14.
 
 ### Do I need a database?
 
@@ -35,8 +35,8 @@ async databases are best-effort: nothing tests them. See [Database](../features/
 
 ### What are the features?
 
-Sixteen, each off until you list it in `config/app.py`: `observability`, `database`, `auth`, `organizations`, `audit`,
-`jobs`, `mail`, `storage`, `notifications`, `mcp`, `oauth`, `realtime`, `views`, `rate_limits`, `cache` and `reports`. Events are part of the kernel. See [Features](../features/index.md).
+Eighteen, each off until you list it in `config/app.py`: `observability`, `database`, `auth`, `organizations`, `audit`,
+`jobs`, `mail`, `storage`, `notifications`, `mcp`, `oauth`, `realtime`, `views`, `rate_limits`, `cache`, `reports`, `ai` and `search`. Events are part of the kernel. See [Features](../features/index.md).
 
 ### Where do I start?
 
@@ -149,7 +149,7 @@ which records a caller can see. See [Policies](../policies.md) and
 ### How do I know what happened to my data?
 
 With the `audit` feature, each mutating action writes an entry to `bast_audit_entries`: the actor, the
-door (`rest` or `graphql`), the action, the record and whether it succeeded, was denied or failed.
+door (`rest` or `graphql`), the action, the record and whether it succeeded, was denied, failed or is unknown.
 Reads are not audited. Inputs named like secrets, and hidden model fields, are stored as
 `[redacted]`. See [Audit](../features/audit.md) and [Security](security.md).
 
@@ -161,8 +161,10 @@ It is a baseline, not a promise. See [Performance](../architecture/performance.m
 
 ### Is it tested?
 
-Yes: the test suite runs on every pull request on Python 3.12 and 3.13, on SQLite, PostgreSQL,
-MySQL, MariaDB and SQL Server, with Redis for the jobs tests. See [Contributing](contributing.md).
+Yes: the test suite runs on every pull request on SQLite, PostgreSQL, MySQL, MariaDB and SQL Server
+(one Python each; every push to `main` runs SQLite on 3.12, 3.13 and 3.14, and the others on 3.12 and 3.14), with Redis for
+the jobs tests. A docs-only pull request runs SQLite alone; one that only changes the benchmark's code
+(`bench/`, apart from Markdown) runs SQLite and PostgreSQL. See [Contributing](contributing.md).
 
 ### How do I get notified of a release?
 

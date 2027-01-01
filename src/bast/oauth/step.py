@@ -13,11 +13,11 @@ from bast._context import Actor
 from bast.actions import ActionSpec
 from bast.audit import CREDENTIAL_LENGTH
 from bast.auth.actions import utcnow
-from bast.auth.request import lookup, lookup_rows, single_valued
+from bast.auth.request import account_live, lookup, lookup_rows, single_valued
 from bast.auth.tokens import hash_token
-from bast.doors import API_KEY_HEADER
+from bast.doors import API_KEY_HEADER, fold_caller_steps
 from bast.errors import InvalidInput, Unauthenticated
-from bast.hooks import Caller, CallerDenied, CallerStep, CredentialRefused, get_hooks
+from bast.hooks import Caller, CallerStep, CredentialRefused, get_hooks, organization_refused
 from bast.oauth.accounts import account_from
 from bast.oauth.material import parse_access_token, parse_refresh_token
 from bast.oauth.models import OAuthConnection, OAuthToken
@@ -66,14 +66,16 @@ class OAuthTokenStep:
     In order: the secret (`hmac.compare_digest` of its hash), the expiry, the account: any of them wrong is
     `Unauthenticated`, "Invalid OAuth token" (`CredentialRefused`, naming the client, once the secret
     matched). A refresh token sent in its place is refused the same way, unread. Then the organization header:
-    if sent, it must name the connection's organization (`CallerDenied`, "This token belongs to another
-    organization"); then the membership (`CallerDenied`, "You are not a member of this organization"). An
+    if sent, it must name the connection's organization ("This token belongs to another organization"); then the
+    membership, active and live, which must pass the app's membership check ("You are not a member of this
+    organization"). Both are `CallerDenied`, or `OrganizationNotFound` with `ORGANIZATION_REFUSAL=not_found`. An
     OAuth token with an `X-API-Key` header, or either header sent twice, is `InvalidInput`. REST and GraphQL
     never run this step, so they refuse an OAuth token.
     """
 
     def __init__(self, settings: Settings, inner: Sequence[CallerStep]) -> None:
         self._settings = settings
+        self._hidden = settings.organization_refusal == "not_found"
         self._inner = tuple(inner)
 
     async def resolve(self, spec: ActionSpec, headers: Headers, caller: Caller) -> Caller:
@@ -81,9 +83,7 @@ class OAuthTokenStep:
         lowered = single_valued(headers, {"authorization", API_KEY_HEADER})
         token = _oauth_bearer(lowered.get("authorization"))
         if token is None:
-            for step in self._inner:
-                caller = await step.resolve(spec, headers, caller)
-            return caller
+            return await fold_caller_steps(self._inner, spec, headers, caller)
         if API_KEY_HEADER in lowered:
             raise InvalidInput("Send either an Authorization header or an X-API-Key header, not both")
         prefix = parse_access_token(token)
@@ -101,22 +101,24 @@ class OAuthTokenStep:
         if not hmac.compare_digest(hash_token(token), row.secret_hash):
             raise Unauthenticated(_INVALID)
         label = client_label(row.client_name, row.client_id)
-        if row.expires_at <= utcnow() or not row.is_active:
+        if row.expires_at <= utcnow() or not account_live(row):
             raise CredentialRefused(_INVALID, label)
         user_id = str(row.user_id)
         if not organizations:
             roles = frozenset(r.role for r in rows if r.role is not None)
             return Caller(Actor(type="user", id=user_id, roles=roles), None, credential=label)
-        from bast.organizations.request import claimed_organization
+        from bast.organizations.request import allowed_role, claim_names, claimed_organization
 
         org_id: int = row.organization_id
         actor = Actor(type="user", id=user_id)
         claimed = claimed_organization(headers, self._settings)
-        if claimed is not None and claimed != org_id:
-            raise CallerDenied("This token belongs to another organization", actor, credential=label)
-        if row.role is None:
-            raise CallerDenied("You are not a member of this organization", actor, credential=label)
-        return Caller(Actor(type="user", id=user_id, roles=frozenset({row.role})), org_id, credential=label)
+        if claimed is not None and not await claim_names(claimed, org_id):
+            raise organization_refused("This token belongs to another organization", actor, self._hidden, credential=label)
+        async with lookup(LOOKUP_LABEL):
+            role = await allowed_role(row.user_id, org_id, row.role)
+        if role is None:
+            raise organization_refused("You are not a member of this organization", actor, self._hidden, credential=label)
+        return Caller(Actor(type="user", id=user_id, roles=frozenset({role})), org_id, credential=label)
 
 
 def _oauth_bearer(authorization: str | None) -> str | None:

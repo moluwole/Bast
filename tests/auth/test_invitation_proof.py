@@ -47,7 +47,11 @@ async def _refused(payload: dict[str, Any], message: str, *, actor: Actor | None
             await run(AcceptInvitation, payload, actor=actor)
     assert str(raised.value) == message
     assert raised.value.details == {
-        "password": "Sign in as the invited account, or send its password" if message == MISSING_PROOF else INCORRECT
+        "password": [
+            {"code": "proof_required", "message": "Sign in as the invited account, or send its password"}
+            if message == MISSING_PROOF
+            else {"code": "wrong_password", "message": INCORRECT}
+        ]
     }
     return raised.value
 
@@ -145,17 +149,17 @@ async def test_api_key_actor_is_not_proof(database: Database) -> None:
 
 
 async def test_already_member_still_needs_proof(database: Database) -> None:
-    owner_id, org_id = await _owner_org()
-    owner = user_actor(owner_id, "owner")
-    await run(InviteMember, {"email": "owner@example.com", "role": "member"}, actor=owner, org=org_id)
-    token = token_in(outbox()[-1].text or "")
+    """Inviting a member is refused (`InviteMember`), but an invitation sent before the address joined another
+    way stays open: accepting it still needs proof, and leaves the membership as it is."""
+    alice_id = await _registered()
+    _, org_id, token = await _invite()
+    async with context(actor=SYSTEM, org=None):
+        await Membership(user_id=alice_id, organization_id=org_id, role="member").save()
     await _refused({"token": token}, MISSING_PROOF)
     async with context(actor=SYSTEM, org=None):
         assert (await Invitation.where(token_hash=hash_token(token)).first_or_fail()).accepted_at is None
-    assert await run(AcceptInvitation, {"token": token}, actor=owner) == _ok(org_id)
-    async with context(actor=SYSTEM, org=None):
-        memberships = await Membership.where(user_id=owner_id, organization_id=org_id).get()
-        assert [m.role for m in memberships] == ["owner"]
+    assert await run(AcceptInvitation, {"token": token}, actor=user_actor(alice_id)) == _ok(org_id)
+    assert await _role_of(alice_id, org_id) == "member"
 
 
 async def test_short_existing_password_proves_control(database: Database) -> None:
@@ -174,8 +178,8 @@ async def test_new_account_still_needs_long_password(database: Database) -> None
     _, org_id, token = await _invite("new@example.com", "member")
     with pytest.raises(InvalidInput) as raised:
         await run(AcceptInvitation, {"token": token, "password": "short", "name": "New"})
-    assert str(raised.value) == "The password must be at least 12 characters"
-    assert raised.value.details == {"password": "Must be at least 12 characters"}
+    assert str(raised.value) == "The password does not meet the password policy"
+    assert raised.value.details == {"password": [{"code": "password_too_short", "message": "Must be at least 12 characters"}]}
     async with context(actor=SYSTEM, org=None):
         assert await User.where(email="new@example.com").count() == 0
     assert await run(AcceptInvitation, {"token": token, "password": PASSWORD, "name": "New"}) == {
@@ -202,7 +206,7 @@ async def test_disabled_account_refused_before_proof(database: Database) -> None
             else:
                 await run(AcceptInvitation, payload, actor=actor)
         assert str(raised.value) == "This account is disabled"
-        assert raised.value.details == {"token": "Account disabled"}
+        assert raised.value.details == {"token": [{"code": "account_disabled", "message": "Account disabled"}]}
     await _nothing_written(alice_id, org_id, token)
 
 

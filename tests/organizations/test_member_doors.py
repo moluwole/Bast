@@ -78,7 +78,7 @@ async def test_rest_owner_lists_the_members(client: httpx.AsyncClient, world: Wo
         (world.admin, "admin"),
         (world.member, "member"),
     ]
-    assert set(rows[0]) == {"user_id", "name", "email", "role", "joined_at"}
+    assert set(rows[0]) == {"user_id", "name", "email", "role", "status", "joined_at"}
     assert rows[0]["joined_at"].endswith("Z")  # the shape the docs show
 
 
@@ -96,7 +96,7 @@ async def test_rest_removing_yourself_is_refused_with_details(client: httpx.Asyn
     assert response.json()["error"] == {
         "code": "validation_error",
         "message": "You cannot remove yourself from the organization",
-        "details": {"user_id": "You cannot remove yourself"},
+        "details": {"user_id": [{"code": "cannot_remove_self", "message": "You cannot remove yourself"}]},
     }
 
 
@@ -129,7 +129,7 @@ async def _invite(client: httpx.AsyncClient, world: World, caller: int, email: s
 
 async def _invitations(world: World) -> list[str]:
     async with context(actor=SYSTEM, org=None):
-        return [i.email for i in await Invitation.where(organization_id=world.org).order_by("id").get()]
+        return [i.email for i in await Invitation.where(organization_id=world.org, cancelled_at=None).order_by("id").get()]
 
 
 async def test_rest_removing_an_admin_cancels_the_invitation_they_sent(client: httpx.AsyncClient, world: World) -> None:
@@ -148,7 +148,7 @@ async def test_rest_removing_an_admin_cancels_the_invitation_they_sent(client: h
     assert accepted.json()["error"] == {
         "code": "validation_error",
         "message": "Invalid or expired invitation",
-        "details": {"token": "Invalid or expired"},
+        "details": {"token": [{"code": "invalid_or_expired", "message": "Invalid or expired"}]},
     }
 
 
@@ -156,9 +156,7 @@ async def test_rest_invite_refuses_a_client_sent_inviter(client: httpx.AsyncClie
     response = await _invite(client, world, world.admin, "friend@example.com", invited_by_id=world.owner)
 
     assert response.status_code == 422, response.text
-    assert [(d["type"], d["loc"]) for d in response.json()["error"]["details"]] == [
-        ("extra_forbidden", ["invited_by_id"])
-    ]
+    assert response.json()["error"]["details"] == {"invited_by_id": [{"code": "extra_forbidden", "message": "Extra inputs are not permitted"}]}
     assert await _invitations(world) == []
     assert outbox() == []
 
@@ -175,43 +173,43 @@ async def _graphql(client: httpx.AsyncClient, world: World, caller: int, query: 
 
 
 async def test_graphql_list_members_query(client: httpx.AsyncClient, world: World) -> None:
-    result = await _graphql(client, world, world.owner, "{ listMembers }")
+    result = await _graphql(client, world, world.owner, "{ listMembers { userId } }")
 
     rows = result["data"]["listMembers"]
-    assert [row["user_id"] for row in rows] == [world.owner, world.admin, world.member]
+    assert [row["userId"] for row in rows] == [world.owner, world.admin, world.member]
 
 
 async def test_graphql_remove_member_mutation(client: httpx.AsyncClient, world: World) -> None:
-    mutation = "mutation ($userId: Int!) { removeMember(userId: $userId) }"
+    mutation = "mutation ($userId: Int!) { removeMember(userId: $userId) { ok userId } }"
 
     result = await _graphql(client, world, world.owner, mutation, userId=world.member)
 
-    assert result == {"data": {"removeMember": {"ok": True, "user_id": world.member}}}
+    assert result == {"data": {"removeMember": {"ok": True, "userId": world.member}}}
     refused = await _graphql(client, world, world.admin, mutation, userId=world.admin)
     [error] = refused["errors"]
     assert (error["message"], error["extensions"]["code"]) == (
         "You cannot remove yourself from the organization",
         "validation_error",
     )
-    assert error["extensions"]["details"] == {"user_id": "You cannot remove yourself"}
+    assert error["extensions"]["details"] == {"user_id": [{"code": "cannot_remove_self", "message": "You cannot remove yourself"}]}
 
 
 async def test_graphql_removing_an_admin_cancels_the_invitation_they_sent(
     client: httpx.AsyncClient, world: World
 ) -> None:
-    invite = "mutation ($email: String!) { inviteMember(email: $email, role: \"member\") }"
+    invite = "mutation ($email: String!) { inviteMember(email: $email, role: \"member\") { id } }"
     sent = await _graphql(client, world, world.admin, invite, email="friend@example.com")
     assert "errors" not in sent, sent
     token = token_in(outbox()[-1].text or "")
-    mutation = "mutation ($userId: Int!) { removeMember(userId: $userId) }"
+    mutation = "mutation ($userId: Int!) { removeMember(userId: $userId) { ok userId } }"
 
     await _graphql(client, world, world.owner, mutation, userId=world.admin)
 
     assert await _invitations(world) == []
-    accept = "mutation ($token: String!) { acceptInvitation(token: $token, password: \"x\", name: \"Friend\") }"
+    accept = "mutation ($token: String!) { acceptInvitation(token: $token, password: \"x\", name: \"Friend\") { ok } }"
     refused = await _graphql(client, world, world.owner, accept, token=token)
     [error] = refused["errors"]
     assert (error["message"], error["extensions"]["details"]) == (
         "Invalid or expired invitation",
-        {"token": "Invalid or expired"},
+        {"token": [{"code": "invalid_or_expired", "message": "Invalid or expired"}]},
     )

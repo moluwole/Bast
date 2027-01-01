@@ -91,9 +91,10 @@ async def test_needs_a_signed_in_member(shop: Bast, world: World) -> None:
     connected = await connect(world.ada, world.org_a)
     async with client(shop) as http:
         for path, body in (("list", {}), ("disconnect", {"id": connected.connection_id})):
-            for headers in ({}, {"X-API-Key": world.key}, user(world.ada, None)):
+            refused = [({}, "forbidden"), ({"X-API-Key": world.key}, "forbidden"), (user(world.ada, None), "organization_required")]
+            for headers, code in refused:
                 response = await http.post(f"/api/oauth/connections/{path}", json=body, headers=headers)
-                assert response.json()["error"]["code"] == "forbidden", (path, headers, response.text)
+                assert response.json()["error"]["code"] == code, (path, headers, response.text)
     assert len(await connection_rows()) == 1
 
 

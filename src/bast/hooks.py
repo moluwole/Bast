@@ -9,6 +9,7 @@ hook here:
 - `callers`: turn a request's headers into the caller, run in order by the doors (`auth`, then
   `organizations`);
 - `tool_callers`: the caller steps the MCP door runs instead (`mcp`); None means `callers`;
+- `tools`: the actions the MCP door offers as tools, among those the app serves (`mcp`);
 - `audit`: records what actions did (`audit`);
 - `jobs`: the running job's progress reporting (`jobs`);
 - `actors`: looking a stored actor reference up again, for who a queued job runs as (`auth`, then
@@ -18,6 +19,8 @@ hook here:
 - `rate_limiter`: checks each action call against its limits (`rate_limits`);
 - `views`: the templates, static files and cookie sign-in sessions (`views`);
 - `cache`: the named cache stores, the action-result cache and tag invalidation (`cache`);
+- `ai`: the named models and their drivers (`ai`);
+- `search`: the search backend and language (`search`);
 - `routes`: extra routes the app serves outside the action pipeline (no caller steps, no session):
   `storage` mounts its signed-link routes here;
 - `lifespans`: async context managers the app's lifespan enters on startup, in order, and exits on
@@ -27,7 +30,12 @@ hook here:
 - `middleware`: request middleware (`bast.middleware.Middleware`) wrapping the whole app, outside
   its server-error handling and outside the app's own middleware; the first is the outermost;
 - `action_middleware`: action middleware (`bast.ActionMiddleware`) around each action a
-  door runs, outside the app's own (`Bast(action_middleware=...)`); the first is the outermost.
+  door runs, outside the app's own (`Bast(action_middleware=...)`); the first is the outermost;
+- `after_actions`: the app's after-action hooks (`Bast(after_actions=...)`, `bast.AfterAction`), run by the
+  pipeline once a door's action has succeeded, in order;
+- `client_addresses`: the resolver of the client's address behind trusted proxies, built by the app from
+  `TRUSTED_PROXIES` and `TRUSTED_PROXY_HEADER` (the kernel's, not a module's);
+- `error_reports`: where the app's logged errors are sent, built by the app from its settings (the kernel's too).
 
 A hook left `None` (or no caller steps) means the feature is off: contexts have no session, actions
 take no record parameters, every request is anonymous in no organization, nothing is audited.
@@ -42,22 +50,29 @@ from contextlib import AbstractAsyncContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol
+from uuid import UUID
 
+from bast._client import ClientAddresses
+from bast._redaction import AuditPrivacy, audit_inputs, redact_personal, stored_address
 from bast._context import ANONYMOUS, Actor, RequestJoin
-from bast.errors import BastError, ConfigurationError, PolicyDenied, Unauthenticated
+from bast.errors import BastError, ConfigurationError, NotFound, PolicyDenied, Unauthenticated
 
 if TYPE_CHECKING:
     from starlette.datastructures import Headers
     from starlette.routing import BaseRoute
 
-    from bast._context import Context
+    from bast._after_actions import AfterAction
+    from bast._context import Context, Held
     from bast.actions import ActionSpec
     from bast.actors import ActorRef
+    from bast.ai.state import AiRuntime
     from bast.cache.runtime import CacheRuntime
+    from bast.error_reports.runtime import ErrorReports
     from bast.mail.mailers import Mailers
     from bast.middleware import ActionMiddleware, Middleware
     from bast.rate_limits.limiter import Limiter
     from bast.realtime.runtime import Realtime
+    from bast.search._runtime import SearchRuntime
     from bast.storage.disks import Disks
     from bast.views.runtime import ViewsRuntime
 
@@ -79,15 +94,27 @@ class Caller:
 
     actor: Actor = ANONYMOUS
     organization_id: int | None = None
-    pending_user_id: int | None = None
+    pending_user_id: int | UUID | str | None = None
+    """Who the pending user is, as their access token names them (`bast.auth.access_subject`): the primary key, or
+    the public id when the app's User model has one. With a public id the pending caller's `actor.id` is None until
+    the account check reads the primary key: key anything read before the check on this, never on `actor.id`."""
     pending_generation: int | None = None
     """The session generation of the pending user's access token (`bast.auth.decode_access_claims`): the
     account check refuses it unless it is the user row's current one (`users.session_generation`). Required
     with `pending_user_id`: a caller step that defers the account check passes the token's generation along,
     or the check could not refuse a token issued before the user was signed out everywhere."""
+    pending_session: str | None = None
+    """The sign-in the pending user's access token belongs to (its `sid`, `RefreshToken.session_id`): the account
+    check also refuses it unless a refresh token of that session is still unrevoked (`Logout` ended it). None: a
+    token with no session (issued before the claim, by `issue_access_token` without `session`, or an app's own
+    credential), which only its expiry or a sign-out everywhere ends. A caller step that defers the account check
+    passes it along with `pending_generation`."""
     credential: str | None = None
     """The name of the credential the caller presented, when it has one worth recording: a personal MCP
     token's name (`bast.mcp.tokens.PersonalTokenStep`). None for every other caller."""
+    credential_id: str | None = field(default=None, repr=False)
+    """The id of the app's own credential the caller presented (`bast.auth.Credential.id`, from an app's
+    `credential_steps`), which the action reads as `Context.credential_id`. Never audited. None otherwise."""
 
     def __post_init__(self) -> None:
         if self.pending_user_id is not None:
@@ -97,16 +124,21 @@ class Caller:
                 )
             checks = _user_checks.get()
             if checks is not None:  # the doors' fold: it checks this user at its end unless confirmed
-                checks.pending.add((self.pending_user_id, self.pending_generation))
+                checks.pending.add((self.pending_user_id, self.pending_generation, self.pending_session))
+
+
+type PendingUser = tuple[int | UUID | str, int, str | None]
+"""A pending user as the doors' fold records it: the subject, the token's generation and its session (or None)."""
 
 
 @dataclass
 class UserChecks:
-    """The doors' fold's record of pending users (`track_user_checks`): each `(user id, token generation)` a
-    `Caller` was built pending for while it ran, and each one an account check passed for (`user_confirmed`)."""
+    """The doors' fold's record of pending users (`track_user_checks`): each `(user id, token generation, token
+    session)` a `Caller` was built pending for while it ran, and each one an account check passed for
+    (`user_confirmed`)."""
 
-    pending: set[tuple[int, int]] = field(default_factory=set[tuple[int, int]])
-    confirmed: set[tuple[int, int]] = field(default_factory=set[tuple[int, int]])
+    pending: set[PendingUser] = field(default_factory=set[PendingUser])
+    confirmed: set[PendingUser] = field(default_factory=set[PendingUser])
 
 
 _user_checks: ContextVar[UserChecks | None] = ContextVar("bast_user_checks", default=None)
@@ -126,15 +158,16 @@ def track_user_checks() -> Generator[UserChecks]:
         _user_checks.reset(token)
 
 
-def user_confirmed(user_id: int, generation: int | None) -> None:
-    """Record, during the doors' fold (`bast.doors.run_caller_steps`), that the account of `user_id` was checked
-    and may act with an access token of session `generation`. Call it only after a real check of the account
-    against that generation (`bast.auth.request.account_usable`): the built-in checks call it once they
-    pass. Outside a fold it does nothing; a pending user the fold did not see confirmed is checked again
-    once every step has run."""
+def user_confirmed(user_id: int | UUID | str, generation: int | None, session: str | None = None) -> None:
+    """Record, during the doors' fold (`bast.doors.run_caller_steps`), that the account of `user_id` (a pending
+    caller's `pending_user_id`: the primary key or the public id, as the token named the user) was checked
+    and may act with an access token of session `generation` and sign-in `session` (`pending_session`, None for a
+    token with none). Call it only after a real check of the account against both
+    (`bast.auth.request.account_usable`): the built-in checks call it once they pass. Outside a fold it does
+    nothing; a pending user the fold did not see confirmed is checked again once every step has run."""
     checks = _user_checks.get()
     if checks is not None and generation is not None:
-        checks.confirmed.add((user_id, generation))
+        checks.confirmed.add((user_id, generation, session))
 
 
 class CallerDenied(PolicyDenied):
@@ -148,10 +181,52 @@ class CallerDenied(PolicyDenied):
         self.credential = credential
 
 
+class OrganizationNotFound(NotFound):
+    """The organization a caller named is not theirs: it does not exist, they are not a member, or it is not
+    their API key's. One answer for all three (404 `organization_not_found`, "Organization not found"), so a client
+    cannot learn which organizations exist or who belongs to them. Raised for an organization named by an action
+    argument (`Action.organization_argument`), and for the organization header with `ORGANIZATION_REFUSAL=not_found`.
+
+    `actor` and `credential` are `CallerDenied`'s, for the refusal's audit entry (recorded "denied", as a
+    `CallerDenied` is); neither reaches the client."""
+
+    code = "organization_not_found"
+    default_message = "Organization not found"
+
+    def __init__(self, actor: Actor, *, credential: str | None = None) -> None:
+        super().__init__()
+        self.actor = actor
+        self.credential = credential
+
+
+_organization_from_argument: ContextVar[bool] = ContextVar("bast_organization_from_argument", default=False)
+
+
+@contextmanager
+def organization_from_argument() -> Generator[None]:
+    """Framework-internal (`bast.doors.resolve_caller`): while open, the organization the caller steps read
+    from the organization header came from an action argument, so a refusal is `OrganizationNotFound`."""
+    token = _organization_from_argument.set(True)
+    try:
+        yield
+    finally:
+        _organization_from_argument.reset(token)
+
+
+def organization_refused(message: str, actor: Actor, hidden: bool, *, credential: str | None = None) -> PolicyDenied | NotFound:
+    """The refusal of a caller acting in an organization that is not theirs: `CallerDenied(message)`, or
+    `OrganizationNotFound` when `hidden` (`ORGANIZATION_REFUSAL=not_found`) or while the organization came from
+    an action argument (`organization_from_argument`). For the caller steps."""
+    if hidden or _organization_from_argument.get():
+        return OrganizationNotFound(actor, credential=credential)
+    return CallerDenied(message, actor, credential=credential)
+
+
 class CredentialRefused(Unauthenticated):
     """Unauthenticated for a named credential that was found and whose secret matched, but that may not be
-    used (expired, or its user inactive): `credential` is its name, for the audit entry of the refusal. The
-    client sees only the message, the same as for an unknown credential."""
+    used (its user inactive): `credential` is its name, for the audit entry of the refusal. The client sees only
+    the message, the same as for an unknown credential. For one past its expiry, raise
+    `bast.errors.CredentialExpired(credential=...)` instead (`session_expired`)."""
 
     def __init__(self, message: str, credential: str) -> None:
         super().__init__(message)
@@ -169,8 +244,11 @@ class CallerStep(Protocol):
         (or passes it on unchanged, if it does not look at users); a step returns a new pending
         caller only while `bast.doors.user_check_deferred()` is true, and otherwise a checked one. A
         pending caller carries the access token's session generation (`pending_generation`; a Caller
-        refuses `pending_user_id` without it), and the step that checks the account refuses the token unless
-        it is the user's current generation (`bast.auth.request.account_usable`). The doors' fold
+        refuses `pending_user_id` without it) and its session (`pending_session`, None for a token without
+        `sid`), and the step that checks the account refuses the token unless it is the user's current
+        generation and, with a session, that sign-in still has an unrevoked refresh token
+        (`bast.auth.request.account_usable`). A step that rebuilds a pending caller passes both along: one
+        that drops `pending_session` leaves that token's session unchecked. The doors' fold
         remembers every pending caller built while it runs (`track_user_checks`) and, once every step has
         run, checks the account of any it did not see confirmed (`bast.hooks.user_confirmed`), so a step that drops
         `pending_user_id` cannot skip the check; a step that checks the account itself without calling
@@ -212,26 +290,50 @@ class SessionProvider(Protocol):
         shields it). A failure to close is logged, not raised."""
         ...
 
-    async def commit(self, ctx: "Context") -> None:
+    async def commit(self, ctx: "Context") -> "Held | None":
         """Commit `ctx`'s transaction now (on its own session or the joined request session alike);
         its next statement begins the next transaction, which the context's exit commits or rolls
         back as before. What this committed stays committed if the context later fails. A job's
-        chunked loop commits each chunk with it."""
+        chunked loop commits each chunk with it. Returns the cancellation that arrived once the commit had started, if any:
+        it was held back until the database answered, and the caller raises it once what follows the commit is done."""
+        ...
+
+    async def cancel_safely[T](self, work: Callable[[], Awaitable[T]], *, deadline: float | None = None) -> T:
+        """`work()`'s result, with `work` (a write in a context of its own) never cancelled inside the
+        database driver: cancelled, it stops at its next safe point, its connection invalidated and its
+        transaction rolled back, before the cancel goes on. With `deadline` (event-loop time), none of its
+        statements waits on a lock past it: one that would gives up, and none starts after it
+        (`TimeoutError`). For the AI usage store's writes (17tnw2btr75)."""
         ...
 
     def translate_error(self, exc: BaseException) -> BastError | None:
         """The client error `exc` (escaping an action's context) stands for, if it is a database
         error the caller caused (a constraint violation, a rejected value); else None. The
         pipeline raises the result outside its `except` block, chained to nothing: `exc` can hold
-        the statement's bound values. Put what operators need on the result instead (`database`)."""
+        the statement's bound values. Put what operators need on the result instead (`database`).
+        The GraphQL door asks it too, of a relation load's error, and keeps only a `Busy`. A result's
+        message reaches the client and its `database` the log, so neither may carry a value. It
+        should not raise; a door that asks it treats a raise as no translation."""
         ...
 
 
 class RecordLoader(Protocol):
-    async def load(self, spec: "ActionSpec", ids: Mapping[str, int]) -> dict[str, Any]:
-        """The record of each record parameter in `ids` (parameter name -> id), loaded in the
-        current context; one that is not there is NotFound."""
+    async def load(self, spec: "ActionSpec", ids: Mapping[str, Any]) -> dict[str, Any]:
+        """The record of each record parameter in `ids` (parameter name -> id: the primary key, or the
+        model's public id when it has one), loaded in the current context; one that is not there is NotFound."""
         ...
+
+
+class OrganizationClaims(Protocol):
+    async def primary_key(self, claim: Any) -> int | None:
+        """The primary key of the organization a validated organization argument names (`OrganizationRef`'s
+        value: a primary key, or a public id), or None when none has it. Read in a lookup of its own."""
+        ...
+
+
+AuditOutcome = Literal["succeeded", "denied", "failed", "unknown"]
+"""What became of an audited call. "unknown": it was cancelled while its transaction was being committed and the
+database did not answer in time, so its change may be saved or not."""
 
 
 @dataclass(frozen=True)
@@ -244,12 +346,53 @@ class AuditRecord:
     via: str
     record_id: int | None
     inputs: Mapping[str, Any]
-    outcome: Literal["succeeded", "denied", "failed"]
+    outcome: AuditOutcome
     error: str | None = None
     credential: str | None = None
     """The credential the call came through when it is not the actor itself: a personal MCP token's name."""
     chunks: int | None = None
     """The chunks a job's `ctx.chunks` loop committed in this attempt; None if it never started one."""
+    client_address: str | None = field(default=None, repr=False)
+    """The caller's address after the trusted proxies (`ctx.client_address`); None for a job or a call with no network caller."""
+
+
+def audit_record(
+    *,
+    actor: Actor,
+    organization_id: int | None,
+    action: str,
+    via: str,
+    outcome: AuditOutcome,
+    inputs: Mapping[str, Any] | None = None,
+    record_id: int | None = None,
+    error: str | None = None,
+    credential: str | None = None,
+    chunks: int | None = None,
+    client_address: str | None = None,
+    spec: "ActionSpec | None" = None,
+) -> AuditRecord:
+    """One audit entry as every audit sink may see it, following the app's policy (`Hooks.audit_privacy`): secrets
+    redacted from `inputs` (secret-like key names; with `spec`, the action's hidden fields and secret-typed inputs),
+    then the app's personal-data keys (`Bast(audit_redaction=...)`) removed, masked or hashed, and `client_address`
+    kept, shortened to its network or dropped (`AUDIT_CLIENT_ADDRESS`). Every entry Bast builds comes from here; build
+    an entry of your own with it too, so it follows the same policy, then hand it to your sink. Pass `inputs` as plain
+    JSON (dicts, lists, strings, numbers, booleans, None): the policy reads mappings and lists, so a model or a
+    dataclass inside them is not looked into (`model_dump()` it first). The database sink limits the size of each input,
+    not how many there are: pass a mapping whose keys a caller chooses under one name (`inputs={"payload": data}`)."""
+    privacy = get_hooks().audit_privacy
+    return AuditRecord(
+        actor=actor,
+        organization_id=organization_id,
+        action=action,
+        via=via,
+        record_id=record_id,
+        inputs=redact_personal(audit_inputs(inputs or {}, spec), privacy),
+        outcome=outcome,
+        error=error,
+        credential=credential,
+        chunks=chunks,
+        client_address=stored_address(client_address, privacy.client_address),
+    )
 
 
 class AuditSink(Protocol):
@@ -283,13 +426,26 @@ class ActorResolver(Protocol):
         ...
 
 
+type MembershipCheck = Callable[[int, int, str], Awaitable[bool]]
+"""An app's membership check (`Bast(membership_check=...)`): `await check(user_id, organization_id, role)` for an
+active membership, wherever one is resolved; only `True` lets the member act (see
+`bast.organizations.request.allowed_role`)."""
+
+
 @dataclass
 class Hooks:
     features: frozenset[str] = frozenset()
+    register_user_only: bool = False
+    """`REGISTER_ORGANIZATION=off` with `organizations` on, as the app was built: `register` is the user-only one."""
     session: SessionProvider | None = None
     records: RecordLoader | None = None
+    organization_claims: OrganizationClaims | None = None
+    """Installed by `organizations`: what an organization argument names (`Action.organization_argument`)."""
     callers: tuple[CallerStep, ...] = ()
     tool_callers: tuple[CallerStep, ...] | None = None
+    tools: "Mapping[str, ActionSpec]" = field(default_factory=lambda: {})
+    """Installed by `mcp`: the marked actions the app serves (`Bast.specs`, so none `auth_actions` or
+    `organization_actions` turns off), by tool name."""
     audit: AuditSink | None = None
     jobs: JobRuntime | None = None
     actors: ActorResolver | None = None
@@ -299,11 +455,31 @@ class Hooks:
     realtime: "Realtime | None" = None
     views: "ViewsRuntime | None" = None
     cache: "CacheRuntime | None" = None
+    ai: "AiRuntime | None" = None
+    search: "SearchRuntime | None" = None
     routes: tuple["BaseRoute", ...] = ()
     lifespans: tuple[Callable[[], AbstractAsyncContextManager[None]], ...] = ()
     shutdown: tuple[Callable[[], Awaitable[None]], ...] = ()
     middleware: tuple["Middleware", ...] = ()
     action_middleware: tuple["ActionMiddleware", ...] = ()
+    after_actions: tuple["AfterAction", ...] = ()
+    """The app's after-action hooks (`Bast(after_actions=...)`, see `bast._after_actions`), in order."""
+    membership_check: MembershipCheck | None = None
+    password_policy: tuple[Callable[[str, object | None], Any], ...] | None = None
+    """The app's password rules (`Bast(password_policy=...)`, see `bast.auth.password_policy`); None means the default
+    `[MinimumLength(12)]`."""
+    email_policy: tuple[Callable[[str], Any], ...] | None = None
+    """The app's address rules (`Bast(email_policy=...)`, see `bast.auth.email_policy`); None means the default
+    `[DefaultAddress()]`."""
+    audit_privacy: AuditPrivacy = field(default_factory=AuditPrivacy)
+    """What the audit logs keep of personal data (`Bast(audit_redaction=...)`, `AUDIT_CLIENT_ADDRESS`,
+    `AUDIT_USER_AGENT`), set by the app; the default is Bast's (`DEFAULT_AUDIT_REDACTION`, the address's network)."""
+    client_addresses: ClientAddresses = field(default_factory=ClientAddresses)
+    """Who the client is behind the trusted proxies (`TRUSTED_PROXIES`, `TRUSTED_PROXY_HEADER`), set by the app
+    from its settings: the doors, follow-ups and `bast.middleware.client_address` read this one resolver. The
+    default trusts no proxy (the peer is the client)."""
+    error_reports: "ErrorReports | None" = None
+    """Where the app's logged errors go (`bast.error_reports`), set by the app from its settings; None: nowhere."""
 
 
 _hooks: Hooks = Hooks()

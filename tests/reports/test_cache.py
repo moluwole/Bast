@@ -179,7 +179,8 @@ async def test_run_from_a_job_uses_the_cache(app: Bast) -> None:
 async def test_new_app_starts_with_an_empty_cache(app: Bast, tmp_path: Path) -> None:
     await cache.remember("left over", 60, _counting([]))
     assert cache._store  # pyright: ignore[reportPrivateUsage]
-    Bast(modules=[], features=("database", "reports"), settings=_settings(tmp_path))
+    # With other features the model registry starts over, and the clean-up of `app` leaves the tables it forgot.
+    Bast(modules=[], features=app.features, settings=_settings(tmp_path))
     assert not cache._store  # pyright: ignore[reportPrivateUsage]
 
 
@@ -264,7 +265,7 @@ def test_large_integers_and_lone_surrogates_make_a_key() -> None:
 
 
 async def test_awkward_values_through_rest_are_keyed_apart(app: Bast, client: httpx.AsyncClient) -> None:
-    """Values orjson cannot write (an integer past 64 bits, a lone surrogate) or writes as null (infinity, NaN)
+    """Values the JSON codec writes as digits (an integer past 64 bits), refuses (a lone surrogate) or writes as null (infinity, NaN)
     each get their own entry, never a 500 and never another value's result."""
     org, _, auth = await make_member("owner@shop.io")
     url = "/api/reports/cached-echo"

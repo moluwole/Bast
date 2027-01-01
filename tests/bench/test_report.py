@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from bench.ladder import report
+from bench.ladder import common, report
 
 RESULTS_TEMPLATE = "intro text\n\n<!-- ladder:start -->\nold table\n<!-- ladder:end -->\n\nclosing text, untouched\n"
 
@@ -153,7 +153,7 @@ def test_gate_cli_exit_codes(tmp_path: Path) -> None:
     good.write_text(json.dumps(fixture()))
     bad.write_text(json.dumps(_slower(fixture())))
     assert report.main(["check", str(good), str(base)]) == 0
-    assert report.main(["check", str(bad), str(base)]) == 1
+    assert report.main(["check", str(bad), str(base)]) == 3  # only slower rows: one more measurement may clear them
 
 
 def test_gate_fails_on_rungs_missing_from_either_side() -> None:
@@ -223,7 +223,7 @@ def test_provisional_baseline_warns_on_slower_numbers_and_passes(
 def test_firm_baseline_still_fails_on_slower_numbers(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     baseline = fixture()
     assert report.is_provisional(baseline) is False
-    assert _check(tmp_path, _slower(fixture()), baseline) == 1
+    assert _check(tmp_path, _slower(fixture()), baseline) == 3
     lines = capsys.readouterr().out.splitlines()
     assert len([line for line in lines if line.startswith("REGRESSION ")]) == 1
     assert len([line for line in lines if line.startswith("NOTE ")]) == 1
@@ -341,7 +341,7 @@ def test_check_jobs_slower_is_regression(tmp_path: Path, capsys: pytest.CaptureF
     current["jobs"]["concurrency 4"]["bast"] = job_runs(250, 250)  # ratio 250/900 against 400/900: -37.5%
     found = report.regressions(current, baseline)
     assert len(found) == 1 and "jobs concurrency 4" in found[0] and "jobs/s" in found[0] and "-37.5%" in found[0]
-    assert _check(tmp_path, current, baseline) == 1
+    assert _check(tmp_path, current, baseline) == 3
     assert "REGRESSION jobs concurrency 4" in capsys.readouterr().out
     # a provisional baseline only warns
     assert _check(tmp_path, current, _provisional(with_jobs(fixture()))) == 0
@@ -461,6 +461,12 @@ def test_rung_7_row_and_note() -> None:
     assert report.PAGE_NOTE not in report.render(fixture())
 
 
+@pytest.fixture
+def rung_7_is_new(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(report, "UNBASELINED", frozenset({"7"}))
+
+
+@pytest.mark.usefixtures("rung_7_is_new")
 def test_a_rung_new_since_the_baseline_is_noted_not_gated(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     baseline, current = fixture(), fixture()
     current["results"]["7"] = {"GET /orders": current["results"]["2"]["GET /api/orders?first=25"]}
@@ -472,6 +478,40 @@ def test_a_rung_new_since_the_baseline_is_noted_not_gated(tmp_path: Path, capsys
     assert "NOTE rung 7: new since the baseline" in capsys.readouterr().out
 
 
+def _with_versions(data: dict[str, Any], **versions: str) -> dict[str, Any]:
+    data = copy.deepcopy(data)
+    data["meta"]["versions"] = versions
+    return data
+
+
+def test_other_library_versions_than_the_baseline_s_are_noted_not_gated(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    baseline = _with_versions(fixture(), fastapi="0.165.1", granian="2.8.9", celery="5.7.0")
+    current = _with_versions(fixture(), fastapi="0.170.6", granian="2.8.9", asyncpg="0.32.0")
+    assert _check(tmp_path, current, baseline) == 0
+    assert (
+        "NOTE other versions than the baseline's, so a changed ratio may not be Bast's: "
+        "asyncpg none -> 0.32.0, celery 5.7.0 -> none, fastapi 0.165.1 -> 0.170.6\n"
+    ) in capsys.readouterr().out
+
+
+def test_the_baseline_s_own_versions_are_not_noted(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # Bast's own version is what is measured, and Docker is the runner's.
+    baseline = _with_versions(fixture(), fastapi="0.165.1", Bast="2.0.0a1", Docker="29.4.2")
+    current = _with_versions(fixture(), fastapi="0.165.1", Bast="2.0.0a2", Docker="30.0.0")
+    assert _check(tmp_path, current, baseline) == 0
+    assert "other versions" not in capsys.readouterr().out
+
+
+def test_a_run_or_baseline_without_versions_is_not_noted(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    bare = fixture()
+    bare["meta"].pop("versions", None)
+    assert _check(tmp_path, _with_versions(fixture(), fastapi="0.165.1"), bare) == 0
+    assert _check(tmp_path, bare, _with_versions(fixture(), fastapi="0.165.1")) == 0
+    assert "other versions" not in capsys.readouterr().out
+
+
 def test_a_lower_rung_missing_from_the_baseline_still_fails() -> None:
     baseline, current = fixture(), fixture()
     del baseline["results"]["1"]  # a re-baseline that left a lower rung out: not a new rung
@@ -479,6 +519,7 @@ def test_a_lower_rung_missing_from_the_baseline_still_fails() -> None:
     assert report.new_rungs(current, baseline) == []
 
 
+@pytest.mark.usefixtures("rung_7_is_new")
 def test_a_new_rung_answering_errors_fails() -> None:
     baseline, current = fixture(), fixture()
     current["results"]["7"] = {"GET /orders": current["results"]["2"]["GET /api/orders?first=25"]}
@@ -695,7 +736,7 @@ def test_cli_merge_prints_a_shard_error_on_one_line(tmp_path: Path, capsys: pyte
     assert not any(line.startswith("::") for line in capsys.readouterr().out.splitlines())
 
 
-# --- noisy runners: a slower row whose runs spread widely is NOISY (it still fails), and a shard may retry it
+# --- noisy runners: a slower row whose runs spread widely is NOISY (a printed label; it still fails)
 
 
 def tight() -> dict[str, Any]:
@@ -748,12 +789,12 @@ def test_check_exits_3_when_every_failure_is_noisy(tmp_path: Path, capsys: pytes
     assert "NOISY rung 1 POST /api/quote" in out and "REGRESSION" not in out
 
 
-def test_check_exits_1_when_a_failure_is_not_noisy(tmp_path: Path) -> None:
+def test_check_exits_3_when_every_failure_is_a_slower_row_noisy_or_not(tmp_path: Path) -> None:
     baseline, current = tight(), tight()
     current["results"]["1"]["POST /api/quote"]["bast"]["runs"] = [run(400, 1, 1), run(500, 1, 1), run(700, 1, 1)]
     for r in current["results"]["2"]["GET /api/orders?first=25"]["bast"]["runs"]:
         r["rps"] *= 0.5
-    assert _check(tmp_path, current, baseline) == 1
+    assert _check(tmp_path, current, baseline) == 3
 
 
 def test_check_exits_1_on_a_broken_run_even_with_noisy_rows(tmp_path: Path) -> None:
@@ -788,7 +829,7 @@ def test_shard_check_of_a_jobs_only_shard_compares_its_jobs(tmp_path: Path) -> N
     now, base = tmp_path / "now.json", tmp_path / "base.json"
     now.write_text(json.dumps(current))
     base.write_text(json.dumps(baseline))
-    assert report.main(["check", "--shard", str(now), str(base)]) == 1
+    assert report.main(["check", "--shard", str(now), str(base)]) == 3
 
 
 def test_shard_check_of_an_unchanged_jobs_only_shard_passes(tmp_path: Path) -> None:
@@ -801,7 +842,7 @@ def test_shard_check_of_an_unchanged_jobs_only_shard_passes(tmp_path: Path) -> N
     assert report.main(["check", "--shard", str(now), str(base)]) == 0
 
 
-def test_shard_check_exits_3_and_says_it_retries(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_shard_check_exits_3_and_says_a_fresh_runner_measures_again(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     baseline, current = tight(), tight()
     del current["results"]["2"]
     current["results"]["1"]["POST /api/quote"]["bast"]["runs"] = [run(400, 1, 1), run(500, 1, 1), run(700, 1, 1)]
@@ -809,16 +850,16 @@ def test_shard_check_exits_3_and_says_it_retries(tmp_path: Path, capsys: pytest.
     now.write_text(json.dumps(current))
     base.write_text(json.dumps(baseline))
     assert report.main(["check", "--shard", str(now), str(base)]) == 3
-    assert "measuring the shard once more" in capsys.readouterr().out
+    assert "measure the shard once more on a fresh runner" in capsys.readouterr().out
     assert report.main(["check", str(now), str(base)]) == 1  # the whole run: rung 2 is missing
 
 
-def test_whole_run_check_of_noisy_rows_does_not_promise_a_retry(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_whole_run_check_of_slower_rows_does_not_promise_a_retry(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     baseline, current = tight(), tight()
     current["results"]["1"]["POST /api/quote"]["bast"]["runs"] = [run(400, 1, 1), run(500, 1, 1), run(700, 1, 1)]
     assert _check(tmp_path, current, baseline) == 3
     out = capsys.readouterr().out
-    assert "retr" not in out and "noisy runner" in out and "re-run the failing shard" in out
+    assert "fresh runner" not in out and "re-run the failing shard" in out
 
 
 def test_provisional_baseline_only_warns_on_a_noisy_row(tmp_path: Path) -> None:
@@ -836,6 +877,7 @@ def test_check_prints_every_message_on_one_line(tmp_path: Path, capsys: pytest.C
     assert not any(line.startswith("::") for line in capsys.readouterr().out.splitlines())
 
 
+@pytest.mark.usefixtures("rung_7_is_new")
 def test_shard_check_of_a_shard_with_only_a_new_rung_passes(tmp_path: Path) -> None:
     baseline, current = tight(), tight()
     current["results"] = {"7": {"GET /orders": current["results"]["2"]["GET /api/orders?first=25"]}}
@@ -845,3 +887,387 @@ def test_shard_check_of_a_shard_with_only_a_new_rung_passes(tmp_path: Path) -> N
     base.write_text(json.dumps(baseline))
     assert report.main(["check", "--shard", str(now), str(base)]) == 0
     assert report.main(["check", str(now), str(base)]) == 1  # the whole run: every baselined rung is missing
+
+
+# --- a second attempt on a fresh runner (`check --retry`): a row fails only when it is too slow in both
+
+
+def _halve(data: dict[str, Any], rung: str, endpoint: str) -> dict[str, Any]:
+    for r in data["results"][rung][endpoint]["bast"]["runs"]:
+        r["rps"] *= 0.5  # steady runs: slower, not noisy
+    return data
+
+
+QUOTE, LIST = ("1", "POST /api/quote"), ("2", "GET /api/orders?first=25")
+
+
+def _check_retry(tmp_path: Path, current: dict[str, Any], retry: dict[str, Any], baseline: dict[str, Any]) -> int:
+    now, again, base = tmp_path / "now.json", tmp_path / "again.json", tmp_path / "base.json"
+    now.write_text(json.dumps(current))
+    again.write_text(json.dumps(retry))
+    base.write_text(json.dumps(baseline))
+    return report.main(["check", str(now), str(base), "--retry", str(again)])
+
+
+def _retry_of(data: dict[str, Any], *keep: tuple[str, str]) -> dict[str, Any]:
+    """`data` as a second attempt of only the shards measuring `keep` (no jobs)."""
+    data = copy.deepcopy(data)
+    data["results"] = {rung: {endpoint: data["results"][rung][endpoint]} for rung, endpoint in keep}
+    del data["jobs"]
+    return data
+
+
+def test_a_row_too_slow_in_both_attempts_fails(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = tight()
+    current, retry = _halve(tight(), *QUOTE), _retry_of(_halve(tight(), *QUOTE), QUOTE)
+    assert _check_retry(tmp_path, current, retry, baseline) == 1
+    out = capsys.readouterr().out
+    line = next(line for line in out.splitlines() if line.startswith("REGRESSION rung 1 POST /api/quote"))
+    assert "in both attempts" in line and line.count("0.5") >= 2  # both ratios are printed
+
+
+def test_a_row_too_slow_only_in_the_first_attempt_passes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = tight()
+    current, retry = _halve(tight(), *QUOTE), _retry_of(tight(), QUOTE)
+    assert _check_retry(tmp_path, current, retry, baseline) == 0
+    out = capsys.readouterr().out
+    assert "CLEARED rung 1 POST /api/quote" in out and "REGRESSION" not in out
+
+
+def test_a_different_row_too_slow_only_in_the_second_attempt_does_not_fail(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = tight()
+    current = _halve(tight(), *QUOTE)
+    retry = _retry_of(_halve(tight(), *LIST), QUOTE, LIST)  # the list was fine the first time
+    assert _check_retry(tmp_path, current, retry, baseline) == 0
+    assert "REGRESSION" not in capsys.readouterr().out
+
+
+def test_a_slower_row_its_retry_did_not_measure_fails(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = tight()
+    current, retry = _halve(tight(), *QUOTE), _retry_of(tight(), LIST)
+    assert _check_retry(tmp_path, current, retry, baseline) == 1
+    assert "not measured again" in capsys.readouterr().out
+
+
+def test_a_slower_job_row_too_slow_in_both_attempts_fails(tmp_path: Path) -> None:
+    baseline, current = tight(), tight()
+    current["jobs"]["concurrency 4"]["bast"] = job_runs(100, 101)
+    retry = copy.deepcopy(current)
+    retry["results"] = {}
+    del retry["jobs"]["concurrency 1"]
+    assert _check_retry(tmp_path, current, retry, baseline) == 1
+    retry["jobs"]["concurrency 4"] = copy.deepcopy(tight()["jobs"]["concurrency 4"])
+    assert _check_retry(tmp_path, current, retry, baseline) == 0
+
+
+def test_a_broken_first_attempt_fails_whatever_the_retry(tmp_path: Path) -> None:
+    baseline, current = tight(), tight()
+    del current["results"]["2"]
+    assert _check_retry(tmp_path, current, _retry_of(tight(), QUOTE, LIST), baseline) == 1
+
+
+def test_a_partial_retry_fails(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = tight()
+    current, retry = _halve(tight(), *QUOTE), _retry_of(tight(), QUOTE)
+    retry["meta"] |= {"partial": True, "error": "boom"}
+    assert _check_retry(tmp_path, current, retry, baseline) == 1
+    assert "second attempt is partial" in capsys.readouterr().out
+
+
+def test_a_retry_answering_errors_fails(tmp_path: Path) -> None:
+    baseline = tight()
+    current, retry = _halve(tight(), *QUOTE), _retry_of(tight(), QUOTE)
+    for r in retry["results"]["1"]["POST /api/quote"]["bast"]["runs"]:
+        r["status"] = {"200": 50, "500": 50}
+    assert _check_retry(tmp_path, current, retry, baseline) == 1
+
+
+def test_check_with_a_retry_never_exits_3(tmp_path: Path) -> None:
+    baseline = tight()
+    current = tight()
+    current["results"]["1"]["POST /api/quote"]["bast"]["runs"] = [run(400, 1, 1), run(500, 1, 1), run(700, 1, 1)]
+    retry = _retry_of(current, QUOTE)
+    assert _check_retry(tmp_path, current, retry, baseline) == 1
+
+
+def test_a_clean_first_attempt_with_an_empty_retry_passes(tmp_path: Path) -> None:
+    baseline = tight()
+    assert _check_retry(tmp_path, tight(), _retry_of(tight()), baseline) == 0
+
+
+def test_a_retry_with_zero_jobs_fails_cleanly(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline, current = tight(), tight()
+    current["jobs"]["concurrency 4"]["bast"] = job_runs(100, 101)
+    retry = copy.deepcopy(current)
+    retry["results"] = {}
+    del retry["jobs"]["concurrency 1"]
+    retry["jobs"]["concurrency 4"]["bast"] = job_runs(0, 0)
+    assert _check_retry(tmp_path, current, retry, baseline) == 1
+    assert "the second attempt: jobs concurrency 4: a median of 0 jobs/s" in capsys.readouterr().out
+
+
+def test_retry_does_not_take_shard(tmp_path: Path) -> None:
+    now = tmp_path / "now.json"
+    now.write_text(json.dumps(tight()))
+    with pytest.raises(SystemExit) as exit_:
+        report.main(["check", "--shard", str(now), str(now), "--retry", str(now)])
+    assert exit_.value.code == 2
+
+
+def test_a_noisy_row_too_slow_in_both_attempts_is_labelled_noisy(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline, current = tight(), tight()
+    current["results"]["1"]["POST /api/quote"]["bast"]["runs"] = [run(400, 1, 1), run(500, 1, 1), run(700, 1, 1)]
+    assert _check_retry(tmp_path, current, _retry_of(_halve(tight(), *QUOTE), QUOTE), baseline) == 1
+    out = capsys.readouterr().out
+    assert "NOISY rung 1 POST /api/quote" in out and "too slow in both attempts" in out
+
+
+def test_a_provisional_baseline_only_warns_with_a_retry(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = _provisional(tight())
+    current, retry = _halve(tight(), *QUOTE), _retry_of(_halve(tight(), *QUOTE), QUOTE)
+    assert _check_retry(tmp_path, current, retry, baseline) == 0
+    assert "WARNING rung 1 POST /api/quote" in capsys.readouterr().out
+
+
+def test_a_slower_row_with_an_empty_retry_fails(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = tight()
+    assert _check_retry(tmp_path, _halve(tight(), *QUOTE), _retry_of(tight()), baseline) == 1
+    assert "not measured again" in capsys.readouterr().out
+
+
+@pytest.mark.usefixtures("rung_7_is_new")
+def test_a_new_rung_in_the_retry_is_not_gated(tmp_path: Path) -> None:
+    baseline = tight()
+    current = _halve(tight(), *QUOTE)
+    retry = _retry_of(tight(), QUOTE)
+    retry["results"]["7"] = {"GET /orders": copy.deepcopy(tight()["results"]["2"]["GET /api/orders?first=25"])}
+    assert _check_retry(tmp_path, current, retry, baseline) == 0
+
+
+# --- a slow runner cannot fail rung 1 on its own (SLOW_RUNNER_ROWS): an attempt whose FastAPI ran below SLOW_RUNNER of the
+# row's reference rate, and whose ratio fell no more than SLOW_RUNNER_DROP, is not evidence of a regression
+
+
+def _referenced(data: dict[str, Any]) -> dict[str, Any]:
+    """`data` as a baseline whose meta names each row's reference rate: the rival's median in `tight()`."""
+    data["meta"]["reference_rates"] = {
+        "rung 1 POST /api/quote": 1005.0,
+        "rung 2 GET /api/orders?first=25": 402.0,
+        "jobs concurrency 1": 50.25,
+        "jobs concurrency 4": 804.0,
+    }
+    return data
+
+
+def _on_a_slow_runner(
+    data: dict[str, Any], rung: str, endpoint: str, bast: float = 0.87, speed: float = 0.5
+) -> dict[str, Any]:
+    """Both apps of a row at `speed` (a slow runner at 0.5), Bast a further `bast` of that (its ratio drops to `bast`)."""
+    for name, factor in (("bast", speed * bast), ("fastapi", speed)):
+        for r in data["results"][rung][endpoint][name]["runs"]:
+            r["rps"] *= factor
+    return data
+
+
+def _slow_retry(**kwargs: float) -> dict[str, Any]:
+    """A second attempt of the shard measuring rungs 1 and 2, rung 1 on a slow runner (the list at full speed)."""
+    return _retry_of(_on_a_slow_runner(tight(), *QUOTE, **kwargs), QUOTE, LIST)
+
+
+def test_rung_1_too_slow_on_two_slow_runners_does_not_fail(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = _referenced(tight())
+    assert _check_retry(tmp_path, _on_a_slow_runner(tight(), *QUOTE), _slow_retry(), baseline) == 0
+    out = capsys.readouterr().out
+    line = next(line for line in out.splitlines() if line.startswith("SLOW-RUNNER rung 1 POST /api/quote"))
+    assert "both attempts ran on slow runners" in line and "REGRESSION" not in out
+    assert "no regression against the baseline (1 row too slow only on slow runners, not failed)" in out
+
+
+def test_a_row_too_slow_on_a_slow_runner_and_a_normal_one_fails(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = _referenced(tight())
+    normal = _on_a_slow_runner(tight(), *QUOTE, speed=1.0)  # the same drop, on a runner at full speed
+    assert _check_retry(tmp_path, _on_a_slow_runner(tight(), *QUOTE), _retry_of(normal, QUOTE, LIST), baseline) == 1
+    assert "REGRESSION rung 1 POST /api/quote" in capsys.readouterr().out
+    assert _check_retry(tmp_path, normal, _slow_retry(), baseline) == 1
+
+
+def test_a_runner_at_80_percent_of_the_reference_is_not_slow(tmp_path: Path) -> None:
+    baseline = _referenced(tight())
+    current = _on_a_slow_runner(tight(), *QUOTE, speed=0.8)
+    assert _check_retry(tmp_path, current, _slow_retry(speed=0.8), baseline) == 1
+    assert _check_retry(tmp_path, _on_a_slow_runner(tight(), *QUOTE, speed=0.74), _slow_retry(speed=0.74), baseline) == 0
+
+
+@pytest.mark.parametrize("drops", [(0.84, 0.84), (0.87, 0.84), (0.84, 0.87)])
+def test_a_drop_beyond_15_percent_in_either_attempt_fails_even_on_slow_runners(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], drops: tuple[float, float]
+) -> None:
+    baseline = _referenced(tight())
+    current = _on_a_slow_runner(tight(), *QUOTE, bast=drops[0])
+    assert _check_retry(tmp_path, current, _slow_retry(bast=drops[1]), baseline) == 1
+    assert "REGRESSION rung 1 POST /api/quote" in capsys.readouterr().out
+
+
+def test_only_rung_1_is_excused_on_slow_runners(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = _referenced(tight())  # the list has a reference rate, but slow runners show no bias there
+    current = _on_a_slow_runner(tight(), *LIST)
+    assert _check_retry(tmp_path, current, _retry_of(_on_a_slow_runner(tight(), *LIST), QUOTE, LIST), baseline) == 1
+    assert "REGRESSION rung 2 GET /api/orders?first=25" in capsys.readouterr().out
+
+
+def test_stale_reference_rates_excuse_nothing(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = _referenced(tight())
+    # every row's rival at half its reference: a slower FastAPI release or harness, not two slow runners
+    current = _on_a_slow_runner(_on_a_slow_runner(tight(), *QUOTE), *LIST, bast=1.0)
+    retry = _retry_of(copy.deepcopy(current), QUOTE, LIST)
+    assert _check_retry(tmp_path, current, retry, baseline) == 1
+    out = capsys.readouterr().out
+    assert "REGRESSION rung 1 POST /api/quote" in out
+    assert "NOTE the reference rates look stale in this run" in out
+
+
+@pytest.mark.parametrize("rates", [None, {}, {"rung 1 POST /api/quoet": 1005.0}])
+def test_without_a_reference_rate_a_slow_runner_is_not_excused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], rates: dict[str, float] | None
+) -> None:
+    baseline = tight()
+    if rates is not None:
+        baseline["meta"]["reference_rates"] = rates
+    assert _check_retry(tmp_path, _on_a_slow_runner(tight(), *QUOTE), _slow_retry(), baseline) == 1
+    out = capsys.readouterr().out
+    assert "REGRESSION rung 1 POST /api/quote" in out
+    assert "NOTE rung 1 POST /api/quote has no reference rate in the baseline's meta.reference_rates" in out
+
+
+def test_a_too_slow_message_names_the_rival_rate_against_its_reference(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = _referenced(tight())
+    current = _on_a_slow_runner(tight(), *QUOTE)
+    current["meta"]["shards"] = [{"rungs": [1, 2], "job_concurrency": [1, 4], "machine": "AMD EPYC 7763 64-Core Processor, 4 CPUs and 15.6 GiB"}]
+    _check(tmp_path, current, baseline)
+    line = next(line for line in capsys.readouterr().out.splitlines() if "rung 1 POST /api/quote" in line)
+    assert "FastAPI 502 requests/s, 50% of its reference 1,005: a slow runner" in line
+    assert "on AMD EPYC 7763 64-Core Processor" in line
+
+
+def test_a_job_row_names_the_rung_6_shard_s_runner(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = _referenced(tight())
+    current = tight()
+    current["jobs"]["concurrency 4"]["bast"] = job_runs(100, 101)
+    current["meta"]["shards"] = [  # as merged: every shard's meta names both job concurrencies
+        {"rungs": [1, 2, 3], "job_concurrency": [1, 4], "machine": "CPU A, 4 CPUs and 16 GiB"},
+        {"rungs": [6], "job_concurrency": [4], "machine": "CPU B, 4 CPUs and 16 GiB"},
+        {"rungs": [6], "job_concurrency": [1], "jobs_only": True, "machine": "CPU C, 4 CPUs and 16 GiB"},
+    ]
+    _check(tmp_path, current, baseline)
+    line = next(line for line in capsys.readouterr().out.splitlines() if "jobs concurrency 4" in line)
+    assert line.endswith("on CPU B (4 CPUs))")
+
+
+def test_a_shard_on_a_slow_runner_still_asks_for_a_second_attempt(tmp_path: Path) -> None:
+    baseline = _referenced(tight())
+    now, base = tmp_path / "now.json", tmp_path / "base.json"
+    now.write_text(json.dumps(_on_a_slow_runner(tight(), *QUOTE)))
+    base.write_text(json.dumps(baseline))
+    assert report.main(["check", "--shard", str(now), str(base)]) == 3
+
+
+def test_the_committed_baseline_has_a_reference_rate_for_every_row() -> None:
+    baseline = json.loads((Path(__file__).parents[2] / "bench" / "ladder" / "baseline.json").read_text())
+    rows = sorted(report._keys(baseline) | report._job_keys(baseline), key=report._order)
+    why = 'a re-baseline dropped meta.reference_rates: see "To re-baseline" in bench/RESULTS.md'
+    assert rows and all(report.reference_rate(baseline, key) for key in rows), why
+    assert set(baseline["meta"]["reference_rates"]) == {report._label(key) for key in rows}  # no stray or misspelt row
+
+
+def test_every_rung_is_in_the_committed_baseline_or_listed_as_new() -> None:
+    baseline = json.loads((Path(__file__).parents[2] / "bench" / "ladder" / "baseline.json").read_text())
+    measured = set(baseline["results"])
+    assert measured | report.UNBASELINED == {str(rung) for rung in common.RUNGS}
+    assert not measured & report.UNBASELINED, "in the baseline, so gated: take it out of UNBASELINED"
+
+
+# --- `triage`: which shards the `retry` job measures once more (bench.yml), by the same rule as `check --shard`'s exit 3
+
+
+def _shard_folder(tmp_path: Path, name: str, data: dict[str, Any] | None, info: dict[str, Any] | None = None) -> Path:
+    folder = tmp_path / "shards" / f"bench-results-{name}"
+    folder.mkdir(parents=True)
+    if data is not None:
+        (folder / "bench-results.json").write_text(json.dumps(data))
+    (folder / "shard.json").write_text(json.dumps(info or {"name": f"shard {name}", "id": name, "args": f"--rungs {name}"}))
+    return folder
+
+
+def _triage(tmp_path: Path, baseline: dict[str, Any], *folders: Path) -> tuple[int, list[dict[str, Any]]]:
+    base, out = tmp_path / "base.json", tmp_path / "matrix.json"
+    base.write_text(json.dumps(baseline))
+    code = report.main(["triage", str(base), *map(str, folders), "--matrix", str(out)])
+    return code, json.loads(out.read_text())["include"]
+
+
+def test_triage_lists_only_the_shards_whose_sole_trouble_is_too_slow_rows(tmp_path: Path) -> None:
+    baseline = tight()
+    slow = _shard_folder(tmp_path, "slow", _halve(tight(), *QUOTE))
+    clean = _shard_folder(tmp_path, "clean", tight())
+    broken_data = _halve(tight(), *QUOTE)
+    broken_data["meta"] |= {"partial": True, "error": "boom"}
+    broken = _shard_folder(tmp_path, "broken", broken_data)
+    missing = _shard_folder(tmp_path, "missing", None)  # the shard left only its partial file, or nothing
+    code, legs = _triage(tmp_path, baseline, slow, clean, broken, missing)
+    assert code == 0
+    assert legs == [{"name": "shard slow", "id": "slow", "args": "--rungs slow"}]
+
+
+def test_triage_of_clean_shards_is_an_empty_matrix(tmp_path: Path) -> None:
+    code, legs = _triage(tmp_path, tight(), _shard_folder(tmp_path, "a", tight()))
+    assert (code, legs) == (0, [])
+
+
+def test_triage_agrees_with_check_shard_exit_3(tmp_path: Path) -> None:
+    noisy = tight()
+    noisy["results"]["1"]["POST /api/quote"]["bast"]["runs"] = [run(400, 1, 1), run(500, 1, 1), run(700, 1, 1)]
+    errors = _halve(tight(), *QUOTE)
+    for r in errors["results"]["2"]["GET /api/orders?first=25"]["bast"]["runs"]:
+        r["status"] = {"200": 50, "500": 50}
+    cases = {
+        "clean": (tight(), tight()),
+        "slow": (tight(), _halve(tight(), *QUOTE)),
+        "noisy": (tight(), noisy),
+        "errors": (tight(), errors),
+        "slow-runner": (_referenced(tight()), _on_a_slow_runner(tight(), *QUOTE)),
+        "provisional": (_provisional(tight()), _halve(tight(), *QUOTE)),
+    }
+    for name, (baseline, data) in cases.items():
+        folder = _shard_folder(tmp_path / name, name, data)
+        _, legs = _triage(tmp_path / name, baseline, folder)
+        now, base = tmp_path / name / "now.json", tmp_path / name / "check-base.json"
+        now.write_text(json.dumps(data))
+        base.write_text(json.dumps(baseline))
+        assert bool(legs) == (report.main(["check", "--shard", str(now), str(base)]) == 3), name
+
+
+def test_triage_refuses_a_shard_file_that_is_not_a_leg(tmp_path: Path) -> None:
+    bad_id = _shard_folder(tmp_path, "x", _halve(tight(), *QUOTE), {"name": "x", "id": "../x", "args": "--rungs 1"})
+    no_args = _shard_folder(tmp_path, "y", _halve(tight(), *QUOTE), {"name": "y", "id": "y"})
+    base, out = tmp_path / "base.json", tmp_path / "matrix.json"
+    base.write_text(json.dumps(tight()))
+    assert report.main(["triage", str(base), str(bad_id), str(no_args), "--matrix", str(out)]) == 1
+    assert json.loads(out.read_text())["include"] == []
+
+
+def test_triage_matrix_is_one_line(tmp_path: Path) -> None:
+    _triage(tmp_path, tight(), _shard_folder(tmp_path, "slow", _halve(tight(), *QUOTE)))
+    assert "\n" not in (tmp_path / "matrix.json").read_text().strip()  # it goes to $GITHUB_OUTPUT as one line
+
+
+@pytest.mark.parametrize("content", ["{not json", "[]", "null", json.dumps({"meta": {"kind": "cache"}, "results": {}})])
+def test_triage_skips_unreadable_or_cache_results(tmp_path: Path, content: str) -> None:
+    folder = _shard_folder(tmp_path, "odd", None)
+    (folder / "bench-results.json").write_text(content)
+    assert _triage(tmp_path, tight(), folder) == (0, [])
+
+
+def test_triage_against_a_cache_baseline_measures_nothing_again(tmp_path: Path) -> None:
+    baseline = tight()
+    baseline["meta"]["kind"] = "cache"
+    assert _triage(tmp_path, baseline, _shard_folder(tmp_path, "slow", _halve(tight(), *QUOTE))) == (0, [])

@@ -35,6 +35,7 @@ from bast.events import register_builtin
 from bast.hooks import get_hooks
 from bast.mail.mailers import Mailers
 from bast.mail.message import Attachment, Message
+from bast.mail.receipts import Receipt, settle
 from bast.mail.transport import Sent
 
 logger = logging.getLogger("bast.mail")
@@ -56,6 +57,8 @@ class Outgoing:
 
     message: Message
     mailer: str
+    receipt: Receipt | None = None
+    """Settled once the mail's fate is final (`bast.mail.receipts`), when the sender asked for one."""
 
 
 async def send(
@@ -74,6 +77,7 @@ async def send(
     mailer: str | None = None,
     template: str | None = None,
     context: Mapping[str, Any] | None = None,
+    receipt: Receipt | None = None,
 ) -> None:
     """Send an email through the named mailer (the default, `MAIL_MAILER`, without one).
 
@@ -90,6 +94,8 @@ async def send(
     it commits (see the module docstring) and `send` returns at once. Outside any context it is sent
     now: with the `jobs` feature it is queued (an `InvalidInput` when its attachments total more than
     `MAX_QUEUED_ATTACHMENT_BYTES`), without it it is delivered and a failure raises the `MailError`.
+
+    `receipt` reports the mail's final fate back to its sender (`bast.mail.receipts`).
     """
     if template is not None:
         if body is not None or html is not None:
@@ -111,6 +117,8 @@ async def send(
         tags=tags,
         mailer=mailer,
     )
+    if receipt is not None:
+        outgoing = Outgoing(outgoing.message, outgoing.mailer, receipt)
     message = outgoing.message
     if _jobs_on():
         queued_bytes = sum(len(attachment.content) for attachment in message.attachments)
@@ -122,8 +130,13 @@ async def send(
     ctx = _active_context()
     if ctx is not None:
         ctx.emit(MAIL_EVENT, outgoing)
-    else:
+        return
+    try:
         await _hand_over(outgoing)
+    except Exception:
+        await _settle(outgoing, False)
+        raise
+    await _settle_delivered(outgoing)
 
 
 async def _rendered(template: str, context: Mapping[str, Any]) -> tuple[str | None, str]:
@@ -215,11 +228,10 @@ async def _hand_over(outgoing: Outgoing) -> None:
         from bast.mail.job import SendMail
         from bast.mail.sealed import seal
 
-        queued = await queue_as(
-            SendMail,
-            {"message": seal(outgoing.message.to_json()), "mailer": outgoing.mailer},
-            ref_of(system("mail"), None),
-        )
+        inputs: dict[str, Any] = {"message": seal(outgoing.message.to_json()), "mailer": outgoing.mailer}
+        if outgoing.receipt is not None:  # settled where the runner settles the job (`SendMail.settled`)
+            inputs["receipt"] = outgoing.receipt.to_json()
+        queued = await queue_as(SendMail, inputs, ref_of(system("mail"), None))
         if not queued.queued:  # a random id that already existed: the mail is not queued, so say so
             raise RuntimeError(f"The mail job was not queued: a job with id {queued.job_id} already exists")
     else:
@@ -264,6 +276,21 @@ async def _hand_over_logged(outgoing: Outgoing) -> None:
         logger.exception(
             "Could not send mail %r to %d recipient(s)", message.subject, len(message.to + message.cc + message.bcc)
         )
+        await _settle(outgoing, False)
+        return
+    await _settle_delivered(outgoing)
+
+
+async def _settle_delivered(outgoing: Outgoing) -> None:
+    """A hand-over that went through: without `jobs` the mail was delivered, so its receipt is settled sent; with
+    `jobs` it was queued, and the runner settles it (`SendMail.settled`)."""
+    if not _jobs_on():
+        await _settle(outgoing, True)
+
+
+async def _settle(outgoing: Outgoing, sent: bool) -> None:
+    if outgoing.receipt is not None:
+        await settle(outgoing.receipt, sent)
 
 
 def _waits_on_a_provider(mailer: str) -> bool:

@@ -4,8 +4,8 @@ Bast 2 is a first release. Know these before you depend on it. The list is group
 each limit. What Bast does not have at all (federated login, live queries and the
 rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that exist but have an edge.
 
-- Sixteen features exist (`observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`,
-  `notifications`, `mcp`, `oauth`, `realtime`, `views`, `rate_limits`, `cache`, `reports`). Reports have no file exports or schedules yet.
+- Eighteen features exist (`observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`,
+  `notifications`, `mcp`, `oauth`, `realtime`, `views`, `rate_limits`, `cache`, `reports`, `ai`, `search`). Reports have no file exports or schedules yet.
 - The `mcp` tool door has no approval step (a mutating tool runs straight away), serves tools only (no resources
   or prompts): see [MCP](features/mcp.md#not-built-yet) and [AI safety](ai-safety.md). The `oauth` feature
   has no rate limiting on `/oauth/authorize`, `/oauth/token` or its metadata documents (plain routes,
@@ -26,9 +26,10 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   no finer cost analysis.
 - **A document is parsed and validated on the event loop.** Its size and shape are bounded first, on both doors
   (`GRAPHQL_MAX_DOCUMENT_BYTES`, 64 KiB on HTTP; `GRAPHQL_MAX_SUBSCRIPTION_DOCUMENT_BYTES`, 8 KiB, on the
-  WebSocket; then `GRAPHQL_MAX_TOKENS`, `GRAPHQL_MAX_SELECTIONS`, `GRAPHQL_MAX_OVERLAPS`), so the slowest
+  WebSocket; `GRAPHQL_MAX_DOCUMENT_LINES`, 5000; then `GRAPHQL_MAX_TOKENS`, `GRAPHQL_MAX_SELECTIONS`, `GRAPHQL_MAX_OVERLAPS`), so the slowest
   document let through at the defaults takes a few milliseconds of loop time, not seconds. Raising them raises that.
-  Variables are not covered by these bounds: they are checked as the operation runs, within `REQUEST_MAX_BYTES`.
+  Variables are not covered by these bounds: they are checked as the operation runs, within `REQUEST_MAX_BYTES`
+  and `REQUEST_MAX_JSON_DEPTH` (64 levels, the whole body counted).
 - A GraphQL request holds at most `GRAPHQL_MAX_CONNECTIONS` (1) database connections at once: root fields
   and relation loads wait their turn, so a wide query cannot take the pool (while the setting stays below
   the pool size). At the default, its root fields read one after another rather than in parallel.
@@ -43,8 +44,9 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - GraphQL object inputs (a Pydantic model or `TypedDict`, alone or in a list, such as a checkout's
   `items`) are typed as `<Class>Input` with camelCase fields. Their constraints are still checked by
   the action, with the same errors as REST. A value the schema rejects (wrong type, unknown field,
-  missing required field) is `bad_request`; a Decimal field is a `String` there, so a JSON number such as
-  `1.5` is refused while REST accepts it. A model with `extra="allow"`, or a before-validator that
+  missing required field) is `bad_request`; a Decimal field is the `Decimal` scalar there, so a float such as
+  `1.5` is refused while REST, MCP and the WebSocket accept it and read it exactly
+  ([one type, three doors](architecture/doors.md#one-type-three-doors-a-decimal-sent-as-a-json-number)). A model with `extra="allow"`, or a before-validator that
   accepts other shapes, only receives the declared shape over GraphQL. A few aliasing configurations
   keep the field as `JSON`, and so does the field closing a cycle of required object fields (such
   as `next: "Chain"` on `Chain`, which GraphQL cannot type): its value is written with REST keys.
@@ -58,8 +60,174 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   imported after `Bast(...)` is built: the check runs once, over the actions registered by then, so import
   every module that defines actions before (or through) `Bast(...)`, as the `modules=` argument does. A schema built directly (`build_schema`) still
   types such a reference `JSON`.
+- A typed GraphQL result (a Pydantic model, dataclass or `TypedDict` an action returns) is an object type, but
+  a class with a custom serializer, a union of object classes, and a dataclass or `TypedDict` that renames
+  fields by an alias stay `JSON`. A model with `extra="allow"` sends its extra fields over REST, and they
+  cannot be selected on GraphQL. A `BigInt` inside one of two union members that both dump to an object may be
+  sent as a number, not a string, and so may one in a named tuple that holds itself (`next: "Chain | None"`),
+  past its first level. A Pydantic model or dataclass returned inside the result of an action declared `-> Any`
+  or `-> dict` is written as Pydantic writes it, so a `Decimal` in it may keep an exponent: declare the return type. A result class with a
+  serializer that runs only in JSON mode (`when_used="json"`) or a `ser_json_*` setting is refused when the app
+  starts, and so is one whose own code looks at `info.mode`: a typed result is dumped in Python mode. So too a class that takes extra fields and
+  has a `field_serializer` for `"*"` or for a name it does not declare, which Pydantic does not run on an extra field. See [typed results](how-to/rest-and-graphql.md#typed-results-payloads-value-objects-and-read-models).
+- **A mutation is saved even if one of its relations cannot be sent.** Bast checks a mutation's own result before the
+  commit and saves nothing if GraphQL cannot send it, but relation fields load after the commit: one that fails is
+  `null` with an error. See [when GraphQL cannot send a mutation's
+  result](how-to/rest-and-graphql.md#when-graphql-cannot-send-a-mutations-result).
 - The relation-load limit counts relation fields resolved, not queries, and there is no finer cost
   analysis.
+- **GraphQL's `Int` is 32 bits** (-2,147,483,648 to 2,147,483,647), and a plain `int` is `Int` there, though
+  its column holds 64 bits. A value past the range is refused coming in and fails its field going out
+  (`internal_error`); it is never cut short. Declare a field that can grow `BigInt` (a string of digits on every
+  door) or accept the limit with `Annotated[int, Int32]`: the start-up warning names each plain `int` model
+  field ([numbers](orm/reference-fields.md#bigint)).
+- A float sent to an `Annotated[Decimal, AsString]` argument is refused by GraphQL's `String` with graphql-core's
+  own message, which repeats the value ("String cannot represent a non string value: 1.5"); so is any wrong
+  value for another built-in scalar. Removing the value from those messages is planned.
+- **Keys are `Int` when the model has no public id.** `id`, `organization_id`, a relation's `<name>_id` and
+  record arguments (`noteId`) are GraphQL `Int`, though the columns are 64-bit, and the start-up warning does
+  not name them. A key past 2,147,483,647 cannot be sent or read over GraphQL. With
+  [public ids](models.md#public-ids) on, they are `ID`. Typing keys without a public id is planned.
+
+## Hidden fields
+
+**Some results still send a field marked `exclude=True` or `exclude_if`.** Pydantic ignores or loses the mark in these
+forms, or Bast cannot apply it without showing something else, and Bast does not warn you. A start-up check is planned
+([17tnw2bwgqz](https://app.clickup.com/t/17tnw2bwgqz)). In the table, `Hidden` is
+`Annotated[str, Field(exclude=True)]`, `CardRow` is a `TypedDict` with a hidden field, `Row` is a generic one, and `Box` is
+a generic dataclass.
+
+| Still sends the hidden value | Write instead |
+|---|---|
+| A mark inside another type: `Hidden \| None`, `dict[str, Hidden]`, a `type` alias or a `NewType` of `Hidden` | The mark around the whole type: `Annotated[str \| None, Field(exclude=True)]` |
+| `Row[Hidden]`, where `Row` is a generic `TypedDict` or dataclass | The mark on the field in `Row` |
+| A marked field of a `NamedTuple` | A dataclass, a `TypedDict` or a Pydantic model |
+| A computed field that returns `Hidden` | A plain property, which is not sent |
+| `-> Hidden`, `-> list[Hidden]`, `RootModel[Hidden]` | A class with a hidden field |
+| A child of a filled generic dataclass, `TypedDict` or `NamedTuple`: `class CardBox(Box[CardRow])` | `Box[CardRow]` itself; or, in a dataclass or `TypedDict`, the field again in the child: `item: CardRow` (a dataclass child needs `@dataclass` too) |
+| A dataclass's child that marks a field again but has no decorator of its own, or no annotation on the field | `@dataclass` on the child, standard or Pydantic's, and `token: Annotated[str, Field(exclude=True)]` |
+| A generic class or alias used bare, as a return type or a field: `-> Box`, `box: Box`, `-> Page` | `Box[CardRow]`, `Page[CardRow]` |
+| A generic base action whose `handle` returns its own type variable (`-> T`) | `handle` again in the concrete action: `-> CardRow` |
+| A generic `TypedDict` with anything but [plain types](#what-hides-the-key-of-a-generic-typeddict) in it or beside it: `Row[Any]`, `Row[Color]`, `Box[Row[int]]`, `Sequence[Row[int]]` | A Pydantic model in place of the `TypedDict`; or a `TypedDict` that is not generic |
+| A `TypedDict` in a `NamedTuple`, behind a `NewType` or an alias made by `typing_extensions`, or in a page of `CardRow \| None` or of lists, with anything but plain types in it or beside it | A Pydantic model in place of the `TypedDict` |
+| A generic dataclass with a hidden field, inside another generic dataclass: `Box[Data[int]]` | A Pydantic model for the inner class |
+| A record or a `BigInt` in a union with a `TypedDict` or a standard dataclass: `Note \| CardRow`, `BigInt \| Card` | A Pydantic model for the class |
+| A child class that hides or masks a field, where its parent is declared, in a return type or a field: `-> Card`, returning `HiddenCard` | The child as the declared type |
+| A type variable as the type of a computed field, in a generic Pydantic dataclass | The class itself: `def first(self) -> CardRow` |
+| `SerializeAsAny[CardRow]` | `CardRow` |
+| A field of a class whose type holds a serializer that Pydantic does not apply: `token: SerializeAsAny[Masked]`, or `tokens: Collection[Masked]` with `arbitrary_types_allowed=True` | `token: Masked`, `tokens: list[Masked]` |
+| A class of your own based on a container: `class Cards(list[CardRow])` | `list[CardRow]` |
+| A `type` alias that names a class in quotes: `type Cards = list["CardRow"]` | The name without quotes |
+| A union in which an earlier member also takes the `dict` and shows the key: `Row \| HiddenRow`, `dict[str, str] \| CardRow` | A Pydantic model for each class; or a `Literal` key that tells them apart |
+| A union with a loose type: `JsonValue \| CardRow`, `Any \| Card`, `Box[Any] \| Box[CardRow]` | The class alone |
+| `Any`, `object`, a container that does not name the class (`dict`, `list[Any]`), and every place with no declared type, such as the payload of an event | See [where no type names the class](#where-no-type-names-the-class) |
+
+- **A child of a filled generic `TypedDict` loses its parent's serializer.** With `class CardRow(Row[int])`, where `Row` has a
+  `@field_serializer`, Pydantic does not pass it on, so the value is sent as it is. Return `Row[int]` itself, or
+  write the serializer again in the child. A child of a filled generic dataclass (`class CardBox(Box[Masked])`) loses the
+  serializer too: declare the field again in it (`item: Masked`). A class of your own based on a container (`class Names(list[Masked])`) loses it too:
+  return `list[Masked]`.
+- **A serializer for extra fields is not seen in a child that the return type does not name.** A class that takes extra fields and has a
+  `field_serializer` for `"*"`, or for a name it does not declare, is refused when the app starts. Bast cannot see a child at start
+  where the type names only its parent. The child's extra fields are sent as they are where the parent takes extra fields too, or with
+  `polymorphic_serialization=True` or `SerializeAsAny`. Declare the child as the type. Or give the extra fields a masked type
+  (`__pydantic_extra__: dict[str, Masked]`): on the parent if it takes extra fields, on the child in the other two cases.
+- **A `model_dump()` that you override is not called where a result is written by its declared type:** a result class, a page of
+  one, or a type that holds a serializer. A field it leaves out is sent. Declare the field with `Field(exclude=True)`, or write
+  a `@model_serializer`.
+- **A generic class used bare whose type variable is bound to a mask** (`class Box[T: Masked]`, `-> Box`) does not apply it: the
+  value is sent as it is. Write `-> Box[Masked]`.
+- **A generic class whose type variable has a mask as its default** (`class Box[T = Masked]`) counts as an ordinary class when it
+  is used bare (`-> Box`). The mask applies, but a child of `Box` is sent with the fields of `Box`, also one that the child
+  hides. Write `-> Box[Masked]`, which refuses the child. See [a serializer in the return
+  type](how-to/rest-and-graphql.md#a-serializer-in-the-return-type).
+- **`to_string_ser_schema()` runs only in JSON mode unless you say `when_used="always"`,** so by default it does not apply, and
+  Bast does not warn you. Pydantic writes some of its own types that way, and the two look the same.
+- **On GraphQL only, inside a result class, a serializer set in `__get_pydantic_core_schema__` is ignored, and a value it masks
+  is sent raw.** This is the mark on a field, or the class of a field, with that method of its own. A mark that sets one in the
+  return type itself is refused at start. Write a `@field_serializer`, a `@model_serializer` or a
+  `PlainSerializer` instead.
+- **A `TypedDict` made in a class or a function loses data when it is named like a type that its parent uses.** For
+  `class Views: class Row(Base)`, where `Base` is in another module and has `row: "Row"`, Pydantic takes `"Row"` for the
+  nested class and sends `row` as `{}`. With `rows: list["Row"]` the app does not start, unless the nested class's module has
+  a `Row` of its own: that one is then used. Give the nested class another name.
+- **A validator that takes the value out of its class also takes it out of the mask.** `Card` masks
+  its `token`, but where a validator returns `card.token`, the field holds text, and the text is sent as it is. The validator
+  can stand in four places: on one member of a union (`Annotated[Card, AfterValidator(token_of)] | str`), on the whole union,
+  on the field (`@field_validator`), or in the class itself (a `@model_validator(mode="wrap")`). Bast does not run your
+  validators at start, so it cannot see this. Return the class from the validator.
+- **In a union, put a class before a `TypedDict` that has a `@model_serializer`.** The `TypedDict`'s serializer may be given an
+  object of a class that stands after it, and write a field that the class masks. Or use a Pydantic model in place of the
+  `TypedDict`. Beside [a serializer in the return type](how-to/rest-and-graphql.md#a-serializer-in-the-return-type), the app
+  does not start with such a union.
+- **Your own serializer writes what it likes.** With a `model_serializer`, or a serializer on a field that holds the
+  class, leave the value out yourself.
+
+### Where no type names the class
+
+**A class does not always hide or mask its own fields where no declared type names it.** There are two such places:
+
+- **An open type** in a result: `Any`, `object`, or a container that does not name the class (`dict`, `list`, `tuple`,
+  `dict[str, Any]`, `list[Any]`). An extra field of a model with `extra="allow"` counts too.
+- **A value with no declared type:** the payload of `ctx.emit` or `realtime.publish`, the `details` of an error, and a value
+  in the [cache](features/cache.md).
+
+A field marked `exclude=True` or `exclude_if`, or masked by a serializer, can then be sent or stored as it is. Bast does not
+warn you:
+
+| The object | Where its value can go out |
+|---|---|
+| A `TypedDict` or a `NamedTuple` | In both places |
+| A standard `@dataclass` | In both places, when another object holds it in a field with an open type |
+| A class whose serializer runs only for JSON (`when_used="json"` or `"json-unless-none"`), or masks only when `info.mode` is `"json"` | In a field with an open type of a result class, and in a page template |
+| A child class that hides or masks more than its parent, when another object holds it and declares the parent, in a field, a computed field or an iterator | In both places, and where the type names the object that holds it |
+
+**Name the class.** Declare it in the return type and in each field on the way to it: `details: Card`, not `details: Any` or
+`dict[str, Any]`. For a child, declare the child. A few forms still send the value: see the table and the list under
+[hidden fields](#hidden-fields). A serializer that masks only when `info.mode` is `"json"` is refused when the app starts, where the
+return type names its class and its own code looks at the mode. If the check is in a helper function or under a decorator, Bast does
+not see it, and the value is sent as it is: let it mask always.
+
+**Where there is no type to declare, pick each value yourself,** and only what the receiver may see:
+`ctx.emit("card.added", {"label": card.label})`. Do not turn the whole object into a `dict`: `dataclasses.asdict(card)` keeps
+the hidden fields, and `card.model_dump()` does not run a serializer that is for JSON only.
+
+**Do not use an object as a dictionary key:** a record, a Pydantic model or a dataclass, also inside a tuple or an enum member.
+Use a plain key, such as the object's id. Bast refuses many of these, but not all, so do not rely on it, also where the return
+type is declared.
+
+**Where Bast refuses a result,** the caller gets `internal_error`. The log often shows `unhashable type: 'dict'` or
+`Cannot serialize a dict key of type Card`, and for a record often a `ResultMismatch`.
+
+**Where it does not,** the key is sent or stored as the object's text, which can show its hidden fields. Some of these places:
+
+- an object that holds such a dictionary, where the whole result has an open type, or where the object is in a published
+  payload, in the `details` of an error or in a cached value;
+- a field of a record, and the value of an enum member;
+- an object that a serializer in the return type returns, unless the serializer declares a return type that names the class
+  (`-> Card`, not `-> Any`);
+- an enum member that holds the object, as the key, also in a `deque`.
+
+A page template can get the object itself as the key.
+
+**A cached report** refuses a parameter with an excluded field at start, but cannot see one under an open type
+([reports](features/reports.md)). Its key is a hash of the parameters, so a hidden value may be part of what is hashed.
+
+**`polymorphic_serialization=True` on a Pydantic dataclass can end the process.** With Pydantic 2.14.4, this happens when
+Bast writes an object of a child class that does not have Pydantic's own `@dataclass`, where the parent or an open type is
+declared. Put that decorator on every child (the standard `@dataclass` is not enough), or use a Pydantic model.
+
+### What hides the key of a generic `TypedDict`
+
+The value of a `TypedDict` is a plain dict, so only the declared type can hide its key. When a hidden key sits in one that is
+generic, or is behind a `NewType` or an alias made by `typing_extensions`, in a `NamedTuple` or in such a page, Bast is sure
+to write the result by its type only if every part of it is one of these. Otherwise it could show what another class hides:
+
+- `str`, `int`, `float`, `bool`, `bytes`, `None`, `date`, `datetime`, `time`, `timedelta`, `Decimal` and `UUID`, but not a
+  subclass of one;
+- `list`, `tuple`, `dict`, `Mapping`, a union, a `Page` or an `OffsetPage`, each with its types given;
+- a `type` alias, a `NewType`, a `NamedTuple` or another `TypedDict` made of these, with no settings or methods for
+  Pydantic, and not a generic child of a filled one (`class Wide(Row[int], Generic[T])`). `Annotated` may add a `Field(...)`, a limit from `annotated_types` or a text.
 
 ## Realtime
 
@@ -161,6 +329,14 @@ re-check. Beyond those:
   spaces and sort order follow each database's own rules in a few places, DDL is not transactional on
   MySQL, MariaDB and Oracle, and an existing database needs a few hand steps to move to this release:
   see [Database](features/database.md).
+- When a call is cancelled while the database commits, and the database does not answer within 5 seconds, Bast cannot
+  tell whether the change was saved. The call is audited as `unknown`, its events are not dispatched, and a job is
+  retried. See [cancelled during the commit](features/database.md#cancelled-during-the-commit).
+- An event handler can be cut off when the process stops. The handlers of a cancelled call may still be running after the
+  call has ended, and nothing limits how many or how long. An app that stops waits up to 10 seconds for them. Give a
+  handler a time limit of its own, and send work that must not be lost as a [job](features/jobs.md).
+- An in-memory SQLite database is lost when a statement on it is cancelled
+  ([configuring in code](configuration.md#configuring-in-code)).
 - Turning `organizations` on in a project that already has rows needs
   `panther organizations:backfill --name NAME` (`panther migration:create` refuses and says so);
   it puts every row and user in one organization.
@@ -173,8 +349,8 @@ re-check. Beyond those:
   (called from a `SELECT`) is not caught there; on PostgreSQL the database refuses it. A connection you
   open yourself from the engine, and the driver's own connection (`get_raw_connection()`), are outside
   any context and not checked. Some reads are refused because they look like writes: a row lock,
-  transaction control other than a savepoint, and a column or function named like a write word that
-  the database lets go unquoted (`merge` on MySQL). PostgreSQL with `standard_conforming_strings = off`
+  transaction control other than a savepoint, and a column or function named like a write word or, on SQL Server, a
+  lock hint, that the database lets go unquoted (`merge` on MySQL, `serializable` on SQL Server; `t.serializable` is fine). PostgreSQL with `standard_conforming_strings = off`
   (not the default since 9.1) is not supported: its SQL is read as if the setting were on. A function
   of your own (or a built-in that runs SQL from a string that Bast does not know) that changes the session (calls `set_config(..., false)` or takes a session advisory
   lock) runs in a read-only action on PostgreSQL: `READ ONLY` allows it, and the state stays on the
@@ -287,6 +463,8 @@ re-check. Beyond those:
 - CORS is built in and closed by default ([how](how-to/cors.md)). The cross-site guard is built in and on
   by default ([how](how-to/csrf.md)). Action middleware cannot use the
   database, does not run for jobs, and cannot change an action's input or result.
+- JSON is nested at most `REQUEST_MAX_JSON_DEPTH` (64) arrays and objects deep, on every door (REST, GraphQL over
+  HTTP and the WebSocket, `/realtime`, `/mcp`): deeper is refused before it is decoded. There is no per-field depth.
 - Every request body is capped: at `REQUEST_MAX_BYTES` (1 MiB) on every door, at
   `REQUEST_UPLOAD_MAX_BYTES` (10 MB) for multipart bodies on upload routes and GraphQL, and at the link's own
   `max_bytes` on a signed upload link. One cap covers the whole body: there is no per-action or
@@ -303,10 +481,10 @@ re-check. Beyond those:
   spans and metrics record nothing until your app sets up an OpenTelemetry SDK; the request id does not
   need one. Server errors are
   logged on the `bast.rest` and `bast.graphql` loggers with their traceback; their messages are never
-  sent to the client.
+  sent to the client. [Error reporting](deployment/error-reporting.md) sends errors to Sentry, an OpenTelemetry
+  backend or a reporter of your own; it does not send traces, and collects no breadcrumbs or sessions.
 - The build does not check that the database or Redis is reachable, that migrations have been applied, or
   that the credentials of a mail provider or storage bucket are valid. Those fail on first use. (An
   unreachable database at start-up is a warning, not a refusal.)
-- `APP_NAME` is read into `Settings` and used by nothing.
 - One worker is what the benchmark measured, and `panther run` starts Granian with its default worker
   count. For more workers, start Granian yourself. See [performance](architecture/performance.md#granian).

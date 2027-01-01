@@ -49,18 +49,44 @@ cookie, and no federated login (Google, GitHub, SAML). (MCP clients can sign in 
 
 An access token is an HS256 JWT signed with `APP_KEY`, which must be at least 32 bytes
 ([`auth/tokens.py`](https://github.com/moluwole/Bast/blob/main/src/bast/auth/tokens.py)). Its claims
-are `sub` (the user id), `iat`, `exp`, `typ` (`access`) and `gen` (the user's session generation). The
-lifetime is `ACCESS_TOKEN_TTL` (900 seconds by default).
+are `sub` (the user id), `iat`, `exp`, `typ` (`access`), `gen` (the user's session generation) and `sid` (the
+sign-in's session id). The lifetime is `ACCESS_TOKEN_TTL` (900 seconds by default).
+
+A token is signed, not encrypted: anyone holding one can read its claims. So with
+[public ids](../models.md#public-ids) on the User model (`public_ids`), `sub` is the user's public id, and the token
+carries one more claim, `sk: "public"`. The primary key appears nowhere in it. Without public ids `sub` is the
+primary key and there is no `sk`. A token of the other kind is refused as `unauthenticated` ("Invalid or expired
+access token"), before its expiry is read, so it is never called expired. That covers every token issued before an
+app turned public ids on (or off): its clients refresh, since a refresh token is opaque and still works, and
+get a token of the new kind. `sk` keeps a public id made of digits from ever being read as a primary key, and
+the reverse. Bast never issues a token of the wrong kind: `issue_access_token` refuses it, and
+`access_subject(user)` refuses a user whose public id is not set, rather than fall back to the primary key.
 
 A token's signature proves it was issued, not that the account is still good. For every request the
 auth step also checks, in one query, that the user exists, is active and that the token's `gen` equals
 the user's current generation. That is why a deactivated user is cut off at once, not when the token
-expires.
+expires. With public ids that same query finds the user by the public id and reads the primary key back,
+so there is still one query (with `organizations`, one for the account and the membership together). Inside
+Bast the actor's id stays the primary key, as audit entries, ownership and rate limits use it. Until that check
+has run, a pending caller named by public id has no actor id (`Caller.pending_user_id` holds the public id). The
+doors' caller steps never hand an action such a caller, so a rate limit, a policy or an audit entry always sees the
+checked user.
+
+A token with a `sid` is also refused unless that sign-in still has an unrevoked refresh token: the same
+query LEFT JOINs `refresh_tokens` on `user_id`, `session_id` and `revoked_at IS NULL` (one probe of the
+`(user_id, session_id)` index), so a `logout` ends that sign-in's access tokens at once and leaves the user's other
+sign-ins alone. Expiry is not read there: an expired refresh token does not end its access tokens early. A token
+without `sid` (issued before the claim, or by `issue_access_token` without `session`) has no session, and is checked
+as before. The pending caller carries the token's session (`Caller.pending_session`) to the organizations step,
+and the doors' fold records it with each pending user, so a step that drops the pending user still has it checked.
 
 ### Refresh tokens
 
 Refresh tokens are random opaque strings. Only a hash is stored. They rotate: each use revokes the
-presented token and issues a new one. The lifetime is `REFRESH_TOKEN_TTL` (30 days by default).
+presented token and issues a new one. The lifetime is `REFRESH_TOKEN_TTL` (30 days by default). Each one
+records its sign-in's session id (`session_id`, the access tokens' `sid`), which a rotation copies, and a row from
+before the column gets one at its first rotation. `Logout` revokes the row, and when it did revoke a live one it
+emits `CREDENTIALS_CHANGED` for the user, so their open realtime connections are re-checked at once.
 
 **Reuse detection.** Presenting a token that was already rotated in the current session generation,
 and has not expired, is treated as theft. The user is signed out everywhere: the session generation is
@@ -120,15 +146,23 @@ A **policy** is a named function `(actor, record) -> bool`, sync or async, regis
 |---|---|
 | `public` | Everyone, anonymous included |
 | `authenticated` | Any actor that is not anonymous |
-| `members.invite` | Owners and admins of the current organization |
-| `members.manage` | Owners and admins of the current organization |
-| `api_keys.create` | Owners and admins of the current organization (without `organizations`: global owners and admins) |
-| `api_keys.manage` | Owners and admins of the current organization (without `organizations`: global owners and admins). Lists, revokes and rotates API keys |
-| `roles.assign` | Global owners and admins (apps without `organizations`) |
+| `members.invite` (replaceable) | Owners and admins of the current organization |
+| `members.manage` (replaceable) | Owners and admins of the current organization |
+| `members.act_on` (replaceable) | Asked with the locked `Membership` before a member is removed, suspended or reinstated: owners and admins, or a caller who holds the member's role |
+| `api_keys.create` (replaceable) | Owners and admins of the current organization (without `organizations`: global owners and admins) |
+| `api_keys.manage` (replaceable) | Owners and admins of the current organization (without `organizations`: global owners and admins). Lists, revokes and rotates API keys |
+| `roles.assign` (replaceable) | Global owners and admins (apps without `organizations`) |
+| `roles.grant` (replaceable) | Asked with a role's name before it is handed out (an invitation, an API key, an assigned role) or taken back: owners and admins, or a caller who holds the role |
 | `mcp_tokens.manage` | Any signed-in user (actor type `"user"`), for their own [personal MCP tokens](../features/mcp-tokens.md); not an API key or an anonymous caller (`mcp` with `auth`) |
 
 "Owner or admin" is a role check on the actor, so it means the role in the organization the request
 acts in.
+
+An app [replaces](../policies.md#replacing-basts-own-policies) a *replaceable* one by registering its own policy under the name; the pipeline looks the
+policy up by name on every call, so every door sees the app's. The first checks (`members.invite`, say) open an
+action, and `roles.grant` and `members.act_on` are asked inside it, so opening an action to a lower role cannot by
+itself let that role give out, or act on, a higher one. The rules about owners are in the actions, not in a policy, so
+no app policy loosens them.
 
 There is no built-in policy for generated CRUD actions. Each has the name `<plural>.<operation>`
 (`notes.get`) and you register it.
@@ -160,7 +194,7 @@ receives the actor and a query and returns a narrower query.
 | Caller step (auth, organization) | Every REST and GraphQL request, MCP call, and WebSocket `auth` and `call` | Jobs (they resolve the stored actor again), internal contexts |
 | Policy | Every `run_action`, first record parameter only | Further record parameters; queries you make inside `handle` |
 | Scope | Record loading, `Model.where`, `Model.query()` with a context | Raw SQL, hand-built statements, system actors |
-| Organization filter | All model queries and saves with a context | Raw SQL, hand-built statements, global models |
+| Organization filter | All model queries and saves with a context; a record parameter of a [global model whose rows belong to an organization](../actions.md#records-that-belong-to-an-organization) | Raw SQL, hand-built statements, other queries of global models |
 | Relation policy | GraphQL relation fields (the target's `get` or `list` policy) | REST, which has no relation fields |
 
 ## Threat-model notes

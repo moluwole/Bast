@@ -45,18 +45,22 @@ from bast.auth.actions import (
     Password,
     Token,
     _normalise_email,  # pyright: ignore[reportPrivateUsage]
+    email_holder,
     generation_of,
     locked_by_hash,
     locked_user,
+    refused_address,
     user_by_email,
     user_id_of,
     utcnow,
 )
 from bast.auth.actions import _sign_out_everywhere  # pyright: ignore[reportPrivateUsage]  # the one sign-out
-from bast.auth.actions import _verify  # pyright: ignore[reportPrivateUsage]  # argon2, off the event loop
-from bast.auth.models import EmailVerification, PasswordReset, User, email_verified
+from bast.auth.actions import check_password
+from bast.auth.email_policy import check_async_rules
+from bast.auth.models import EmailVerification, PasswordReset, User, account_live, email_verified
+from bast.auth.results import OkResult
 from bast.auth.tokens import hash_token, new_opaque_token
-from bast.errors import InvalidInput, PolicyDenied
+from bast.errors import DatabaseRefusal, FieldError, InvalidInput, PolicyDenied, logged
 from bast.settings import get_settings
 
 logger = logging.getLogger("bast.auth")
@@ -67,12 +71,12 @@ type Purpose = Literal["register", "change"]
 
 
 def _refused() -> InvalidInput:
-    return InvalidInput(BAD_VERIFICATION, details={"token": "Invalid or expired"})
+    return InvalidInput(BAD_VERIFICATION, details={"token": FieldError(code="invalid_or_expired", message="Invalid or expired")})
 
 
 def _taken() -> InvalidInput:
     """The answer when another account holds the address: Register's, word for word."""
-    return InvalidInput(EMAIL_TAKEN, details={"email": "Already registered"})
+    return InvalidInput(EMAIL_TAKEN, details={"email": FieldError(code="already_registered", message="Already registered")})
 
 
 def _lifetime(seconds: int) -> str:
@@ -117,6 +121,12 @@ async def _spend_unused(ctx: Context, user_id: int, now: datetime, *, purpose: P
     if purpose is not None:
         unused = unused.where(table.c.purpose == purpose)
     await _spend_by_id(ctx, table, unused, now)
+
+
+async def spend_unused_links(ctx: Context, user_id: int, now: datetime) -> None:
+    """Mark every unused verification link of the user (either purpose) used at `now`: the account was soft-deleted
+    (`bast.auth.actions.revoke_deleted_account`)."""
+    await _spend_unused(ctx, user_id, now)
 
 
 async def _spend_by_id(ctx: Context, table: Table, unused: Select[Any], now: datetime) -> None:
@@ -210,11 +220,13 @@ class ConfirmEmail(Action):
     `EMAIL_VERIFICATION` is: a link mailed before the app switched verification off still confirms.
     """
 
+    __bast_switch__ = "confirm_email"
+
     policy = "public"
     requires = ("auth", "mail")
     path = "/auth/email-verification/confirm"
 
-    async def handle(self, ctx: Context, token: Token) -> dict[str, Any]:
+    async def handle(self, ctx: Context, token: Token) -> OkResult:
         row = await locked_by_hash(ctx, EmailVerification, hash_token(token))
         now = utcnow()
         if row is None or row.used_at is not None or row.expires_at <= now:
@@ -243,7 +255,7 @@ async def _confirm_registration(ctx: Context, row: EmailVerification, now: datet
     if not await _sign_out_everywhere(ctx, row.user_id):
         raise _refused()
     user = await locked_user(ctx, row.user_id)
-    if user is None or not user.is_active or row.email != user.email:
+    if user is None or not account_live(user) or row.email != user.email:
         raise _refused()  # gone, disabled, or its address changed meanwhile
     user.email_verified = True
     await user.save()
@@ -253,7 +265,7 @@ async def _confirm_registration(ctx: Context, row: EmailVerification, now: datet
     try:
         await send(user.email, "Your email address is verified", _CONFIRMED_BODY)
     except Exception as error:  # a notice: the address is verified either way
-        logger.error("Could not queue the email verified mail: %s", type(error).__name__)
+        logger.error("Could not queue the email verified mail: %s", type(error).__name__, extra=logged(error))
 
 
 async def _confirm_change(ctx: Context, row: EmailVerification, now: datetime) -> None:
@@ -262,7 +274,7 @@ async def _confirm_change(ctx: Context, row: EmailVerification, now: datetime) -
     refuses it, with Register's answer, and nothing changes."""
     # Before any lock on the user: a plain read. An account registered with the address after it is refused by
     # the unique constraint on `users.email`, below, with the same answer.
-    holder = await user_by_email(row.email)
+    holder = await email_holder(row.email)  # a soft-deleted account's address is still taken
     if holder is not None and holder.id != row.user_id:
         raise _taken()
     # Before the user's refresh tokens and row: `ResetPassword` locks its reset rows, then the user's refresh
@@ -272,7 +284,7 @@ async def _confirm_change(ctx: Context, row: EmailVerification, now: datetime) -
     if not await _sign_out_everywhere(ctx, row.user_id):
         raise _refused()
     user = await locked_user(ctx, row.user_id)
-    if user is None or not user.is_active or row.email == user.email:
+    if user is None or not account_live(user) or row.email == user.email:
         raise _refused()  # gone, disabled, or already moved to this address
     # The sign-out above moved the generation on by one, under this lock. Any other difference is a sign-out
     # everywhere since the request (a password reset, reuse detection, a confirmed link): it cancelled it.
@@ -282,16 +294,20 @@ async def _confirm_change(ctx: Context, row: EmailVerification, now: datetime) -
     user.email = row.email
     user.email_verified = True
     # Only `email` and `email_verified` are unsaved here (the generation was saved by the sign-out), and
-    # `email_verified` has no constraint: an IntegrityError from this save can only be the unique `users.email`.
-    taken = False
+    # `email_verified` has no constraint: an IntegrityError from this save is the unique `users.email`, or
+    # `ck_users_email_lower` (`refused_address`), told apart where the driver names the constraint.
+    taken: DatabaseRefusal | None = None
     try:
         await user.save()
     except InvalidInput as error:
         # `save` turns a unique violation into a generic answer, naming the refusal in `database`.
         if error.database is None or error.database.error != IntegrityError.__name__:
             raise
-        taken = True
-    if taken:  # raised outside the `except`: Register's answer, chained to nothing
+        taken = error.database
+    if taken is not None:  # raised outside the `except`: Register's answers, chained to nothing
+        not_an_address = refused_address(taken)
+        if not_an_address is not None:
+            raise not_an_address
         raise _taken()
     await _spend_unused(ctx, user.id, now)
     from bast.mail import send  # only apps with the `mail` feature serve this action
@@ -299,7 +315,7 @@ async def _confirm_change(ctx: Context, row: EmailVerification, now: datetime) -
     try:
         await send(old_email, _CHANGED_SUBJECT, _CHANGED_BODY)
     except Exception as error:  # a notice: the address is changed either way
-        logger.error("Could not queue the email changed mail: %s", type(error).__name__)
+        logger.error("Could not queue the email changed mail: %s", type(error).__name__, extra=logged(error))
 
 
 class RequestEmailVerification(Action):
@@ -312,11 +328,13 @@ class RequestEmailVerification(Action):
     an unmailed one (documented).
     """
 
+    __bast_switch__ = "request_email_verification"
+
     policy = "public"
     requires = ("auth", "mail")
     path = "/auth/email-verification/resend"
 
-    async def handle(self, ctx: Context, email: Annotated[str, Field(max_length=320)]) -> dict[str, Any]:
+    async def handle(self, ctx: Context, email: Annotated[str, Field(max_length=320)]) -> OkResult:
         if get_settings().email_verification == "off":
             return {"ok": True}
         try:
@@ -324,15 +342,16 @@ class RequestEmailVerification(Action):
         except ValueError:
             return {"ok": True}
         user = await user_by_email(email)
-        if user is None or not user.is_active or email_verified(user):
+        if user is None or not account_live(user) or email_verified(user):
             return {"ok": True}
         try:
-            await start_verification(user, user.email)  # the stored address, never the typed one
+            async with ctx.session.begin_nested():  # a refused statement undoes this alone, and the answer stays
+                await start_verification(user, user.email)  # the stored address, never the typed one
         except Exception as error:  # never told to the caller: it would say the account exists
             # A failure at the statement level (spending the earlier links, or writing the new row) after the
-            # mail was queued can leave a link that does not work, and the earlier ones may be spent. Caught all
-            # the same, so the answer stays identical; asking for another link recovers.
-            logger.error("Could not queue the verification mail: %s", type(error).__name__)
+            # mail was queued leaves a link that does not work; the earlier ones still do. Caught all the same, so
+            # the answer stays identical; asking for another link recovers.
+            logger.error("Could not queue the verification mail: %s", type(error).__name__, extra=logged(error))
         return {"ok": True}
 
 
@@ -348,17 +367,20 @@ class ChangeEmail(Action):
     nothing. Served whatever `EMAIL_VERIFICATION` is.
     """
 
+    __bast_switch__ = "change_email"
+
     policy = "authenticated"
     requires = ("auth", "mail")
     path = "/auth/email/change"
 
-    async def handle(self, ctx: Context, password: Password, new_email: Email) -> dict[str, Any]:
+    async def handle(self, ctx: Context, password: Password, new_email: Email) -> OkResult:
         user = await _signed_in_user(ctx)
-        if not await _verify(password, user.password_hash):
-            raise InvalidInput("Incorrect password", details={"password": "Incorrect password"})
+        if not await check_password(ctx, user, password):
+            raise InvalidInput("Incorrect password", details={"password": FieldError(code="wrong_password", message="Incorrect password")})
+        await check_async_rules(new_email, field="new_email")  # an app's lookups, only for the account's owner
         if new_email == user.email:
-            raise InvalidInput("This is already the account's email", details={"new_email": "Unchanged"})
-        if await user_by_email(new_email) is not None:
+            raise InvalidInput("This is already the account's email", details={"new_email": FieldError(code="unchanged", message="Unchanged")})
+        if await email_holder(new_email) is not None:  # a soft-deleted account's too
             return {"ok": True}  # confirming would be refused; a signed-in caller learns nothing new from it
         # A mail that cannot be handed over fails the action: the caller asked for it and can try again.
         await start_verification(user, new_email)
@@ -367,7 +389,9 @@ class ChangeEmail(Action):
         try:
             await send(user.email, _CHANGE_REQUESTED_SUBJECT, _CHANGE_REQUESTED_BODY)
         except Exception as error:  # a notice: the request stands either way
-            logger.error("Could not queue the email change requested mail: %s", type(error).__name__)
+            logger.error(
+                "Could not queue the email change requested mail: %s", type(error).__name__, extra=logged(error),
+            )  # fmt: skip
         return {"ok": True}
 
 
@@ -378,7 +402,7 @@ async def _signed_in_user(ctx: Context) -> User:
     if user_id is None:
         raise denied
     user = await User.find(user_id)
-    if user is None or not user.is_active:
+    if user is None or not account_live(user):
         raise denied
     return user
 

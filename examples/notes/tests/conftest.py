@@ -13,5 +13,6 @@ os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///:memory:"
 os.environ["APP_KEY"] = "test-key-for-the-notes-tests-at-least-32-bytes"
 os.environ["QUEUE_DRIVER"] = "memory"
 os.environ["MAIL_MAILER"] = "memory"
+os.environ["APP_ENV"] = "test"  # a test suite: the sign-in protections check is for deployed apps
 
 pytest_plugins = ["bast.testing.pytest"]

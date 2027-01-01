@@ -10,7 +10,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any, Final, Protocol, cast
 
-import orjson
+from bast import _json
 
 logger = logging.getLogger("bast.realtime")
 
@@ -78,9 +78,11 @@ class RedisBroker:
         from redis.exceptions import RedisError
 
         try:
-            await self._redis.publish(self._channel, orjson.dumps(message))
+            await self._redis.publish(self._channel, _json.dumps(message))
         except (RedisError, OSError) as exc:
-            logger.warning("Realtime: a publication was dropped, Redis could not be reached (%s)", exc)
+            logger.warning(
+                "Realtime: a publication was dropped, Redis could not be reached (%s)", type(exc).__name__
+            )
 
     async def close(self) -> None:
         if self._listener is not None:
@@ -103,7 +105,9 @@ class RedisBroker:
                     await self._handle(received)
             except (RedisError, OSError) as exc:
                 self._subscribed.clear()
-                logger.warning("Realtime: Redis subscription lost (%s); retrying in %.1f s", exc, backoff)
+                logger.warning(
+                    "Realtime: Redis subscription lost (%s); retrying in %.1f s", type(exc).__name__, backoff
+                )
             except Exception:  # anything else must not end the subscriber for good (CancelledError still does)
                 self._subscribed.clear()
                 logger.exception("Realtime: the Redis subscriber failed; retrying in %.1f s", backoff)
@@ -119,8 +123,8 @@ class RedisBroker:
         if received.get("type") != "message":
             return
         try:
-            message = orjson.loads(received["data"])
-        except (orjson.JSONDecodeError, KeyError, TypeError):
+            message = _json.loads(received["data"])
+        except (_json.JSONDecodeError, KeyError, TypeError):
             logger.warning("Realtime: ignored a message on the Redis channel that is not a broker message")
             return
         if not isinstance(message, dict):

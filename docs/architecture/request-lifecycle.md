@@ -116,13 +116,23 @@ Both headers at once, or either sent twice, is `422`. A bad, expired or inactive
 [`OrganizationStep`](https://github.com/moluwole/Bast/blob/main/src/bast/organizations/request.py)
 reads the organization header:
 
-- **No header:** the caller as `auth` left it, with the user's account checked.
-- **A user:** must be a member of that organization, and gets that membership's role as their only
-  role. The account check and the membership come back in one query (user left-joined to
-  `memberships`). A non-member is refused with `403` (`CallerDenied`).
+- **No header:** the caller as `auth` left it, with the user's account checked. The pipeline then refuses the call
+  (`403` `organization_required`) if it needs an organization: before anything is looked up when the action shows it,
+  else when its code first reaches an organization's records. See
+  [A call that names no organization](../features/organizations.md#a-call-that-names-no-organization).
+- **A user:** must be an active member of that organization, and gets that membership's role as their
+  only role. The account check and the membership come back in one query (user left-joined to
+  `memberships`, the status part of the join). A non-member, or a suspended member, is refused with `403`
+  (`CallerDenied`). The app's `membership_check`, if it has one, is then asked about the active
+  membership; a refusal there is the same `403`.
 - **An API key:** the header must name the key's own organization, else `403`.
 - **No credentials:** `401`, because you cannot act in an organization anonymously.
 - A header that is not an integer, or sent twice, is `422`.
+- **An action with `organization_argument`:** the door reads the input first and the step reads that
+  argument as the header (a header that names another organization is `422`). A non-member, an
+  organization that does not exist and another organization's API key are all `404`
+  "Organization not found" (`OrganizationNotFound`, code `organization_not_found`); with `ORGANIZATION_REFUSAL=not_found` the header's
+  refusals are too. See [the organization as an argument](../features/organizations.md#the-organization-as-an-argument).
 
 **A deferred check is never lost.** The fold remembers every user a step left unchecked, with the
 token's session generation, and once every step has run it checks the account of any whose check it
@@ -150,7 +160,7 @@ is never read. Unauthenticated requests with no credentials at all are not audit
 `POST` and `PATCH` take a JSON object body (an empty body is `{}`; anything else that is not a JSON
 object is `422`). `GET` and `DELETE` take query parameters, each at most once. The `{id}` of the URL
 fills the action's first record parameter (`<param>_id`); sending the same field in the body or query
-is `422`. Parsing is orjson. Unknown fields are refused later, at validation, because input models
+is `422`. Parsing is pydantic_core's `from_json`, through `bast._json`. Unknown fields are refused later, at validation, because input models
 forbid extra fields.
 
 ## 7. Run the action
@@ -164,8 +174,8 @@ function. The [action pipeline](action-pipeline.md) validates the input, runs th
 `render` is [`serialization.dumps`](https://github.com/moluwole/Bast/blob/main/src/bast/serialization.py).
 A record, or a page of records of one model, is written straight to JSON bytes by the model's output
 model (Pydantic's Rust-backed `dump_json`). Anything else (a dict, a list, a Pydantic model, a scalar)
-is converted to plain values and encoded with orjson. The bytes are the same as
-`orjson.dumps(to_jsonable(value))`; a test pins that. `Decimal` is a string, datetimes are ISO 8601 with
+is converted to plain values and encoded with pydantic_core's `to_json`, through `bast._json`. The bytes are
+the same as `bast._json.dumps(to_jsonable(value))`; a test pins that. `Decimal` is a string, never with an exponent, datetimes are ISO 8601 with
 `Z` for UTC, and a value Bast does not know how to show is a `TypeError`, which fails the action
 rather than guessing with `repr`.
 

@@ -81,6 +81,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, TextIO, cast
 
+from bench.ladder.common import PROTECTIONS_OFF
 from bench.ladder.realtime import _percentile, _usage  # pyright: ignore[reportPrivateUsage]
 from bench.ladder.subscriptions import (
     BOARD_ID,
@@ -333,6 +334,7 @@ async def server(callers: int = 1, log: Path | None = None) -> AsyncGenerator[So
         env = {
             **os.environ,
             "PYTHONPATH": str(ROOT),
+            **PROTECTIONS_OFF,
             "APP_KEY": "bench-subscriptions-key-at-least-32-bytes-long",
             "DATABASE_URL": f"sqlite+aiosqlite:///{directory}/bench.db",
             "REALTIME_BROKER": "memory",

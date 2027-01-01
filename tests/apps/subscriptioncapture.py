@@ -21,6 +21,12 @@ class Note(Model):
         subscriptions = True
 
 
+class NoteHold(Model):
+    """A row that points at a `Note` with no `on_delete`, so the note cannot be deleted (17tnw2buwg0)."""
+
+    note: Note
+
+
 class Plain(Model):
     text: str = field(max_length=80)
 

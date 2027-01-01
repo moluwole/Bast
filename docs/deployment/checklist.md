@@ -15,6 +15,9 @@ a feature apply only when that feature is on in `config/app.py`.
 - [ ] `DEBUG` is unset (it turns on the GraphiQL playground), and `GRAPHQL_IDE` is unset or `false`.
       You treat the GraphQL schema as public. [`DEBUG`](configuration.md#debug),
       [`GRAPHQL_IDE`](configuration.md#graphql_ide)
+- [ ] `APP_ENV` is unset or `production` (never `local` or `test`), and with `auth` the sign-in protections are on
+      (`EMAIL_VERIFICATION`, `LOGIN_LOCKOUT_ATTEMPTS`, `SESSION_MAX_AGE`) or each one left off is named in
+      `AUTH_PROTECTIONS_OFF` on purpose. [The sign-in protections](../features/auth.md#in-production-the-sign-in-protections)
 
 ## Database
 
@@ -95,10 +98,16 @@ a feature apply only when that feature is on in `config/app.py`.
 - [ ] You treat storage links as secrets until they expire, keep personal data out of file paths, and
       keep a bucket private. [Storage](../features/storage.md)
 
+## MCP sign-in (`oauth`)
+
+- [ ] The proxy rate limits `/oauth/*` by client address. [MCP sign-in](../features/mcp-oauth.md#deploying)
+
 ## Observability
 
 - [ ] Logging is configured for the `bast` logger and goes somewhere you read, and tracebacks in it
       are kept private. [Configure logging](observability.md#configure-logging)
+- [ ] Errors reach someone: `SENTRY_DSN` (or `ERROR_REPORTERS=otel`) is set for the app, the workers and the scheduler, one test error has arrived, and
+      anything in `ERROR_REPORTS_INCLUDE` is there on purpose. [Error reporting](error-reporting.md)
 - [ ] The load balancer uses `GET /health` for liveness, and you know it checks only that the process is
       alive, not the database or Redis. With `observability` on, readiness uses `GET /ready`, which does.
       [The health and ready endpoints](observability.md#the-health-and-ready-endpoints)

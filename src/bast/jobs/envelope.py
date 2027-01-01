@@ -34,6 +34,7 @@ import hashlib
 import hmac
 import json
 import math
+import re
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Final, Literal
 
@@ -251,3 +252,14 @@ def check_signature(envelope: Envelope) -> Literal["current", "other", "rejected
 
 def _signed_with(envelope: Envelope, key: bytes) -> bool:
     return envelope.signature is not None and hmac.compare_digest(envelope.signature, _signature(envelope, key))
+
+
+_UNSAFE: Final = re.compile(r"[^\w.:/@+=-]")
+_MAX_FIELD: Final = 200
+
+
+def clean(text: str, *, whole: bool = False) -> str:
+    """`text` fit for one output line: whitespace and control characters (an envelope's name and id
+    are not checked before a worker prints them) become "?", and it is cut short (unless `whole`)."""
+    cleaned = _UNSAFE.sub("?", text)
+    return cleaned if whole else cleaned[:_MAX_FIELD]

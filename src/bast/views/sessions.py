@@ -6,7 +6,12 @@ organization pages act in, a CSRF secret, the last-seen time and the absolute ex
 (`BrowserSession`, `SESSION_STORE=database`, the default) or in Redis (`SESSION_STORE=redis`).
 
 **The cookie** is `__Host-bast_session`, `HttpOnly; Secure; SameSite=Lax; Path=/`, with no `Domain` and no
-`Max-Age` (the server enforces the timeouts). Only when `DEBUG` is on and `APP_URL` is plain http on `localhost`,
+`Max-Age` (the server enforces the timeouts), unless the browser was signed in with "keep me signed in"
+(`remember`): then its `Max-Age` is the session's whole life, `REMEMBER_SESSION_MAX_AGE` (or
+`SESSION_ABSOLUTE_TIMEOUT` unset), and so is the session's absolute expiry; such a session is exempt from
+`SESSION_IDLE_TIMEOUT`. A session that replaces one (`renew_session` after a password change,
+`switch_organization`; never a new sign-in) keeps a remembered one's expiry and "remembered", with `Max-Age` the
+seconds left, so neither extends a sign-in. Only when `DEBUG` is on and `APP_URL` is plain http on `localhost`,
 `127.0.0.1` or `[::1]` is it `bast_session` without `Secure`, which a browser refuses for a `__Host-` name. That is
 decided from the settings, never from the request.
 
@@ -14,13 +19,14 @@ decided from the settings, never from the request.
 the organization header. In one read-only lookup:
 
 1. no cookie, or one that is not an id's shape: anonymous;
-2. no such session, idle for `SESSION_IDLE_TIMEOUT` or past `SESSION_ABSOLUTE_TIMEOUT`: anonymous, the cookie is
+2. no such session, idle for `SESSION_IDLE_TIMEOUT` (unless remembered) or past its absolute expiry: anonymous, the cookie is
    cleared and the session deleted;
-3. the account gone, inactive, of another `session_generation` (signed out everywhere since: a reset, a password
+3. the account gone, inactive or soft-deleted, of another `session_generation` (signed out everywhere since: a reset, a password
    change, reuse detection, a confirmed address change), or unverified under `EMAIL_VERIFICATION=required`:
    the same;
 4. otherwise the user, with their app-wide roles (without `organizations`) or the role of their membership in
-   the session's organization (with it). A membership that is gone leaves the user signed in in no organization.
+   the session's organization (with it). A membership that is gone, is not active (suspended), or that the app's
+   membership check (`Bast(membership_check=...)`) refuses leaves the user signed in in no organization.
 
 The result is the `Caller` a bearer token for the same user and organization gives, so policies and tenancy see
 no difference.
@@ -31,11 +37,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
-from sqlalchemy import and_, delete, select, update
+from sqlalchemy import and_, delete, false, select, update
 
 from bast._context import Actor, context, current_context, system
 from bast.auth.models import User, UserRole
-from bast.auth.request import lookup, lookup_rows
+from bast.auth.request import account_columns, account_live, lookup, lookup_rows
 from bast.hooks import Caller, get_hooks
 from bast.settings import Settings
 from bast.views.cookies import (
@@ -65,7 +71,7 @@ def _aware(value: datetime) -> datetime:
 
 @dataclass(frozen=True)
 class _Account:
-    is_active: bool
+    live: bool  # `account_live`: active and not soft-deleted
     generation: int
     email_verified: bool | None
     email: str
@@ -86,12 +92,13 @@ class SessionStore(Protocol):
     async def delete(self, token_hash: str) -> None: ...
 
     async def delete_stale(self, user_id: int, now: datetime, idle_timeout: int, generation: int) -> None:
-        """Delete `user_id`'s sessions that have ended (past their expiry, idle, or of another generation: signed out
-        everywhere): cleanup, run at sign-in under the user's lock. An ended session signs nobody in either way."""
+        """Delete `user_id`'s sessions that have ended (past their expiry, idle and not remembered, or of another
+        generation: signed out everywhere): cleanup, run at sign-in under the user's lock. An ended session signs nobody in either way."""
         ...
 
     async def purge(self, now: datetime, idle_timeout: int) -> int:
-        """Delete every session past its expiry or idle timeout (`panther sessions:purge`); how many."""
+        """Delete every session past its expiry, or past its idle timeout and not remembered (`panther
+        sessions:purge`); how many."""
         ...
 
     async def touch(self, token_hash: str, when: datetime, seen: datetime) -> None:
@@ -105,7 +112,7 @@ class SessionStore(Protocol):
 def _account_columns() -> list[Any]:
     users = User.__table__
     return [
-        users.c.is_active,
+        *account_columns(users),
         users.c.session_generation,
         users.c.email_verified,
         users.c.email,
@@ -115,16 +122,25 @@ def _account_columns() -> list[Any]:
 
 def _roles_join(statement: Any, base: Any, organization: Any, organizations: bool) -> Any:
     """`statement` selecting from `base` (the users table, or a join that includes it) left-joined to the user's
-    roles: app-wide ones without `organizations`, the membership in `organization` (a column or a value) with it."""
+    roles: app-wide ones without `organizations`, with it the active, live membership in `organization` (a column
+    or a value) of a live organization, as the organization step reads it (a suspended or soft-deleted membership,
+    or one of a soft-deleted organization, is as good as gone)."""
     users = User.__table__
     if organizations:
+        from bast.models import registry
         from bast.organizations.models import Membership
+        from bast.organizations.request import live_membership, live_membership_join
 
         memberships = Membership.__table__
+        joined = live_membership_join(memberships, registry.models["Organization"].__table__)
         return statement.add_columns(memberships.c.role).select_from(
             base.outerjoin(
-                memberships,
-                and_(memberships.c.user_id == users.c.id, memberships.c.organization_id == organization),
+                joined,
+                and_(
+                    memberships.c.user_id == users.c.id,
+                    memberships.c.organization_id == organization,
+                    live_membership(memberships),
+                ),
             )
         )
     user_roles = UserRole.__table__
@@ -135,7 +151,7 @@ def _roles_join(statement: Any, base: Any, organization: Any, organizations: boo
 
 def _account(row: Any) -> _Account:
     return _Account(
-        is_active=bool(row.is_active),
+        live=account_live(row),
         generation=row.session_generation or 0,
         email_verified=row.email_verified,
         email=row.email,
@@ -157,6 +173,7 @@ class DatabaseSessions:
             sessions.c.csrf_secret,
             sessions.c.last_seen_at,
             sessions.c.expires_at,
+            sessions.c.remembered,
             *_account_columns(),
         )
         base = sessions.join(users, users.c.id == sessions.c.user_id)
@@ -174,6 +191,7 @@ class DatabaseSessions:
             csrf_secret=first.csrf_secret,
             last_seen_at=first.last_seen_at,
             expires_at=first.expires_at,
+            remembered=bool(first.remembered),
         )
         return record, _account(first), [row.role for row in rows if row.role is not None]
 
@@ -188,6 +206,7 @@ class DatabaseSessions:
             csrf_secret=record.csrf_secret,
             last_seen_at=record.last_seen_at,
             expires_at=record.expires_at,
+            remembered=record.remembered,
         ).save()
 
     async def delete(self, token_hash: str) -> None:
@@ -197,8 +216,8 @@ class DatabaseSessions:
         await current_context().session.execute(delete(table).where(table.c.token_hash == token_hash))
 
     async def delete_stale(self, user_id: int, now: datetime, idle_timeout: int, generation: int) -> None:
-        """Delete `user_id`'s sessions that have ended (past their expiry, idle, or of another generation): cleanup,
-        run at sign-in under the user's lock."""
+        """Delete `user_id`'s sessions that have ended (past their expiry, idle and not remembered, or of another
+        generation): cleanup, run at sign-in under the user's lock."""
         from bast.views.models import BrowserSession
 
         table = BrowserSession.__table__
@@ -206,7 +225,9 @@ class DatabaseSessions:
         await current_context().session.execute(
             delete(table).where(
                 table.c.user_id == user_id,
-                (table.c.expires_at <= now) | (table.c.last_seen_at <= idle_since) | (table.c.generation != generation),
+                (table.c.expires_at <= now)
+                | ((table.c.last_seen_at <= idle_since) & (table.c.remembered == false()))
+                | (table.c.generation != generation),
             )
         )
 
@@ -216,7 +237,9 @@ class DatabaseSessions:
         table = BrowserSession.__table__
         idle_since = now - timedelta(seconds=idle_timeout)
         result = await current_context().session.execute(
-            delete(table).where((table.c.expires_at <= now) | (table.c.last_seen_at <= idle_since))
+            delete(table).where(
+                (table.c.expires_at <= now) | ((table.c.last_seen_at <= idle_since) & (table.c.remembered == false()))
+            )
         )
         return int(getattr(result, "rowcount", 0) or 0)
 
@@ -280,6 +303,7 @@ class RedisSessions:
                 csrf_secret=str(data["csrf_secret"]),
                 last_seen_at=datetime.fromtimestamp(float(data["last_seen_at"]), UTC),
                 expires_at=datetime.fromtimestamp(float(data["expires_at"]), UTC),
+                remembered=data.get("remembered") is True,  # a session written before the field: not remembered
             )
         except (ValueError, KeyError, TypeError):
             return None
@@ -299,6 +323,7 @@ class RedisSessions:
                 "csrf_secret": record.csrf_secret,
                 "last_seen_at": _aware(record.last_seen_at).timestamp(),
                 "expires_at": _aware(record.expires_at).timestamp(),
+                "remembered": record.remembered,
             }
         )
 
@@ -326,7 +351,11 @@ class RedisSessions:
         for member, raw in zip(members, raws, strict=True):
             try:
                 data = json.loads(raw) if raw is not None else None
-                live = data is not None and int(data["generation"]) == generation and float(data["last_seen_at"]) > idle_since
+                live = (
+                    data is not None
+                    and int(data["generation"]) == generation
+                    and (data.get("remembered") is True or float(data["last_seen_at"]) > idle_since)
+                )
             except (ValueError, KeyError, TypeError):
                 live = False
             if not live:
@@ -379,11 +408,17 @@ async def resolve(cookie: str | None, settings: Settings) -> Resolved:
     if (
         account is None
         or record.expired(now, settings.session_idle_timeout)
-        or not account.is_active
+        or not account.live
         or account.generation != record.generation
         or (settings.email_verification == "required" and account.email_verified is False)
     ):
         return Resolved(Caller(), ended=token_hash, clear_cookie=True)
+    if organizations and record.organization_id is not None and roles and get_hooks().membership_check is not None:
+        from bast.organizations.request import allowed_role
+
+        async with lookup("views.session"):
+            role = await allowed_role(record.user_id, record.organization_id, roles[0])
+        roles = [] if role is None else [role]
     actor = Actor(type="user", id=str(record.user_id), roles=frozenset(roles))
     organization_id = record.organization_id if organizations and roles else None
     user = SignedInUser(id=record.user_id, email=account.email, name=account.name)
@@ -405,10 +440,29 @@ async def after_request(resolved: Resolved, settings: Settings) -> None:
             await store().touch(session.token_hash, utcnow(), session.last_seen_at)
 
 
-def new_record(user_id: int, generation: int, organization_id: int | None, settings: Settings) -> tuple[str, SessionRecord]:
-    """A new session id and the record the server keeps of it."""
+def remembered_lifetime(settings: Settings) -> int:
+    """Seconds a remembered cookie session lasts: `REMEMBER_SESSION_MAX_AGE`, or `SESSION_ABSOLUTE_TIMEOUT` unset."""
+    return settings.remember_session_max_age or settings.session_absolute_timeout
+
+
+def new_record(
+    user_id: int,
+    generation: int,
+    organization_id: int | None,
+    settings: Settings,
+    *,
+    remember: bool = False,
+    expires_at: datetime | None = None,
+) -> tuple[str, SessionRecord]:
+    """A new session id and the record the server keeps of it: it ends `SESSION_ABSOLUTE_TIMEOUT` from now, after
+    `SESSION_IDLE_TIMEOUT` unused; with `remember`, `remembered_lifetime` from now (or at `expires_at`, the expiry of
+    the remembered session it replaces), with no idle timeout."""
     session_id = new_secret()
     now = utcnow()
+    if remember and expires_at is not None:
+        ends = expires_at
+    else:
+        ends = now + timedelta(seconds=remembered_lifetime(settings) if remember else settings.session_absolute_timeout)
     record = SessionRecord(
         token_hash=hash_id(session_id),
         user_id=user_id,
@@ -416,7 +470,8 @@ def new_record(user_id: int, generation: int, organization_id: int | None, setti
         organization_id=organization_id,
         csrf_secret=new_secret(),
         last_seen_at=now,
-        expires_at=now + timedelta(seconds=settings.session_absolute_timeout),
+        expires_at=ends,
+        remembered=remember,
     )
     return session_id, record
 

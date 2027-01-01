@@ -63,6 +63,7 @@ async def test_a_crafted_document_is_refused_unvalidated(
         assert len(validations.seconds) == 1
 
 
+@pytest.mark.serial  # times validation against a bound: run it with the CPU to itself
 async def test_documents_at_the_bounds_are_validated_quickly(served: AppFactory, validations: Validations) -> None:
     wide = "subscription { noteCreated { " + " ".join(f"x{i}: id" for i in range(330)) + " } }"  # 996 tokens
     repeated = "subscription { noteCreated { " + " ".join("x: id" for _ in range(45)) + " } }"  # 990 pairs
@@ -81,9 +82,10 @@ async def test_documents_at_the_bounds_are_validated_quickly(served: AppFactory,
 
 
 async def test_a_document_of_many_errors_is_validated_quickly(served: AppFactory, validations: Validations) -> None:
-    """Up to 100 errors, each located in the document: newlines are not tokens, so an 8 KiB document has 6500 lines."""
+    """Up to 100 errors, each located in the document: newlines are not tokens, so an 8 KiB document has 6500 lines
+    (over the default `GRAPHQL_MAX_DOCUMENT_LINES`, raised here to show the locating itself is quick)."""
     padded = "subscription { noteCreated { " + "\n" * 6500 + " ".join(f"n{i}" for i in range(110)) + " } }"
-    async with served() as client, acked(client) as ws:
+    async with served(graphql_max_document_lines=8192) as client, acked(client) as ws:
         for id in ("a", "b", "c"):  # the best of three
             await subscribe(ws, id, padded)
             answer = await ws.receive_json()
@@ -96,11 +98,12 @@ async def test_a_document_of_many_errors_is_validated_quickly(served: AppFactory
 async def test_a_document_of_errors_at_two_nodes_is_validated_quickly(
     served: AppFactory, validations: Validations
 ) -> None:
-    """A name defined twice is an error at both definitions: graphql-core's `get_locations` places it."""
+    """A name defined twice is an error at both definitions: graphql-core's `get_locations` places it. The
+    subscription is named: a document of several operations without `operationName` is refused unvalidated."""
     padded = "\n" * 6000 + " ".join("subscription Q { noteCreated { id } }" for _ in range(50))
-    async with served() as client, acked(client) as ws:
+    async with served(graphql_max_document_lines=8192) as client, acked(client) as ws:
         for id in ("a", "b", "c"):  # the best of three
-            await subscribe(ws, id, padded)
+            await ws.send_json({"id": id, "type": "subscribe", "payload": {"query": padded, "operationName": "Q"}})
             answer = await ws.receive_json()
             assert answer["type"] == "error" and "only one operation named 'Q'" in answer["payload"][0]["message"]
             assert answer["payload"][0]["locations"][0]["line"] == 6001

@@ -16,6 +16,13 @@ from bench.ladder import soak_monitor  # noqa: E402
 from bench.ladder.subscriptions import FD_SLACK, TASK_SLACK, trend  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _as_deployed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The soak server runs as a deployed app would: no `APP_ENV` (production), so the opt-out of the sign-in
+    protections it leaves off must be its own (17tnw2bv6un), not the suite's `APP_ENV=test`."""
+    monkeypatch.delenv("APP_ENV", raising=False)
+
+
 def _flat(n: int = 180, value: float = 100.0) -> list[tuple[float, float]]:
     return [(600.0 + 10 * i, value + (1 if i % 2 else -1)) for i in range(n)]
 

@@ -45,7 +45,7 @@ def test_the_notes_additions_on_the_jobs_mail_storage_page_pass(tmp_path: Path) 
 
 
 def test_the_child_environment_has_nothing_of_the_parents_database(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in ("BAST_TEST_DATABASE_URL", "TEST_DATABASE_URL", "TEST_REDIS_URL", "DATABASE_URL", "APP_KEY"):
+    for name in ("BAST_TEST_DATABASE_URL", "TEST_DATABASE_URL", "TEST_REDIS_URL", "DATABASE_URL", "APP_KEY", "APP_ENV"):
         monkeypatch.setenv(name, "parent")
     monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
     monkeypatch.setenv("PYTEST_XDIST_WORKER_COUNT", "2")
@@ -53,4 +53,5 @@ def test_the_child_environment_has_nothing_of_the_parents_database(monkeypatch: 
     environment = child_environment()
     assert not [k for k in environment if k.startswith(("PYTEST_XDIST_", "PYTEST_CURRENT")) or "DATABASE_URL" in k]
     assert "TEST_REDIS_URL" not in environment and "APP_KEY" not in environment
+    assert "APP_ENV" not in environment  # an example's suite must say it is a test itself (17tnw2bv6un)
     assert environment["KEEP_ME"] == "yes"

@@ -12,8 +12,9 @@ Routing (everything under `/api`; `{id}` is the record id):
     any other action                 POST /api/{name}
 
 `{plural}` and `{name}` are kebab-cased (`order_items` -> `order-items`). `{id}` fills the first
-record parameter (`<param>_id`); it must be a non-negative integer of at most 18 digits, anything
-else is `not_found` (a route never reveals what an id looks like). POST and PATCH take a JSON
+record parameter (`<param>_id`); it must be a non-negative integer of at most 18 digits, or for a model
+with a public id (`bast.models.ids`) that public id (an integer then names nothing); anything else is
+`not_found` (a route never reveals what an id looks like). POST and PATCH take a JSON
 object body (an empty body is `{}`); GET and DELETE take query parameters, each at most once. The
 URL's id may not also be sent as input.
 
@@ -36,41 +37,56 @@ and status; anything else is logged on the `bast.rest` logger and answered with 
 """
 
 import logging
-import re
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from types import NoneType, UnionType
 from typing import Any, Final, Union, cast, get_args, get_origin
 
-import orjson
+from pydantic import BaseModel
 from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response
 from starlette.routing import Route
 
+from bast import _json
 from bast.actions import ActionSpec
 from bast.body_limit import allow_body
-from bast.doors import audit_refused_caller, error_details, resolve_caller, retry_after, run_served, served
+from bast.doors import (
+    audit_refused_caller,
+    error_details,
+    refuse_after_credentials,
+    resolve_caller,
+    retry_after,
+    run_served,
+    served,
+    switch_hint,
+)
 from bast.errors import (
+    AiUnavailable,
     BastError,
     Busy,
     ConfigurationError,
+    FieldError,
     InvalidInput,
-    NotFound,
     RateLimitUnavailable,
     TooLarge,
+    ROOT_FIELD,
     UnsupportedMediaType,
+    logged,
+    public_code,
+    shown_name,
 )
 from bast.hooks import get_hooks
-from bast.serialization import dumps
+from bast.json_depth import too_deep, too_deep_message
+from bast.serialization import renderer_of
 from bast.settings import Settings
-from bast.uploads.multipart import INCOMPLETE_BODY, close_spools, media_type, parse_multipart
-from bast.uploads.upload import SpooledPart
+from bast.types import api_marker
+from bast.uploads.multipart import INCOMPLETE_BODY, close_spools, parse_multipart
+from bast.uploads.upload import SpooledPart, media_type
 
 logger = logging.getLogger("bast.rest")
 
 PREFIX: Final = "/api"
-_ID_RE: Final = re.compile(r"[0-9]{1,18}")
 _BODY_METHODS: Final = frozenset({"POST", "PATCH"})
 _INTERNAL_MESSAGE: Final = "Internal server error"
 
@@ -85,6 +101,12 @@ class RestRoute:
     id_field: str | None
     """The input field the URL's `{id}` fills, when the path has one."""
     status: int = 200
+    render: Callable[[object], bytes] | None = field(init=False, repr=False, compare=False)
+    """How the result becomes the body: the declared return type's JSON (see `renderer_of`), built once
+    per action; None for a 204, which has no body (the pipeline still checks a typed result)."""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "render", None if self.status == 204 else renderer_of(self.spec))
 
 
 # --- planning -------------------------------------------------------------------------------------
@@ -100,7 +122,7 @@ def plan_routes(specs: Iterable[ActionSpec]) -> list[RestRoute]:
             if other.method == route.method and _overlap(other.path, route.path):
                 raise ConfigurationError(
                     f"REST route clash: {route.method} {route.path} ({route.spec.name}) and "
-                    f"{other.method} {other.path} ({other.spec.name})"
+                    f"{other.method} {other.path} ({other.spec.name}){switch_hint(other.spec, route.spec)}"
                 )
         planned.append(route)
     return planned
@@ -197,8 +219,10 @@ async def handle(route: RestRoute, request: Request, settings: Settings) -> Resp
             # The client left while sending its body: nobody reads the answer, and it is no error.
             logger.debug("Action %s: the client disconnected before its body was complete", route.spec.name)
             return json_response(error_body("bad_request", INCOMPLETE_BODY), 400)
-        except Exception:
-            logger.exception("Unhandled error in action %s", route.spec.name)
+        except Exception as exc:
+            logger.exception(
+                "Unhandled error in action %s", route.spec.name, extra=logged(exc, via="rest", action=route.spec.name)
+            )
             return internal_error_response()
     finally:
         if body.spools:
@@ -244,6 +268,8 @@ async def _read_body(route: RestRoute, request: Request, settings: Settings) -> 
             raw, spools = await parse_multipart(
                 request,
                 max_bytes=settings.request_upload_max_bytes,
+                max_json_depth=settings.request_max_json_depth,
+                exact=route.spec.input_model if route.spec.takes_decimal else None,
                 file_fields=frozenset(params),
                 many=frozenset(name for name, param in params.items() if param.many),
                 text_fields=_text_fields(route.spec),
@@ -292,14 +318,25 @@ async def _receive_body(request: Request) -> bytes:
     return body
 
 
+def _optional_id(annotation: Any) -> bool:
+    """Whether `annotation` is `Id | None`, a limit beside the `Id` or not (`Annotated[Id, Field(...)] | None`). An `Id`
+    that is not optional needs no test: Pydantic keeps its marker apart, and the annotation is `str`."""
+    if get_origin(annotation) not in (Union, UnionType):
+        return False
+    given = [arg for arg in get_args(annotation) if arg is not NoneType]
+    marker = api_marker(given[0]) if len(given) == 1 else None
+    return marker is not None and marker.kind == "id"
+
+
 def _text_fields(spec: ActionSpec) -> frozenset[str]:
-    """The inputs of `spec` typed `str` or `str | None`: a multipart form value for one is kept as
-    the string sent, never JSON-decoded (`"123"` stays a string)."""
+    """The inputs of `spec` typed `str`, `str | None`, or an `Id` (optional or not): a multipart form value for one
+    is kept as the string sent, never JSON-decoded (`"123"` stays a string)."""
     return frozenset(
         name
         for name, info in spec.input_model.model_fields.items()
         if info.annotation is str
         or (get_origin(info.annotation) in (Union, UnionType) and set(get_args(info.annotation)) == {str, NoneType})
+        or _optional_id(info.annotation)
     )
 
 
@@ -311,20 +348,29 @@ async def _handle(route: RestRoute, request: Request, settings: Settings, receiv
     try:
         record_id = _record_id(route, request)
         headers = request.headers
-        try:
-            caller = await resolve_caller(route.spec, headers, settings)
-        except BastError as exc:
-            await audit_refused_caller(route.spec, headers, settings, exc, "rest")
-            raise
         method: str = request.scope["method"]
-        raw = _read_input(route, request, method, record_id, received)
+        raw: dict[str, Any] | None = None
+        try:
+            # The caller is resolved from the input, so it is read first (already within the body cap and the
+            # JSON depth limit); a refusal of it still waits for the credentials to be checked.
+            if route.spec.organization_argument is not None:
+                try:
+                    raw = _read_input(route, request, method, record_id, received, settings.request_max_json_depth)
+                except BastError as exc:
+                    await refuse_after_credentials(route.spec, headers, settings, exc)
+            caller = await resolve_caller(route.spec, headers, settings, raw_input=raw)
+        except BastError as exc:
+            await audit_refused_caller(route.spec, headers, settings, exc, "rest", raw_input=raw, client=request.client.host if request.client else None)
+            raise
+        if raw is None:
+            raw = _read_input(route, request, method, record_id, received, settings.request_max_json_depth)
         client = request.client
         # The JSON is written inside the action's context, before its commit is awaited: the
         # records it was made from are not kept alive across that round trip.
         body = await run_served(
             route.spec, raw, caller, via="rest", headers=headers,
             client=client.host if client else None,
-            render=None if route.status == 204 else dumps,
+            render=route.render,
         )
         if route.status == 204:
             return Response(status_code=204)
@@ -335,52 +381,76 @@ async def _handle(route: RestRoute, request: Request, settings: Settings, receiv
         return Response(body, status_code=route.status, media_type="application/json")
     except BastError as exc:
         return error_response(exc, action=route.spec.name)
-    except Exception:
-        logger.exception("Unhandled error in action %s", route.spec.name)
+    except Exception as exc:
+        logger.exception(
+            "Unhandled error in action %s", route.spec.name, extra=logged(exc, via="rest", action=route.spec.name)
+        )
         return internal_error_response()
 
 
-def _record_id(route: RestRoute, request: Request) -> int | None:
+def _record_id(route: RestRoute, request: Request) -> Any:
+    """The URL's `{id}` as the record parameter's model names its records (`bast.models.ids.parse_path_id`:
+    its public id, or a primary key of 1-18 digits); `NotFound` for anything else."""
     if route.id_field is None:
         return None
-    value = cast(str, request.path_params.get("id", ""))
-    if not _ID_RE.fullmatch(value):
-        raise NotFound()
-    return int(value)
+    from bast.models.ids import parse_path_id  # a route with an id has a record parameter: models are loaded
+
+    first = next(iter(route.spec.record_params))
+    return parse_path_id(route.spec.record_params[first], cast(str, request.path_params.get("id", "")))
 
 
-def _read_input(route: RestRoute, request: Request, method: str, record_id: int | None, received: _Body) -> dict[str, Any]:
+def _read_input(  # noqa: PLR0917
+    route: RestRoute, request: Request, method: str, record_id: Any, received: _Body, max_json_depth: int
+) -> dict[str, Any]:
     raw: dict[str, Any]
     if method in _BODY_METHODS:
         if received.refused is not None:
             raise received.refused
-        raw = received.raw if received.raw is not None else _json_object(received.data)
+        raw = (
+            received.raw
+            if received.raw is not None
+            else _json_object(
+                received.data, max_json_depth, exact=route.spec.input_model if route.spec.takes_decimal else None
+            )
+        )
     else:
         raw = {}
         for key, value in request.query_params.multi_items():
-            if key in raw:
-                raise InvalidInput(f"Query parameter {key!r} was sent more than once", details={key: "Sent more than once"})
+            if key in raw:  # the caller chose the key: named only when it is a name (`shown_name`)
+                label, at = (f"Query parameter {key!r}", key) if shown_name(key) else ("A query parameter", ROOT_FIELD)
+                raise InvalidInput(f"{label} was sent more than once", details={at: FieldError(code="sent_more_than_once", message="Sent more than once")})
             raw[key] = value
     if route.id_field is not None:
         if route.id_field in raw:
             raise InvalidInput(
                 f"{route.id_field} is given by the URL and may not be sent again",
-                details={route.id_field: "Given by the URL"},
+                details={route.id_field: FieldError(code="given_by_url", message="Given by the URL")},
             )
         raw[route.id_field] = record_id
     return raw
 
 
-def _json_object(body: bytes) -> dict[str, Any]:
+def _json_object(body: bytes, max_depth: int, *, exact: type[BaseModel] | None = None) -> dict[str, Any]:
+    """The JSON object `body` holds; with `exact`, the input model of an action whose input holds a `Decimal`, each
+    number with a fraction is read from its text into what that model reads there (`bast._json.exact_input`), so a
+    decimal sent as a number is read exactly and never through a float."""
     if not body.strip():
         return {}
+    if too_deep(body, max_depth):  # before the decode, and before anything after it recurses on the value
+        raise InvalidInput(too_deep_message(max_depth))
     parsed: object = None
-    invalid = False
+    invalid = costly = False
     try:
-        parsed = orjson.loads(body)
-    except orjson.JSONDecodeError:
+        parsed = _json.loads(body, exact_fractions=exact is not None)
+        if exact is not None and isinstance(parsed, dict):
+            parsed = _json.exact_input(exact, parsed)  # too costly past `_KEEP_MOST` numbers validation sees
+    except _json.JSONTooCostly:
+        costly = True
+    except _json.JSONDecodeError:
         invalid = True
-    if invalid:  # raised outside the `except`, so the exception has no __context__ (the body)
+    if costly:  # raised outside the `except`, so the exception has no __context__ (the body)
+        raise InvalidInput(_json.TOO_COSTLY_MESSAGE)
+    if invalid:
         raise InvalidInput("The request body is not valid JSON")
     if not isinstance(parsed, dict):
         raise InvalidInput("The request body must be a JSON object")
@@ -391,12 +461,12 @@ def _json_object(body: bytes) -> dict[str, Any]:
 
 
 def json_response(content: Any, status: int = 200, headers: dict[str, str] | None = None) -> Response:
-    """`content` (already plain JSON values) encoded with orjson."""
-    return Response(orjson.dumps(content), status_code=status, headers=headers, media_type="application/json")
+    """`content` (already plain JSON values) encoded as JSON (`bast._json`)."""
+    return Response(_json.dumps(content), status_code=status, headers=headers, media_type="application/json")
 
 
 def error_body(code: str, message: str, details: Any = None) -> dict[str, Any]:
-    return {"error": {"code": code, "message": message, "details": details}}
+    return {"error": {"code": public_code(code), "message": message, "details": details}}
 
 
 def error_response(exc: BastError, *, action: str | None = None) -> Response:
@@ -406,11 +476,13 @@ def error_response(exc: BastError, *, action: str | None = None) -> Response:
     wait = retry_after(exc)
     headers = {"Retry-After": str(wait)} if wait is not None else None
     if isinstance(exc, Busy):
-        if not isinstance(exc, RateLimitUnavailable):  # the limiter logs a store outage itself, once a minute
+        # The limiter logs a store outage itself, once a minute; `bast.ai` logs a model outage itself.
+        if not isinstance(exc, RateLimitUnavailable | AiUnavailable):
             logger.warning("Action %s: the database was busy (a lock wait or a statement timed out); answered 503", action)
         return json_response(error_body(exc.code, exc.message), exc.status, headers)
     if exc.status >= 500:
-        logger.error("Server error in action %s", action, exc_info=exc)
+        extra = logged(exc) if action is None else logged(exc, via="rest", action=action)
+        logger.error("Server error in action %s", action, exc_info=exc, extra=extra)
         return internal_error_response()
     return json_response(error_body(exc.code, exc.message, error_details(exc)), exc.status, headers)
 

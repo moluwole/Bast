@@ -1,6 +1,7 @@
 """Reading a multipart request body on a REST route whose action takes an `Upload`, and the refusals
 both doors share: the GraphQL door uses `not_sent`,
-`part_content_type`, `part_filename`, `not_upload_field`, `media_type`, `NOT_MULTIPART` and `INCOMPLETE_BODY` too.
+`part_content_type`, `part_filename`, `not_upload_field`, `NOT_MULTIPART` and `INCOMPLETE_BODY` too. (`media_type`, which
+both doors and `Accept` compare by, is in `bast.uploads.upload`.)
 
 `parse_multipart` streams a `multipart/form-data` body into python-multipart's `MultipartParser`:
 
@@ -35,14 +36,16 @@ import re
 from tempfile import SpooledTemporaryFile
 from typing import TYPE_CHECKING, Any, Final, cast
 
-import orjson
 from starlette.requests import Request
 
+from bast import _json
 from bast.body_limit import too_large
-from bast.errors import InvalidInput, UnsupportedMediaType
+from bast.errors import ROOT_FIELD, FieldError, InvalidInput, UnsupportedMediaType, shown_name
+from bast.json_depth import too_deep, too_deep_message
 from bast.uploads.upload import SpooledPart
 
 if TYPE_CHECKING:
+    from pydantic import BaseModel
     from python_multipart.multipart import MultipartCallbacks
 
 SPOOL_MEMORY_BYTES: Final = 1024 * 1024
@@ -65,12 +68,6 @@ INCOMPLETE_BODY: Final = "The request body was not complete"
 """The `bad_request` answer to a client that disconnected mid-body (nobody reads it), on both doors."""
 
 
-def media_type(content_type: str) -> str:
-    """`type/subtype` of a content type, lower-cased, without parameters (`Text/CSV; charset=utf-8`
-    is `text/csv`): what the doors and `Accept` compare."""
-    return content_type.split(";", 1)[0].strip().lower()
-
-
 def _spool() -> SpooledTemporaryFile[bytes]:
     return SpooledTemporaryFile(max_size=SPOOL_MEMORY_BYTES)
 
@@ -78,8 +75,17 @@ def _spool() -> SpooledTemporaryFile[bytes]:
 class _Collector:
     """The parser's callbacks: the parts as they arrive. Raises InvalidInput from inside the parser."""
 
-    def __init__(self, file_fields: frozenset[str], many: frozenset[str], text_fields: frozenset[str]) -> None:
+    def __init__(
+        self,
+        file_fields: frozenset[str],
+        many: frozenset[str],
+        text_fields: frozenset[str],
+        max_json_depth: int,
+        exact: "type[BaseModel] | None" = None,
+    ) -> None:
         self.file_fields = file_fields
+        self.exact = exact
+        self.max_json_depth = max_json_depth
         self.many = many
         self.text_fields = text_fields
         self.spools: list[SpooledPart] = []
@@ -125,9 +131,10 @@ class _Collector:
         self._name = _text(options[b"name"])
         if b"filename" not in options:
             if _FILENAME_STAR.search(disposition):  # the parser ignores it: not a text field either
+                label, key = _named(self._name)
                 raise InvalidInput(
-                    f"{self._name!r} names its file only with filename*: send filename",
-                    details={self._name: "Send filename, not only filename*"},
+                    f"{label} names its file only with filename*: send filename",
+                    details={key: FieldError(code="filename_required", message="Send filename, not only filename*")},
                 )
             return
         if self._name not in self.file_fields:
@@ -141,8 +148,9 @@ class _Collector:
     def on_part_data(self, data: bytes, start: int, end: int) -> None:
         if self._part is None:
             if len(self._data) + end - start > MAX_FIELD_BYTES:  # decoded as JSON later: bounded here
+                label, key = _named(self._name)
                 raise InvalidInput(
-                    f"{self._name!r} is larger than {MAX_FIELD_BYTES} bytes", details={self._name: "Too large"}
+                    f"{label} is larger than {MAX_FIELD_BYTES} bytes", details={key: FieldError(code="too_large", message="Too large")}
                 )
             self._data += data[start:end]
         else:
@@ -170,12 +178,12 @@ class _Collector:
             self.files[name] = self._part
             return
         text = _text(bytes(self._data))
-        value = text if name in self.text_fields else _value(text)
+        value = text if name in self.text_fields else _value(name, text, self.max_json_depth, self.exact)
         if name == BASE_FIELD:
             if self.base is not None:
                 raise _duplicate(name)
             if not isinstance(value, dict):
-                raise InvalidInput(f"The {BASE_FIELD} part must be a JSON object", details={BASE_FIELD: "Not a JSON object"})
+                raise InvalidInput(f"The {BASE_FIELD} part must be a JSON object", details={BASE_FIELD: FieldError(code="not_a_json_object", message="Not a JSON object")})
             self.base = value  # pyright: ignore[reportUnknownMemberType]
             return
         self._unique(name)
@@ -213,8 +221,9 @@ class _Collector:
 
 def not_upload_field(name: str) -> InvalidInput:
     """The refusal of a file sent for `name`, which is not an upload field."""
+    label, key = _named(name)
     return InvalidInput(
-        f"{name!r} is not an upload field: only an upload field takes a file", details={name: "Not an upload field"}
+        f"{label} is not an upload field: only an upload field takes a file", details={key: FieldError(code="not_an_upload_field", message="Not an upload field")}
     )
 
 
@@ -229,7 +238,7 @@ def part_content_type(name: str, sent: str) -> str:
         check_content_type(content_type)
     except ValueError:
         raise InvalidInput(
-            f"{name!r} has a file part whose content type is not valid", details={name: "Not a valid content type"}
+            f"{name!r} has a file part whose content type is not valid", details={name: FieldError(code="invalid_content_type", message="Not a valid content type")}
         ) from None
     return content_type
 
@@ -240,7 +249,7 @@ def part_filename(name: str, filename: str) -> str:
     if len(filename.encode("utf-8", "surrogatepass")) > MAX_FILENAME_BYTES:
         raise InvalidInput(
             f"{name!r} has a file part whose filename is longer than {MAX_FILENAME_BYTES} bytes",
-            details={name: "Filename too long"},
+            details={name: FieldError(code="filename_too_long", message="Filename too long")},
         )
     return filename
 
@@ -251,8 +260,15 @@ def not_sent(part: SpooledPart) -> bool:
     return part.filename is None and part.size == 0
 
 
+def _named(name: str) -> tuple[str, str]:
+    """How a refusal names the part `name`, in its message and its `details`: the caller chose it, so as itself only
+    when it is a name (`shown_name`), else "A field", under `ROOT_FIELD` (an email as a part's name is not repeated)."""
+    return (repr(name), name) if shown_name(name) else ("A field", ROOT_FIELD)
+
+
 def _duplicate(name: str) -> InvalidInput:
-    return InvalidInput(f"{name!r} was sent more than once", details={name: "Sent more than once"})
+    label, key = _named(name)
+    return InvalidInput(f"{label} was sent more than once", details={key: FieldError(code="sent_more_than_once", message="Sent more than once")})
 
 
 def _text(value: bytes) -> str:
@@ -264,12 +280,26 @@ def _text(value: bytes) -> str:
     raise InvalidInput("A multipart name or field is not valid UTF-8")
 
 
-def _value(text: str) -> Any:
-    """A form field's value: its JSON when it parses, else the string itself."""
+def _value(name: str, text: str, max_depth: int, exact: "type[BaseModel] | None" = None) -> Any:
+    """A form field's value: its JSON when it parses, else the string itself; InvalidInput for JSON nested
+    past `max_depth` (`REQUEST_MAX_JSON_DEPTH`), before it is decoded. With `exact`, the input model of an action
+    whose input holds a `Decimal`, each number with a fraction is read from its text into what the model reads for
+    the field `name` (`bast._json.exact_field`; for the `_json` part, the whole input: `exact_input`), and JSON
+    too costly to read so is refused (`bast._json.TOO_COSTLY_MESSAGE`)."""
+    if too_deep(text, max_depth):
+        raise InvalidInput(too_deep_message(max_depth), details={_named(name)[1]: FieldError(code="nested_too_deeply", message="Nested too deeply")})
     try:
-        return orjson.loads(text)
-    except orjson.JSONDecodeError:
+        value = _json.loads(text, exact_fractions=exact is not None)
+        if exact is None:
+            return value
+        # the `_json` part holds the input's fields themselves; any other field is one of them
+        return _json.exact_input(exact, value) if name == BASE_FIELD else _json.exact_field(exact, name, value)
+    except _json.JSONTooCostly:
+        pass
+    except _json.JSONDecodeError:
         return text
+    # too costly to read exactly; raised outside the `except`, so the exception has no __context__ (the field)
+    raise InvalidInput(_json.TOO_COSTLY_MESSAGE, details={_named(name)[1]: FieldError(code="too_many_values", message="Too many values")})
 
 
 async def _flush(collector: _Collector, *, final: bool = False) -> None:
@@ -308,15 +338,20 @@ async def parse_multipart(
     request: Request,
     *,
     max_bytes: int,
+    max_json_depth: int,
     file_fields: frozenset[str],
     many: frozenset[str] = frozenset(),
     text_fields: frozenset[str] = frozenset(),
+    exact: "type[BaseModel] | None" = None,
 ) -> tuple[dict[str, Any], list[SpooledPart]]:
     """The input of a `multipart/form-data` request (file parts as `SpooledPart`s) and every spool
     made, which the caller closes when the request ends (see the module docstring).
 
     `file_fields`: the names a file part may have; `many`: those of them that take a list;
-    `text_fields`: the form fields kept as the string sent (a `str` parameter), never JSON-decoded.
+    `text_fields`: the form fields kept as the string sent (a `str` parameter), never JSON-decoded;
+    `max_json_depth`: how deeply another field's JSON may nest (`REQUEST_MAX_JSON_DEPTH`); `exact`: the input
+    model of an action whose input holds a `Decimal`, so each field's JSON is read exactly for it
+    (`bast._json.exact_field`).
     UnsupportedMediaType for a body that is not `multipart/form-data` with a boundary; TooLarge
     over `max_bytes`; InvalidInput for a malformed body or a refused part."""
     from python_multipart.exceptions import FormParserError
@@ -326,7 +361,7 @@ async def parse_multipart(
     boundary = params.get(b"boundary")
     if media_type != b"multipart/form-data" or not boundary:
         raise UnsupportedMediaType()
-    collector = _Collector(file_fields, many, text_fields)
+    collector = _Collector(file_fields, many, text_fields, max_json_depth, exact)
     callbacks: "MultipartCallbacks" = {
         "on_part_begin": collector.on_part_begin,
         "on_part_data": collector.on_part_data,

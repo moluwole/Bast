@@ -101,14 +101,14 @@ From that, with no further code:
 - Every request acts as one user (or API key) inside one organization; another organization's
   records are `not_found`, never `forbidden`.
 - The same policies and scopes apply through every door.
-- One transaction per action, one audit entry per mutating call (succeeded, denied or failed),
+- One transaction per action, one audit entry per mutating call (succeeded, denied, failed or unknown),
   and events delivered after the commit.
 - Built-in accounts: register, login with rotating refresh tokens, invitations, API keys.
 - `panther migration:create`, `panther migration:run` and `panther run` (Granian) from the command line.
 
 That list is the shop with every feature switched on (the jobs feature is in [Features](features/jobs.md)). Each of those pieces is optional.
 
-Each building block has its own guide: [Models](models.md), [Actions](actions.md) and
+Each building block has its own guide: [Models](models.md) (and in depth, [Models and data](orm/index.md)), [Actions](actions.md) and
 [Policies](policies.md).
 
 ## Features are opt-in
@@ -118,7 +118,7 @@ modules, **all off by default**. You switch on the ones a project needs in `conf
 
 ```python
 # config/app.py
-features = ["database", "auth", "organizations", "audit", "jobs", "mail", "storage", "mcp", "rate_limits", "cache", "reports"]
+features = ["database", "auth", "organizations", "audit", "jobs", "mail", "storage", "mcp", "rate_limits", "cache", "reports", "ai", "search"]
 ```
 
 | Feature | Gives you | Needs |
@@ -135,6 +135,8 @@ features = ["database", "auth", "organizations", "audit", "jobs", "mail", "stora
 | `rate_limits` | limits on how often an action may be called, refused with a 429; login and registration are limited out of the box | `RATE_LIMIT_STORE=redis` (the default) needs `REDIS_URL` and `Bast[rate-limits]`; `memory` needs nothing |
 | `cache` | a cache scoped to the organization, tag invalidation, cached read actions, `ETag` and `304` on REST reads | `CACHE_STORE=redis` (the default) needs `REDIS_URL` and `Bast[cache]`; `memory` needs nothing |
 | `reports` | dashboard data: report classes that answer with rows or series, grouped counts and sums with `aggregate()` | `database` |
+| `ai` | named models from `config/ai.py`, each behind a provider's driver | `config/ai.py`; a driver for its provider (from a package, until the built-in ones ship) |
+| `search` | full-text search of the models that declare what to search, on the app's own database | `database` |
 
 With no features Bast is a plain action server: no database, nobody signed in. A feature that is
 off costs nothing (it is not even imported). A feature that is missing something it needs stops
@@ -151,7 +153,8 @@ the role table and the checkout action.)
 Scripts, seeds, event handlers and tests use the database (the `database` feature) through an
 explicit context: who is acting, in which organization. There is no unscoped way around it, and it is audited too: a
 context that writes anything records one audit entry when it ends, named by its `label`
-(succeeded on commit, failed with the error's class name on rollback). A context that only reads
+(succeeded on commit, failed with the error's class name on rollback, unknown when a
+[cancelled commit](features/database.md#cancelled-during-the-commit) got no answer). A context that only reads
 records nothing.
 
 ```python

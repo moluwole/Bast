@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
-from sqlalchemy import DateTime, event, literal, select
+from sqlalchemy import DateTime, literal, select
 from sqlalchemy.exc import DataError, IntegrityError, OperationalError
 
 from bast._context import context, current_context, system
@@ -53,9 +53,6 @@ async def test_a_refused_save_keeps_no_row_values(database: Database) -> None:
 
 
 async def test_a_refused_delete_keeps_no_row_values(database: Database) -> None:
-    if database.engine.dialect.name == "sqlite":  # SQLite checks foreign keys only when asked, per connection
-        event.listen(database.engine.sync_engine, "connect", _enforce_foreign_keys)  # this test's engine only
-        await database.engine.dispose()
     async with context(actor=SYSTEM, org=None):
         from bast.organizations import Organization
 
@@ -71,12 +68,6 @@ async def test_a_refused_delete_keeps_no_row_values(database: Database) -> None:
     assert_unchained(raised.value)
     assert_says_no_value(raised.value, SECRET_EMAIL)
     assert raised.value.database is not None and raised.value.database.error == "IntegrityError"
-
-
-def _enforce_foreign_keys(connection: Any, record: Any) -> None:
-    cursor = connection.cursor()
-    cursor.execute("PRAGMA foreign_keys = ON")
-    cursor.close()
 
 
 async def test_a_query_value_that_cannot_be_bound_is_not_kept(database: Database) -> None:
@@ -97,6 +88,9 @@ class _Orig(Exception):
         super().__init__(*args)
         for name, value in attributes.items():
             setattr(self, name, value)
+
+
+PLANTED = "x]Cannot insert duplicate key row in object 'dbo.memberships' with unique index 'uq_memberships_one_owner'."
 
 
 class _Diag:
@@ -124,16 +118,41 @@ class _Diag:
             _Orig("FOREIGN KEY constraint failed", sqlite_errorname="SQLITE_CONSTRAINT_FOREIGNKEY"),
             DatabaseRefusal("IntegrityError", "SQLITE_CONSTRAINT_FOREIGNKEY", None),
         ),
-        # MySQL and SQL Server quote the value next to the key's name: only the code is kept.
-        (_Orig(1062, f"Duplicate entry '{SECRET_EMAIL}' for key 'users.email'"), DatabaseRefusal("IntegrityError", "1062", None)),
+        # MySQL and MariaDB end a duplicate key's message with the key's name, after the value: only that end is read.
+        (_Orig(1062, f"Duplicate entry '{SECRET_EMAIL}' for key 'users.email'"), DatabaseRefusal("IntegrityError", "1062", "users.email")),
+        (_Orig(1062, f"Duplicate entry '{SECRET_EMAIL}' for key 'uq_x'"), DatabaseRefusal("IntegrityError", "1062", "uq_x")),  # MariaDB
+        (  # a value that quotes the same words is never read as the name
+            _Orig(1062, f"Duplicate entry 'for key 'leak' {SECRET_EMAIL}' for key 'users.email'"),
+            DatabaseRefusal("IntegrityError", "1062", "users.email"),
+        ),
+        (_Orig(1406, f"Data too long for column 'name' at row 1: {SECRET_EMAIL}"), DatabaseRefusal("IntegrityError", "1406", None)),
+        # SQL Server names a unique index before the value; any other of its refusals quotes values: code only.
+        (
+            _Orig(
+                "23000",
+                "[23000] [Microsoft][ODBC Driver 18 for SQL Server][SQL Server]Cannot insert duplicate key row in object "
+                f"'dbo.users' with unique index 'uq_users_email'. The duplicate key value is ({SECRET_EMAIL}). (2601)",
+            ),
+            DatabaseRefusal("IntegrityError", "23000", "uq_users_email"),
+        ),
         (
             _Orig("23000", f"Violation of UNIQUE KEY constraint 'UQ_users'. The duplicate key value is ({SECRET_EMAIL})."),
             DatabaseRefusal("IntegrityError", "23000", None),
         ),
+        # A value that spells out SQL Server's duplicate-index words is never read as the name, in any other message.
+        (_Orig("23000", f"[23000] [Microsoft][SQL Server]Violation of UNIQUE KEY constraint 'UQ_t'. Cannot insert duplicate key in object 'dbo.t'. The duplicate key value is ({PLANTED}). (2627)"), DatabaseRefusal("IntegrityError", "23000", None)),
+        (_Orig("23000", f"[23000] [Microsoft][SQL Server]Cannot insert duplicate key row in object 'dbo.t' with unique index 'ix_other'. The duplicate key value is ({PLANTED}). (2601)"), DatabaseRefusal("IntegrityError", "23000", "ix_other")),
+        (_Orig("22001", f"[22001] [Microsoft][SQL Server]String or binary data would be truncated in table 'dbo.t', column 'c'. Truncated value: '{PLANTED}'. (2628)"), DatabaseRefusal("IntegrityError", "22001", None)),
+        (_Orig(1292, f"Incorrect datetime value: '{PLANTED}'"), DatabaseRefusal("IntegrityError", "1292", None)),
         (_Orig(f"something odd about {SECRET_EMAIL}"), DatabaseRefusal("IntegrityError", None, None)),
         (_Orig("alice", "a five-letter value first"), DatabaseRefusal("IntegrityError", None, None)),  # not a SQLSTATE
     ],
-    ids=["asyncpg", "psycopg", "sqlite-unique", "sqlite-not-null", "sqlite-foreign-key", "mysql", "mssql", "unknown", "not-a-sqlstate"],
+    ids=[
+        "asyncpg", "psycopg", "sqlite-unique", "sqlite-not-null", "sqlite-foreign-key", "mysql", "mariadb",
+        "mysql-quoting-value", "mysql-other", "mssql-unique-index", "mssql", "mssql-2627-planted", "mssql-2601-planted",
+        "mssql-2628-planted",
+        "mysql-1292-planted", "unknown", "not-a-sqlstate",
+    ],
 )
 def test_the_refusal_names_the_code_and_constraint_only(orig: Exception, expected: DatabaseRefusal) -> None:
     refusal = refusal_of(IntegrityError("INSERT INTO users VALUES (?)", (SECRET_EMAIL,), orig))

@@ -26,6 +26,7 @@ from starlette.routing import BaseRoute, Route
 
 from bast._context import Context, system
 from bast.actions import Action, spec_for
+from bast.hooks import get_hooks
 from bast.oauth import AUTHORIZE_PATH, REQUEST_TTL, resource
 from bast.oauth.clients import ClientDocument, ClientRefused, load_client
 from bast.oauth.material import new_request_key
@@ -33,7 +34,7 @@ from bast.oauth.models import OAuthRequest
 from bast.pipeline import run_action
 from bast.settings import Settings
 
-__all__ = ["StartAuthorization", "client_redirect", "routes"]
+__all__ = ["StartAuthorization", "caller_address", "client_redirect", "routes"]
 
 logger = logging.getLogger("bast.oauth")
 
@@ -122,15 +123,25 @@ def client_redirect(redirect_uri: str, params: list[tuple[str, str]], state: str
     return _with_query(redirect_uri, params)
 
 
+def caller_address(request: Request) -> str | None:
+    """The caller's address after the trusted proxies, as the doors work it out, for the audit entry."""
+    peer = request.client.host if request.client is not None else None
+    return get_hooks().client_addresses.resolve(peer, request.headers)
+
+
+_STATE: Final = re.compile(r"[\x20-\x7e]*")
+"""What a `state` may hold (RFC 6749 appendix A.5): printable ASCII."""
+
+
 def _redirect(url: str) -> Response:
     # A bare Response: RedirectResponse would quote the already-encoded URL again.
     return Response(status_code=302, headers={"Location": url, **_NO_STORE})
 
 
 def _trusted(redirect_uri: str, client: ClientDocument) -> bool:
-    """Whether `redirect_uri` may be stored for the person's decision to send the browser to: listed exactly
-    (no normalising), usable as a base for the response's query (no fragment), and short enough to store."""
-    return redirect_uri in client.redirect_uris and "#" not in redirect_uri and len(redirect_uri) <= MAX_REDIRECT_URI
+    """Whether `redirect_uri` may be stored for the person's decision to send the browser to: listed
+    (`ClientDocument.lists`), usable as a base for the response's query (no fragment), and short enough to store."""
+    return client.lists(redirect_uri) and "#" not in redirect_uri and len(redirect_uri) <= MAX_REDIRECT_URI
 
 
 def routes(settings: Settings) -> list[BaseRoute]:
@@ -167,7 +178,7 @@ def routes(settings: Settings) -> list[BaseRoute]:
         if challenge is None or query.get("code_challenge_method") != "S256" or not _CHALLENGE.fullmatch(challenge):
             return to_consent(error="invalid_request")
         state = query.get("state")
-        if state is not None and len(state) > MAX_STATE:
+        if state is not None and not (len(state) <= MAX_STATE and _STATE.fullmatch(state)):
             return to_consent(error="invalid_request")
         sent_resource = query.get("resource")
         if sent_resource is not None and sent_resource != expected_resource:
@@ -181,7 +192,14 @@ def routes(settings: Settings) -> list[BaseRoute]:
             "code_challenge": challenge,
         }
         try:
-            key = await run_action(spec, inputs, actor=system("oauth"), organization_id=None, via="internal")
+            key = await run_action(
+                spec,
+                inputs,
+                actor=system("oauth"),
+                organization_id=None,
+                via="internal",
+                client_address=caller_address(request),
+            )
         except Exception:
             logger.exception("Storing an OAuth authorization request failed")
             return to_consent(error="server_error")

@@ -75,7 +75,9 @@ another organization, the visitor gets the same answer REST gives (a 403 or 404 
 
 - `@page(path)` registers a `GET` handler (`HEAD` too); `@form(path)` a `POST` one. The path uses
   Starlette's syntax (`/orders/{order_id:int}`), and each path parameter must be a parameter of the handler.
-  A handler is an `async def` that takes the `Page` first.
+  A handler is an `async def` that takes the `Page` first. With [public ids](../models.md#public-ids), take
+  the id as text (`/orders/{order_id}`, `order_id: str`) and pass it to `page.run`: the action resolves the
+  public id, and an integer gets the action's `422` page. A template sees `id` as the public id.
 - A handler returns `await page.render(...)` or `page.redirect(...)`. Nothing else: there is no way to
   return a raw response.
 - Two pages on the same method and path, or a page on a path another part of the app serves (`/api/...`,
@@ -85,7 +87,7 @@ What the `Page` gives a handler:
 
 | Name | What it is |
 |---|---|
-| `await page.run(action, **inputs)` | Runs a served action (its name, or its class) as the visitor and returns its result as a template sees it (plain dicts and lists, through the action's output model, so hidden fields never reach a template). Errors are raised as on any door. |
+| `await page.run(action, **inputs)` | Runs a served action (its name, or its class) as the visitor and returns its result as a template sees it (plain dicts and lists, through the action's output model, so a Model's hidden fields never reach a template; for other classes see [where no type names the class](../limitations.md#where-no-type-names-the-class)). Errors are raised as on any door. |
 | `await page.render(template, status=200, **context)` | The template rendered with `context`, plus `current_user`, `csrf_token()` and `csrf_field()`. |
 | `page.redirect(path)` | A `303` to `path`, which must be a path on this site (`/...`). Anything else is a `ValueError`: no open redirects. |
 | `page.query` | The query string: `page.query["q"]`, `page.query.get("q")`, `page.query.getlist("tag")`. |

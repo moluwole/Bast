@@ -15,14 +15,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import orjson
 import pytest
 from mcp.types import TextContent
 from pydantic import SecretStr
 from sqlalchemy import event, text
 from starlette.datastructures import Headers
 
-from bast import Action, ActionCall, Bast, Context, Settings
+from bast import Action, ActionCall, Bast, Context, Settings, _json
 from bast._context import context, system
 from bast.audit import AuditEntry
 from bast.database import engine as bast_db
@@ -40,6 +39,7 @@ from tests.conftest import ALL_FEATURES
 from tests.support.mcp import TOOLBOX, body, build_toolbox, error, http, mcp_client, running
 from tests.support import shop_actions as _shop_actions  # noqa: F401  # pyright: ignore[reportUnusedImport]  # registers once, outside any snapshot
 from tests.support.caller_counts import count_request_queries
+from tests.support.log_output import log_output
 from tests.support.shop_models import Customer
 from tests.test_caller_queries import World, bearer, make_user, make_world
 
@@ -206,7 +206,7 @@ async def test_malformed_envelope_gets_a_fixed_answer(toolbox: Bast, headers: di
     -32600, before the SDK, on either path: nothing of the input, and no validator's message (the SDK's
     legacy path echoes the input and the pydantic version)."""
     async with running(toolbox), http(toolbox) as client:
-        response = await client.post(PATH, content=orjson.dumps(envelope), headers=headers)
+        response = await client.post(PATH, content=_json.dumps(envelope), headers=headers)
     assert response.status_code == 400, response.text
     assert response.json() == INVALID_REQUEST
     for leak in (MARKER, "input_value", "pydantic.dev", "pydantic"):
@@ -216,14 +216,25 @@ async def test_malformed_envelope_gets_a_fixed_answer(toolbox: Bast, headers: di
 @pytest.mark.parametrize("headers", [LEGACY, MODERN], ids=["legacy", "modern"])
 @pytest.mark.parametrize(
     "content",
-    [b"{not json", b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":' + b"[" * 5000 + b"]" * 5000 + b"}", b"\xff", b""],
-    ids=["broken", "deep", "not-utf8", "empty"],
+    [b"{not json", b"\xff", b""],
+    ids=["broken", "not-utf8", "empty"],
 )
 async def test_unparsable_body_gets_a_fixed_parse_error(toolbox: Bast, headers: dict[str, str], content: bytes) -> None:
     async with running(toolbox), http(toolbox) as client:
         response = await client.post(PATH, content=content, headers=headers)
     assert response.status_code == 400, response.text
     assert response.json() == PARSE_ERROR
+
+
+@pytest.mark.parametrize("headers", [LEGACY, MODERN], ids=["legacy", "modern"])
+async def test_a_body_nested_past_the_json_depth_cap_gets_a_parse_error_naming_the_cap(
+    toolbox: Bast, headers: dict[str, str]
+) -> None:
+    content = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":' + b"[" * 5000 + b"]" * 5000 + b"}"
+    async with running(toolbox), http(toolbox) as client:
+        response = await client.post(PATH, content=content, headers=headers)
+    assert response.status_code == 400, response.text
+    assert response.json() == {**PARSE_ERROR, "error": {**PARSE_ERROR["error"], "data": {"code": "bad_request", "max_depth": 64}}}
 
 
 async def test_well_formed_envelopes_still_reach_the_sdk(toolbox: Bast) -> None:
@@ -237,7 +248,7 @@ async def test_well_formed_envelopes_still_reach_the_sdk(toolbox: Bast) -> None:
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
     ]
     async with running(toolbox), http(toolbox) as client:
-        answers = [await client.post(PATH, content=orjson.dumps(call), headers=LEGACY) for call in calls]
+        answers = [await client.post(PATH, content=_json.dumps(call), headers=LEGACY) for call in calls]
         huge = await client.post(
             PATH,
             content=b'{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"echo","arguments":{"text":%d}}}' % big,
@@ -245,10 +256,10 @@ async def test_well_formed_envelopes_still_reach_the_sdk(toolbox: Bast) -> None:
         )
     assert [answer.status_code for answer in answers] == [200, 200, 200, 202]
     assert answers[0].json()["id"] == "call-1"
-    assert orjson.loads(answers[0].json()["result"]["content"][0]["text"]) == {"text": MARKER}
+    assert _json.loads(answers[0].json()["result"]["content"][0]["text"]) == {"text": MARKER}
     assert answers[1].json()["id"] == 2**62
     assert answers[2].json() == {"jsonrpc": "2.0", "id": 3, "result": {}}
-    found = orjson.loads(huge.json()["result"]["content"][0]["text"])["error"]
+    found = _json.loads(huge.json()["result"]["content"][0]["text"])["error"]
     assert found["code"] == "validation_error"  # the integer reached the pipeline as sent, not as a float
     assert str(big) not in huge.text
 
@@ -305,7 +316,7 @@ async def test_unknown_tool_is_a_tool_error(toolbox: Bast) -> None:
     assert result.is_error is True
     [item] = result.content
     assert isinstance(item, TextContent)
-    assert orjson.loads(item.text) == {"error": {"code": "not_found", "message": "Unknown tool", "details": None}}
+    assert _json.loads(item.text) == {"error": {"code": "not_found", "message": "Unknown tool", "details": None}}
     assert (await call_tool("no_such_tool", None, NO_HEADERS, toolbox.settings)).is_error is True
 
 
@@ -314,9 +325,9 @@ async def test_internal_spec_is_an_unknown_tool(toolbox: Bast, monkeypatch: pyte
     served by the door either."""
     from dataclasses import replace
 
-    from bast import actions
-
-    monkeypatch.setitem(actions.registry, "echo", replace(actions.registry["echo"], internal=True))
+    hooks = get_hooks()  # the door looks a tool up among those the app serves (`Hooks.tools`)
+    tools = {name: replace(spec, internal=True) if name == "echo" else spec for name, spec in hooks.tools.items()}
+    monkeypatch.setattr(hooks, "tools", tools)
     found = error(await call_tool("echo", {"text": "hi"}, NO_HEADERS, toolbox.settings))
     assert found == {"code": "not_found", "message": "Unknown tool", "details": None}
 
@@ -327,12 +338,11 @@ async def test_bad_arguments_are_a_validation_tool_error(toolbox: Bast) -> None:
     missing = error(await call_tool("echo", None, NO_HEADERS, toolbox.settings))
     for found in (unknown, wrong, missing):
         assert found["code"] == "validation_error"
-        assert "secret-input" not in orjson.dumps(found).decode()  # no input echoed
-        for detail in found["details"]:
-            assert set(detail) == {"type", "loc", "msg"}
-    assert [detail["loc"] for detail in unknown["details"]] == [["extra"]]
-    assert [detail["loc"] for detail in wrong["details"]] == [["text"]]
-    assert [(detail["loc"], detail["type"]) for detail in missing["details"]] == [(["text"], "missing")]
+        assert "secret-input" not in _json.dumps(found).decode()  # no input echoed
+        assert all(isinstance(messages, list) for messages in found["details"].values())
+    assert unknown["details"] == {"extra": [{"code": "extra_forbidden", "message": "Extra inputs are not permitted"}]}
+    assert wrong["details"] == {"text": [{"code": "string_type", "message": "Input should be a valid string"}]}
+    assert missing["details"] == {"text": [{"code": "missing", "message": "Field required"}]}
 
 
 async def test_policy_denied_is_a_forbidden_tool_error(toolbox: Bast) -> None:
@@ -672,7 +682,7 @@ async def test_credentials_reach_a_handshake_era_client(shop: Bast, world: World
     assert response.status_code == 200, response.text
     result = response.json()["result"]
     assert result.get("isError") is not True, result
-    assert orjson.loads(result["content"][0]["text"]) == {"type": "user", "id": str(world.member), "organization_id": world.org}
+    assert _json.loads(result["content"][0]["text"]) == {"type": "user", "id": str(world.member), "organization_id": world.org}
 
 
 CONCURRENT_CALLERS = 24
@@ -703,7 +713,7 @@ async def test_concurrent_callers_each_see_their_own_actor(shop: Bast, world: Wo
         async with http(shop) as client:
             response = await client.post(PATH, json=payload, headers=headers)
         assert response.status_code == 200, response.text
-        return orjson.loads(response.json()["result"]["content"][0]["text"])
+        return _json.loads(response.json()["result"]["content"][0]["text"])
 
     one = modern if path == "modern" else legacy
     async with running(shop):
@@ -729,7 +739,7 @@ async def test_another_organizations_record_is_not_found(shop: Bast, world: Worl
             claimed = await client.call_tool("peek_customer", {"customer_id": theirs.id})
     assert body(own) == {"name": "mine"}
     assert error(other)["code"] == "not_found"
-    assert "theirs" not in orjson.dumps(error(other)).decode()
+    assert "theirs" not in _json.dumps(error(other)).decode()
     assert error(claimed)["code"] == "forbidden"  # not a member of the other organization
 
 
@@ -768,3 +778,11 @@ async def test_a_read_only_tool_that_writes_is_refused_and_audited(shop: Bast, w
     assert body(after)["name"] == "Ada"
     [entry] = await entries("read_probe")
     assert (entry.outcome, entry.error) == ("failed", "ConfigurationError")
+
+
+async def test_an_internal_tool_error_is_logged_without_its_message(toolbox: Bast) -> None:
+    """LOG_EXCEPTION_MESSAGES is off by default: the class and the raising frame are logged, the message is not."""
+    with log_output() as out:
+        result = await call_tool("boom", {}, NO_HEADERS, toolbox.settings)
+    assert error(result)["code"] == "internal_error"
+    out.assert_withheld("secret detail", "RuntimeError", 'toolbox.py", line')

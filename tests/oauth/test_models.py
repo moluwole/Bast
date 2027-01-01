@@ -90,7 +90,7 @@ async def test_rows_round_trip_and_hashes_are_hidden(app: Bast) -> None:
     from tests.support.oauth import make_world
 
     world = await make_world()
-    async with context(actor=system("test"), org=None):
+    async with context(actor=system("test"), org=world.org_a):
         connection = OAuthConnection(
             user_id=world.ada, organization_id=world.org_a, client_id="https://c.example/c.json", client_name="C"
         )

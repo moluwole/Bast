@@ -109,6 +109,12 @@ def forbidden(message: str = "You are not allowed to do this") -> ApiError:
     return ApiError(403, "forbidden", message)
 
 
+def organization_required() -> ApiError:
+    return ApiError(
+        403, "organization_required", f"This action needs an organization: send the {ORGANIZATION_HEADER} header"
+    )
+
+
 def not_found(message: str = "Not found") -> ApiError:
     return ApiError(404, "not_found", message)
 
@@ -120,7 +126,10 @@ async def api_error_handler(request: Request, exc: Exception) -> JSONResponse:
 
 async def validation_error_handler(request: Request, exc: Exception) -> JSONResponse:
     assert isinstance(exc, RequestValidationError)
-    details = [{"type": e["type"], "loc": e["loc"][1:], "msg": e["msg"]} for e in exc.errors()]  # no "body" prefix
+    details: dict[str, list[dict[str, str]]] = {}
+    for e in exc.errors():  # Bast's shape: field path (no "body" prefix) to entries, each a code and a message
+        path = ".".join(str(part) for part in e["loc"][1:]) or "__root__"
+        details.setdefault(path, []).append({"code": e["type"], "message": e["msg"].removeprefix("Value error, ")})
     return JSONResponse(envelope("validation_error", "Invalid input", details), 422)
 
 
@@ -192,9 +201,9 @@ def after_id(cursor: str | None) -> int | None:
         payload = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
         last = payload["id"]
     except (ValueError, KeyError, TypeError):
-        raise ApiError(422, "validation_error", "Invalid cursor", {"after": "Invalid cursor"}) from None
+        raise ApiError(422, "validation_error", "Invalid cursor", {"after": [{"code": "invalid_cursor", "message": "Invalid cursor"}]}) from None
     if not isinstance(last, int) or isinstance(last, bool):
-        raise ApiError(422, "validation_error", "Invalid cursor", {"after": "Invalid cursor"})
+        raise ApiError(422, "validation_error", "Invalid cursor", {"after": [{"code": "invalid_cursor", "message": "Invalid cursor"}]})
     return last
 
 
@@ -352,7 +361,7 @@ def organization_id_of(header: str | None) -> int | None:
             422,
             "validation_error",
             f"{ORGANIZATION_HEADER} must be an organization id",
-            {ORGANIZATION_HEADER: "Must be an integer"},
+            {ORGANIZATION_HEADER: [{"code": "not_an_organization_id", "message": "Must be an integer"}]},
         )
     return int(header)
 
@@ -459,6 +468,8 @@ def add_orders_rung_4(
         caller: Caller = Depends(current_membership),
         session: AsyncSession = Depends(get_session),
     ) -> dict[str, Any]:
+        if caller.user_id is not None and caller.organization_id is None:
+            raise organization_required()
         if not is_staff(caller):
             raise forbidden()
         size = page_size(first)
@@ -490,6 +501,20 @@ def add_orders_rung_4(
     async def approve_order(
         order_id: int, caller: Caller = Depends(approving_membership), session: AsyncSession = Depends(get_session)
     ) -> TenantOrder:
+        if caller.organization_id is None:
+            if caller.user_id is None:
+                raise unauthenticated("Authentication is required to act in an organization")
+            if audit:
+                await write_audit(
+                    sessions,
+                    caller=caller,
+                    organization_id=None,
+                    record_id=None,
+                    inputs={"order_id": order_id},
+                    outcome="denied",
+                    error="OrganizationRequired",
+                )
+            raise organization_required()
         query = select(TenantOrder).where(TenantOrder.id == order_id, TenantOrder.organization_id == caller.organization_id)
         if sees_only_small_orders(caller):
             query = query.where(TenantOrder.total < common.CLERK_ORDER_LIMIT)
@@ -648,6 +673,8 @@ def add_orders_page(app: FastAPI, sessions: Sessions, idle_timeout: int) -> None
         session: AsyncSession = Depends(get_session),
     ) -> Response:
         caller = viewer.caller
+        if caller.organization_id is None:
+            return page_error(403, "Choose an organization first")
         if not is_staff(caller):
             return page_error(403, "You are not allowed to do this")
         try:

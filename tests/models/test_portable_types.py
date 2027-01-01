@@ -8,20 +8,20 @@ from typing import Any, Literal
 
 import pytest
 import sqlalchemy as sa
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy import Boolean, DateTime, Index, String, Text, UniqueConstraint
 from sqlalchemy.dialects import mssql, mysql, oracle, postgresql, sqlite
 
 from bast import Model, field
 from bast._context import context, system
 from bast.database import Database
-from bast.errors import ConfigurationError
+from bast.errors import ConfigurationError, InvalidInput
 from bast.models import registry
 from bast.models.fields import UTCDateTime, column_type, server_utc_now, string_type
 from bast.models.migrate import compare_type, render_item
 from bast.organizations import Organization
 from bast.organizations import backfill
 from bast.auth import User
+from tests.support.refusals import assert_check_refusal, assert_unique_refusal
 from tests.conftest import ALL_FEATURES
 
 ALL = frozenset(ALL_FEATURES)
@@ -170,9 +170,10 @@ async def test_string_equality_and_uniqueness_are_case_and_accent_sensitive(data
             async with context(actor=system("t"), org=None):
                 for value in values:
                     assert [row.code for row in await PortableCode.where(code=value).get()] == [value]
-            with pytest.raises(IntegrityError):
+            with pytest.raises(InvalidInput) as refused:
                 async with context(actor=system("t"), org=None) as ctx:
                     ctx.session.add(PortableCode(code="abc"))
+            assert_unique_refusal(refused.value, "code")
         finally:
             await _drop_code_table(database, PortableCode)
 
@@ -478,21 +479,26 @@ def test_global_unique_str_may_use_the_whole_key_limit(length: int, accepted: bo
 
 
 async def test_builtin_unique_keys_behave_identically(database: Database) -> None:
-    """`User.email` and `Organization.slug`: an exact duplicate is refused, a different case is a different value."""
+    """`User.email` and `Organization.slug`: an exact duplicate is refused. A different case is a different slug; a
+    mixed-case email is refused outright (`ck_users_email_lower`)."""
     async with context(actor=system("t"), org=None) as ctx:
         ctx.session.add(Organization(name="Acme", slug="acme"))
         ctx.session.add(User(email="dup@example.com", password_hash="x", name="A"))
-    for build in (
-        lambda: User(email="dup@example.com", password_hash="y", name="B"),
-        lambda: Organization(name="Other", slug="acme"),
+    for column, build in (
+        ("email", lambda: User(email="dup@example.com", password_hash="y", name="B")),
+        ("slug", lambda: Organization(name="Other", slug="acme")),
     ):
-        with pytest.raises(IntegrityError):
+        with pytest.raises(InvalidInput) as duplicate:
             async with context(actor=system("t"), org=None) as ctx:
                 ctx.session.add(build())
+        assert_unique_refusal(duplicate.value, column)
+    with pytest.raises(InvalidInput) as refused:
+        async with context(actor=system("t"), org=None) as ctx:
+            ctx.session.add(User(email="Dup@example.com", password_hash="z", name="C"))
+    assert_check_refusal(refused.value, "ck_users_email_lower")
     async with context(actor=system("t"), org=None) as ctx:
-        ctx.session.add(User(email="Dup@example.com", password_hash="z", name="C"))
         ctx.session.add(Organization(name="Upper", slug="ACME"))
     async with context(actor=system("t"), org=None):
         assert [u.name for u in await User.where(email="dup@example.com").get()] == ["A"]
-        assert [u.name for u in await User.where(email="Dup@example.com").get()] == ["C"]
+        assert [u.name for u in await User.where(email="Dup@example.com").get()] == []
         assert [o.name for o in await Organization.where(slug="ACME").get()] == ["Upper"]

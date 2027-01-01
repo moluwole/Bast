@@ -49,8 +49,8 @@ async def test_bare_app_serves_rest_and_graphql_without_a_database(fresh_process
     async with client_for(app) as c:
         r = await c.post("/api/quote", json={"symbol": "BAST", "quantity": 3})
         assert r.status_code == 200 and r.json() == {"symbol": "BAST", "total": "7.50"}
-        # A non-model output is a JSON value in GraphQL; `mutates = False` makes it a query field.
-        g = await c.post("/graphql", json={"query": 'query { quote(symbol: "BAST", quantity: 3) }'})
+        # A Pydantic result is an object type in GraphQL; `mutates = False` makes it a query field.
+        g = await c.post("/graphql", json={"query": 'query { quote(symbol: "BAST", quantity: 3) { symbol total } }'})
         assert g.json()["data"]["quote"] == {"symbol": "BAST", "total": "7.50"}
         assert (await c.get("/health")).json() == {"status": "ok"}
 

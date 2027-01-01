@@ -8,7 +8,6 @@ import textwrap
 from pathlib import Path
 
 import pytest
-from pydantic import ValidationError
 
 from bast import Bast
 from bast.errors import ConfigurationError
@@ -84,7 +83,7 @@ def test_ready_timeout_setting() -> None:
     assert Settings().ready_timeout == 2
     assert Settings(ready_timeout=0.5).ready_timeout == 0.5
     for bad in (0, -1, float("inf"), float("nan")):
-        with pytest.raises(ValidationError):
+        with pytest.raises(ConfigurationError):
             Settings(ready_timeout=bad)
 
 

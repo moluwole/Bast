@@ -4,10 +4,10 @@ import logging
 from dataclasses import replace
 from typing import Any
 
-import orjson
 import pytest
 from starlette.types import Message, Receive, Scope, Send
 
+from bast import _json
 from bast.cors import cors_config, url_origin
 from bast.csrf import (
     LOGGED_CHARS,
@@ -105,7 +105,7 @@ CROSS_SITE_FROM_EVIL = [("Origin", EVIL), ("Sec-Fetch-Site", "cross-site")]
 
 def _assert_refused(status: int, body: bytes, inner: _Inner) -> None:
     assert status == 403
-    assert orjson.loads(body) == REFUSED_BODY
+    assert _json.loads(body) == REFUSED_BODY
     assert inner.ran == []
 
 

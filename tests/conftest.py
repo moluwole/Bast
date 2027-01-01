@@ -1,3 +1,4 @@
+import gc
 import os
 import sys
 from collections.abc import AsyncIterator, Iterator
@@ -25,6 +26,8 @@ from bast.models import registry
 from bast.models.base import Model
 from bast.modules import install_modules
 from bast.testing.database import worker_database_url
+
+from tests.support.selection import is_serial, parse_shard, shard_of
 
 APP_PACKAGES: Final = ("tests.apps.", "bench.ladder.bast_rungs.")
 """The modules `fresh_process` evicts: the test apps' and the benchmark ladder's Bast modules."""
@@ -75,13 +78,13 @@ suite proves that with it off nothing changes."""
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Under `pytest -n` (pytest-xdist), give each worker its own database (Postgres, MySQL, MariaDB) and Redis db.
+    """Under `pytest -n` (pytest-xdist), give each worker its own database (Postgres, MySQL, MariaDB, SQL Server) and Redis db.
 
     The suite shares one `TEST_DATABASE_URL` database (fixtures create and drop every table in it) and
     one `TEST_REDIS_URL` keyspace (flushed around each Redis test), so parallel workers would wipe each
     other's state. Each worker rewrites both variables before any test reads them: the database becomes
     `<name>_<worker>`, created when missing (`bast.testing.database.worker_database_url`: Postgres,
-    MySQL and MariaDB; SQL Server is refused); Redis gets db `<worker number> + 1`. Serial runs are unchanged."""
+    MySQL, MariaDB and SQL Server); Redis gets db `<worker number> + 1`. Serial runs are unchanged."""
     worker = os.environ.get("PYTEST_XDIST_WORKER")  # gw0, gw1, ... in a worker; unset otherwise
     if not worker:
         return
@@ -91,6 +94,38 @@ def pytest_configure(config: pytest.Config) -> None:
             os.environ[variable] = worker_database_url(database_url, worker)
     if redis_url := os.environ.get("TEST_REDIS_URL"):
         os.environ["TEST_REDIS_URL"] = _worker_redis(redis_url, number)
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--shard",
+        metavar="K/N",
+        help="run only the K-th of N disjoint parts of the collected tests (CI runs each on its own runner)",
+    )
+
+
+@pytest.hookimpl(tryfirst=True)  # before `-m` deselects, so `-m serial` sees the marks added here
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Mark the tests of `tests.support.selection.SERIAL` `serial`, and keep only this `--shard`'s tests."""
+    for item in items:
+        if is_serial(item.nodeid):
+            item.add_marker(pytest.mark.serial)
+    value = config.getoption("--shard")
+    if value is None:
+        return
+    index, count = parse_shard(value)
+    kept = [item for item in items if shard_of(item.nodeid, count) == index]
+    if dropped := [item for item in items if shard_of(item.nodeid, count) != index]:
+        config.hook.pytest_deselected(items=dropped)
+    items[:] = kept
+
+
+def pytest_collection_finish(session: pytest.Session) -> None:
+    """Take everything loaded by now (every test module, Bast and its dependencies) out of the garbage collector's
+    scans: it lives to the end of the run, so walking it over and over is wasted work. The collector stays on for
+    what the tests make. In an xdist worker too: each collects for itself."""
+    gc.collect()  # first, so that no garbage is kept
+    gc.freeze()
 
 
 def _worker_redis(url: str, number: int) -> str:
@@ -108,6 +143,22 @@ def _worker_redis(url: str, number: int) -> str:
         query = [(key, value) for key, value in parse_qsl(parts.query) if key != "db"] + [("db", str(db))]
         return parts._replace(query=urlencode(query)).geturl()
     return parts._replace(path=f"/{db}").geturl()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _app_env_test() -> Iterator[None]:
+    """`APP_ENV=test` for the whole session, so every `Settings()` a test builds skips the sign-in protections
+    check (`bast.auth.protections`); a test of the check sets `app_env` itself. Session-scoped, so it is in place
+    before any other fixture builds settings."""
+    previous = os.environ.get("APP_ENV")
+    os.environ["APP_ENV"] = "test"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("APP_ENV", None)
+        else:
+            os.environ["APP_ENV"] = previous
 
 
 @pytest.fixture(autouse=True)
@@ -218,10 +269,10 @@ def fresh_process() -> Iterator[None]:
         return _is_framework(model.__module__)
 
     def test_apps() -> dict[str, ModuleType]:
-        return {name: module for name, module in sys.modules.items() if name.startswith(APP_PACKAGES)}
+        return {name: module for name, module in sys.modules.copy().items() if name.startswith(APP_PACKAGES)}
 
     def first_imported_inside(before: set[str]) -> list[str]:
-        return [name for name in sys.modules if name not in before and name.startswith(PROJECT_PACKAGES)]
+        return [name for name in tuple(sys.modules) if name not in before and name.startswith(PROJECT_PACKAGES)]
 
     saved = test_apps()
     stale_mappings = False

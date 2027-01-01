@@ -222,10 +222,11 @@ The `jobs` feature adds a built-in action, `job_status`, that takes the id:
 
     ```sh
     curl -s localhost:8000/graphql "${AUTH[@]}" \
-      -d '{"query":"{ jobStatus(jobId: \"cFmPVki1qHq7YJm-BbL-9A\") }"}'
+      -d '{"query":"{ jobStatus(jobId: \"cFmPVki1qHq7YJm-BbL-9A\") { id name state attempts done total note error createdAt finishedAt } }"}'
     ```
 
-    The whole status comes back as one JSON value, the same object as the REST body.
+    The status is an object type, so you choose its fields. They are the keys of the REST body in camelCase
+    (`createdAt`, `finishedAt`).
 
 `state` is `queued`, `running`, `retrying`, `succeeded`, `failed` or `denied`. With no worker
 running, a status stays `queued`; once a worker starts, it moves on. `done` and `total` come from the

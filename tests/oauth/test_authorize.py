@@ -39,7 +39,7 @@ class Documents:
         self.calls.append(url)
         if self.error is not None:
             raise self.error
-        uris = [REDIRECT, REDIRECT_WITH_QUERY, LISTED_WITH_FRAGMENT, LISTED_TOO_LONG]
+        uris = [REDIRECT, REDIRECT_WITH_QUERY, "http://localhost/callback", LISTED_WITH_FRAGMENT, LISTED_TOO_LONG]
         body = {"client_id": url, "client_name": "Example client", "redirect_uris": uris}
         return self.status, {"cache-control": "no-store"}, json.dumps(body).encode()
 
@@ -273,3 +273,20 @@ async def test_document_listing_a_javascript_redirect_is_refused(app: Bast, docu
     _assert_plain(response)
     assert _target(response) == (CONSENT_URL, {"error": ["invalid_client"]})
     assert await _rows() == []
+
+
+async def test_a_loopback_redirect_keeps_the_port_the_client_sent(app: Bast) -> None:
+    """The document lists `http://localhost/callback`; the app on the person's machine listens on a port of its own,
+    so that is where the browser must go, and what the token request must repeat."""
+    r = await _authorize(app, _params(redirect_uri="http://localhost:3118/callback"))
+    assert r.status_code == 302, r.text
+    async with context(actor=system("test"), org=None):
+        row = await OAuthRequest.where().first()
+    assert row is not None and row.redirect_uri == "http://localhost:3118/callback"
+
+
+@pytest.mark.parametrize("state", ["a\x00b", "a\nb", "a\x7fb", "caf\u00e9"])
+async def test_a_state_outside_printable_ascii_is_refused(app: Bast, state: str) -> None:
+    """RFC 6749 appendix A.5. Refused before anything is stored, not as a server error."""
+    r = await _authorize(app, _params(state=state))
+    assert parse_qs(urlsplit(r.headers["location"]).query) == {"error": ["invalid_request"]}

@@ -17,8 +17,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal
 
-import orjson
 
+from bast import _json
 from bast._naming import camel
 from bast.errors import ConfigurationError
 from bast.events import register_builtin
@@ -153,7 +153,8 @@ def record_change(
     from bast._context import current_context
     from bast.hooks import get_hooks
 
-    if get_hooks().realtime is None:
+    realtime = get_hooks().realtime
+    if realtime is None or realtime.graphql_schema is None:  # no realtime, or the GraphQL door turned off
         return
     ctx = current_context()
     identity = record_id if record_id is not None else obj.id
@@ -172,7 +173,8 @@ def record_change(
             "organization": organization,
             "key": f"model/{info.plural}/{event}",
             "model": info.plural,
-            "id": identity,
+            "id": identity,  # inside Bast only: a client is told the public id, with one
+            **({} if info.public_id is None else {"named": str(getattr(obj, info.public_id))}),
         },
     )
 
@@ -201,13 +203,14 @@ def publication(ctx: "Context", name: str, payload: Any) -> dict[str, Any] | Non
         from bast.serialization import dumps
 
         try:
-            data = orjson.loads(dumps(payload))
+            data = _json.loads(dumps(payload))
         except Exception:
             raise ConfigurationError(f"The payload of event {name!r}, a subscription, must be JSON") from None
         message = {"kind": "graphql", "organization": ctx.organization_id, "key": f"event/{name}", "data": data}
     from bast.hooks import get_hooks
 
-    return message if get_hooks().realtime is not None else None
+    realtime = get_hooks().realtime
+    return message if realtime is not None and realtime.graphql_schema is not None else None
 
 
 async def _published(batch: dict[str, Any]) -> None:

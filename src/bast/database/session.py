@@ -18,6 +18,8 @@ Listeners on `BastSession` watch what the session runs:
   These listeners are on SQLAlchemy's `Engine` and `Pool` classes: every engine in the process pays a
   dictionary lookup per statement, but only a connection a Bast session began a transaction on is
   checked, and only a flag Bast set is ever reset.
+- a statement the database refuses rolls the transaction back, its earlier work included, and every later use of the
+  session raises `TransactionRolledBack` (`bast.database.rolled_back`).
 - with `audit_writes`, a context that wrote records one audit entry once its transaction has ended
   (ruling R11), committed ("succeeded") or rolled back ("failed" with the error's class name).
 
@@ -46,27 +48,29 @@ directly (`bast.context()`) let the original error escape.
 
 import asyncio
 import logging
+import re
 import weakref
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Final
+from typing import Any, Final, cast
 from weakref import WeakKeyDictionary
 
+from anyio import CancelScope
 from sqlalchemy import event
-from sqlalchemy.engine import Connection, Engine, ExceptionContext
+from sqlalchemy.engine import Connection, Engine, ExceptionContext, RootTransaction
 from sqlalchemy.engine.default import DefaultExecutionContext
-from sqlalchemy.exc import DataError, DBAPIError, IntegrityError
+from sqlalchemy.exc import DBAPIError, StatementError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 from sqlalchemy.orm import Session, SessionTransaction, UOWTransaction
 from sqlalchemy.pool import ConnectionPoolEntry, Pool
 from sqlalchemy.sql.elements import ReleaseSavepointClause, RollbackToSavepointClause, SavepointClause
 
-from bast._context import Context, RequestJoin
+from bast._context import SESSION_CONTEXT_KEY, Context, Held, RequestJoin, finish, shielded, write_entry
 from bast._dialects import MYSQL_FAMILY
-from bast._redaction import audit_inputs
 from bast.database._writes import is_write_sql
+from bast.database.cancel_safe import cancel_safely
 from bast.database.dialect import (
     _STATEMENT_TIMEOUT_SQL,  # pyright: ignore[reportPrivateUsage]
     _bounded_statement,  # pyright: ignore[reportPrivateUsage]
@@ -74,14 +78,25 @@ from bast.database.dialect import (
     _statement_timeout_sql,  # pyright: ignore[reportPrivateUsage]
 )
 from bast.database.engine import BastSession, get_database
-from bast.database.refusal import refusal_of
-from bast.errors import BastError, Busy, InvalidInput
-from bast.hooks import AuditRecord, get_hooks
+from bast.database.refusal import is_refused_value, refused_input, refused_pending_change, refused_write, refusal_of
+from bast.database.odbc import OdbcConnection, without_waiting
+from bast.database.rolled_back import (
+    GIVEN_UP,
+    forget_ended,
+    make_bast_transaction,
+    note_refusal,
+    refuse_failed,
+    refuse_given_up,
+    root_has_failed,
+    undisturbed,
+)
+from bast.errors import BastError, Busy
+from bast.hooks import audit_record, get_hooks
 
 logger = logging.getLogger("bast.database")
 
-# Key under which a session's owning Context is kept in `session.info` (read by the flush checks).
-SESSION_CONTEXT_KEY: Final = "bast_context"
+# SESSION_CONTEXT_KEY (from bast._context): the key under which a session's owning Context is kept in
+# `session.info`, read by the flush checks.
 
 READ_ONLY_KEY: Final = "bast_read_only"
 """`session.info` key: the transactions the session begins for its owner are read-only (PostgreSQL)."""
@@ -106,6 +121,16 @@ READ_ONLY_TRANSACTION: Final = "25006"
 """PostgreSQL's SQLSTATE read_only_sql_transaction."""
 
 _UNKNOWN: Final = object()
+
+COMMIT_GRACE: Final[float] = 5.0
+"""Seconds a cancelled call waits for the database's answer to a COMMIT already sent (`_commit`), at most. Past it
+nobody knows whether the change was saved: the call is audited "unknown". `JOB_VISIBILITY_MARGIN` covers it."""
+
+_COMMIT_SENT: Final = "bast_commit_sent"
+"""`session.info` key: the COMMIT of the transaction `_commit` ends has been handed to the driver."""
+
+_given_up: "set[asyncio.Task[None]]" = set()
+"""The sessions of commits nobody waits for any more, each until its connection is closed (`_give_up`)."""
 
 
 @dataclass(eq=False)
@@ -201,13 +226,21 @@ class DatabaseSessions:
         """One session for a REST request, shared by the contexts that join it; see `SessionProvider.request`."""
         state = _RequestSession(read_only=read_only)
         token = _request.set(state)
+        held: Held | None = None
         try:
             yield
+        except asyncio.CancelledError as error:
+            held = Held(error)
+            raise
         finally:
             _request.reset(token)
             try:
-                if not state.done():  # usually closed already by `release_request`: no task then
-                    await asyncio.shield(state.close())  # a cancelled request still returns its connection
+                if state.done():  # usually closed already by `release_request`: no task then
+                    pass
+                elif held is None:
+                    await shielded(state.close(), what="Closing a request's session")
+                else:  # a cancelled request still returns its connection, and waits for it only so long
+                    await finish(state.close(), held, what="Closing a request's session")
             except Exception:
                 if not state.finished:
                     raise
@@ -220,7 +253,7 @@ class DatabaseSessions:
         if state is None or not state.releasable():
             return
         try:
-            await asyncio.shield(state.close())
+            await shielded(state.close(), what="Closing a request's session")
         except Exception:
             # The action's transaction has ended: a failure to close must not replace its answer.
             logger.exception("Closing the request session failed")
@@ -239,7 +272,8 @@ class DatabaseSessions:
                 async with _joined(joined, ctx, join_request):
                     yield
             else:
-                async with get_database().session() as session:
+                session = get_database().session()
+                try:
                     ctx.session = session
                     session.info[SESSION_CONTEXT_KEY] = ctx
                     session.info[READ_ONLY_KEY] = read_only  # every transaction it begins, after a `commit(ctx)` too
@@ -247,28 +281,62 @@ class DatabaseSessions:
                     # on its first statement and again after each `commit(ctx)`.
                     try:
                         yield
-                        await session.commit()
-                    except BaseException:
-                        await session.rollback()
-                        raise
+                        await _commit(ctx, session)
+                    except BaseException as exc:
+                        if _is_given_up(session):
+                            raise
+                        await _roll_back(ctx, session, exc)
+                        # A change never saved, refused as another statement wrote it first: answered as `_checked` does.
+                        refused = refused_pending_change(exc) if isinstance(exc, StatementError) else None
+                        if refused is None:
+                            raise
+                        try:
+                            raise refused
+                        finally:
+                            refused.__context__ = None  # `exc` holds the row's values
+                except BaseException:
+                    if not _is_given_up(session):
+                        with without_waiting(ctx.has_follow_ups):
+                            await session.__aexit__(None, None, None)
+                    raise
+                ctx.interrupted = await finish(  # committed
+                    session.close(), ctx.interrupted, what="Closing a session"
+                )
         except BaseException as exc:
             if audit_writes and ctx.wrote:
-                await _audit_exit(ctx, type(exc).__name__)
+                try:
+                    await _audit_exit(ctx, exc)
+                except Exception:
+                    if isinstance(exc, Exception):
+                        raise  # auditing fails closed
+                    # A cancellation always propagates, as from an action (`bast.pipeline._finish_failed`).
+                    logger.exception(
+                        "Could not audit the cancelled context %r%s (organization %s); %s propagates",
+                        ctx.label,
+                        ", whose commit was not answered: its change may be saved" if ctx.commit_unknown else "",
+                        ctx.organization_id,
+                        type(exc).__name__,
+                    )
             raise
         if audit_writes and ctx.wrote:
             await _audit_exit(ctx, None)
 
-    async def commit(self, ctx: Context) -> None:
+    async def commit(self, ctx: Context) -> Held | None:
         """Commit `ctx`'s transaction now; see `SessionProvider.commit`."""
-        await ctx.session.commit()
+        return await _commit(ctx, ctx.session)
+
+    async def cancel_safely[T](self, work: Callable[[], Awaitable[T]], *, deadline: float | None = None) -> T:
+        """`work()`, never cancelled inside the driver; see `SessionProvider.cancel_safely`."""
+        return await cancel_safely(work, deadline=deadline)
 
     def translate_error(self, exc: BaseException) -> BastError | None:
         """InvalidInput for a constraint violation or a value the database rejects; Busy for a lock wait or a
         statement that timed out; else None. The result carries `refusal_of(exc)` as its `database`; the pipeline raises it
         with no `__cause__` or `__context__`, since `exc` holds the statement's bound values."""
         translated: BastError
-        if isinstance(exc, IntegrityError | DataError):
-            translated = InvalidInput("The request conflicts with existing data or contains an invalid value")
+        if is_refused_value(exc):
+            # A constraint Bast names (`name_refusal`) gets its own answer, as a save's refusal does.
+            return refused_input("The request conflicts with existing data or contains an invalid value", refusal_of(exc))
         elif isinstance(exc, DBAPIError) and (is_lock_timeout(exc.orig) or is_statement_timeout(exc.orig)):
             translated = Busy()
         else:
@@ -277,7 +345,46 @@ class DatabaseSessions:
         return translated
 
 
+async def end_unwritten_transaction(ctx: Context) -> bool:
+    """End `ctx`'s transaction where that can lose nothing, so that its next statement begins a new one; whether it did.
+
+    For an action that reads first and locks later: on MySQL and MariaDB every plain read of a transaction sees the
+    database as its first read did, however long the action then waited for a lock. Three cases, none to simplify away:
+
+    1. Nothing was written, and the transaction is the session's own: it is rolled back. Never committed: a commit
+       would make permanent whatever Bast failed to notice, even if the action is refused later.
+    2. Something was written or locked (`ctx.wrote`, or a change waiting in the session), a password rule of the app's,
+       say: the transaction stays open, so that write still commits or rolls back with the action. Its plain reads then
+       stay as old as they were; locking reads are current all the same.
+    3. The transaction belongs to someone else, such as a test suite that binds the session to a connection inside a
+       transaction of its own: it stays open. The session's rollback would roll that one back too, its rows included.
+       SQLAlchemy has no public way to ask; `SessionTransaction._connections` says whether the session began it
+       (pinned by tests/database/test_unwritten_transaction.py), except in `control_fully` mode, which ends an outer
+       transaction as if it were its own: in that mode it always stays open.
+
+    A write no statement shows (a `SELECT` of a function that writes), or a setting such a function makes for the
+    transaction (`set_config(..., true)`), is not noticed, and case 1 undoes it. What was
+    loaded is detached first: a rollback expires the session's objects, and reading one would then fail. A transaction
+    a refused statement finished raises `TransactionRolledBack`, as any other use of it does."""
+    session = ctx.session.sync_session
+    transaction = session.get_transaction()
+    if transaction is None:
+        return False
+    refuse_failed(session)
+    if ctx.wrote or session.new or session.dirty or session.deleted:
+        return False
+    held: Any = cast(Any, transaction)._connections.values()
+    own = all(isinstance(entry[1], RootTransaction) and entry[2] for entry in held)  # [2]: the session is to commit it
+    if not own or session.join_transaction_mode == "control_fully" or session.in_nested_transaction():
+        return False
+    session.expunge_all()
+    await ctx.session.rollback()
+    return True
+
+
 MYSQL_LOCK_WAIT_TIMEOUT: Final = 1205
+MYSQL_LOCK_NOWAIT: Final = 3572
+"""MySQL's ER_LOCK_NOWAIT: a `NOWAIT` lock (`Query.for_update(nowait=True)`) found the row locked. MariaDB gives 1205."""
 POSTGRES_LOCK_NOT_AVAILABLE: Final = "55P03"
 SQLSERVER_LOCK_TIMEOUT: Final = "(1222)"
 
@@ -302,16 +409,144 @@ def is_statement_timeout(orig: BaseException | None) -> bool:
 
 def is_lock_timeout(orig: BaseException | None) -> bool:
     """Whether the driver error `orig` is a lock wait that timed out: MySQL/MariaDB 1205, PostgreSQL SQLSTATE
-    55P03 (lock_not_available), SQL Server 1222, SQLite "database is locked" (its busy timeout)."""
+    55P03 (lock_not_available), SQL Server 1222, SQLite "database is locked" (its busy timeout). A `NOWAIT` lock
+    that finds the row locked is one too: the same errors, and MySQL 3572."""
     if orig is None:
         return False
     args = getattr(orig, "args", ())
-    if args and args[0] == MYSQL_LOCK_WAIT_TIMEOUT:
+    if args and args[0] in (MYSQL_LOCK_WAIT_TIMEOUT, MYSQL_LOCK_NOWAIT):
         return True
     if POSTGRES_LOCK_NOT_AVAILABLE in (getattr(orig, "pgcode", None), getattr(orig, "sqlstate", None)):
         return True
     text = str(orig)
     return SQLSERVER_LOCK_TIMEOUT in text or "database is locked" in text
+
+
+async def _checked(write: Callable[[], Awaitable[None]]) -> None:
+    """Commit or flush with `write`. A change never given to `save()` reaches the database only here: one it refuses is
+    `InvalidInput`, as from a save, with nothing chained (the error holds the row's values). Any other error is raised
+    as it is: a lock wait, a lost connection."""
+    try:
+        await write()
+        return
+    except StatementError as exc:
+        if not is_refused_value(exc):
+            raise
+        refused = refused_write("A change made in this context", exc)
+    raise refused
+
+
+async def _commit(ctx: Context, session: AsyncSession, state: _RequestSession | None = None) -> Held | None:
+    """Commit `session`'s transaction for `ctx`. Returns the cancellation held back for it (`ctx.interrupted` too).
+
+    Until the COMMIT is sent a cancellation stops it, and the transaction is rolled back. Once sent, only the
+    database knows how it ends, so a cancellation waits for its answer, `COMMIT_GRACE` seconds at most: saved, the
+    context ends cleanly; refused, the cancellation is raised; not answered, it is raised with `ctx.commit_unknown`
+    set, and the session (`state`'s, in a REST request) is given up.
+
+    It runs in a task of its own, the one way to keep a cancellation out of the driver: nothing more is sent to the
+    database. A read-only context saves nothing, and a session with no transaction sends nothing: neither has one."""
+    refuse_given_up(session.sync_session)  # the call caught the cancellation of an earlier commit (a chunk's)
+    if ctx.read_only or not session.in_transaction():
+        await _checked(session.commit)
+        return None
+    session.info.pop(_COMMIT_SENT, None)
+    task = asyncio.ensure_future(_checked(session.commit))
+    try:
+        await asyncio.wait({task})
+    except asyncio.CancelledError as error:
+        cancelled = error
+    else:
+        task.result()
+        return None
+    held = Held(cancelled)
+    end = asyncio.get_running_loop().time() + COMMIT_GRACE
+    stopped = not session.info.get(_COMMIT_SENT)
+    if stopped:
+        await _wait_until_stopped(task, held)
+    else:
+        await _wait_for_answer(task, held, end)
+    if not task.done():
+        ctx.commit_unknown = True
+        _give_up(task, session, state)
+        raise held.committed().error  # its audit entry has time of its own
+    if task.cancelled():  # before the COMMIT was sent, or the event loop is closing and cancelled the commit itself
+        ctx.commit_unknown = bool(session.info.get(_COMMIT_SENT))
+        raise held.error
+    if (error := task.exception()) is not None:
+        # The connection lost as it committed is no answer either.
+        ctx.commit_unknown = not stopped and isinstance(error, DBAPIError) and error.connection_invalidated
+        logger.warning("The commit of a cancelled call failed: %s", type(error).__name__)
+        raise held.error
+    ctx.interrupted = held.committed()
+    return ctx.interrupted
+
+
+async def _wait_for_answer(task: "asyncio.Task[None]", held: Held, end: float) -> None:
+    """Wait for a commit whose call is cancelled, until `end` whatever other cancellations come."""
+    loop = asyncio.get_running_loop()
+    while not task.done() and (left := end - loop.time()) > 0:
+        try:
+            with CancelScope(shield=True):  # anyio's scope cancels again on every turn of the loop
+                await asyncio.wait({task}, timeout=left)
+        except asyncio.CancelledError as error:
+            held.again(error)
+
+
+async def _wait_until_stopped(task: "asyncio.Task[None]", held: Held) -> None:
+    """Cancel a commit not sent yet, and wait for its end. Every further cancellation goes on to it, as if it ran in the
+    call's own task: a rollback or a close that hangs can be cut off."""
+    task.cancel()
+    while not task.done():
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError as error:
+            held.again(error)
+            task.cancel()
+
+
+def _on_commit(conn: Connection) -> None:
+    """The COMMIT is handed to the driver next: from here on only the database knows how it ends (`_commit`)."""
+    session = _session_of(conn)
+    if session is not None:
+        session.info[_COMMIT_SENT] = True
+
+
+async def _roll_back(ctx: Context, session: AsyncSession, error: BaseException) -> None:
+    """End `ctx`'s transaction after `error`. One that has follow-ups, also from an error raised as it committed, does not
+    wait for a statement that was cancelled: they need the time, and take another connection."""
+    ctx.has_follow_ups = ctx.has_follow_ups or bool(getattr(error, "follow_ups", None))
+    with without_waiting(ctx.has_follow_ups):
+        await session.rollback()
+
+
+def _is_given_up(session: AsyncSession) -> bool:
+    return bool(session.info.get(GIVEN_UP))
+
+
+def _give_up(task: "asyncio.Task[None]", session: AsyncSession, state: _RequestSession | None) -> None:
+    """Leave a commit the database does not answer: its connection is closed, never used again, once the driver lets
+    go of it. Nobody waits for that. A request goes on without them: what follows takes a connection of its own."""
+    session.info[GIVEN_UP] = True
+    connection = None
+    if state is not None:
+        connection, state.session, state.connection = state.connection, None, None
+    task.cancel()
+
+    async def close() -> None:
+        await asyncio.wait({task})
+        if not task.cancelled():
+            task.exception()  # retrieved: the call was audited "unknown", whatever it says
+        try:
+            await session.close()
+            if connection is not None:
+                await connection.close()
+        except Exception as exc:
+            logger.warning("Closing the connection of an unanswered commit failed: %s", type(exc).__name__)
+
+    closing = asyncio.ensure_future(close())
+    _given_up.add(closing)
+    closing.add_done_callback(_given_up.discard)
 
 
 @asynccontextmanager
@@ -347,12 +582,13 @@ async def _joined(state: _RequestSession, ctx: Context, join: RequestJoin) -> As
                 await _make_read_only(session)
             yield
             if join != "continue":
-                await session.commit()
+                await _commit(ctx, session, state)
             else:
-                await session.flush()
+                await _checked(session.flush)
                 session.expunge_all()
-        except BaseException:
-            await session.rollback()
+        except BaseException as exc:
+            if not _is_given_up(session):
+                await _roll_back(ctx, session, exc)
             raise
     finally:
         session.info[SESSION_CONTEXT_KEY] = previous
@@ -360,7 +596,8 @@ async def _joined(state: _RequestSession, ctx: Context, join: RequestJoin) -> As
         if join != "continue":
             if join == "finish":
                 state.finished = True
-            session.expunge_all()
+            if not _is_given_up(session):
+                session.expunge_all()
 
 
 @asynccontextmanager
@@ -389,21 +626,23 @@ async def write_session() -> AsyncGenerator[AsyncSession]:
         state.writers.discard(task)
 
 
-async def _audit_exit(ctx: Context, error: str | None) -> None:
+async def _audit_exit(ctx: Context, error: BaseException | None) -> None:
     sink = get_hooks().audit
     if sink is None:
         return
-    entry = AuditRecord(
+    entry = audit_record(
         actor=ctx.actor,
         organization_id=ctx.organization_id,
         action=ctx.label,
         via=ctx.via,
-        record_id=None,
-        inputs=audit_inputs({}),
-        outcome="succeeded" if error is None else "failed",
-        error=error,
+        outcome="succeeded" if error is None else "unknown" if ctx.commit_unknown else "failed",
+        error=None if error is None else type(error).__name__,
     )
-    await asyncio.shield(sink.record(entry))  # cancelling the caller must not lose the entry
+    what = f"The audit entry of {ctx.label!r} (organization {ctx.organization_id})"
+    if error is None:  # committed: the context's events still have to go out
+        ctx.interrupted = await finish(sink.record(entry), ctx.interrupted, what=what)
+    else:
+        await write_entry(sink.record(entry), error, unknown=ctx.commit_unknown, what=what)
 
 
 def owning_context(session: Session) -> Context | None:
@@ -427,11 +666,10 @@ from it when a statement runs, since a request's session changes owner between c
 weakly: a pinned request session is bound to the very connection it is keyed by."""
 
 
-def _connection_context(conn: Connection) -> Context | None:
-    """The context owning the session whose transaction `conn` runs, if any."""
+def _session_of(conn: Connection) -> Session | None:
+    """The session whose transaction `conn` runs, if any."""
     ref = _sessions.get(conn)
-    session = None if ref is None else ref()
-    return None if session is None else owning_context(session)
+    return None if ref is None else ref()
 
 
 def _after_begin(session: Session, transaction: SessionTransaction, connection: Connection) -> None:
@@ -477,8 +715,8 @@ def _odbc_connection(dbapi_connection: Any) -> Any:
     """The pyodbc connection under SQLAlchemy's adapter (`_connection`) and aioodbc's (`_conn`), whose `timeout`
     applies to the cursors it creates from then on; None when there is none (the statements are then unbounded)."""
     candidate = dbapi_connection
-    for _ in range(3):  # SQLAlchemy's adapter, aioodbc's connection, pyodbc's
-        if candidate is None or type(candidate).__module__ == "pyodbc":
+    for _ in range(3):  # SQLAlchemy's adapter, aioodbc's connection, pyodbc's (behind Bast's)
+        if candidate is None or isinstance(candidate, OdbcConnection) or type(candidate).__module__ == "pyodbc":
             return candidate
         candidate = getattr(candidate, "_connection", None) or getattr(candidate, "_conn", None)
     return None
@@ -524,8 +762,16 @@ async def _make_read_only(session: AsyncSession) -> None:
 
 def _on_begin(conn: Connection) -> None:
     """Every transaction starts read-write, as far as Bast is concerned, whatever the last one on its
-    connection was: only a flag Bast set itself is taken off."""
+    connection was: only a flag Bast set itself is taken off. On SQL Server, a connection that was given up is replaced
+    as a session begins: SQLAlchemy may not know, when the cancelled call was the close of a cursor (`bast.database.odbc`)."""
+    if conn.invalidated:
+        return  # SQLAlchemy takes a new connection next, where it can fail cleanly
     record = conn.connection
+    if conn.dialect.name == "mssql":
+        driver = _odbc_connection(record.dbapi_connection)
+        if isinstance(driver, OdbcConnection) and driver.lost:
+            conn.invalidate()
+            return  # SQLAlchemy takes a new one next, where it can fail cleanly: in here, later commits would do nothing
     if record.info.pop(_FLAGGED_READ_ONLY, False) and record.dbapi_connection is not None:
         dialect: Any = conn.dialect
         dialect.set_readonly(record.dbapi_connection, False)
@@ -542,14 +788,20 @@ def _on_checkin(dbapi_connection: Any, connection_record: ConnectionPoolEntry) -
 
 
 def _handle_error(exception_context: ExceptionContext) -> None:
-    """PostgreSQL refused a write in a read-only transaction (SQLSTATE 25006): the same refusal as
+    """The database refused a statement: its transaction is rolled back before the session is used again
+    (`note_refusal`).
+
+    PostgreSQL refused a write in a read-only transaction (SQLSTATE 25006): the same refusal as
     Bast's own (ConfigurationError, recorded on the context), for a write no statement check can see
     (a function that writes, `SELECT nextval(...)`)."""
+    conn = exception_context.connection
+    session = None if conn is None else _session_of(conn)
+    if conn is not None and session is not None:
+        note_refusal(session, conn, exception_context)
     orig = exception_context.original_exception
     if READ_ONLY_TRANSACTION not in (getattr(orig, "pgcode", None), getattr(orig, "sqlstate", None)):
         return
-    conn = exception_context.connection
-    ctx = None if conn is None else _connection_context(conn)
+    ctx = None if session is None else owning_context(session)
     if ctx is not None and ctx.read_only:
         raise ctx.refuse_write() from orig
 
@@ -560,11 +812,32 @@ _TRANSACTION_CONTROL: Final = (SavepointClause, RollbackToSavepointClause, Relea
 _DIALECT_CONTROL: Final = frozenset({"IF @@TRANCOUNT = 0 BEGIN TRANSACTION"})
 """Statements a dialect itself sends around a savepoint (SQL Server's, before `SAVE TRANSACTION`)."""
 
+_BUSY_TIMEOUT_SQL: Final = re.compile(r"PRAGMA busy_timeout = \d+")
+"""Puts SQLite's lock wait back after a `nowait` lock (`bast.models.query`). Sent after a refusal too: the setting is
+the pooled connection's, not the transaction's, and would otherwise stay 0 for whoever gets the connection next."""
+
 
 _LONG_STATEMENT: Final = 1024
 """Statements longer than this, compiled by SQLAlchemy, are read in their compiled form. It differs
 from the text sent only by expanded parameters, unless an app's own `before_cursor_execute`
 listener (`retval=True`) rewrites the text: app code, trusted as the app's own SQL is."""
+
+
+def _controls_a_savepoint(statement: str, context: DefaultExecutionContext | None) -> bool:
+    """Whether `statement` is SQLAlchemy's to set, release or roll back to a savepoint."""
+    compiled = None if context is None else context.compiled
+    return statement in _DIALECT_CONTROL or (
+        compiled is not None and isinstance(compiled.statement, _TRANSACTION_CONTROL)
+    )
+
+
+def _before_savepoint(conn: Connection, name: str) -> None:
+    """Begin the transaction SQLite's driver has not begun yet (it waits for the first write). A savepoint outside a
+    transaction opens one that the savepoint's end commits, so nothing could undo it with its context."""
+    if conn.dialect.name == "sqlite" and _session_of(conn) is not None:
+        driver: Any = conn.connection.driver_connection
+        if not driver.in_transaction:
+            conn.exec_driver_sql("BEGIN")
 
 
 def _statement_writes(statement: str, context: DefaultExecutionContext | None, dialect: str) -> bool:
@@ -573,13 +846,11 @@ def _statement_writes(statement: str, context: DefaultExecutionContext | None, d
             return True
         compiled = context.compiled
         if compiled is not None:
-            if isinstance(compiled.statement, _TRANSACTION_CONTROL):
-                return False
             if len(statement) > _LONG_STATEMENT and compiled.string:
                 # An `IN` expanded at execution: a new long text per list size, never cached. Its
                 # compiled form (`POSTCOMPILE` placeholders) is one per shape and says the same.
                 statement = compiled.string
-    return statement not in _DIALECT_CONTROL and is_write_sql(statement, dialect)
+    return is_write_sql(statement, dialect)
 
 
 def _before_cursor_execute(
@@ -591,14 +862,23 @@ def _before_cursor_execute(
     executemany: bool,
 ) -> tuple[str, Any]:
     """Every statement sent on a context's connection, whatever sent it (the ORM, `session.execute`,
-    the session's connection): a write is refused in a read-only context, else noted (`ctx.wrote`). On MySQL
+    the session's connection): refused once the database has refused one (`refuse_failed`); a write is
+    refused in a read-only context, else noted (`ctx.wrote`). On MySQL
     and MariaDB a SELECT of a context that bounds its statements is sent bounded (`_bounded_statement`)."""
-    ctx = _connection_context(conn)
+    session = _session_of(conn)
+    if session is None:
+        return statement, parameters
+    control = _controls_a_savepoint(statement, context)
+    if not undisturbed(session) and (
+        root_has_failed(session) or not (control or _BUSY_TIMEOUT_SQL.fullmatch(statement))
+    ):
+        refuse_failed(session, conn)
+    ctx = owning_context(session)
     if ctx is None or statement == _SET_READ_ONLY or (
         conn.info.get(_SENDING_BOUND) and _STATEMENT_TIMEOUT_SQL.fullmatch(statement) is not None
     ):
         return statement, parameters  # Bast's own: they only make the transaction safer
-    if _statement_writes(statement, context, conn.dialect.name):
+    if not control and _statement_writes(statement, context, conn.dialect.name):
         if ctx.read_only:
             raise ctx.refuse_write()
         ctx.wrote = True
@@ -610,7 +890,12 @@ def _before_cursor_execute(
 
 event.listen(BastSession, "after_flush", _after_flush)
 event.listen(BastSession, "after_begin", _after_begin)
+event.listen(BastSession, "before_commit", refuse_failed)
+event.listen(BastSession, "after_transaction_create", make_bast_transaction)
+event.listen(BastSession, "after_transaction_end", forget_ended)
 event.listen(Engine, "before_cursor_execute", _before_cursor_execute, retval=True)
 event.listen(Engine, "begin", _on_begin)
+event.listen(Engine, "commit", _on_commit)
+event.listen(Engine, "savepoint", _before_savepoint)
 event.listen(Engine, "handle_error", _handle_error)
 event.listen(Pool, "checkin", _on_checkin)

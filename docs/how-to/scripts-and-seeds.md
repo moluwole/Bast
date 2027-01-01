@@ -44,7 +44,8 @@ runs it, and shows what happens when it fails.
     - `actor=bast.system("seed")` is a system actor: it holds every role and skips scopes, which is what a
       seed wants. The name appears in the audit log. It cannot read another organization's rows.
     - `org=1` is the organization. Pass `org=None` when the `organizations` feature is off, or for
-      models that are `global_model`.
+      models that are `global_model`. A global row of no organization that
+      [links to an organization's records](../models.md#linking-to-an-organizations-records) needs that organization.
     - `label` names the audit entry. It defaults to `"context"`.
     - `await app.database.engine.dispose()` closes the connections so the script exits cleanly.
 
@@ -119,7 +120,7 @@ runs it, and shows what happens when it fails.
   in `ctx.pending_events` for you to dispatch. Pass the list to `dispatch` unchanged: it also holds one
   internal `bast.events.queued` entry for each queued handler.
 - With `audit` on, a context that **wrote** anything records one audit entry when it ends: the label,
-  the actor, the organization, and `succeeded` or `failed`. A context that only read records nothing.
+  the actor, the organization, and `succeeded`, `failed` or `unknown`. A context that only read records nothing.
   The second run of the seed above wrote nothing, so it left no entry.
 - A job dispatched inside the context runs as the context's actor.
 
@@ -150,6 +151,6 @@ environment is the one the app uses.
 ## Related
 
 - [Concepts: outside actions](../concepts.md#outside-actions-bastcontext)
-- [Models: the context rule](../models.md#the-context-rule)
+- [Contexts, transactions and errors](../orm/contexts.md)
 - [Add organizations to an existing app](add-organizations.md)
 - [Calling actions through every door](../testing/http.md#tips): seed through `bast.context` in tests

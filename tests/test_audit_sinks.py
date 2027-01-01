@@ -96,7 +96,13 @@ def _call_name(func: ast.expr) -> str | None:
 
 
 def _is_audit_inputs_call(value: ast.expr | None) -> bool:
-    return isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "audit_inputs"
+    """`audit_inputs(...)`, or the personal-data pass over it: `redact_personal(audit_inputs(...), privacy)`."""
+    if not isinstance(value, ast.Call) or not isinstance(value.func, ast.Name):
+        return False
+    if value.func.id == "redact_personal":
+        inner = value.args[0] if value.args else None
+        return isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name) and inner.func.id == "audit_inputs"
+    return value.func.id == "audit_inputs"
 
 
 def audit_record_problems(source: str, filename: str) -> tuple[int, list[str]]:
@@ -168,7 +174,8 @@ def test_every_audit_record_builder_redacts() -> None:
         count, bad = audit_record_problems(path.read_text(), str(path.relative_to(SRC.parent.parent)))
         found += count
         problems += bad
-    assert found >= 5, f"only {found} AuditRecord builders found: the guard is not looking in the right place"
+    # One builder, bast.hooks.audit_record: every other entry goes through it (tests/architecture/test_audit_record_builder.py).
+    assert found == 1, f"{found} AuditRecord builders found: the guard is not looking in the right place"
     assert not problems, f"AuditRecord inputs must be built with audit_inputs(): {problems}"
 
 
@@ -187,6 +194,7 @@ _IMPORTS = "from bast._redaction import audit_inputs\nfrom bast.hooks import Aud
         _IMPORTS + "AuditRecord(**kw)\n",
         _IMPORTS + "AuditRecord(inputs={})\n",
         _IMPORTS + "AuditRecord(inputs=self.audit_inputs({}))\n",
+        _IMPORTS + "AuditRecord(inputs=redact_personal(raw, privacy))\n",
         "from bast.hooks import AuditRecord\nAuditRecord(inputs=audit_inputs({}))\n",
     ],
     ids=[
@@ -198,12 +206,19 @@ _IMPORTS = "from bast._redaction import audit_inputs\nfrom bast.hooks import Aud
         "kwargs",
         "raw-inputs",
         "method-call",
+        "personal-pass-over-raw",
         "no-import",
     ],
 )
 def test_audit_record_guard_flags_bad_builders(source: str) -> None:
     _, problems = audit_record_problems(source, "snippet.py")
     assert problems
+
+
+def test_audit_record_guard_accepts_the_personal_data_pass_over_audit_inputs() -> None:
+    # bast.hooks.audit_record: the secrets first, then the app's personal keys (17tnw2bvnj4).
+    source = _IMPORTS + "AuditRecord(inputs=redact_personal(audit_inputs({}), privacy))\n"
+    assert audit_record_problems(source, "snippet.py") == (1, [])
 
 
 def test_audit_record_guard_accepts_a_good_builder() -> None:

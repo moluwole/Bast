@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from bench.ladder import common, run
 
@@ -446,49 +447,16 @@ def test_tree_dirty_ignores_the_run_outputs_but_not_other_changes(tmp_path: Path
     assert run.tree_dirty(tmp_path) is True
 
 
-def _noisy_attempt_name() -> str:
-    """The file bench.yml's "Run the shard" step moves a noisy first measurement to before measuring again."""
-    workflow = (Path(__file__).resolve().parents[2] / ".github" / "workflows" / "bench.yml").read_text()
-    moves = [line.split()[1:] for line in workflow.splitlines() if line.strip().startswith("mv bench-results.json ")]
-    assert len(moves) == 1, f"expected one `mv bench-results.json ...` in bench.yml, found {moves}"
-    return moves[0][1]
-
-
-def test_a_retried_shard_is_not_marked_dirty_by_its_noisy_attempt(tmp_path: Path) -> None:
-    # The retry measures in the same checkout as the noisy attempt it set aside: that file must not make the
-    # retry's meta.commit "<sha> (dirty)", or `report merge` refuses the shards as differing in commit.
-    _git(tmp_path, "init", "-q")
-    (tmp_path / "bench").mkdir()
-    tracked = tmp_path / "bench" / "run.py"
-    tracked.write_text("x = 1\n")
-    _git(tmp_path, "add", ".")
-    _git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "init")
-    noisy = tmp_path / _noisy_attempt_name()
-    noisy.parent.mkdir(parents=True, exist_ok=True)
-    noisy.write_text("{}\n")
-    assert run.tree_dirty(tmp_path) is False
-    tracked.write_text("x = 2\n")  # a real change is still a dirty tree
-    assert run.tree_dirty(tmp_path) is True
-
-
-def test_the_noisy_attempt_is_still_uploaded_and_ignored_by_git() -> None:
-    # Left out of the dirty check, it must still reach the shard's artifact for a person to look at, and the
-    # repository's .gitignore keeps it out of `git status` too.
-    repo = Path(__file__).resolve().parents[2]
-    name = _noisy_attempt_name()
-    workflow = (repo / ".github" / "workflows" / "bench.yml").read_text()
-    assert f"\n            {name}\n" in workflow, f"{name} is not in the shard upload's path list"
-    assert f"/{name}" in (repo / ".gitignore").read_text().splitlines()
-
-
-def test_only_the_noisy_attempt_at_the_top_is_left_out(tmp_path: Path) -> None:
-    _git(tmp_path, "init", "-q")
-    (tmp_path / "keep.txt").write_text("k\n")
-    _git(tmp_path, "add", ".")
-    _git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "init")
-    (tmp_path / "src").mkdir()
-    (tmp_path / "src" / "noisy-attempt.json").write_text("{}\n")  # not the workflow's file: still a change
-    assert run.tree_dirty(tmp_path) is True
+def test_nothing_lands_in_the_checkout_before_a_measurement() -> None:
+    # Anything a leg puts in its checkout before measuring would make the attempt's meta.commit "<sha> (dirty)"
+    # (tree_dirty), and `report merge` would refuse the attempts.
+    jobs = yaml.safe_load((Path(__file__).resolve().parents[2] / ".github" / "workflows" / "bench.yml").read_text())["jobs"]
+    for job in ("shard", "retry"):
+        steps = jobs[job]["steps"]
+        measure = next(i for i, step in enumerate(steps) if "bench.ladder.run" in step.get("run", ""))
+        before = steps[:measure]
+        assert all("download-artifact" not in step.get("uses", "") for step in before), job
+        assert all("shard.json" not in step.get("run", "") for step in before), job  # the shard names itself after
 
 
 def test_measure_with_no_successful_responses_says_so() -> None:
@@ -559,3 +527,66 @@ def test_job_meta_records_the_chosen_concurrency_and_jobs_only() -> None:
     meta = run.job_meta([6], (4,), True)
     assert meta["job_concurrency"] == [4] and meta["jobs_only"] is True
     assert meta["worker_commands"] == {"concurrency 4": run.worker_commands()["concurrency 4"]}
+
+
+def test_every_rung_app_environment_names_the_protections_it_leaves_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The ladder's apps run as deployed apps (no APP_ENV: production), with auth from rung 3 but no mail and no
+    # rate_limits: each names in AUTH_PROTECTIONS_OFF exactly what it leaves off, and starts (17tnw2bv6un).
+    from bast.auth.protections import check_protections
+    from bast.auth.switch import AUTH_ACTIONS
+    from bast.settings import Settings
+
+    monkeypatch.delenv("APP_ENV", raising=False)
+    for rung in common.RUNGS:
+        env = run.Bench(1, 5, 64).app_env(rung)
+        assert "APP_ENV" not in env, rung
+        if "auth" not in common.FEATURES[rung]:
+            assert "AUTH_PROTECTIONS_OFF" not in env, rung  # no sign-in, nothing to leave off
+            continue
+        assert env["AUTH_PROTECTIONS_OFF"] == "EMAIL_VERIFICATION,LOGIN_LOCKOUT_ATTEMPTS,SESSION_MAX_AGE", rung
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        settings = Settings(_env_file=None)  # pyright: ignore[reportCallIssue]
+        assert settings.app_env == "production"
+        check_protections(settings, frozenset(AUTH_ACTIONS), frozenset(common.FEATURES[rung]))  # every action on
+
+
+# --- the libraries: the exact versions of uv.lock
+
+def _started(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """What `Bench.start` runs inside the app container, one item per shell command, without Docker."""
+    ran: list[str] = []
+
+    def sh(*cmd: str, check: bool = True, timeout: float | None = None) -> str:
+        if cmd[:2] == ("docker", "exec") and cmd[-3:-1] == ("sh", "-c"):
+            ran.extend(part.strip() for part in cmd[-1].split("&&"))
+        return "PONG"
+
+    def ready(*_: object, **__: object) -> argparse.Namespace:
+        return argparse.Namespace(returncode=0)
+
+    monkeypatch.setattr(run, "sh", sh)
+    monkeypatch.setattr("subprocess.run", ready)
+    run.Bench(1, 1, 1).start()
+    return ran
+
+
+def test_the_bench_installs_only_what_the_lock_names_with_hashes(monkeypatch: pytest.MonkeyPatch) -> None:
+    uv, export, libraries, bast = _started(monkeypatch)
+    # --locked: a lock behind pyproject.toml stops the run. The libraries come without Bast, which has no hash.
+    assert export.split() == ["uv", "export", "-q", "--locked", "--extra", "dev", "--no-emit-project", "-o", run.LOCKED]
+    assert libraries.startswith("pip install ") and "--require-hashes" in libraries and libraries.endswith(f"-r {run.LOCKED}")
+    # Nothing else may bring a library in: uv alone, by exact version, and Bast itself without its dependencies.
+    assert uv.startswith("pip install ") and uv.endswith(f" uv=={run.UV_VERSION}")
+    assert bast.startswith("pip install ") and bast.endswith(" --no-deps -e .")
+
+
+def test_the_lock_export_is_not_written_into_the_checkout() -> None:
+    assert Path(run.LOCKED).is_absolute() and not run.LOCKED.startswith("/work")  # else meta.commit reads "(dirty)"
+
+
+def test_the_bench_reads_the_lock_with_the_uv_that_ci_uses() -> None:
+    workflow = yaml.safe_load((run.ROOT / ".github" / "workflows" / "ci.yml").read_text())
+    steps = [step for job in workflow["jobs"].values() for step in job.get("steps", [])]
+    versions = {step["with"]["version"] for step in steps if step.get("uses", "").startswith("astral-sh/setup-uv@")}
+    assert versions == {run.UV_VERSION}

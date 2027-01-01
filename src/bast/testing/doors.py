@@ -22,14 +22,14 @@ from typing import TYPE_CHECKING, Any, Final, cast
 from bast import actions
 from bast._context import Actor
 from bast.actions import ActionSpec, runs_with
-from bast.doors import error_details
-from bast.errors import BastError
+from bast.doors import ACTION_DOORS, error_details, shown_doors
+from bast.errors import BastError, public_code
 from bast.graphql import PATH as GRAPHQL_PATH
 from bast.graphql import root_field
 from bast.mcp import PATH as MCP_PATH
 from bast.pipeline import run_action
 from bast.rest import RestRoute, plan_routes
-from bast.serialization import to_jsonable
+from bast.serialization import values_renderer_of
 from bast.testing.graphql_docs import data_for, document_for, jsonable_input
 from bast.testing.result import ALL_DOORS, Result, Via, status_for
 from bast.testing.uploads import TestFile
@@ -65,7 +65,9 @@ def find_spec(app: "Bast", action: str) -> ActionSpec:
 
 
 def rest_routes(app: "Bast") -> dict[str, RestRoute]:
-    """Every REST route of `app`, by action name."""
+    """Every REST route of `app`, by action name (none when the app turns the REST door off)."""
+    if "rest" not in app.doors:
+        return {}
     return {route.spec.name: route for route in plan_routes(app.specs)}
 
 
@@ -82,6 +84,9 @@ def door_refusal(app: "Bast", spec: ActionSpec, via: Via, routes: Mapping[str, R
             return f"The tool door does not serve {spec.name!r}: it is not a tool (mark the action `tool = True`)"
     if via == "websocket" and "realtime" not in app.features:
         return f"The websocket door does not serve {spec.name!r}: this app does not have the 'realtime' feature"
+    if via in ACTION_DOORS and via not in app.doors:
+        name = "REST" if via == "rest" else "GraphQL"
+        return f"The {via} door does not serve {spec.name!r}: this app turns the {name} door off ({shown_doors(app.doors)})"
     if via == "rest" and spec.name not in (rest_routes(app) if routes is None else routes):
         return f"The rest door does not serve {spec.name!r}: it has no REST route"
     return None
@@ -270,18 +275,26 @@ def _rpc_result(response: "httpx.Response", what: str) -> dict[str, Any]:
 
 
 async def call_internal(
-    spec: ActionSpec, inputs: Mapping[str, Any], *, actor: Actor, organization_id: int | None
+    spec: ActionSpec,
+    inputs: Mapping[str, Any],
+    *,
+    actor: Actor,
+    organization_id: int | None,
+    credential_id: str | None = None,
 ) -> Result:
-    """Run `spec` through `run_action(..., via="internal")`; the result rendered by `to_jsonable` (inside
-    the action, as REST renders it), so `data` is what REST sends. A `BastError` becomes an error
+    """Run `spec` through `run_action(..., via="internal")`; the result rendered as the JSON values REST sends
+    (`serialization.values_renderer_of`: a typed result by its declared type, anything else by `to_jsonable`;
+    inside the action, as REST renders it), so `data` is what REST sends. A `BastError` becomes an error
     `Result` with REST's status and details; anything else propagates. Its message is always the
     error's own, even for a 5xx error, whose real message REST hides behind a generic one. A
-    `TestFile` input is a `ValueError`: internal calls take upload references."""
+    `TestFile` input is a `ValueError`: internal calls take upload references. `credential_id`: the app's
+    credential id the caller came with (`Caller.credential_id`), the action's `ctx.credential_id`."""
     if files_in(inputs):
         raise ValueError(INTERNAL_NO_FILES)
     try:
         data = await run_action(
-            spec, dict(inputs), actor=actor, organization_id=organization_id, via="internal", render=to_jsonable
+            spec, dict(inputs), actor=actor, organization_id=organization_id, via="internal", render=values_renderer_of(spec),
+            credential_id=credential_id,
         )
     except BastError as exc:
         return internal_error(exc)
@@ -289,8 +302,10 @@ async def call_internal(
 
 
 def internal_error(exc: BastError) -> Result:
-    """`exc` as an internal error `Result`: its code, its own message, REST's status and details."""
-    return Result(via="internal", error=exc.code, message=exc.message, details=error_details(exc), status=exc.status)
+    """`exc` as an internal error `Result`: the code a client is shown (`public_code`), its own message, REST's
+    status and details."""
+    code = public_code(exc.code)
+    return Result(via="internal", error=code, message=exc.message, details=error_details(exc), status=exc.status)
 
 
 # --- shared ----------------------------------------------------------------------------------------

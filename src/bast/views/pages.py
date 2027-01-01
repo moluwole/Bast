@@ -20,7 +20,10 @@
 `run_served(..., via="page")`, so action middleware, rate limits, policy, tenancy and audit apply exactly as on
 REST. An internal action is refused. A `page` (GET) handler may not run a mutating action (`ConfigurationError`, a
 500): a GET is not CSRF-checked and must not change anything. The result reaches the template as REST shows it
-(`bast.serialization.to_python`: the model's output fields, never a hidden one), with dates and decimals kept.
+(`bast.serialization.to_python`: the model's output fields, never a hidden one), with dates and decimals kept; a
+typed result (a Pydantic model, dataclass or TypedDict in the return annotation) is checked against its declared
+type and reaches it in that shape only, each record it holds as its output fields
+(`bast.serialization.TemplateRenderer`).
 No context is open in a handler, so a model query there raises, as anywhere outside a context.
 
 **Who is calling.** The session cookie alone (`bast.views.sessions.resolve`): a page never reads
@@ -58,6 +61,7 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response
 from starlette.routing import Route, compile_path
 
+from bast._annotations import signature
 from bast._context import Actor, caller_lookup
 from bast.actions import ActionSpec
 from bast.doors import API_KEY_HEADER, is_public, run_served
@@ -69,9 +73,10 @@ from bast.errors import (
     PolicyDenied,
     RateLimited,
     Unauthenticated,
+    logged,
 )
 from bast.hooks import Caller, get_hooks
-from bast.serialization import to_python
+from bast.serialization import template_renderer_of, to_python
 from bast.settings import Settings
 from bast.views.engine import TEXT_SUFFIX
 from bast.views.cookies import (
@@ -126,11 +131,11 @@ def _register(path: str, method: Literal["GET", "POST"], handler: Callable[..., 
     if not inspect.iscoroutinefunction(handler):
         raise ConfigurationError(f"Page {handler.__qualname__}: the handler must be an `async def` function")
     _, _, params = compile_path(path)
-    signature = inspect.signature(handler)
-    names = list(signature.parameters)
+    parameters = signature(handler).parameters
+    names = list(parameters)
     if not names:
         raise ConfigurationError(f"Page {handler.__qualname__}: the handler takes the Page as its first parameter")
-    accepts_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in signature.parameters.values())
+    accepts_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values())
     missing = [name for name in params if name not in names[1:] and not accepts_any]
     if missing:
         raise ConfigurationError(
@@ -302,7 +307,7 @@ class Page:
         signed-in user (or anonymously); return its result as its template sees it. Errors are raised as on any
         door (`NotFound`, `PolicyDenied`, `InvalidInput`, ...): a handler may catch them, or let the door answer."""
         spec = self._door.find(action, builtin=False)
-        return await self._run(spec, inputs)
+        return await self._run(spec, inputs, template_renderer_of(spec))
 
     async def _run(
         self, spec: ActionSpec, inputs: Mapping[str, Any], render: Callable[[Any], Any] = to_python
@@ -389,7 +394,8 @@ class PageDoor:
                     return spec
             else:
                 for spec in pool.values():
-                    if spec.action_cls is action:
+                    # A built-in's class finds the app's `override=True` of it, served in its place.
+                    if spec.action_cls is action or (spec.overrides is not None and spec.overrides.action_cls is action):
                         return spec
         name = action if isinstance(action, str) else getattr(action, "__qualname__", repr(action))
         raise ConfigurationError(f"page.run: no served action {name!r} (internal actions are never run by a page)")
@@ -441,7 +447,7 @@ class PageDoor:
         except ClientDisconnect:
             return Response(status_code=400)
         except Exception as exc:
-            logger.exception("Unhandled error in page %s", spec.name)
+            logger.exception("Unhandled error in page %s", spec.name, extra=logged(exc, via="page"))
             return self._finish(await self._error_page(500, _SERVER_ERROR, page, debug_error=exc), resolved, page)
         finally:
             if resolved is not None and (resolved.ended is not None or resolved.session is not None):
@@ -576,7 +582,7 @@ class PageDoor:
         if isinstance(exc, _TooLarge | _UnsupportedForm):
             return await self._error_page(exc.status, exc.message, page)
         if exc.status >= 500 and not isinstance(exc, Busy):
-            logger.error("Server error in page %s", spec.name, exc_info=exc)
+            logger.error("Server error in page %s", spec.name, exc_info=exc, extra=logged(exc, via="page"))
             return await self._error_page(500, _SERVER_ERROR, page, debug_error=exc)
         response = await self._error_page(exc.status, exc.message, page)
         if isinstance(exc, RateLimited | Busy):

@@ -27,6 +27,8 @@ The rules:
   caller-resolving module parses an id, looks a record up or builds an output or a cursor itself (named
   exceptions only), and every door and push-side module is walked over an app with public ids, which must name
   records by them and answer no primary key (a new door fails until it has a walk).
+- `test_oauth.py`: OAuth is not loaded with its feature off, only the named modules import it (no door but MCP reads
+  an OAuth token), and its engine imports are the named ones.
 - `test_checkers.py`: the checkers find planted violations, so no rule passes vacuously.
 
 How imports are counted (see `_imports.py`): the engine rules count every import, inside functions and

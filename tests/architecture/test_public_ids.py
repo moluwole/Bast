@@ -38,6 +38,8 @@ from starlette.datastructures import Headers
 
 import bast.mcp.actions  # noqa: F401  # pyright: ignore[reportUnusedImport]  # registered once, outside every test's snapshot
 import bast.notifications.actions  # noqa: F401  # pyright: ignore[reportUnusedImport]
+import bast.oauth  # noqa: F401  # pyright: ignore[reportUnusedImport]
+import tests.support.public_ids  # noqa: F401  # pyright: ignore[reportUnusedImport]  # its shop too, whichever test runs first
 from tests.architecture._rules import SRC
 from tests.architecture.test_doors import DOORS, PUSH_SIDE
 
@@ -466,6 +468,12 @@ SHOWN_EXCEPTIONS: Final[dict[tuple[str, str, str], tuple[int, str]]] = {
     ("bast.auth.actions", "_api_key_scope", '"organization_id"'): (1, "a query filter on the caller's own organization"),
     ("bast.mcp.actions", "_own", '"user_id"'): (1, "a query filter on the caller's own user"),
     ("bast.mcp.actions", "_own", '"organization_id"'): (1, "a query filter on the caller's own organization"),
+    ("bast.oauth.authorize", "authorize", '"client_id"'): (1, "an OAuth client's id is the URL of its document"),
+    ("bast.oauth.connections", "_own", '"user_id"'): (1, "a query filter on the caller's own user"),
+    ("bast.oauth.connections", "_own", '"organization_id"'): (1, "a query filter on the caller's own organization"),
+    ("bast.oauth.connections", "handle", '"client_id"'): (1, "an OAuth client's id is the URL of its document"),
+    ("bast.oauth.consent", "handle", '"client_id"'): (1, "an OAuth client's id is the URL of its document"),
+    ("bast.oauth.token", "token", '"client_id"'): (2, "an OAuth client's id is the URL of its document"),
 }
 
 
@@ -552,6 +560,8 @@ NO_IDS: Final[dict[str, str]] = {
     "bast.auth.verification": "the email verification actions answer {'ok': ...}",
     "bast.jobs.actions": "job_status names a job by the random id it was queued with, never a primary key",
     "bast.jobs.job": "the base class of the app's own jobs, which the door walks cover",
+    "bast.oauth.authorize": "stores a sign-in request and answers its random key",
+    "bast.oauth.token": "answers a client's new tokens",
     "bast.reports.report": "the base class of the app's own reports, which answer the rows they define",
     "bast.views.signin": "the cookie sign-in pages answer a redirect",
 }
@@ -572,7 +582,7 @@ UNKNOWN_UUID: Final = "0b7e9a1c-2d3e-4f5a-8b9c-0d1e2f3a4b5c"
 
 @dataclass
 class Builtins:
-    """The searchable app (tests/apps/public_search.py) with public ids, `mcp`, `notifications` and `search`;
+    """The searchable app (tests/apps/public_search.py) with public ids, `mcp`, `oauth`, `notifications` and `search`;
     an owner, and another organization's member."""
 
     http: httpx.AsyncClient
@@ -656,6 +666,43 @@ async def walk_mcp_tokens(world: Builtins) -> list[Any]:
     return [created, listed, guessed.json()]
 
 
+async def walk_oauth_consent(world: Builtins) -> list[Any]:
+    from datetime import UTC, datetime, timedelta
+
+    from bast._context import context
+    from bast.oauth import OAuthRequest
+    from tests.support.public_ids import SYSTEM
+
+    async with context(actor=SYSTEM, org=None):
+        await OAuthRequest(
+            key="walked",
+            client_id="https://client.example/client.json",
+            client_name="Example client",
+            redirect_uri="https://client.example/callback",
+            state=None,
+            code_challenge="E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+            expires_at=datetime.now(UTC) + timedelta(minutes=10),
+        ).save()
+    read = (await world.post("/oauth/requests/read", world.owner, request="walked")).json()
+    guessed = await world.post("/oauth/requests/approve", world.owner, request="walked", organization_id=world.owner.org.id)
+    approved = await world.post("/oauth/requests/approve", world.owner, request="walked", organization_id=world.owner.org_uid)
+    assert [o["id"] for o in read["organizations"]] == [world.owner.org_uid]
+    assert guessed.status_code == 422 and approved.status_code == 200, approved.text
+    return [read, guessed.json(), approved.json()]
+
+
+async def walk_oauth_connections(world: Builtins) -> list[Any]:
+    from tests.support.oauth import connect
+
+    connected = await connect(world.owner.user.id, world.owner.org.id)
+    listed = (await world.post("/oauth/connections/list", world.owner)).json()
+    guessed = await world.post("/oauth/connections/disconnect", world.owner, id=connected.connection_id)
+    ended = await world.post("/oauth/connections/disconnect", world.owner, id=listed[0]["id"])
+    assert listed[0]["organization_id"] == world.owner.org_uid
+    assert guessed.status_code == 422 and ended.status_code == 200, ended.text
+    return [listed, guessed.json()]
+
+
 async def walk_search(world: Builtins) -> list[Any]:
     import tests.apps.public_search as app
 
@@ -685,6 +732,8 @@ BUILTIN_WALKS: Final[dict[str, BuiltinWalk]] = {
     "bast.organizations.lookup": walk_invitation_lookup,
     "bast.notifications.actions": walk_notifications,
     "bast.mcp.actions": walk_mcp_tokens,
+    "bast.oauth.connections": walk_oauth_connections,
+    "bast.oauth.consent": walk_oauth_consent,
     "bast.search.database": walk_search,
 }
 
@@ -699,8 +748,11 @@ async def builtins(tmp_path: Path, fresh_process: None) -> AsyncIterator[Builtin
     from tests.conftest import ALL_FEATURES
     from tests.support.public_ids import http_client, make_member, public_shop
 
-    features = (*ALL_FEATURES, "mcp", "notifications", "search")
-    async with public_shop(tmp_path, features, module="tests.apps.public_search", mail_mailer="memory") as app:
+    features = (*ALL_FEATURES, "mcp", "oauth", "notifications", "search")
+    consent = "https://app.example.com/connect"
+    async with public_shop(
+        tmp_path, features, module="tests.apps.public_search", mail_mailer="memory", app_url="https://api.example.com", oauth_consent_url=consent
+    ) as app:
         async with app.database.engine.connect() as conn:
             await create_search_tables(conn, "english")
             await conn.commit()

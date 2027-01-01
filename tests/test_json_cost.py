@@ -239,8 +239,8 @@ def test_a_flood_of_64_bit_ids_costs_no_more_than_the_costliest_ordinary_body() 
 
 
 PAST_A_FLOAT_BETWEEN_STRINGS: Final = b'"' + b"a" * 143 + b'",1e300,'
-"""As many numbers that may be past a float's range as are looked at one by one, each after a string: the quotes before
-each are counted from the number before it, and from the start of the text would be quadratic."""
+"""Nearly as many numbers that may be past a float's range as are looked at one by one, each after a string: the
+quotes before each are counted from the number before it, and from the start of the text would be quadratic."""
 KEPT: Final = [
     b"12345678901234567.89,",
     TRIGGER + b",",
@@ -750,8 +750,10 @@ EXACT: Final[dict[str, Callable[[], bytes]]] = {
     "mixed 9e307": lambda: _mixed(b"9e307")[0],
     "only strings": lambda: _body(MiB, b'"1.10",', b"1"),
 }
-"""The 1 MiB texts timed above whose numbers the exact read keeps, by name; and one past the raw count whose decimals
-are all strings, which is what `loads` reads (pydantic_core's decoder)."""
+"""The texts whose work is counted, by name: those of `STRINGS`, `INSIDE` and `KEPT`, the worst the cap admits, the
+worst mixed ones, and one past the raw count whose decimals are all strings, which is what `loads` reads
+(pydantic_core's decoder). `PAST_A_FLOAT_BETWEEN_STRINGS` is timed only: its numbers are looked at one by one, a count
+of quotes each."""
 DECODES: Final = {"mixed 9e307": 2, 'kept "\\ud83d\\ude00", 1.5,': 2}
 """The decodes of a text that takes more than one. Of the first, the numbers that may be past a float's range, too many
 to check one by one, are read once more as a list of floats; an escaped surrogate pair sends the second to
@@ -809,8 +811,9 @@ def test_a_text_read_exactly_takes_a_bounded_number_of_python_steps(name: str) -
 @pytest.mark.parametrize("name", EXACT)
 def test_a_text_read_exactly_is_decoded_once_and_scanned_a_few_times(name: str) -> None:
     """The work in C, counted (`_text_work`, `_item_work`), so the same on any CPU: a second decode of the text, two
-    more scans of it, or a new `map` or pattern search fail here. It took the place of the decode's time against the
-    standard library's (17tnw2bv5vq): the scans are no part of that decode, so that ratio moved with the CPU too."""
+    more scans of it, or a `map` or pattern search beyond `ITEM_WORK` fail here. It took the place of the decode's
+    time against the standard library's (17tnw2bv5vq): the scans are no part of that decode, so that ratio moved with
+    the CPU too."""
     text = EXACT[name]()
     _json.loads(text, exact_fractions=True)  # what is imported or cached on a first read is not counted
     work = _item_work(lambda: _json.loads(text, exact_fractions=True))
@@ -904,7 +907,20 @@ def _scanned_by_map(text: bytes) -> object:
     return sum(map(text.count, [b"0"] * 64))
 
 
-@pytest.mark.parametrize("more", [_checked_first, _found_first, _scanned_by_map])
+def _filtered(text: bytes) -> object:
+    return list(filter(b"5".__eq__, text.split(b",")))
+
+
+_A_DIGIT: Final = re.compile(rb"\d").match
+
+
+def _matched_by_a_kept_method(text: bytes) -> object:
+    return [_A_DIGIT(text), _A_DIGIT(text, 1), _A_DIGIT(text, 2)]
+
+
+@pytest.mark.parametrize(
+    "more", [_checked_first, _found_first, _scanned_by_map, _filtered, _matched_by_a_kept_method]
+)
 def test_the_work_for_each_item_is_seen_when_it_is_done_in_c(
     more: Callable[[bytes], object], monkeypatch: pytest.MonkeyPatch
 ) -> None:

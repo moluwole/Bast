@@ -7,8 +7,9 @@ the same code gives another ratio on another CPU. The bounds in time are what is
 read does is counted here with no clock, the same on any CPU: its Python steps (`_steps`), and the decodes of the text
 and the passes over it (`_text_work`). The call counts of the other reads are pinned in `tests/test_json.py`.
 
-What nothing here catches: the same calls getting slower inside C (a slower release of pydantic_core, or of Python's
-decoder), while a body stays under its bound in time.
+What no count here catches, and only the bounds in time may: the same calls getting slower inside C (a slower release
+of pydantic_core, or of Python's decoder), and more work in C that is neither a decode nor a method of the text (`in`, a
+pattern's search, a function that `map` calls, what validation makes of each value).
 """
 
 import gc
@@ -20,6 +21,7 @@ import threading
 import time
 import timeit
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 from types import MethodDescriptorType, SimpleNamespace
@@ -31,10 +33,10 @@ from bast import _json
 
 MiB = 1 << 20
 CEILING = 1.75
-"""What no 1 MiB body tested here may cost, but the worst mixed one (`WORST_CEILING`), against the costliest ordinary
-1 MiB body (10-deep chunks, untriggered): the owner's target is about 1.5 times (the coordinator's ruling, review
-round 4), measured 1.3-1.45 at the worst; the rest is room for a loaded host. Known to be over it, and not tested yet:
-plain integers sent to a `list[Decimal]` (17tnw2bwk5z)."""
+"""What no 1 MiB body tested here may cost, but the worst the cap admits (`WORST_CEILING`), against the costliest
+ordinary 1 MiB body (10-deep chunks, untriggered): the owner's target is about 1.5 times (the coordinator's ruling,
+review round 4), measured 1.3-1.45 at the worst; the rest is room for a loaded host. Known to be over it, and not
+tested yet: plain integers sent to a `list[Decimal]` (17tnw2bwk5z)."""
 TRIGGER = b"-10000000000000000000"  # a 64-bit overflow: read as a float
 CHUNK = b"[" * 10 + b"0" + b"]" * 10 + b","  # Shadow's shape: many small, nested containers
 
@@ -92,7 +94,10 @@ def _summary(measured: dict[str, tuple[float, float]], processor: str) -> str:
 def _show_summary(request: pytest.FixtureRequest) -> Iterator[None]:
     """`_summary` shown once the file has run, passing or not: CI's log then says which processor it was given."""
     yield
-    plugins = request.config.pluginmanager
+    _print_summary(request.config.pluginmanager)
+
+
+def _print_summary(plugins: Any) -> None:
     terminal: Any
     capture: Any
     terminal, capture = plugins.getplugin("terminalreporter"), plugins.getplugin("capturemanager")
@@ -231,18 +236,24 @@ def test_a_flood_of_64_bit_ids_costs_no_more_than_the_costliest_ordinary_body() 
     _assert_at_most(CEILING, lambda: _json.loads(ids), lambda: _json.loads(nested))
 
 
+KEPT: Final = [
+    b"12345678901234567.89,",
+    TRIGGER + b",",
+    ROW,
+    b'"\\ud83d\\ude00", 1.5,',
+    b'{"minor": "1", "amount": 0.25},',
+]
+"""What fills a 1 MiB body whose numbers the exact read keeps, beside the shapes of `INSIDE`."""
+
+
 @pytest.mark.parametrize(
     "unit",
     [
         CHUNK,
+        *KEPT,
         b"1.5,",
-        b"12345678901234567.89,",
         b"1,",
-        TRIGGER + b",",
         b"1e300,",
-        ROW,
-        b'"\\ud83d\\ude00", 1.5,',
-        b'{"minor": "1", "amount": 0.25},',
         b"[[[[[[[[[[0.5]]]]]]]]]],",  # the costliest shape, full of fractions: past `_EXACT_MOST`, refused
         b"[0.5],",
         b'{"a": 0.5},',
@@ -323,12 +334,16 @@ MOST_STEPS: Final = 1000
 """The most Python steps a 1 MiB body may take: 58 to 166 measured, and more than 35,000 for one step a value."""
 
 
+TOOLS: Final = (4, 3, 5, 2, 1, 0)
+"""`sys.monitoring`'s ids in the order `_watch` tries them: no debugger, coverage or profiler takes the first two by
+convention, and any other that is free will do."""
+
+
 def _watch(run: Callable[[], object], events: tuple[int, ...], saw: Callable[..., None]) -> None:
     """Runs `run` with `saw` called at each of `events` (`sys.monitoring`). Only this thread's, and with the garbage
     collector off, so that no other thread and no finalizer of what other tests left is counted."""
     monitoring = sys.monitoring
-    # 4 and 3 are the ids no debugger, coverage or profiler takes by convention; any other that is free will do.
-    tool = next(free for free in (4, 3, 5, 2, 1, 0) if monitoring.get_tool(free) is None)
+    tool = next(free for free in TOOLS if monitoring.get_tool(free) is None)
     ours, collecting = threading.get_ident(), gc.isenabled()
 
     def seen(*args: object) -> None:
@@ -351,17 +366,21 @@ def _watch(run: Callable[[], object], events: tuple[int, ...], saw: Callable[...
             gc.enable()
 
 
+COUNTED: Final = tuple(getattr(sys.monitoring.events, name) for name in ("PY_START", "LINE", "CALL", "JUMP"))
+"""What `_steps` counts."""
+
+
 def _steps(run: Callable[[], object]) -> int:
     """How many steps `run` takes in Python: each function started (one that C calls back is seen only there), line,
     call and jump (a comprehension's loop is a jump for each item, with no call). Counted, not timed: the same on any
     CPU, however loaded."""
-    events, steps = sys.monitoring.events, 0
+    steps = 0
 
     def count(*_: object) -> None:
         nonlocal steps
         steps += 1
 
-    _watch(run, (events.PY_START, events.LINE, events.CALL, events.JUMP), count)
+    _watch(run, COUNTED, count)
     return steps
 
 
@@ -546,8 +565,6 @@ def test_the_worst_body_for_a_union_or_a_validator_costs_no_more_than_the_costli
 
     from pydantic import BeforeValidator, create_model
 
-    from bast.pipeline import _read_numbers  # pyright: ignore[reportPrivateUsage]
-
     types: dict[str, Any] = {
         "Decimal | int": Decimal | int,
         "Decimal | str": Decimal | str,
@@ -560,13 +577,7 @@ def test_the_worst_body_for_a_union_or_a_validator_costs_no_more_than_the_costli
     model = create_model("Kept", values=(listed, ...), pad=(str, ...))
     ordinary = create_model("Ordinary", t=(Any, ...), x=(Any, ...))
     nested = _body(MiB, CHUNK, b"1")
-
-    def read() -> None:
-        validated: Any = model.model_validate(_json.exact_input(model, _json.loads(worst, exact_fractions=True)))
-        assert _read_numbers(validated) is None
-
-    read()
-    _assert_at_most(CEILING, read, lambda: ordinary.model_validate(_json.loads(nested)))
+    _assert_at_most(CEILING, _reads(model, worst), lambda: ordinary.model_validate(_json.loads(nested)))
 
 
 MIXED_STEPS: Final = 2_900_000
@@ -695,8 +706,11 @@ def _text_work(run: Callable[[], object], size: int) -> tuple[int, float]:
         nonlocal decodes, read
         if isinstance(called, _SCANNER) or getattr(called, "__name__", "") in ("from_json", "validate_json"):
             decodes += 1
-        elif isinstance(called, MethodDescriptorType) and isinstance(first, bytes | bytearray | str):
-            read += len(first)
+            return
+        # `text.count(x)` calls the type's method on `text`; `count = text.count; count(x)`, a method that holds it.
+        text = first if isinstance(called, MethodDescriptorType) else getattr(called, "__self__", None)
+        if isinstance(text, bytes | bytearray | str):
+            read += len(text)
 
     _watch(run, (sys.monitoring.events.CALL,), call)
     return decodes, read / size
@@ -710,50 +724,107 @@ EXACT: Final[dict[str, Callable[[], bytes]]] = {
     **{f"string {unit.decode()}": partial(_body, MiB, unit, b"1.5") for unit in STRINGS},
     **{f"inside {unit.decode()}": partial(_inside_the_cap, unit) for unit in INSIDE},
     **{f"cap {i}": partial(_capped, *w) for w, i in zip(WORST, WORST_IDS, strict=True)},
+    **{f"kept {unit.decode()}": partial(_body, MiB, unit, b"1") for unit in KEPT},
     "mixed slow-parse": lambda: _mixed(b"2e-308")[0],
     "mixed 9e307": lambda: _mixed(b"9e307")[0],
     "only strings": lambda: _body(MiB, b'"1.10",', b"1"),
 }
-"""Every 1 MiB text timed above whose numbers the exact read keeps, by name; and one past the raw count whose
-decimals are all strings, which is what `loads` reads (pydantic_core's decoder)."""
-MOST_PASSES: Final = 12
-"""The most passes over a text read exactly: 9 to 11 measured."""
-RECOUNTED: Final = 15
-"""The same for a text counted again outside its strings (`STRINGS`): 9 to 14.1 measured."""
-CHECKED: Final = {"mixed 9e307": 2, "cap near-limit-after-1e300": 1, "cap slow-parse-after-1e300": 1}
-"""The texts with a number checked against a float's range before the read, and the decodes each takes: the numbers of
-the first, too many to check one by one, are read once more as a list of floats."""
-CHECKED_PASSES: Final = 19
-"""The most passes over them: 17.3 to 18 measured."""
+"""The 1 MiB texts timed above whose numbers the exact read keeps, by name; and one past the raw count whose decimals
+are all strings, which is what `loads` reads (pydantic_core's decoder)."""
+DECODES: Final = {"mixed 9e307": 2, 'kept "\\ud83d\\ude00", 1.5,': 2}
+"""The decodes of a text that takes more than one. Of the first, the numbers that may be past a float's range, too many
+to check one by one, are read once more as a list of floats; an escaped surrogate pair sends the second to
+both decoders."""
+PASSES: Final = {
+    'string "1.10",': 11.4,
+    'string ["0.5"],': 13.9,
+    'string {"a": "0.5"},': 14.1,
+    'string "0.5", 0.5,': 13.2,
+    'string "[[[[1.5",': 12.1,
+    'string ["",""],': 10.5,
+    'string {"":""},': 10.5,
+    "inside [[[[[[[[[[0.5]]]]]]]]]],": 10.3,
+    "inside [0.5],": 10.4,
+    'inside {"amount": 0.25},': 10.5,
+    "inside [[0.5, 1, 2]],": 10.6,
+    "inside [1,1,1,1,1,1,1,1,0.5],": 11.0,
+    'inside {"a":1,"b":2,"c":3,"d":4,"e":0.5},': 10.6,
+    "cap near-limit-after-1e300": 18.0,
+    "cap slow-parse-after-1e300": 18.0,
+    "kept -10000000000000000000,": 17.0,
+    f"kept {ROW.decode()}": 10.5,
+    'kept {"minor": "1", "amount": 0.25},': 10.4,
+    'kept "\\ud83d\\ude00", 1.5,': 8.0,
+    "mixed 9e307": 17.3,
+    "only strings": 7.9,
+}
+"""The passes over each text, as measured (the same on 3.12 and 3.14); 9 for the others."""
+MORE_PASSES: Final = 1.5
+"""What a text may take beyond its `PASSES`: one more scan, not two."""
+STEPS: Final = {"kept -10000000000000000000,": 260_000}
+"""The most Python steps of a text whose numbers are checked one by one: integers past 64 bits (238,431 measured, and
+50,000 more for one more step each). `MOST_STEPS` for the others."""
 
 
-def _most(name: str) -> tuple[int, int]:
-    """The decodes the text takes, and the most passes over it."""
-    if name in CHECKED:
-        return CHECKED[name], CHECKED_PASSES
-    return 1, RECOUNTED if "string" in name else MOST_PASSES
+def _most_passes(name: str) -> float:
+    return PASSES.get(name, 9.0) + MORE_PASSES
 
 
 @pytest.mark.parametrize("name", EXACT)
-def test_a_text_read_exactly_takes_no_python_step_for_each_value(name: str) -> None:
-    """Every string and value of the text is handled in C: Python takes the same few steps however many there are. It
-    does not see the work in C: the test below counts that."""
+def test_a_text_read_exactly_takes_a_bounded_number_of_python_steps(name: str) -> None:
+    """Every string and value of the text is handled in C, but for integers past 64 bits (`STEPS`): Python takes the
+    same few steps however many there are. It does not see the work in C: the test below counts that."""
     text = EXACT[name]()
     _json.loads(text, exact_fractions=True)  # what is imported or cached on a first read is not counted
-    assert 0 < _steps(lambda: _json.loads(text, exact_fractions=True)) < MOST_STEPS
+    assert 0 < _steps(lambda: _json.loads(text, exact_fractions=True)) < STEPS.get(name, MOST_STEPS)
 
 
 @pytest.mark.parametrize("name", EXACT)
 def test_a_text_read_exactly_is_decoded_once_and_scanned_a_few_times(name: str) -> None:
-    """The work in C, counted (`_text_work`), so the same on any CPU: a second decode of the text, or two or three more
-    scans of it, fail here. It took the place of the decode's time against the standard library's (17tnw2bv5vq): the
-    scans are no part of that decode, so that ratio moved with the CPU too."""
+    """The work in C, counted (`_text_work`), so the same on any CPU: a second decode of the text, or two more scans of
+    it, fail here. It took the place of the decode's time against the standard library's (17tnw2bv5vq): the scans are
+    no part of that decode, so that ratio moved with the CPU too."""
     text = EXACT[name]()
     _json.loads(text, exact_fractions=True)  # what is imported or cached on a first read is not counted
     decodes, passes = _text_work(lambda: _json.loads(text, exact_fractions=True), len(text))
-    most_decodes, most_passes = _most(name)
-    assert decodes == most_decodes, f"decoded {decodes} times, not {most_decodes}"
-    assert 1 <= passes <= most_passes, f"{passes:.2f} passes over the text, over {most_passes}"
+    assert decodes == DECODES.get(name, 1), f"decoded {decodes} times, not {DECODES.get(name, 1)}"
+    assert 1 <= passes <= _most_passes(name), f"{passes:.2f} passes over the text, over {_most_passes(name)}"
+
+
+@pytest.mark.parametrize(("first", "number"), WORST, ids=WORST_IDS)
+def test_numbers_read_for_a_decimal_are_decoded_once(first: bytes, number: bytes) -> None:
+    """The whole read, from the text to the input's length walk."""
+    assert _text_work(_decimals(first, number), MiB)[0] == 1
+
+
+@pytest.mark.parametrize("target", ["float", "Any"])
+@FLOATS
+def test_numbers_read_exactly_for_a_float_are_made_floats_at_once(first: bytes, number: bytes, target: str) -> None:
+    """The whole read: the text's decode, and one of its numbers as a list of floats, in Rust (`_json._Floats.made`).
+    No decode there means a float made one by one, the slow path of review round 5 (Vera H1)."""
+    assert _text_work(_floats(first, number, target), MiB)[0] == 2
+
+
+def _floats_one_by_one(numbers: Any) -> None:
+    made = list(map(float, numbers.texts))
+    for container, _ in numbers.places:
+        container[:] = made
+
+
+def _floats_twice(numbers: Any) -> None:
+    _json._FLOATS.validate_json(b"[1.5]")  # pyright: ignore[reportPrivateUsage]
+    _json._FLOATS.validate_json(b"[1.5]")  # pyright: ignore[reportPrivateUsage]
+    _floats_one_by_one(numbers)
+
+
+@pytest.mark.parametrize(("slow", "decodes"), [(_floats_one_by_one, 1), (_floats_twice, 3)])
+def test_the_decodes_of_a_whole_read_see_floats_made_another_way(
+    slow: object, decodes: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The count above would fail for floats made one by one in C (`map`), which takes no Python step for each, or made
+    twice: each is put back here."""
+    monkeypatch.setattr(_json._Floats, "made", slow)  # pyright: ignore[reportPrivateUsage]
+    assert _text_work(_floats(b"2e-308", b"2e-308", "float"), MiB)[0] == decodes
 
 
 def _decoded_twice(text: str, **options: Any) -> object:
@@ -788,17 +859,24 @@ def test_the_work_on_the_text_sees_a_second_decode(
     assert (decodes, twice) == (1, 2)
 
 
+def test_the_work_on_the_text_sees_a_method_however_it_is_called() -> None:
+    text = b"0.5" * 10
+    count = text.count
+    assert _text_work(lambda: text.count(b"5"), len(text)) == (0, 1)
+    assert _text_work(lambda: count(b"5"), len(text)) == (0, 1)
+
+
 def test_the_work_on_the_text_sees_more_scans_of_it(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The bound on passes would fail for a text scanned once for each digit."""
+    """The bound on passes would fail for two more scans of any text: `PASSES` is what each takes, and not more."""
     text = EXACT["inside [0.5],"]()
     numbers = _json._numbers  # pyright: ignore[reportPrivateUsage]
 
-    def digit_by_digit(zeroed: bytes, fractions: int, past_64_bits: bool) -> int:
-        assert sum(text.count(digit) for digit in (b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9"))
+    def scanned_twice_more(zeroed: bytes, fractions: int, past_64_bits: bool) -> int:
+        assert text.count(b"0") + text.count(b"5")
         return numbers(zeroed, fractions, past_64_bits)
 
-    monkeypatch.setattr(_json, "_numbers", digit_by_digit)
-    assert _text_work(lambda: _json.loads(text, exact_fractions=True), len(text))[1] > MOST_PASSES
+    monkeypatch.setattr(_json, "_numbers", scanned_twice_more)
+    assert _text_work(lambda: _json.loads(text, exact_fractions=True), len(text))[1] > _most_passes("inside [0.5],")
 
 
 def test_the_processor_is_read_from_what_linux_says_of_it() -> None:
@@ -827,6 +905,22 @@ def test_a_ratio_over_its_bound_fails_and_names_the_processor(monkeypatch: pytes
     monkeypatch.setitem(globals(), "_measured", {})
     with pytest.raises(pytest.fail.Exception, match=r"1\.20, 1\.10, 1\.30.*AMD EPYC 7763"):
         _assert_at_most(1.0, lambda: None, lambda: None)
+    assert _measured == {"test_a_ratio_over_its_bound_fails_and_names_the_processor": (1.3, 1.0)}
+
+
+def test_the_summary_is_printed_where_there_is_a_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(globals(), "_measured", {"test_one": (0.5, 1.0)})
+    lines: list[str] = []
+    plugins: dict[str, Any] = {
+        "terminalreporter": SimpleNamespace(write_line=lines.append),
+        "capturemanager": SimpleNamespace(global_and_fixture_disabled=nullcontext),
+    }
+    _print_summary(SimpleNamespace(getplugin=plugins.get))
+    assert PROCESSOR in "".join(lines) and "test_one" in "".join(lines)
+    lines.clear()
+    plugins.clear()  # a parallel run's worker
+    _print_summary(SimpleNamespace(getplugin=plugins.get))
+    assert lines == []
 
 
 def _fails() -> None:
@@ -846,7 +940,13 @@ def test_counting_leaves_no_tool_behind_when_the_read_fails(collecting: bool) ->
                 count(_fails)
             assert [monitoring.get_tool(tool) for tool in range(6)] == before
             assert gc.isenabled() is collecting
-            assert _steps(lambda: len("a")) == _steps(lambda: len("a")) > 0
+            tool = next(free for free in TOOLS if before[free] is None)
+            monitoring.use_tool_id(tool, "another")
+            try:
+                assert monitoring.get_events(tool) == 0
+                assert [monitoring.register_callback(tool, event, None) for event in COUNTED] == [None] * len(COUNTED)
+            finally:
+                monitoring.free_tool_id(tool)
     finally:
         (gc.enable if was else gc.disable)()
 
@@ -854,7 +954,7 @@ def test_counting_leaves_no_tool_behind_when_the_read_fails(collecting: bool) ->
 def test_counting_beside_another_tool_takes_an_id_that_is_free() -> None:
     """A debugger, coverage or a profiler may hold any id: theirs is left alone."""
     monitoring = sys.monitoring
-    held = [tool for tool in range(6) if tool != 3 and monitoring.get_tool(tool) is None]
+    held = [tool for tool in TOOLS if monitoring.get_tool(tool) is None][:-1]  # all but the last it tries
     for tool in held:
         monitoring.use_tool_id(tool, "another")
     try:
@@ -863,3 +963,22 @@ def test_counting_beside_another_tool_takes_an_id_that_is_free() -> None:
     finally:
         for tool in held:
             monitoring.free_tool_id(tool)
+
+
+def test_counting_sees_this_thread_only_with_the_collector_off() -> None:
+    seen: list[str] = []
+
+    def elsewhere() -> None:
+        pass
+
+    def here() -> None:
+        assert not gc.isenabled()
+        other = threading.Thread(target=elsewhere)
+        other.start()
+        other.join()
+
+    def started(code: Any, _offset: int) -> None:
+        seen.append(code.co_name)
+
+    _watch(here, (sys.monitoring.events.PY_START,), started)
+    assert "here" in seen and "elsewhere" not in seen

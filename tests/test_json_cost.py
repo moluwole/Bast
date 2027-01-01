@@ -5,11 +5,12 @@ Ratios of best-of-N CPU times in one process, so the load on the host mostly can
 mostly parsing or Python steps, and the costliest ordinary one is mostly making small lists and collecting them, so
 the same code gives another ratio on another CPU. The bounds in time are what is promised, or wider. What the exact
 read does is counted here with no clock, the same on any CPU: its Python steps (`_steps`), and the decodes of the text
-and the passes over it (`_text_work`). The call counts of the other reads are pinned in `tests/test_json.py`.
+and the passes over it (`_text_work`), and the calls that do work for each item in C (`_item_work`). The call counts
+of the other reads are pinned in `tests/test_json.py`.
 
 What no count here catches, and only the bounds in time may: the same calls getting slower inside C (a slower release
-of pydantic_core, or of Python's decoder), and more work in C that is neither a decode nor a method of the text (`in`, a
-pattern's search, a function that `map` calls, what validation makes of each value).
+of pydantic_core, or of Python's decoder), and more work in C that is none of those counted: `in`, a slice, a `sorted`
+or `join` of the numbers, what validation makes of each value.
 """
 
 import gc
@@ -20,6 +21,7 @@ import sys
 import threading
 import time
 import timeit
+from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from functools import partial
@@ -236,6 +238,9 @@ def test_a_flood_of_64_bit_ids_costs_no_more_than_the_costliest_ordinary_body() 
     _assert_at_most(CEILING, lambda: _json.loads(ids), lambda: _json.loads(nested))
 
 
+PAST_A_FLOAT_BETWEEN_STRINGS: Final = b'"' + b"a" * 143 + b'",1e300,'
+"""As many numbers that may be past a float's range as are looked at one by one, each after a string: the quotes before
+each are counted from the number before it, and from the start of the text would be quadratic."""
 KEPT: Final = [
     b"12345678901234567.89,",
     TRIGGER + b",",
@@ -251,6 +256,7 @@ KEPT: Final = [
     [
         CHUNK,
         *KEPT,
+        pytest.param(PAST_A_FLOAT_BETWEEN_STRINGS, id="past-a-float-between-strings"),
         b"1.5,",
         b"1,",
         b"1e300,",
@@ -716,6 +722,21 @@ def _text_work(run: Callable[[], object], size: int) -> tuple[int, float]:
     return decodes, read / size
 
 
+def _item_work(run: Callable[[], object]) -> Counter[str]:
+    """The calls with which `run` does work for each item, or each match, in C, where no step is seen: each `map` and
+    `filter`, by what it calls, and each method of a compiled pattern (`re.findall` and the like call one)."""
+    made: Counter[str] = Counter()
+
+    def call(_code: object, _offset: int, called: object, first: object) -> None:
+        if called is map or called is filter:
+            made[f"{cast(type, called).__name__} {getattr(first, '__name__', first)}"] += 1
+        elif isinstance(first, re.Pattern) or isinstance(getattr(called, "__self__", None), re.Pattern):
+            made[f"pattern {getattr(called, '__name__', called)}"] += 1
+
+    _watch(run, (sys.monitoring.events.CALL,), call)
+    return made
+
+
 def _capped(first: bytes, number: bytes) -> bytes:
     return _at_the_cap(first, number)[0]
 
@@ -766,6 +787,12 @@ STEPS: Final = {"kept -10000000000000000000,": 260_000}
 50,000 more for one more step each). `MOST_STEPS` for the others."""
 
 
+ITEM_WORK: Final = Counter({"pattern match": 2, "map sub": 1, "map ge": 1})
+"""The most of each such call (`_item_work`) that the read of a text makes."""
+WHOLE_ITEM_WORK: Final = ITEM_WORK + Counter({"map type": 1, "map Decimal": 1})
+"""The same for the whole read, which makes each `Decimal`."""
+
+
 def _most_passes(name: str) -> float:
     return PASSES.get(name, 9.0) + MORE_PASSES
 
@@ -781,11 +808,13 @@ def test_a_text_read_exactly_takes_a_bounded_number_of_python_steps(name: str) -
 
 @pytest.mark.parametrize("name", EXACT)
 def test_a_text_read_exactly_is_decoded_once_and_scanned_a_few_times(name: str) -> None:
-    """The work in C, counted (`_text_work`), so the same on any CPU: a second decode of the text, or two more scans of
-    it, fail here. It took the place of the decode's time against the standard library's (17tnw2bv5vq): the scans are
-    no part of that decode, so that ratio moved with the CPU too."""
+    """The work in C, counted (`_text_work`, `_item_work`), so the same on any CPU: a second decode of the text, two
+    more scans of it, or a new `map` or pattern search fail here. It took the place of the decode's time against the
+    standard library's (17tnw2bv5vq): the scans are no part of that decode, so that ratio moved with the CPU too."""
     text = EXACT[name]()
     _json.loads(text, exact_fractions=True)  # what is imported or cached on a first read is not counted
+    work = _item_work(lambda: _json.loads(text, exact_fractions=True))
+    assert work <= ITEM_WORK, f"more work for each item in C: {work - ITEM_WORK}"
     decodes, passes = _text_work(lambda: _json.loads(text, exact_fractions=True), len(text))
     assert decodes == DECODES.get(name, 1), f"decoded {decodes} times, not {DECODES.get(name, 1)}"
     assert 1 <= passes <= _most_passes(name), f"{passes:.2f} passes over the text, over {_most_passes(name)}"
@@ -793,8 +822,10 @@ def test_a_text_read_exactly_is_decoded_once_and_scanned_a_few_times(name: str) 
 
 @pytest.mark.parametrize(("first", "number"), WORST, ids=WORST_IDS)
 def test_numbers_read_for_a_decimal_are_decoded_once(first: bytes, number: bytes) -> None:
-    """The whole read, from the text to the input's length walk."""
-    assert _text_work(_decimals(first, number), MiB)[0] == 1
+    """The whole read, from the text to the input's length walk, with each `Decimal` made once."""
+    read = _decimals(first, number)
+    assert _text_work(read, MiB)[0] == 1
+    assert _item_work(read) <= WHOLE_ITEM_WORK
 
 
 @pytest.mark.parametrize("target", ["float", "Any"])
@@ -802,7 +833,9 @@ def test_numbers_read_for_a_decimal_are_decoded_once(first: bytes, number: bytes
 def test_numbers_read_exactly_for_a_float_are_made_floats_at_once(first: bytes, number: bytes, target: str) -> None:
     """The whole read: the text's decode, and one of its numbers as a list of floats, in Rust (`_json._Floats.made`).
     No decode there means a float made one by one, the slow path of review round 5 (Vera H1)."""
-    assert _text_work(_floats(first, number, target), MiB)[0] == 2
+    read = _floats(first, number, target)
+    assert _text_work(read, MiB)[0] == 2
+    assert _item_work(read) <= WHOLE_ITEM_WORK
 
 
 def _floats_one_by_one(numbers: Any) -> None:
@@ -857,6 +890,35 @@ def test_the_work_on_the_text_sees_a_second_decode(
     monkeypatch.setattr(_json, place, slow)
     twice, _ = _text_work(lambda: _json.loads(text, exact_fractions=True), len(text))
     assert (decodes, twice) == (1, 2)
+
+
+def _checked_first(text: bytes) -> object:
+    return list(map(float, re.findall(rb"[-\d.eE+]+", text)))
+
+
+def _found_first(text: bytes) -> object:
+    return re.compile(rb"\d+").sub(b"", text)
+
+
+def _scanned_by_map(text: bytes) -> object:
+    return sum(map(text.count, [b"0"] * 64))
+
+
+@pytest.mark.parametrize("more", [_checked_first, _found_first, _scanned_by_map])
+def test_the_work_for_each_item_is_seen_when_it_is_done_in_c(
+    more: Callable[[bytes], object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bound on such calls would fail for a check of each number before the read, by `map` or by a pattern, and for
+    scans made by `map`, none of which takes a Python step for each: each is put back here."""
+    text = EXACT["inside [0.5],"]()
+    numbers = _json._numbers  # pyright: ignore[reportPrivateUsage]
+
+    def more_first(zeroed: bytes, fractions: int, past_64_bits: bool) -> int:
+        more(text)
+        return numbers(zeroed, fractions, past_64_bits)
+
+    monkeypatch.setattr(_json, "_numbers", more_first)
+    assert not _item_work(lambda: _json.loads(text, exact_fractions=True)) <= ITEM_WORK
 
 
 def test_the_work_on_the_text_sees_a_method_however_it_is_called() -> None:

@@ -188,6 +188,28 @@ tokens are unchanged: a bad or expired one is `unauthenticated`.
 
 ## Advanced use
 
+### MCP clients that sign in with OAuth
+
+With the `oauth` feature on, an AI client such as ChatGPT can be connected to a person's account through
+[OAuth](mcp-oauth.md). A connection **acts as that person**, in the organization they approved it for (with
+`organizations`), with their role as it is on every call. It is a different kind of credential from the ones
+above, and the doors treat the kinds differently:
+
+| Credential | REST and GraphQL | `/mcp` |
+|---|---|---|
+| Access token (JWT) | accepted | accepted |
+| API key | accepted | accepted |
+| Personal MCP token (`bast_mcp_...`) | refused | accepted |
+| OAuth access token (`bast_oat_...`) | refused (`401 unauthenticated`) | accepted |
+| OAuth refresh token (`bast_ort_...`) | refused; it only works at `POST /oauth/token` | refused |
+
+Logging out, signing out everywhere and resetting the password **do not disconnect OAuth clients**, as with personal MCP
+tokens: a person disconnects them with the connection actions (`POST /api/oauth/connections/list` and
+`.../disconnect`), and should do so after a suspected compromise. Deactivating a person (`users.is_active =
+false`) makes their connections refuse every call and refresh until they are reactivated; soft-deleting them, or
+removing them from an organization, deletes the connections. See
+[OAuth sign-in for MCP clients](mcp-oauth.md#what-a-connection-can-do).
+
 ### Access tokens and public ids
 
 With public ids on the User model (`public_ids = "uid"` in `config/app.py`, or `Bast(public_ids=...)`), an access
@@ -1137,7 +1159,8 @@ Also:
   [cookie sign-in](sign-in.md), which the API never accepts, with a CSRF token on every form. An app can add that trust, with a cookie
   of its own, an auth proxy or a private network, so a cross-site guard refuses state-changing requests
   a browser marks as sent from another origin. It is on by default. See
-  [Refuse cross-site requests (CSRF)](../how-to/csrf.md). Bast does not do OAuth or single sign-on.
+  [Refuse cross-site requests (CSRF)](../how-to/csrf.md). Bast does not sign people in through
+  Google, GitHub or SAML (single sign-on).
 - **Registering reveals whether an address exists** (the duplicate-address refusal above).
 - **Logout ends one sign-in's access tokens at once** ([logging out](#logging-out-ends-that-sign-in)), but a token
   without a session id (issued before this release, or by `issue_access_token` without `session=`) cannot be ended
@@ -1145,7 +1168,7 @@ Also:
 
 ## Limitations
 
-- No OAuth, SSO, magic links or two-factor authentication.
+- No federated login (sign in with Google, GitHub or SAML), magic links or two-factor authentication.
 - Two links of one user confirmed at the same moment can deadlock, and so can a confirmed email change
   racing a password reset when the user has several unused reset links. The database detects it, one
   request fails, and the data stays consistent. Retry.
@@ -1278,4 +1301,5 @@ The cookie sign-in has a "Keep me signed in" box; see [Cookie sign-in](sign-in.m
   [send an email](../how-to/send-email.md), [test auth and tenancy](../testing/auth-and-tenancy.md).
 - Concepts: [policies](../policies.md),
   [authentication and policies](../architecture/auth-and-policies.md),
-  [organizations](organizations.md), [personal MCP tokens](mcp-tokens.md) (with `mcp`).
+  [organizations](organizations.md), [personal MCP tokens](mcp-tokens.md) (with `mcp`),
+  [OAuth sign-in for MCP clients](mcp-oauth.md) (with `oauth`).

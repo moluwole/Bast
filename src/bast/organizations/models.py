@@ -148,7 +148,8 @@ class Membership(SoftDelete):
 
     async def _bast_soft_deleted(self, ctx: "Context") -> None:
         """Run by `save()` when this membership is flagged soft-deleted, in the same transaction: delete the
-        member's personal MCP tokens in this organization (with `mcp`), cancel the unaccepted invitations here to
+        member's personal MCP tokens and OAuth connections in this organization (with `mcp`, `oauth`), cancel the
+        unaccepted invitations here to
         the member's address and the ones the member sent (`bast.organizations.actions._cancel_invitations`, as
         `remove_member` does), and emit "member.removed" (`organization_id`, `user_id`, `role`), so realtime
         re-checks their connections there at once, as for a removal. A restore revives no token
@@ -160,12 +161,17 @@ class Membership(SoftDelete):
             from bast.mcp.tokens import delete_user_tokens  # only apps with the `mcp` feature have the table
 
             await delete_user_tokens(ctx, self.user_id, self.organization_id)
+        if "oauth" in get_hooks().features:
+            from bast.oauth.accounts import delete_user_connections  # only apps with the `oauth` feature have the tables
+
+            await delete_user_connections(ctx, self.user_id, self.organization_id)
         await _cancel_member_invitations(ctx, self.organization_id, self.user_id)
         ctx.emit("member.removed", {"organization_id": self.organization_id, "user_id": self.user_id, "role": self.role})
 
     async def _bast_restored(self, ctx: "Context") -> None:
         """Run by `save()` when this membership is flagged live again, in the same transaction: delete the member's
-        personal MCP tokens in this organization (with `mcp`) and cancel the unaccepted invitations here to and from
+        personal MCP tokens and OAuth connections in this organization (with `mcp`, `oauth`) and cancel the unaccepted
+        invitations here to and from
         the member, as the soft delete does, and set the join date (`created_at`) to now, so a membership flagged
         deleted without the hook (by raw SQL) comes back with no old token or invitation working (a token minted
         before the join date is refused, `bast.mcp.tokens`)."""
@@ -178,6 +184,10 @@ class Membership(SoftDelete):
             from bast.mcp.tokens import delete_user_tokens  # only apps with the `mcp` feature have the table
 
             await delete_user_tokens(ctx, self.user_id, self.organization_id)
+        if "oauth" in get_hooks().features:
+            from bast.oauth.accounts import delete_user_connections  # only apps with the `oauth` feature have the tables
+
+            await delete_user_connections(ctx, self.user_id, self.organization_id)
         await _cancel_member_invitations(ctx, self.organization_id, self.user_id)
         self.created_at = datetime.now(UTC)
         await self.save()

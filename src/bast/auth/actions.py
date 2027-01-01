@@ -37,6 +37,7 @@ from sqlalchemy.exc import IntegrityError
 
 from bast.actions import Action, ActionSpec, ExtraInput, extra_of, override_of
 from bast.database.dialect import for_update
+from bast.database.session import end_unwritten_transaction
 from bast.auth import lockout
 from bast.auth.models import (
     EMAIL_LOWER_CHECK,
@@ -329,7 +330,9 @@ async def locked_user(ctx: Context, user_id: int) -> User | None:
     ResetPassword (its reset row, the user's other reset rows by id, the refresh tokens, then user), ConfirmEmail
     (its verification row, for a change the user's reset rows, the refresh tokens, then user), AcceptInvitation
     for an existing account (its organization and invitation rows, then user); Login: the user alone. The user row is never
-    locked before a token row, so no two of them wait on each other through it. Three deadlocks remain possible,
+    locked before a token row, so no two of them wait on each other through it. Approving an MCP client and exchanging
+    its code (`bast.oauth`) lock the user first, then the request, then the person's connections and their OAuth tokens:
+    no path above takes one of those rows and then the user. Three deadlocks remain possible,
     and are accepted (the database detects them, one request fails, and the data stays consistent): two links
     of one account confirmed at once; a confirmed address change racing a password reset while the account
     has several unused reset links (see `bast.auth.verification`); and a soft delete of the user racing a refresh,
@@ -347,6 +350,16 @@ async def locked_user(ctx: Context, user_id: int) -> User | None:
     statement = for_update(select(User).where(table.c.id == user_id), table, key_share=True)
     statement = statement.execution_options(populate_existing=True)
     return (await ctx.session.execute(statement)).scalars().first()
+
+
+async def locked_user_first(ctx: Context, user_id: int) -> bool:
+    """Lock the user's row as `locked_user` does, in a new transaction, so that the plain reads after it see what the
+    wait was for (MySQL, MariaDB). Whether that was possible: where something, the app's own code say, already wrote in
+    the action's transaction, it stays open, and only locking reads are current."""
+    # None open yet (GraphQL begins one with the action's first statement): the lock's is new.
+    begun = not ctx.session.in_transaction() or await end_unwritten_transaction(ctx)
+    await locked_user(ctx, user_id)
+    return begun
 
 
 async def _sign_out_everywhere(
@@ -390,7 +403,7 @@ async def _sign_out_everywhere(
 async def revoke_deleted_account(ctx: Context, user_id: int) -> None:
     """Revoke every credential of `user_id`, whose row this transaction has just flagged soft-deleted or live again
     (the `User._bast_soft_deleted` and `User._bast_restored` hooks): its unused password reset tokens and email
-    verification links are spent, its personal MCP tokens deleted (with `mcp`), the invitations it sent that nobody
+    verification links are spent, its personal MCP tokens and OAuth connections deleted (with `mcp`, `oauth`), the invitations it sent that nobody
     accepted deleted, in every organization (with `organizations`), then it is signed out everywhere
     (`_sign_out_everywhere`: every live refresh token revoked, `session_generation` moved on, so every access token
     and every browser session of either store ends at its next use, and `CREDENTIALS_CHANGED`, which closes its
@@ -419,6 +432,10 @@ async def revoke_deleted_account(ctx: Context, user_id: int) -> None:
         from bast.mcp.tokens import delete_user_tokens  # only apps with the `mcp` feature have the table
 
         await delete_user_tokens(ctx, user_id)
+    if "oauth" in get_hooks().features:
+        from bast.oauth.accounts import delete_user_connections  # only apps with the `oauth` feature have the tables
+
+        await delete_user_connections(ctx, user_id)
     if "organizations" in get_hooks().features:
         from bast.organizations.actions import cancel_sent_invitations_everywhere  # organizations imports this module
 

@@ -80,7 +80,7 @@ An entry has these columns:
 | `inputs` | the action's inputs as JSON, with secrets redacted and [personal data](#personal-data) masked as the app says (emails, by default) |
 | `outcome` | `succeeded`, `denied`, `failed` or `unknown` |
 | `error` | the exception's class name on `failed`, `denied` and `unknown` (never its message; cut at 200 characters) |
-| `credential` | the name of the [personal MCP token](mcp-tokens.md) a call came through; empty (`NULL`) for every other call |
+| `credential` | the name of the [personal MCP token](mcp-tokens.md) a call came through, or, for an [OAuth connection](mcp-oauth.md#audit), the client's name and the host of its `client_id`; empty (`NULL`) for every other call |
 | `chunks` | for a job attempt that ran a [chunked loop](jobs.md#chunked-commits) (`ctx.chunks`), the number of chunks it committed (`0` if it committed none); empty (`NULL`) for a job that never started one and for every other action |
 | `client_address` | the caller's address after `TRUSTED_PROXIES` (`ctx.client_address`): the client behind a trusted proxy, otherwise the peer, kept as `AUDIT_CLIENT_ADDRESS` says: by default only its network (`203.0.113.0` for `203.0.113.7`; see [personal data](#personal-data)). Up to 45 characters. Empty (`NULL`) for a job and for any call with no network caller. Recorded on succeeded, denied, failed and refused-caller entries, and on the entries of a failed action's follow-ups. |
 | `created_at`, `updated_at` | when |
@@ -112,6 +112,9 @@ What gets an entry:
   rows that its committed chunks wrote and that stay written.
 - **`bast.context(...)` blocks** (scripts, seeds, event handlers) write one entry, named by the block's
   `label`, if anything was written inside; a block that only reads records nothing.
+- **OAuth connections:** a call made through one stores `Name (host)` in `credential`, such as
+  `ChatGPT (chatgpt.com)`; the host is the one of the client's `client_id` URL. See
+  [OAuth sign-in for MCP clients](mcp-oauth.md#audit).
 - **Personal MCP tokens:** a call made with one stores the token's name in `credential`, so you can tell
   which AI client acted, including for public actions. A refused call records the name once the token's
   secret matched (an expired token, an inactive user, the wrong organization header, a user who is not a

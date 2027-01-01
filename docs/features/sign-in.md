@@ -129,7 +129,7 @@ end every token and every browser session of the account.
 
 ## Limitations
 
-- Email and password only: no OAuth, single sign-on, magic links or two-factor authentication.
+- Email and password only: no federated login (Google, GitHub, SAML), magic links or two-factor authentication.
 - There is no list of a user's sessions to end one by one; end them all with sign-out everywhere.
 - The built-in pages have no styling; they are meant to be replaced.
 

@@ -14,6 +14,14 @@ is in the [API stability policy](https://bast.readthedocs.io/en/latest/project/s
 
 ### Added
 
+- **OAuth sign-in for MCP clients: the `oauth` feature** (17tnw2bq3d5). A client that cannot send a header, such as
+  ChatGPT or a Claude workspace, sends the person to the app to sign in, and gets tokens that act as that person through
+  `/mcp` only. The app is its own authorization server: client ID metadata documents, PKCE, rotating refresh tokens, and
+  no client secret. The consent page is your own front end's, over ordinary actions (read, approve, deny, list,
+  disconnect). Needs `auth` and `mcp`, `pip install "Bast[oauth]"`, `APP_URL`, `OAUTH_CONSENT_URL` and a migration. A person
+  holds up to `OAUTH_CONNECTIONS_MAX_PER_USER` (25) connections in an organization, and their connections go when they are
+  removed from it. With the feature on, `/mcp` answers `401` to a request without credentials. See
+  [OAuth sign-in for MCP clients](https://bast.readthedocs.io/en/latest/features/mcp-oauth/).
 - **Methods and properties on `User`, `Organization`, `Membership` and `Invitation`** (17tnw2bwxmu). What you write on an extension
   (`Bast(model_extensions={User: AccountFields})`) now works on the built-in model: methods, properties, class and static methods, constants,
   `super()`, `__str__` and `__repr__`. `isinstance(user, AccountFields)` is true. An extension cannot replace anything Bast relies on: a name

@@ -49,7 +49,8 @@ environment variable or pass `--app`. See [The Panther CLI](../cli/index.md#how-
 | `RATE_LIMIT_STORE`, `RATE_LIMIT_FAIL`, `TRUSTED_PROXIES` | With `rate_limits`: `redis` (the default; `memory` counts per process, so each worker has its own allowance), the same `REDIS_URL` as `jobs` (a single Redis or Valkey server, not Cluster, when rate limiting uses it; a Redis database of its own per app, since the limiter's key prefix is fixed), and the proxy addresses in `TRUSTED_PROXIES` so limits count clients, not the proxy. See [Rate limiting](../features/rate-limiting.md). |
 | `CACHE_STORE`, `CACHE_PREFIX`, `CACHE_MAX_VALUE_BYTES`, `CACHE_TIMEOUT`, `CACHE_LOCK_TIMEOUT`, `CACHE_MEMORY_MAX_ENTRIES` | With `cache`: `redis` (the default; `memory` is one process, so each worker has its own entries and invalidations), and the same `REDIS_URL`. [Cache](../features/cache.md) |
 | `STORAGE_ALLOW_HTTP_ENDPOINT` | Leave it unset. It allows a plain-http S3 endpoint to any host, for a development Compose stack, and the app refuses to start with it unless `DEBUG=true`. Production endpoints are `https`. See [Storage](../features/storage.md#a-server-in-a-compose-network). |
-| `APP_URL` | With the `storage` feature on a local disk: the public address, such as `https://api.example.com`. Bast warns at start-up while it is still the default. |
+| `APP_URL` | With the `storage` feature on a local disk: the public address, such as `https://api.example.com`. Bast warns at start-up while it is still the default. With `oauth`: the public https origin, with no path. |
+| `OAUTH_CONSENT_URL` | With the `oauth` feature: the page of your front end where a person approves an MCP client. |
 | `CORS_ALLOWED_ORIGINS` | If a browser app on another origin calls the API: its exact origins. Empty means closed. Avoid `*` unless the API is public: `*` makes it public over the internet even when only a private network can reach it. See [Call Bast from a browser](../how-to/cors.md). |
 | `CSRF_PROTECTION`, `CSRF_TRUSTED_ORIGINS` | Leave `CSRF_PROTECTION` on (the default). If a page on another origin (a sibling subdomain included) calls public actions without credentials, list its origin in `CSRF_TRUSTED_ORIGINS`. Set `APP_URL` to the address the app is served at: its origin is trusted. See [Refuse cross-site requests (CSRF)](../how-to/csrf.md). |
 | `MAIL_MAILER`, `MAIL_FROM_ADDRESS` | With `mail`: a real mailer. The default, `console`, only logs messages. |
@@ -288,8 +289,8 @@ Rotation never revives something a key you no longer list signed.
   That includes everything signed before you removed a previous key.
 
 Some things are never affected by a rotation, because `APP_KEY` does not sign them: **refresh tokens,
-password-reset tokens, invitation tokens and API keys.** They are random strings that Bast stores
-as hashes. A rotation does not invalidate them, and it does not protect you from a stolen one. A
+password-reset tokens, invitation tokens, API keys, and the codes and tokens of
+[OAuth sign-in](../features/mcp-oauth.md).** They are random strings that Bast stores as hashes. A rotation does not invalidate them, and it does not protect you from a stolen one. A
 password reset signs one user out everywhere: see [Auth](../features/auth.md).
 
 #### When the keys are real environment variables

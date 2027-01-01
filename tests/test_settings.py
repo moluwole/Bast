@@ -148,6 +148,17 @@ def test_graphql_max_connections_above_the_pool_is_refused() -> None:
     assert at_pool.graphql_max_connections == 2
 
 
+def test_oauth_connections_max_per_user_is_25_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OAUTH_CONNECTIONS_MAX_PER_USER", raising=False)
+    assert Settings().oauth_connections_max_per_user == 25
+
+
+@pytest.mark.parametrize("cap", [0, 1001])
+def test_oauth_connections_max_per_user_out_of_range_is_refused(cap: int) -> None:
+    with pytest.raises(ConfigurationError, match="OAUTH_CONNECTIONS_MAX_PER_USER"):
+        Settings(oauth_connections_max_per_user=cap)
+
+
 def test_mcp_token_max_per_user(monkeypatch: pytest.MonkeyPatch) -> None:
     """Live personal MCP tokens one user may hold: 25, set by environment."""
     monkeypatch.delenv("MCP_TOKEN_MAX_PER_USER", raising=False)

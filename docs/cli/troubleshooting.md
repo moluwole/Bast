@@ -403,7 +403,7 @@ Error: 'smtp' is a built-in transport name; pick another.
 ```
 
 **Fix.** Choose a different name. Built-in policies are `public`, `authenticated`, `jobs.view`, `jobs.status`,
-`mail.send` and `mcp_tokens.manage`;
+`mail.send`, `mcp_tokens.manage` and `oauth.consent`;
 built-in mail transports are `console`, `memory`, `smtp`, `mailgun`, `resend`, `ses` and
 `failover`.
 

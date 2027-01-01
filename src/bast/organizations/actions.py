@@ -1406,8 +1406,8 @@ class RemoveMember(Action):
     queued job attempt and personal MCP token call re-reads it, and refuses a soft-deleted one as a missing one,
     so the person loses access to this organization from their next one, with no sign-out; one already running
     finishes with the old role. Their account, sessions and other
-    memberships are untouched, and so are the organization's API keys. Their personal MCP tokens here are
-    deleted, and so are the unaccepted invitations here to their current email address and those they sent
+    memberships are untouched, and so are the organization's API keys. Their personal MCP tokens and OAuth
+    connections here are deleted, and so are the unaccepted invitations here to their current email address and those they sent
     themselves, to any address (`_cancel_invitations`); accepted ones stay, as history. An invitation with
     no recorded inviter (an API key's, or one sent before invitations recorded it) is cancelled only if it
     is to their address, so one they sent before the upgrade, or one an API key sent, stays valid until it
@@ -1477,10 +1477,14 @@ class RemoveMember(Action):
             await _delete_membership(ctx, membership)
         if counted and await _owners_left(ctx, organization_id) < 1:
             raise _refuse_last_owner()
-        if not soft:  # a soft delete's hook (`Membership._bast_soft_deleted`) did all three
+        if not soft:  # a soft delete's hook (`Membership._bast_soft_deleted`) did all of it
             await _cancel_member_invitations(ctx, organization_id, user_id)
             if "mcp" in get_hooks().features:
                 await _delete_mcp_tokens(ctx, organization_id, user_id)
+            if "oauth" in get_hooks().features:
+                from bast.oauth.accounts import delete_user_connections  # only apps with `oauth` have the tables
+
+                await delete_user_connections(ctx, user_id, organization_id)
             # The membership is gone and the audit entry records only `user_id`: the event keeps the role removed.
             ctx.emit("member.removed", {"organization_id": organization_id, "user_id": user_id, "role": membership.role})
         return {"ok": True, "user_id": await shown_key(User, user_id)}

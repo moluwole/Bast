@@ -98,6 +98,10 @@ a feature apply only when that feature is on in `config/app.py`.
 - [ ] You treat storage links as secrets until they expire, keep personal data out of file paths, and
       keep a bucket private. [Storage](../features/storage.md)
 
+## MCP sign-in (`oauth`)
+
+- [ ] The proxy rate limits `/oauth/*` by client address. [MCP sign-in](../features/mcp-oauth.md#deploying)
+
 ## Observability
 
 - [ ] Logging is configured for the `bast` logger and goes somewhere you read, and tracebacks in it

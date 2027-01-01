@@ -215,6 +215,8 @@ and `SPACES_PATH_STYLE` are not in it). The tables below explain them all.
 | `LOGIN_LOCKOUT_BY` | `email_and_address` | `email_and_address` (with an email-only ceiling of four times the attempts) or `email` |
 | `MCP_TOKEN_DEFAULT_TTL_DAYS` | `90` | Days a personal MCP token lasts when created without `expires_in_days` (`mcp` with `auth`). Must be 1 to 3650; every token expires |
 | `MCP_TOKEN_MAX_PER_USER` | `25` | Live personal MCP tokens one user may hold, per organization with `organizations` (`mcp` with `auth`). Must be 1 to 1000 |
+| `OAUTH_CONSENT_URL` | unset | The page of your front end where a person approves an MCP client (`oauth` feature, which requires it): https, or http to localhost, with no fragment |
+| `OAUTH_CONNECTIONS_MAX_PER_USER` | `25` | Live [OAuth connections](features/mcp-oauth.md#the-cap-on-connections) one person may hold, per organization with `organizations` (`oauth` feature). Must be 1 to 1000 |
 | `INVITATION_LIFETIME` | `604800` | Seconds an invitation lasts (seven days), from `3600` to `2592000`; a resend restarts it (`organizations` feature) |
 | `INVITATION_EXPIRY_STARTS` | `queued` | When an invitation's lifetime starts: `queued`, when its mail is handed over; `sent`, when the provider accepts it |
 | `INVITATION_MAILS_PER_ADDRESS_PER_DAY` | `5` | Invitation mails one organization may send one address in 24 hours (needs `rate_limits`) |
@@ -285,7 +287,7 @@ On by default. See [Refuse cross-site requests (CSRF)](how-to/csrf.md).
 | `ERROR_REPORTS_INCLUDE` | none | What error events hold besides the private defaults: `exception_messages`, `log_arguments`, `source_lines`, `actor_ids`, `server_name` |
 | `ERROR_REPORTS_WINDOW` | `60` | Seconds in which errors from one line of code are sent once (`0`: every one) |
 | `ERROR_REPORTS_LOGGERS` | none | Your own loggers whose message templates may be sent |
-| `APP_URL` | `http://127.0.0.1:8000` | Where the app is reached; local storage links point here. Its origin is the only one `/mcp` accepts, and one the cross-site guard trusts |
+| `APP_URL` | `http://127.0.0.1:8000` | Where the app is reached; local storage links point here. Its origin is the only one `/mcp` accepts, and one the cross-site guard trusts. With `oauth` it is the issuer: a public https origin with no path |
 | `STORAGE_DISK` | `local` | The default disk; see [Storage](features/storage.md) for `STORAGE_ROOT` and the `SPACES_*` settings |
 | `STORAGE_ALLOW_HTTP_ENDPOINT` | `false` | Development only: allow a plain-http S3 endpoint to a host other than this machine, such as `http://s3:8333` in Docker Compose. Needs `DEBUG=true`; with `DEBUG` off the app refuses to start. See [a server in a Compose network](features/storage.md#a-server-in-a-compose-network) |
 | `SPACES_PUBLIC_ENDPOINT` | none | The address S3 links are signed for when a browser reaches the server differently from the app (`http://localhost:8333`). Unset, links use `SPACES_ENDPOINT` |

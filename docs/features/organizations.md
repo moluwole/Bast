@@ -418,7 +418,8 @@ What removal does:
   the next call with a personal MCP token. They are not signed out. A request or job attempt that is
   already running when the membership is deleted finishes with the old role.
 - Their account, their sessions and their memberships in other organizations are untouched.
-- Their personal MCP tokens in this organization are deleted ([MCP tokens](mcp-tokens.md#what-cuts-a-token-off)).
+- Their personal MCP tokens in this organization are deleted ([MCP tokens](mcp-tokens.md#what-cuts-a-token-off)), and so
+  are their [OAuth connections](mcp-oauth.md#what-a-connection-can-do) there.
 - Invitations in this organization that were never accepted are cancelled (`cancelled_at` is set; the rows
   stay), expired or not, if they are
   to the person's current email address or if the person sent them, to any address. Accepted invitations
@@ -1171,8 +1172,8 @@ has an entry for that name (the same rule as [`auth_actions`](auth.md#turning-bu
 
 A replacement of `remove_member` or `suspend_member` gives up what Bast's does besides changing the membership,
 unless it does it itself: cancelling the person's invitations (both; `cancel_invitations_sent_by` cancels those
-they sent), deleting their personal MCP tokens in the
-organization (`remove_member`, with the `mcp` feature), and emitting `member.removed` or `member.suspended`, which
+they sent), deleting their personal MCP tokens and OAuth connections in the
+organization (`remove_member`, with the `mcp` and `oauth` features), and emitting `member.removed` or `member.suspended`, which
 is what closes their open realtime connections and what handlers of those events hear.
 
 **What start-up refuses.** Each of these is a `ConfigurationError` that names where the switch was given
